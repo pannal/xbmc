@@ -211,6 +211,10 @@ void aml_dv_open(StreamHdrType hdrType, unsigned int bitDepth, AVColorPrimaries 
 void aml_dv_clear_source_native(const std::shared_ptr<const void>& session);
 void aml_dv_close();
 bool aml_dv_playback_active();
+// The VS10 output mode aml_dv_open() admitted for the current playback (after
+// its Bypass overrides; a deferred disc engage counts with its mode), Bypass
+// when none is open.
+unsigned int aml_dv_open_output_mode();
 // Hold DV_MODE_ON_DEMAND's DV output across the decoder closes of a Blu-ray
 // disc session's segment swaps; false releases it (DV off if no decoder is open).
 void aml_dv_set_disc_hold(bool hold);
