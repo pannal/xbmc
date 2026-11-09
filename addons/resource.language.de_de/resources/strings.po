@@ -19315,6 +19315,36 @@ msgctxt "#60666"
 msgid "Try CMv4.0 tone mapping when converting Dolby Vision to SDR. If the newer Dolby library rejects a title, Kodi uses the original library. Applies from the next playback."
 msgstr "CMv4.0-Tonemapping bei der Umwandlung von Dolby Vision in SDR ausprobieren. Lehnt die neuere Dolby-Bibliothek einen Titel ab, nutzt Kodi die ursprüngliche Bibliothek. Gilt ab der nächsten Wiedergabe."
 
+#. "HDR10 metadata for player-led Dolby Vision"
+#: system/settings/settings.xml
+msgctxt "#60676"
+msgid "HDR10 metadata for player-led Dolby Vision"
+msgstr "HDR10-Metadaten für Player-led Dolby Vision"
+
+#. Help text for setting "HDR10 metadata for player-led Dolby Vision" of label #60676
+#: system/settings/settings.xml
+msgctxt "#60677"
+msgid "Player-led Dolby Vision to an HDR10 display is sent as HDR10 with static metadata, and the TV tone-maps on it. Target: mastering peak and MaxCLL equal to the Dolby Vision target, so the picture rises steadily with the target. Steps: the former 600/1000/2000/4000-nit mastering steps, the brightness drops at each step. None: no metadata, the TV uses its own default; brighter on TVs that compress their whole curve to the announced peak (target above the panel peak). Only shown when the kernel provides dv_ll_hdr10_drm_mode. Applies at once."
+msgstr "Player-led Dolby Vision wird an ein HDR10-Display als HDR10 mit statischen Metadaten gesendet, und der Fernseher führt darauf das Tonemapping durch. Ziel: Mastering-Spitze und MaxCLL gleich dem Dolby-Vision-Ziel, sodass das Bild gleichmäßig mit dem Ziel heller wird. Stufen: die bisherigen Mastering-Stufen 600/1000/2000/4000 Nits, an jeder Stufe sinkt die Helligkeit. Keine: keine Metadaten, der Fernseher nutzt seinen eigenen Standardwert; heller auf Fernsehern, die ihre ganze Kurve auf die angekündigte Spitze komprimieren (Ziel über der Spitzenhelligkeit des Panels). Nur sichtbar, wenn der Kernel dv_ll_hdr10_drm_mode bereitstellt. Sofort wirksam."
+
+#. Option of setting #60676
+#: system/settings/settings.xml
+msgctxt "#60686"
+msgid "Steps"
+msgstr "Stufen"
+
+#. Option of setting #60676
+#: system/settings/settings.xml
+msgctxt "#60687"
+msgid "Target"
+msgstr "Ziel"
+
+#. Option of setting #60676
+#: system/settings/settings.xml
+msgctxt "#60673"
+msgid "None"
+msgstr "Keine"
+
 msgctxt "#60637"
 msgid "Lets the Dolby engine use the source's dynamic metadata (per-scene brightness anchors and the colorist's SDR trims) when converting DV to SDR via VS10, so dark and bright scenes each get their own tone curve instead of one static curve for the whole title. Disable to restore the previous static tone mapping if brightness looks wrong. Only affects DV sources."
 msgstr "Lässt die Dolby-Engine die dynamischen Metadaten der Quelle (szenenweise Helligkeitsanker und die SDR-Trims des Koloristen) bei der DV-nach-SDR-Konvertierung über VS10 verwenden, sodass dunkle und helle Szenen jeweils eine eigene Tone-Mapping-Kurve erhalten statt einer statischen Kurve für den ganzen Titel. Deaktivieren, um das bisherige statische Tone Mapping wiederherzustellen, falls die Helligkeit falsch wirkt. Betrifft nur DV-Quellen."
