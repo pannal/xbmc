@@ -263,12 +263,14 @@ endif()
 if(AML_FOUND)
   list(APPEND SOURCES ActiveAreaCache.cpp
                       AMLCaptureConvert.cpp
+                      AMLPeakMeter.cpp
                       AMLUtils.cpp
                       AMLVideoCapture.cpp
                       ScreenshotAML.cpp)
   list(APPEND HEADERS ActiveAreaCache.h
                       AMLActiveAreaVDIN.h
                       AMLCaptureConvert.h
+                      AMLPeakMeter.h
                       AMLUtils.h
                       AMLVideoCapture.h
                       AMLVideoMute.h
