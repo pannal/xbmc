@@ -1344,6 +1344,7 @@ bool CDVDVideoCodecAmlogic::AddPreparedInput(const DemuxPacket* packet)
     aml_dv_set_static_rpu(m_bitstream && m_bitstream->IsStaticRpu());
     aml_dv_set_hdr10plus_convert(m_bitstream && !m_bitstream->IsStaticRpu() &&
                                  m_bitstream->IsConvertHdr10Plus());
+    m_Codec->SetCb1(m_bitstream && m_bitstream->IsStaticRpu() && aml_dv_hdr10_cb1_wanted());
     // False also means admission is pending. ContinueLifecycle reports any
     // terminal failure, including when completion happens between retries.
     if (!m_Codec->OpenDecoder())
