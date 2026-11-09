@@ -27668,6 +27668,16 @@ msgctxt "#60651"
 msgid "Use only if scene-dependent dimming of SDR subtitles or controls is unwanted in display-led Dolby Vision. Leave disabled for dovi5’s native graphics tone mapping (SDR-only adjustment)."
 msgstr ""
 
+#. Notification title when the DV type falls back from Display-LED at startup
+msgctxt "#60674"
+msgid "Dolby Vision type changed"
+msgstr ""
+
+#. Notification text when the DV type falls back from Display-LED at startup
+msgctxt "#60675"
+msgid "This display has no Dolby Vision: Player-LED (HDR10) instead of Display-LED"
+msgstr ""
+
 
 #. Title of Dolby Vision RPU conversion setting
 #: system/settings/settings.xml
