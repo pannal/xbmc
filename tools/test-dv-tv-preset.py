@@ -63,6 +63,8 @@ struct CSettings
   static constexpr const char*
     SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PREFER_CONVERT =
       "coreelec.amlogic.dolbyvision.hdr10plus.prefer.convert";
+  static constexpr const char* SETTING_COREELEC_AMLOGIC_DV_FORCE_MODES =
+    "coreelec.amlogic.dolbyvision.force.modes";
   static constexpr const char* SETTING_COREELEC_AMLOGIC_DV_MODE =
     "coreelec.amlogic.dolbyvision.mode";
   static constexpr const char* SETTING_COREELEC_AMLOGIC_DV_TYPE =
@@ -132,6 +134,12 @@ bool
 aml_display_support_hdr_pq()
 {
   return cap.pq;
+}
+bool forceModes = false;
+bool
+force_modes()
+{
+  return forceModes;
 }
 struct CDolbyVisionAML
 {
@@ -223,9 +231,37 @@ main()
     dv.apply_tv_preset(preset);
     assert(st.v == before);
   }
+  // Manual may store unadvertised LLDV; leaving Manual for AUTO on a display
+  // with neither DV nor HDR10 must not keep that override.
+  const auto lldv_after = [&](int preset, Cap display, bool force, int stored) {
+    cap = display;
+    forceModes = force;
+    st.v.clear();
+    st.v[CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE] = stored;
+    dv.apply_tv_preset(preset);
+    forceModes = false;
+    return st.GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE);
+  };
+  const Cap sdr = {};
+  Cap ll_only = {};
+  ll_only.ll = true;
+  assert(lldv_after(TV_PRESET_MANUAL, sdr, false, DV_TYPE_PLAYER_LED_LLDV) ==
+         DV_TYPE_PLAYER_LED_LLDV);
+  assert(lldv_after(TV_PRESET_AUTO, sdr, false, DV_TYPE_PLAYER_LED_LLDV) ==
+         DV_TYPE_VS10_ONLY);
+  assert(lldv_after(TV_PRESET_AUTO, sdr, true, DV_TYPE_PLAYER_LED_LLDV) ==
+         DV_TYPE_PLAYER_LED_LLDV);
+  assert(lldv_after(TV_PRESET_AUTO, ll_only, false, DV_TYPE_PLAYER_LED_LLDV) ==
+         DV_TYPE_PLAYER_LED_LLDV);
+  for (int stored : { DV_TYPE_DISPLAY_LED,
+                      DV_TYPE_PLAYER_LED_HDR,
+                      DV_TYPE_VS10_ONLY,
+                      DV_TYPE_PLAYER_LED_HDR2 })
+    assert(lldv_after(TV_PRESET_AUTO, sdr, false, stored) == stored);
   std::cout
     << checks
-    << " preset route checks passed; Manual, SDR-only and VS10 preserved\n";
+    << " preset route checks passed; Manual, SDR-only and VS10 preserved; "
+       "AUTO drops unadvertised Manual LLDV\n";
 }
 '''
 
