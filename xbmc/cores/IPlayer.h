@@ -15,6 +15,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -171,6 +172,15 @@ public:
    \return True if the player supports relative seeking, otherwise false
    */
   virtual bool SeekTimeRelative(int64_t iTime) { return false; }
+  // Keep a delayed relative preview anchored to the position it was based on.
+  // A player that returns true drops the request if its seek intent generation
+  // no longer equals expectedIntent.
+  virtual bool SeekTimeRelative(int64_t iTime,
+                                std::optional<int64_t> origin,
+                                std::optional<uint64_t> expectedIntent)
+  {
+    return false;
+  }
 
   /*!
    \brief Sets the current time. This

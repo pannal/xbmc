@@ -883,6 +883,7 @@ bool CVideoPlayer::CloseFile(bool reopen)
   CSingleExit graphics(CServiceBroker::GetWinSystem()->GetGfxContext());
   if (m_closeStage == CloseStage::NONE)
   {
+    ClearSeekTarget();
     aml_detector_end_playback(m_detectorPlaybackId);
     m_bAbortRequest = true;
     m_bCloseRequest = true;
@@ -1704,6 +1705,8 @@ void CVideoPlayer::Prepare()
     std::unique_lock<CCriticalSection> lock(m_StateSection);
     m_State.Clear();
     m_pendingLargeSkip.reset();
+    m_rewindResync.reset();
+    ClearSeekTarget();
   }
 #if defined(HAS_LIBAMCODEC)
   // Prepare is shared by fresh opens and PLAYER_OPENFILE replacements.
@@ -3854,12 +3857,71 @@ void CVideoPlayer::FinishSeek(bool trickplay)
   m_processInfo->SetStateSeeking(false);
 }
 
-void CVideoPlayer::QueueTimeSeek(const CDVDMsgPlayerSeek::CMode& mode, bool largeStep)
+void CVideoPlayer::QueueRewindResync(bool backward)
+{
+  // A queued user seek realigns the clock itself, and a seek from the current
+  // pts queued behind it would undo it. Owe the resync to that seek instead;
+  // the seek branch re-queues it if the user seek ends without a flush.
+  double iTime = m_VideoPlayerVideo->GetCurrentPts();
+  if (iTime == DVD_NOPTS_VALUE)
+    iTime = m_clock.GetClock();
+
+  // Seek admission queues under the same lock, so a user seek is either seen
+  // here or queued behind the resync, which then hands its debt to that seek.
+  std::unique_lock<CCriticalSection> lock(m_StateSection);
+  if (GetVideoSeekQueueState().HasQueuedUserSeek())
+  {
+    m_rewindResync = backward;
+    return;
+  }
+  m_rewindResync.reset();
+
+  CDVDMsgPlayerSeek::CMode mode;
+  mode.time = (iTime + m_State.time_offset) / 1000;
+  mode.backward = backward;
+  mode.accurate = true;
+  mode.trickplay = true;
+  mode.sync = true;
+  mode.restore = false;
+  mode.rewindResync = true;
+  m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+}
+
+bool CVideoPlayer::QueueTimeSeek(const CDVDMsgPlayerSeek::CMode& mode,
+                                 bool largeStep,
+                                 std::optional<uint64_t> expectedIntent)
 {
   std::unique_lock<CCriticalSection> lock(m_StateSection);
+  // Every intent change is admitted under this lock, so a delayed request
+  // that was based on an older intent can't override a newer destination.
+  if (expectedIntent && CServiceBroker::GetDataCacheCore().GetSeekIntent() != *expectedIntent)
+  {
+    CLog::Log(LOGDEBUG, "CVideoPlayer::QueueTimeSeek - dropped superseded seek to {:.0f}",
+              mode.time);
+    return false;
+  }
   auto request = std::make_shared<CDVDMsgPlayerSeek>(mode);
   if (m_messenger.Put(request) == MSGQ_OK)
+  {
+    m_pendingSeek = request;
+    int64_t target = std::llround(mode.time + (mode.relative ? m_State.time : 0));
+    if (!mode.restore)
+      target = m_Edl.GetTimeWithoutCuts(target);
+    // The limits are zero until the first state update after Prepare().
+    if (m_State.timeMax > m_State.timeMin)
+      target = std::clamp(target, static_cast<int64_t>(m_State.timeMin),
+                          static_cast<int64_t>(m_State.timeMax));
+    CServiceBroker::GetDataCacheCore().AdmitSeekTarget(target);
     m_pendingLargeSkip = largeStep ? std::move(request) : nullptr;
+  }
+  return true;
+}
+
+void CVideoPlayer::ClearSeekTarget()
+{
+  std::unique_lock<CCriticalSection> lock(m_StateSection);
+  m_pendingSeek.reset();
+  CServiceBroker::GetDataCacheCore().SetSeekTarget(std::nullopt);
 }
 
 void CVideoPlayer::ClearRejectedLargeSkip(const CDVDMsg* request)
@@ -3867,6 +3929,8 @@ void CVideoPlayer::ClearRejectedLargeSkip(const CDVDMsg* request)
   std::unique_lock<CCriticalSection> lock(m_StateSection);
   if (m_pendingLargeSkip.get() == request)
     m_pendingLargeSkip.reset();
+  if (m_pendingSeek.get() == request)
+    ClearSeekTarget();
 }
 
 void CVideoPlayer::CompleteFileReplacement()
@@ -3889,7 +3953,7 @@ CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState()
 {
   // The recovery seek has its own message type so it cannot coalesce away a user seek.
   CVideoSeekQueueState state;
-  state.userTimeSeeks = m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK);
+  state.userTimeSeeks = m_messenger.GetUserTimeSeekCount();
   state.userChapterSeeks = m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER);
   return state;
 }
@@ -4055,6 +4119,8 @@ void CVideoPlayer::HandleMessages()
         seekSuperseded = GetVideoSeekQueueState().HasQueuedUserSeek();
         if (!seekSuperseded && !msg.GetTrickPlay() && m_pendingLargeSkip != pMsg)
           m_pendingLargeSkip.reset();
+        if (!seekSuperseded && !msg.GetTrickPlay() && m_pendingSeek != pMsg)
+          ClearSeekTarget();
       }
       if (seekSuperseded)
       {
@@ -4066,6 +4132,9 @@ void CVideoPlayer::HandleMessages()
                     msg.GetVideoRecoveryGeneration(), m_videoRecoveryGeneration);
           m_videoRecoveryGate.CancelPending();
         }
+        // The user seek queued after a dropped rewind resync owes it instead.
+        if (msg.IsRewindResync())
+          m_rewindResync = msg.GetBackward();
         continue;
       }
 
@@ -4104,6 +4173,7 @@ void CVideoPlayer::HandleMessages()
       if (msg.GetRecovery() &&
           (IsInMenuInternal() || (menus && !menus->IsTimeSearchAllowed())))
       {
+        ClearRejectedLargeSkip(pMsg.get());
         CLog::Log(LOGDEBUG,
                   "CVideoPlayer - corruption recovery reseek skipped (disc menu or time search "
                   "masked)");
@@ -4133,6 +4203,10 @@ void CVideoPlayer::HandleMessages()
 
       if (msg.IsVideoRecovery())
         m_videoRecoveryGate.OnExecute(GetVideoRecoveryPosition());
+
+      // A return from FF/RW deferred its resync to this seek; re-queue it if
+      // this seek ends without a flush.
+      const std::optional<bool> owedResync = std::exchange(m_rewindResync, std::nullopt);
 
       const ECacheState cacheStateBeforeSeek = m_caching;
       if (!msg.GetTrickPlay())
@@ -4211,6 +4285,8 @@ void CVideoPlayer::HandleMessages()
         if (!msg.GetTrickPlay())
           SetCaching(cacheStateBeforeSeek);
         FinishSeek(msg.GetTrickPlay());
+        if (owedResync)
+          QueueRewindResync(*owedResync);
       }
       else if (m_pDemuxer)
       {
@@ -4229,7 +4305,11 @@ void CVideoPlayer::HandleMessages()
         }, true);
       }
       else
+      {
         FinishSeek(msg.GetTrickPlay());
+        if (owedResync)
+          QueueRewindResync(*owedResync);
+      }
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER))
     {
@@ -4239,7 +4319,9 @@ void CVideoPlayer::HandleMessages()
         if (GetVideoSeekQueueState().HasQueuedUserSeek())
           continue;
         m_pendingLargeSkip.reset();
+        ClearSeekTarget();
       }
+      const std::optional<bool> owedResync = std::exchange(m_rewindResync, std::nullopt);
 
       m_processInfo->SeekFinished(0);
       SetCaching(CACHESTATE_FLUSH);
@@ -4295,6 +4377,8 @@ void CVideoPlayer::HandleMessages()
       }
       if (!chapterSeekAccepted)
       {
+        if (owedResync)
+          QueueRewindResync(*owedResync);
         // A rejected request cannot be the base for the next chapter action.
         // Keep any newer queued intent, including another request for this chapter.
         std::unique_lock<CCriticalSection> lock(m_StateSection);
@@ -4494,6 +4578,16 @@ void CVideoPlayer::HandleMessages()
     else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))
     {
       int speed = std::static_pointer_cast<CDVDMsgPlayerSetSpeed>(pMsg)->GetSpeed();
+      // FF/RW replaces a pending destination; a tempo change keeps it.
+      if (speed != DVD_PLAYSPEED_NORMAL && speed != DVD_PLAYSPEED_PAUSE &&
+          !std::static_pointer_cast<CDVDMsgPlayerSetSpeed>(pMsg)->IsTempo())
+      {
+        m_rewindResync.reset();
+        std::unique_lock<CCriticalSection> lock(m_StateSection);
+        const auto queued = GetVideoSeekQueueState();
+        if (!queued.HasQueuedUserSeek())
+          ClearSeekTarget();
+      }
 
       // correct our current clock, as it would start going wrong otherwise
       if (m_State.timestamp > 0)
@@ -4526,21 +4620,7 @@ void CVideoPlayer::HandleMessages()
       if ((speed == DVD_PLAYSPEED_NORMAL) &&
           (m_playSpeed != DVD_PLAYSPEED_NORMAL) &&
           (m_playSpeed != DVD_PLAYSPEED_PAUSE))
-      {
-        double iTime = m_VideoPlayerVideo->GetCurrentPts();
-        if (iTime == DVD_NOPTS_VALUE)
-          iTime = m_clock.GetClock();
-        iTime = (iTime + m_State.time_offset) / 1000;
-
-        CDVDMsgPlayerSeek::CMode mode;
-        mode.time = iTime;
-        mode.backward = m_playSpeed < 0;
-        mode.accurate = true;
-        mode.trickplay = true;
-        mode.sync = true;
-        mode.restore = false;
-        m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
-      }
+        QueueRewindResync(m_playSpeed < 0);
 
       if (std::static_pointer_cast<CDVDMsgPlayerSetSpeed>(pMsg)->IsTempo())
         m_processInfo->SetTempo(static_cast<float>(speed) / DVD_PLAYSPEED_NORMAL);
@@ -5235,6 +5315,11 @@ void CVideoPlayer::LoadPage(int p, int sp, unsigned char* buffer)
 
 void CVideoPlayer::SeekTime(int64_t iTime)
 {
+  SeekTimeAbsolute(iTime, std::nullopt);
+}
+
+void CVideoPlayer::SeekTimeAbsolute(int64_t iTime, std::optional<uint64_t> expectedIntent)
+{
   int64_t seekOffset = iTime - GetTime();
 
   // Fast (keyframe-accurate) seek toggle. When on, accurate=false tells the
@@ -5255,7 +5340,8 @@ void CVideoPlayer::SeekTime(int64_t iTime)
   mode.trickplay = false;
   mode.sync = true;
 
-  QueueTimeSeek(mode);
+  if (!QueueTimeSeek(mode, false, expectedIntent))
+    return;
   SynchronizeDemuxer();
   m_callback.OnPlayBackSeek(iTime, seekOffset);
   m_processInfo->SeekFinished(seekOffset);
@@ -5263,7 +5349,16 @@ void CVideoPlayer::SeekTime(int64_t iTime)
 
 bool CVideoPlayer::SeekTimeRelative(int64_t iTime)
 {
-  int64_t abstime = GetTime() + iTime;
+  return SeekTimeRelative(iTime, std::nullopt, std::nullopt);
+}
+
+bool CVideoPlayer::SeekTimeRelative(int64_t iTime,
+                                    std::optional<int64_t> origin,
+                                    std::optional<uint64_t> expectedIntent)
+{
+  std::unique_lock<CCriticalSection> lock(m_StateSection);
+  const auto pendingTarget = origin ? origin : CServiceBroker::GetDataCacheCore().GetSeekTarget();
+  const int64_t abstime = pendingTarget.value_or(GetTime()) + iTime;
 
   // if the file has EDL cuts we can't rely on m_clock for relative seeks
   // EDL cuts remove time from the original file, hence we might seek to
@@ -5271,19 +5366,23 @@ bool CVideoPlayer::SeekTimeRelative(int64_t iTime)
   // time instead
   if (m_Edl.HasCuts())
   {
-    SeekTime(abstime);
+    lock.unlock();
+    SeekTimeAbsolute(abstime, expectedIntent);
     return true;
   }
 
   CDVDMsgPlayerSeek::CMode mode;
-  mode.time = (int)iTime;
-  mode.relative = true;
+  mode.time = static_cast<double>(pendingTarget ? abstime : iTime);
+  mode.relative = !pendingTarget;
   mode.backward = (iTime < 0) ? true : false;
   mode.accurate = false;
   mode.trickplay = false;
   mode.sync = true;
 
-  QueueTimeSeek(mode);
+  // A superseded preview is handled by dropping it, not by an absolute fallback.
+  if (!QueueTimeSeek(mode, false, expectedIntent))
+    return true;
+  lock.unlock();
   m_processInfo->SetStateSeeking(true);
 
   m_callback.OnPlayBackSeek(abstime, iTime);
@@ -6022,6 +6121,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, std::funct
 
 void CVideoPlayer::CancelParentLifecycle()
 {
+  ClearSeekTarget();
   m_audioRecoveryPending = false;
   m_videoRecoveryGate.CancelPending();
   ++m_videoRecoveryGeneration;
@@ -6995,6 +7095,8 @@ int CVideoPlayer::SeekChapter(int iChapter)
       {
         m_chapterSeekTarget = std::max(iChapter, 1);
         m_pendingLargeSkip.reset();
+        m_pendingSeek.reset();
+        CServiceBroker::GetDataCacheCore().AdmitSeekTarget(std::nullopt);
       }
     }
     SynchronizeDemuxer();
@@ -7388,6 +7490,8 @@ void CVideoPlayer::UpdatePlayState(double timeout)
       m_chapterSeekTarget.compare_exchange_strong(pendingChapter, 0);
     if (m_pendingLargeSkip && m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) == 0)
       m_pendingLargeSkip.reset();
+    if (m_pendingSeek && !GetVideoSeekQueueState().HasQueuedUserSeek())
+      ClearSeekTarget();
   }
 }
 

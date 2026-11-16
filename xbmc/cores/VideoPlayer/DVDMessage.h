@@ -247,6 +247,7 @@ public:
     bool recovery = false; // internal stream-recovery reseek, not a user seek
     bool videoRecovery = false;
     uint64_t videoRecoveryGeneration = 0;
+    bool rewindResync = false; // clock resync queued when leaving rewind
   };
 
   explicit CDVDMsgPlayerSeek(CDVDMsgPlayerSeek::CMode mode)
@@ -264,6 +265,7 @@ public:
   bool GetRecovery() { return m_mode.recovery; }
   bool IsVideoRecovery() { return m_mode.videoRecovery; }
   uint64_t GetVideoRecoveryGeneration() { return m_mode.videoRecoveryGeneration; }
+  bool IsRewindResync() { return m_mode.rewindResync; }
 
 private:
   CMode m_mode;

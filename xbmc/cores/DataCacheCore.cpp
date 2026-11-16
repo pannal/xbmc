@@ -886,6 +886,44 @@ bool CDataCacheCore::IsSeeking()
   return m_stateInfo.m_stateSeeking;
 }
 
+void CDataCacheCore::SetSeekTarget(std::optional<int64_t> target)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_stateInfo.m_seekTarget = target;
+}
+
+void CDataCacheCore::AdmitSeekTarget(std::optional<int64_t> target)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_stateInfo.m_seekTarget = target;
+  ++m_stateInfo.m_seekIntent;
+}
+
+std::optional<int64_t> CDataCacheCore::GetSeekTarget() const
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_stateInfo.m_seekTarget;
+}
+
+std::optional<int64_t> CDataCacheCore::GetSeekTarget(uint64_t& intent) const
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  intent = m_stateInfo.m_seekIntent;
+  return m_stateInfo.m_seekTarget;
+}
+
+uint64_t CDataCacheCore::GetSeekIntent() const
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_stateInfo.m_seekIntent;
+}
+
+int64_t CDataCacheCore::GetSeekTargetOffset() const
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_stateInfo.m_seekTarget ? *m_stateInfo.m_seekTarget - m_timeInfo.m_time : 0;
+}
+
 void CDataCacheCore::SetSpeed(float tempo, float speed)
 {
   std::unique_lock<CCriticalSection> lock(m_stateSection);
