@@ -20,6 +20,7 @@
 #include <iterator>
 #include <iostream>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -481,8 +482,47 @@ void CalculateVSVDBPayload_2(const AMLDVCapability& cap)
   settings()->SetString(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_PAYLOAD, ss.str());
 }
 
+enum TV_PRESET : int
+{
+  TV_PRESET_MANUAL = 0,
+  TV_PRESET_AUTO,
+  TV_PRESET_LG,
+  TV_PRESET_SONY,
+  TV_PRESET_SAMSUNG,
+  TV_PRESET_PANASONIC,
+  TV_PRESET_PHILIPS,
+  TV_PRESET_TCL
+};
+
 static bool force_modes() {
   return settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_FORCE_MODES);
+}
+
+// Never wait for another setting's writer from option enumeration or a setting
+// callback: that writer's callbacks/dependencies can wait for the lock held
+// here. try_lock_shared also fails while another reader briefly updates the
+// shared count, so retry a few times before reporting the value as busy.
+template<class TSetting, class TValue>
+static bool try_read_setting(const char* id, TValue& value)
+{
+  const auto setting = std::static_pointer_cast<const TSetting>(settings()->GetSetting(id));
+  if (!setting)
+    return false;
+  for (int attempt = 0; attempt < 8; ++attempt)
+  {
+    if (setting->TryGetValue(value))
+      return true;
+    std::this_thread::yield();
+  }
+  return false;
+}
+
+static bool force_modes_for_options()
+{
+  bool force = false;
+  if (!try_read_setting<CSettingBool>(CSettings::SETTING_COREELEC_AMLOGIC_DV_FORCE_MODES, force))
+    throw CSettingOptionsPending{};
+  return force;
 }
 
 struct AMLDVOptions
@@ -520,7 +560,7 @@ static std::string read_dv_option_file(const char* path)
 static AMLDVOptions read_dv_options()
 {
   // Force modes is a settings-only policy, independent of native capability.
-  if (force_modes())
+  if (force_modes_for_options())
     return {true, true, true, true};
   CAMLNativeTransaction native;
   if (!native.TryBegin())
@@ -535,9 +575,13 @@ static AMLDVOptions read_dv_options()
 
 void dv_type_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOption>& list, int& current, void* data) {
   const auto cap = read_dv_options();
+  int presetValue;
+  if (!try_read_setting<CSettingInt>(CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET, presetValue))
+    throw CSettingOptionsPending{};
+  const bool manual = presetValue == TV_PRESET_MANUAL;
   list.clear();
   if (cap.standard) list.emplace_back(g_localizeStrings.Get(60023), DV_TYPE_DISPLAY_LED);
-  if (cap.lowLatency) list.emplace_back(g_localizeStrings.Get(60024), DV_TYPE_PLAYER_LED_LLDV);
+  if (cap.lowLatency || manual) list.emplace_back(g_localizeStrings.Get(60024), DV_TYPE_PLAYER_LED_LLDV);
   if (cap.pq) list.emplace_back(g_localizeStrings.Get(60025), DV_TYPE_PLAYER_LED_HDR);
   if (cap.pq) list.emplace_back(g_localizeStrings.Get(60579), DV_TYPE_PLAYER_LED_HDR2);
   list.emplace_back(g_localizeStrings.Get(60026), DV_TYPE_VS10_ONLY);
@@ -760,18 +804,6 @@ static void set_dv_settings_visible(bool show)
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_ENGAGE_AT_STARTUP, show);
 }
 
-enum TV_PRESET : int
-{
-  TV_PRESET_MANUAL = 0,
-  TV_PRESET_AUTO,
-  TV_PRESET_LG,
-  TV_PRESET_SONY,
-  TV_PRESET_SAMSUNG,
-  TV_PRESET_PANASONIC,
-  TV_PRESET_PHILIPS,
-  TV_PRESET_TCL
-};
-
 // Scheduling state for deferred preset application. When the preset setting changes,
 // the apply is deferred to a detached thread so it runs after the current event handling
 // completes — critical for "Reset the above settings", which writes the preset then
@@ -823,6 +855,16 @@ void CDolbyVisionAML::apply_tv_preset(int preset)
 
   if (!preset_has_dv && !preset_has_hdr10)
   {
+    // Manual can store LLDV without an EDID advertisement. Leaving Manual must
+    // not keep that override on a display that offers neither DV nor HDR10.
+    if (settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE) == DV_TYPE_PLAYER_LED_LLDV &&
+        !aml_display_support_dv_ll() && !force_modes())
+    {
+      CLog::Log(LOGINFO, "CDolbyVisionAML::apply_tv_preset - display has no DV and no HDR10, "
+                         "moving unadvertised LLDV to VS10 Only");
+      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE, DV_TYPE_VS10_ONLY);
+      return;
+    }
     CLog::Log(LOGINFO, "CDolbyVisionAML::apply_tv_preset - display has no DV and no HDR10, no changes applied");
     return;
   }
@@ -899,6 +941,7 @@ void CDolbyVisionAML::schedule_tv_preset_apply(int preset)
   // Publish/take the latest intent under one lock so a boundary edit is not lost.
   std::lock_guard<std::mutex> lock(m_tvPresetMutex);
   m_tv_preset_pending = preset;
+  ++m_tv_preset_generation;
   if (m_tv_preset_apply_scheduled || preset == TV_PRESET_MANUAL)
     return;
   m_tv_preset_apply_scheduled = true;
@@ -935,6 +978,60 @@ void CDolbyVisionAML::schedule_tv_preset_apply(int preset)
     throw;
   }
   m_tv_preset_apply_scheduled = false;
+}
+
+// Generation captured by a queued Manual flip while it writes the preset on this thread.
+static std::optional<unsigned int>& manual_flip_generation()
+{
+  static thread_local std::optional<unsigned int> generation;
+  return generation;
+}
+
+// Flip the preset to Manual outside the edited setting's callback, which holds
+// that setting's lock. A preset selection after the edit supersedes the flip.
+void CDolbyVisionAML::schedule_tv_preset_manual(const std::string& trigger)
+{
+  const unsigned int generation = m_tv_preset_generation.load();
+  m_deferredWork.Schedule(std::chrono::milliseconds(0), [this, trigger, generation]() {
+    const int preset = settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET);
+    if (preset == TV_PRESET_MANUAL || m_tv_preset_apply_scheduled.load() || m_applying_tv_preset ||
+        m_tv_preset_generation.load() != generation)
+      return;
+    CLog::Log(LOGINFO,
+      "CDolbyVisionAML::OnSettingChanged - flipping tv.preset -> Manual (trigger={})", trigger);
+    // The check above can race a preset admitted before this write;
+    // stale_manual_flip() repeats it under the preset's own lock.
+    struct FlipToken
+    {
+      explicit FlipToken(unsigned int value) { manual_flip_generation() = value; }
+      ~FlipToken() { manual_flip_generation().reset(); }
+    } token(generation);
+    settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET, TV_PRESET_MANUAL);
+  });
+}
+
+// Called from OnSettingChanging while the preset setter owns the preset's
+// exclusive lock. Every preset admission bumps the generation in its
+// OnSettingChanged under that same lock, so this check and the queued flip's
+// write are atomic with respect to any newer preset selection.
+bool CDolbyVisionAML::stale_manual_flip(const std::shared_ptr<const CSetting>& setting) const
+{
+  const auto& generation = manual_flip_generation();
+  if (!generation || !setting || setting->GetId() != CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET)
+    return false;
+  const auto preset = std::static_pointer_cast<const CSettingInt>(setting);
+  return preset->GetValue() == TV_PRESET_MANUAL && m_tv_preset_generation.load() != *generation;
+}
+
+bool CDolbyVisionAML::OnSettingChanging(const std::shared_ptr<const CSetting>& setting)
+{
+  if (stale_manual_flip(setting))
+  {
+    CLog::Log(LOGINFO, "CDolbyVisionAML::OnSettingChanging - newer tv.preset admitted, "
+                       "dropping queued flip to Manual");
+    return false;
+  }
+  return true;
 }
 
 // Defer the VSVDB payload re-derivation out of OnSettingChanged.
@@ -1238,6 +1335,15 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
 {
   if (!setting || m_retiring) return;
 
+  const std::string& settingId = setting->GetId();
+  // The preset setter holds its setting lock; type options can hold the type
+  // lock while reading this preset. Queue preset intent before reading type.
+  if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET)
+  {
+    schedule_tv_preset_apply(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET));
+    return;
+  }
+
   // Queue independent native switches without entering DV preset policy.
   if (setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE ||
       setting->GetId() == CSettings::SETTING_COREELEC_AUDIO_DDR_PRIORITY ||
@@ -1261,28 +1367,23 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
 
   bool dv_type_vp_auto(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE_VP_AUTO));
 
-  const std::string& settingId = setting->GetId();
-
-  if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET)
-  {
-    schedule_tv_preset_apply(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET));
-    return;
-  }
-
   // Any direct user edit of a DV setting (not driven by a preset apply) invalidates
-  // the preset state — flip it to Manual so the label doesn't misrepresent what's active.
+  // the preset state — queue a flip to Manual so the label doesn't misrepresent what's active.
   // Suppressed while a preset apply is in flight (currently running, or scheduled and
   // waiting for the current event — e.g. a reset — to finish before it writes) and while
   // the deferred VSVDB recompute writes its derived settings — that recompute is triggered
   // by the preset apply's own mode/type writes and lands after the two preset flags clear,
   // so without m_applying_vsvdb it would flip the just-applied preset back to Manual.
   // Read scheduled first, matching the admitted owner's applying-before-clear order.
-  if (!m_tv_preset_apply_scheduled.load() && !m_applying_tv_preset && !m_applying_vsvdb.load() &&
-      settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET) != TV_PRESET_MANUAL)
+  if (!m_tv_preset_apply_scheduled.load() && !m_applying_tv_preset && !m_applying_vsvdb.load())
   {
-    CLog::Log(LOGINFO,
-      "CDolbyVisionAML::OnSettingChanged - flipping tv.preset -> Manual (trigger={})", settingId);
-    settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET, TV_PRESET_MANUAL);
+    // Another thread's preset writer can hold the preset lock while its update
+    // dependency waits for a DV setting lock held by this callback's setter.
+    // Never wait for that lock or write the preset here.
+    int preset = TV_PRESET_MANUAL;
+    if (!try_read_setting<CSettingInt>(CSettings::SETTING_COREELEC_AMLOGIC_DV_TV_PRESET, preset) ||
+        preset != TV_PRESET_MANUAL)
+      schedule_tv_preset_manual(settingId);
   }
 
   // CMv4.0 append and CMv4.0->CMv2.9 strip are mutually exclusive (appending then
