@@ -25,7 +25,8 @@ AE = ROOT / "xbmc/cores/AudioEngine/Engines/ActiveAE"
 def harness(engine):
     methods = "\n".join(paused.block(engine, marker) for marker in (
         "void CActiveAE::Configure(", "AEAudioFormat CActiveAE::GetInputFormat(",
-        "bool CActiveAE::CompareFormat(", "bool CActiveAE::FlushEngine("))
+        "bool CActiveAE::CompareFormat(", "bool CActiveAE::FlushEngine(",
+        "void CActiveAE::ReleasePausedSinkSamples("))
     machine = paused.block(engine, "void CActiveAE::StateMachine(")
     error = machine[machine.index("    case AE_TOP_ERROR:"):
                     machine.index("    case AE_TOP_UNCONFIGURED:")]
@@ -51,9 +52,11 @@ PREFIX = r'''
 #include <iostream>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 using namespace std::chrono_literals;
+using CCriticalSection=std::mutex;
 constexpr int AE_FMT_FLOAT=1,AE_FMT_FLOATP=2,AE_FMT_RAW=3;
 constexpr int AE_CH_LAYOUT_2_0=2,AE_CH_FC=1,AV_CODEC_ID_AC3=1,AV_CODEC_ID_EAC3=2;
 constexpr int LOGERROR=1,LOGWARNING=2,AE_SOUND_ALWAYS=1,AE_SOUND_IDLE=2;
@@ -90,7 +93,9 @@ struct CAESinkFactory {
     return {device.substr(separator+1),device.substr(0,separator)};
   }
 };
-struct CSampleBuffer {int returns=0;void Return(){++returns;}};
+struct Packet {int nb_samples=0;};
+struct CSampleBuffer {int returns=0;Packet packet;Packet* pkt=&packet;void Return(){++returns;}};
+struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC};};
 struct CActiveAEBufferPool {
   AEAudioFormat m_format;
   explicit CActiveAEBufferPool(AEAudioFormat f={}):m_format(f){}
@@ -115,6 +120,7 @@ struct CActiveAEStream {
   std::unique_ptr<CActiveAEBufferPool> m_inputBuffers;
   std::unique_ptr<CActiveAEStreamBuffers> m_processingBuffers;
   int m_streamSpace=0;bool m_forceResampler=false;
+  CAESyncInfo::AESyncState m_syncState=CAESyncInfo::SYNC_INSYNC;
   void InitRemapper(){}
   struct {void SetSamplerate(int){}}m_limiter;
 };
@@ -189,6 +195,9 @@ struct CActiveAE {
   AEAudioFormat GetInputFormat(AEAudioFormat*);
   bool CompareFormat(const AEAudioFormat&,const AEAudioFormat&);
   bool FlushEngine();
+  std::deque<CSampleBuffer*> m_pausedSinkSamples;
+  bool m_pausePreserved=false,m_resumeEpoch=false,m_trueHDPauseHeld=false;
+  void ReleasePausedSinkSamples();
   void ApplySettingsToFormat(AEAudioFormat&,Settings&,int*){}
   bool InitSink(){
     ++initCalls;
@@ -197,6 +206,8 @@ struct CActiveAE {
     if(negotiatedRate)configuredSink.m_sampleRate=negotiatedRate;
     m_sinkFormat=configuredSink;return true;
   }
+  CCriticalSection m_vizLock;
+  void InitVizBuffers(){}
   void ConfigureLowLatency(){++lowLatencyCalls;}
   void ClearDiscardedBuffers(){m_discardBufferPools.clear();}
 };
