@@ -34,6 +34,7 @@ def harness(engine, sink):
           double GetLastError(int64_t& time){time=0;return error;}
         }m_syncError;""")
     source = source.replace("struct CActiveAEStream {\n", """struct CActiveAEStream {
+  bool m_trueHDSeek=true;
   double m_lastPts=100,m_lastPtsJump=200,m_resampleIntegral=30;
   std::chrono::milliseconds m_errorInterval{7};
   struct Port{int purges=0;void Purge(){++purges;}}port;
@@ -51,8 +52,8 @@ def harness(engine, sink):
 TESTS = r'''
 int main(){
   for(bool shared:{false,true})for(bool raw:{false,true}){
-    CActiveAE engine;CActiveAEStream stream;
-    if(shared)engine.m_streams.push_back(2);
+    CActiveAE engine;CActiveAEStream stream,peer;
+    if(shared)engine.m_streams.push_back(&peer);
     if(!raw)engine.m_mode=CActiveAE::MODE_PCM;
     stream.m_paused=true;stream.m_bufferedTime=.3;
     stream.buffers.ratio=1.1;
@@ -68,7 +69,7 @@ int main(){
     for(int i=0;i<7;++i)assert(samples[i].returns==1);
     assert(samples[7].returns==(shared?0:1));
     assert(stream.port.purges==1&&stream.freeResets==1&&stream.m_limiter.resets==1);
-    assert(stream.m_bufferedTime==0&&!stream.m_paused);
+    assert(stream.m_bufferedTime==0&&!stream.m_paused&&!stream.m_trueHDSeek);
     assert(stream.m_syncState==CAESyncInfo::SYNC_START);
     assert(stream.m_syncError.error==0&&stream.m_syncError.flushes==1);
     assert(stream.m_lastPts==0&&stream.m_lastPtsJump==0);

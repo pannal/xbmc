@@ -52,6 +52,8 @@ def harness(engine):
         block(controls, 'void CActiveAE::ResumeStream('),
         block((ROOT / 'xbmc/cores/VideoPlayer/AudioSinkAE.cpp').read_text(),
               'void CAudioSinkAE::Resume(')])
+    resume_sync = block(controls, "void CActiveAE::SResumeStream(")
+    send_paused = block(controls, "void CActiveAE::SendPausedSinkSamples(")
     return r'''
 #include <algorithm>
 #include <cassert>
@@ -134,6 +136,7 @@ struct CActiveAEStream {
 @RESUME_MESSAGE@;
 struct CActiveAEControlProtocol {enum {RESUMESTREAM};};
 struct CSinkControlProtocol {enum {STREAMING};};
+struct CSinkDataProtocol {enum {SAMPLE};};
 using CCriticalSection = std::mutex;
 struct CAudioSinkAE {
   CCriticalSection m_critSection;
@@ -158,8 +161,24 @@ struct CActiveAE {
     }
   } m_controlPort;
   struct Sink {
-    struct SinkPort {void SendOutMessage(int,void*,size_t) {}} m_controlPort;
+    struct SinkPort {
+      void SendOutMessage(int signal, void* value, size_t) {
+        assert(signal == CSinkControlProtocol::STREAMING && *static_cast<bool*>(value));
+      }
+    } m_controlPort;
+    struct {
+      std::deque<CSampleBuffer*> sent;
+      void SendOutMessage(int signal, void* value, size_t) {
+        assert(signal == CSinkDataProtocol::SAMPLE);
+        sent.push_back(*static_cast<CSampleBuffer**>(value));
+      }
+    } m_dataPort;
   } m_sink;
+  std::deque<CSampleBuffer*> m_pausedSinkSamples;
+  bool m_pausePreserved = false, m_resumeEpoch = false, m_trueHDPauseHeld = false;
+  XbmcThreads::EndTime<> m_resumeEpochTimer;
+  void SendPausedSinkSamples();
+  void SResumeStream(CActiveAEStream* stream, bool trueHDSeek = false);
   enum {AE_TOP_CONFIGURED_PLAY};
   int m_state = -1;
   std::chrono::milliseconds m_extTimeout{};
@@ -167,9 +186,9 @@ struct CActiveAE {
   void dispatch(bool idle) {
     struct Message {void* data;} message{&m_controlPort.message};
     auto* msg=&message;
+    bool streaming=false;
     if (idle) @IDLE@
     CActiveAEStream* stream;
-    bool streaming=false;
     @PLAY@
   }
   void flush(CActiveAEStream* stream) {@FLUSH@}
@@ -198,6 +217,8 @@ struct CActiveAE {
 };
 @CONTROL@
 @SYNC_STREAM@
+@SEND_PAUSED@
+@RESUME_SYNC@
 static void near(double actual, double expected) {
   if (std::abs(actual - expected) > 1e-7) {
     std::cerr << "expected " << expected << ", got " << actual << '\n';
@@ -229,6 +250,11 @@ struct Replay {
     sink.Resume(seek);
     engine.dispatch(idle);
     assert(!stream.m_paused && stream.m_syncState==CAESyncInfo::SYNC_START);
+  }
+  void dispatchResume(bool idle, bool seek=false) {
+    engine.m_controlPort.message = MsgStreamResume{&stream, seek};
+    engine.dispatch(idle);
+    assert(!stream.m_paused);
   }
   void sample() {
     // Submit the same known physical lead through the production delay equation.
@@ -412,6 +438,22 @@ void seekAdjustment() {
 }
 int main(int argc, char**) {
   const bool describeOriginal = argc > 1;
+  // Acquisition must remain inaudible, before either sign of correction.
+  for(bool pcm:{false,true})for(bool truehd:{false,true}){
+    Replay replay(truehd,pcm);
+    std::memset(replay.packet.pkt->storage,0x5a,sizeof(replay.packet.pkt->storage));
+    assert(replay.engine.SyncStream(&replay.stream)==nullptr);
+    assert(replay.stream.m_syncState==CAESyncInfo::SYNC_MUTE);
+    if(pcm){
+      for(auto value:replay.packet.pkt->storage)assert(value==0);
+    }else{
+      assert(replay.packet.pkt->nb_samples==0&&replay.packet.pkt->pause_burst_ms==20);
+      for(auto value:replay.packet.pkt->storage)assert(value==0x5a);
+    }
+    replay.resetPacket();
+    assert(replay.engine.SyncStream(&replay.stream)==nullptr);
+    if(!pcm)assert(replay.packet.pkt->nb_samples==0);
+  }
   // Reported good/earlier-bad/newer-bad. Original correction counts are archived.
   const double errors[]{171.458574, 194.959359, 179.284037};
   const double nextErrors[]{91.195204, 106.850631, 105.593104};
@@ -497,26 +539,85 @@ int main(int argc, char**) {
     replay.engine.pool.available = true;
     replay.settle();
   }
-  // Ordinary resume and stream flush both start a new100ms acquisition. Apply
-  // their actual production state assignment before measuring again.
-  for (bool resume : {false, true}) {
+  // An ordinary resume and a stream flush start a new 100 ms acquisition; a TrueHD resume
+  // held by an unflushed pause preserves synchronized content, even with the seek flag.
+  for (bool idle : {false, true}) for (int resume : {0, 1, 2}) for (bool seek : {false, true}) {
     Replay replay;
     replay.acquire(179.284037);
     replay.settle();
-    if (resume) replay.resume(false); else replay.engine.flush(&replay.stream);
-    replay.acquire(171.458574);
-    replay.settle();
+    if (resume == 2) {
+      replay.stream.m_paused = true;
+      replay.engine.m_trueHDPauseHeld = true;
+      replay.stream.m_syncError.Add(1000);
+      replay.dispatchResume(idle, seek);
+      assert(replay.stream.m_syncState == CAESyncInfo::SYNC_INSYNC);
+      assert(!replay.stream.m_trueHDSeek);
+      int paused = replay.pauseMs, dropped = replay.droppedMs;
+      replay.rawError = 0;
+      replay.sample();
+      replay.step();
+      assert(replay.pauseMs == paused && replay.droppedMs == dropped);
+    } else {
+      if (resume) replay.resume(seek, idle); else replay.engine.flush(&replay.stream);
+      assert(replay.stream.m_trueHDSeek == (resume && seek));
+      replay.acquire(171.458574);
+      replay.settle();
+    }
     replay.nextWindow();
     assert(replay.stream.m_syncState == CAESyncInfo::SYNC_INSYNC);
   }
+  // Initial starts, unsynchronized TrueHD, TrueHD not held by an unflushed pause (multi-stream
+  // pause, or a flush while paused) and other formats retain acquisition.
+  for (bool idle : {false, true}) for (bool truehd : {false, true})
+      for (bool pcm : {false, true}) for (bool held : {false, true}) {
+    Replay replay(truehd, pcm);
+    for (auto state : {CAESyncInfo::SYNC_START, CAESyncInfo::SYNC_ADJUST,
+                       CAESyncInfo::SYNC_INSYNC}) {
+      replay.stream.m_paused = true;
+      replay.stream.m_syncState = state;
+      replay.engine.m_trueHDPauseHeld = held;
+      replay.dispatchResume(idle);
+      const bool preserve = held && truehd && !pcm && state == CAESyncInfo::SYNC_INSYNC;
+      assert(replay.stream.m_syncState ==
+             (preserve ? CAESyncInfo::SYNC_INSYNC : CAESyncInfo::SYNC_START));
+      assert(!replay.engine.m_trueHDPauseHeld);
+    }
+  }
+  // Preserved non-TrueHD pauses open the resume epoch, or release held audio to reacquire.
+  for (bool idle : {false, true}) for (bool pcm : {false, true}) for (bool insync : {false, true}) {
+    Replay replay(false, pcm);
+    CSampleBuffer held;
+    replay.engine.m_pausePreserved = true;
+    replay.engine.m_pausedSinkSamples.push_back(&held);
+    replay.stream.m_paused = true;
+    replay.stream.m_syncState = insync ? CAESyncInfo::SYNC_INSYNC : CAESyncInfo::SYNC_ADJUST;
+    replay.dispatchResume(idle);
+    assert(!replay.engine.m_pausePreserved && replay.engine.m_resumeEpoch == insync);
+    assert(replay.stream.m_syncState ==
+           (insync ? CAESyncInfo::SYNC_INSYNC : CAESyncInfo::SYNC_START));
+    assert(replay.engine.m_sink.m_dataPort.sent.size() == (insync ? 0u : 1u));
+    assert(replay.engine.m_pausedSinkSamples.size() == (insync ? 1u : 0u));
+    assert(!insync || !replay.engine.m_resumeEpochTimer.IsTimePast());
+  }
+  // Resuming a stream that is not paused keeps its sync error.
+  {
+    Replay replay;
+    replay.stream.m_syncState = CAESyncInfo::SYNC_INSYNC;
+    replay.stream.m_paused = false;
+    replay.stream.m_syncError.Correction(27);
+    replay.dispatchResume(false);
+    unsigned int time;
+    near(replay.stream.m_syncError.GetLastError(time), 27);
+  }
   std::cout << "production TrueHD sync: bounded playing seeks, captured errors, both signs, jitter, RAW/PCM, "
-               "recovery, resume/flush and unavailable boundaries PASS\n";
+               "recovery, resume/flush, pause preservation and unavailable boundaries PASS\n";
 }
 '''.replace("@SYNC_ERROR@", block(header, "class CSyncError")).replace(
         "@CONSTANTS@", constants).replace("@PREDICATE@", predicate).replace(
         "@SAMPLE@", sample).replace("@SYNC_STREAM@", sync).replace("@RAW@", raw).replace(
         "@RESUME_MESSAGE@", block((AE/'ActiveAE.h').read_text(), 'struct MsgStreamResume')).replace(
-        "@IDLE@", idle).replace("@PLAY@", play).replace("@CONTROL@", control).replace("@FLUSH@", flush)
+        "@IDLE@", idle).replace("@PLAY@", play).replace("@CONTROL@", control).replace("@FLUSH@", flush).replace(
+        "@SEND_PAUSED@", send_paused).replace("@RESUME_SYNC@", resume_sync)
 
 
 def run(source, directory, name, original=False, fail=False):
@@ -551,6 +652,12 @@ def main():
         run(harness(engine), directory, "production", original=args.describe_original)
         if args.negative_control:
             mutations = {
+                "forced-resume-mute": engine.replace(
+                    "if (trueHD && held && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC)",
+                    "if (false && trueHD && held && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC)"),
+                "unheld-truehd-keeps-sync": engine.replace(
+                    "if (trueHD && held && stream->m_syncState",
+                    "if (trueHD && (held || true) && stream->m_syncState"),
                 "unscaled-pause": engine.replace("ret->pkt->pause_burst_ms * syncErrorScale;",
                                                  "ret->pkt->pause_burst_ms;"),
                 "unscaled-drop": engine.replace("stream->m_format.m_streamInfo.GetDuration() * syncErrorScale;",
@@ -559,11 +666,17 @@ def main():
                 "undamped-sampling": engine.replace("error *= TRUEHD_SYNC_ERROR_SCALE;", "error *= 1.0;"),
                 "relaxed-residual": engine.replace("if (fabs(error) < 30)", "if (fabs(error) < 120)"),
                 "wrong-local-residual": engine.replace("error -= correction;", "error -= ret->pkt->pause_burst_ms;"),
-                "missing-seek": engine.replace("stream->m_trueHDSeek = resume.trueHDSeek;",
-                                               "stream->m_trueHDSeek = false;"),
+                "missing-seek": engine.replace("stream->m_trueHDSeek = trueHDSeek;",
+                                               "stream->m_trueHDSeek = trueHDSeek && false;"),
                 "repeat-seek-pause": engine.replace("stream->m_trueHDSeek = false;", "/* retained */"),
                 "uncounted-pause": engine.replace("seekPause ? 2 : 1", "1"),
                 "inclusive-seek-gate": engine.replace("== 20 && error > 20", "== 20 && error >= 20"),
+                "audible-raw-acquisition": engine.replace(
+                    "buf->pkt->pause_burst_ms = stream->m_processingBuffers->m_inputFormat.m_streamInfo.GetDuration();",
+                    "buf->pkt->nb_samples = 960;"),
+                "audible-pcm-acquisition": engine.replace(
+                    "memset(buf->pkt->data[i], 0, buf->pkt->linesize);",
+                    "memset(buf->pkt->data[i], 0x5a, buf->pkt->linesize);"),
             }
             for name, mutant in mutations.items():
                 assert mutant != engine, name + " did not change production"
