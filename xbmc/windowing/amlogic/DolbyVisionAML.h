@@ -38,10 +38,13 @@ public:
                 const CVariant& data) override;
 
   // implementation of ISettingCallback
+  bool OnSettingChanging(const std::shared_ptr<const CSetting>& setting) override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
 private:
+  bool stale_manual_flip(const std::shared_ptr<const CSetting>& setting) const;
   void apply_tv_preset(int preset);
   void schedule_tv_preset_apply(int preset);
+  void schedule_tv_preset_manual(const std::string& trigger);
   void schedule_vsvdb_payload_apply();
   void schedule_native_setting_apply(const std::string& settingId);
   void apply_native_setting(const std::string& settingId);
@@ -54,6 +57,7 @@ private:
   std::atomic<bool> m_tv_preset_apply_scheduled{false};
   std::mutex m_tvPresetMutex;
   int m_tv_preset_pending{0}; // guarded by m_tvPresetMutex
+  std::atomic<unsigned int> m_tv_preset_generation{0}; // written under m_tvPresetMutex
   std::atomic<bool> m_vsvdb_apply_scheduled{false};
   std::atomic<bool> m_applying_vsvdb{false};
   enum class Pending { NONE, START, RESTORE };
