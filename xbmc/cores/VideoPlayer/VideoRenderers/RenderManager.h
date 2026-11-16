@@ -287,6 +287,9 @@ protected:
     AML_FRAME_L5::Bounds liveL5;
 #if defined(HAS_LIBAMCODEC)
     bool timedText{false};
+    int64_t advanceCount{0};
+    // Consumed count before the paused step that selected this picture.
+    std::optional<int64_t> stepBase{};
 #endif
   } m_Queue[NUM_BUFFERS]{};
 
