@@ -21,7 +21,6 @@ source = source.replace('PLAYER_SEEK, PLAYER_VIDEO_RECOVERY',
                         'PLAYER_SEEK, PLAYER_SEEK_CHAPTER, PLAYER_VIDEO_RECOVERY')
 source = source.replace('  void Flush(bool sync);\n  bool Recover', '  bool opens=true; bool OpenStream(int) {return opens;}\n  void Flush(bool sync);\n  bool Recover')
 source = source.replace('struct CVideoPlayerAudio {',
-                        f.block(messages, 'class CDVDMsgPlayerSeek :') + ';\n' +
                         f.block(messages, 'class CDVDMsgPlayerSeekChapter :') + ';\nstruct CVideoPlayerAudio {')
 source = source.replace('struct CCurrentStream {', 'using IDVDStreamPlayerVideo=CVideoPlayerVideo;\nstruct CCurrentStream {')
 source = source.replace('struct CCurrentStream {', '''
@@ -61,7 +60,7 @@ source = source.replace('  CDVDMessageQueue queue;\n  bool m_bAbortRequest', '''
   std::optional<double> GetVideoRecoveryStartupPosition() const;
   std::chrono::milliseconds GetVideoRecoveryPosition() const;
   void ExecuteRecovery(CDVDMsgPlayerSeek msg);
-  CVideoSeekQueueState GetVideoSeekQueueState();
+  CVideoSeekQueueState GetVideoSeekQueueState(bool ignoreScanSeeks=false);
   CVideoRecoveryGate::Conditions GetVideoRecoveryConditions(uint64_t);
   bool AdmitVideoStream();
   void EnterEndOfStream();
@@ -70,7 +69,7 @@ source = source.replace('  CDVDMessageQueue queue;\n  bool m_bAbortRequest', '''
 source += '\n'.join(f.block(parent, marker).replace('CVideoPlayer::', 'Parent::') for marker in (
     'std::optional<double> CVideoPlayer::GetVideoRecoveryStartupPosition() const',
     'std::chrono::milliseconds CVideoPlayer::GetVideoRecoveryPosition() const',
-    'CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState()',
+    'CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState(bool ignoreScanSeeks)',
     'CVideoRecoveryGate::Conditions CVideoPlayer::GetVideoRecoveryConditions('))
 
 stream = parent[parent.index('    // The codec-change message carries this token'):]
