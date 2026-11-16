@@ -21,7 +21,7 @@ source = source.replace('PLAYER_SEEK, PLAYER_VIDEO_RECOVERY',
                         'PLAYER_SEEK, PLAYER_SEEK_CHAPTER, PLAYER_VIDEO_RECOVERY')
 source = source.replace('  void Flush(bool sync);\n  bool Recover', '  bool opens=true; bool OpenStream(int) {return opens;}\n  void Flush(bool sync);\n  bool Recover')
 source = source.replace('struct CVideoPlayerAudio {',
-                        f.block(messages, 'class CDVDMsgPlayerSeek :') + ';\n' +
+                        ('' if 'class CDVDMsgPlayerSeek :' in source else f.block(messages, 'class CDVDMsgPlayerSeek :') + ';\n') +
                         f.block(messages, 'class CDVDMsgPlayerSeekChapter :') + ';\nstruct CVideoPlayerAudio {')
 source = source.replace('struct CCurrentStream {', 'using IDVDStreamPlayerVideo=CVideoPlayerVideo;\nstruct CCurrentStream {')
 source = source.replace('struct CCurrentStream {', '''
@@ -47,6 +47,7 @@ source = source.replace('  CDVDMessageQueue queue;\n  bool m_bAbortRequest', '''
   CDVDMessageQueue queue; CDVDMessageQueue& m_messenger=queue;
   CCriticalSection m_StateSection;
   std::shared_ptr<CDVDMsgPlayerSeek> m_pendingLargeSkip;
+  std::optional<bool> m_rewindResync;
   bool m_waitingForVideoFlush=false,m_displayLost=false,inMenu=false;
   int m_streamPlayerSpeed=DVD_PLAYSPEED_NORMAL,m_caching=CACHESTATE_DONE;
   struct {int state=DVDSTATE_NORMAL;} m_dvd;
@@ -87,10 +88,15 @@ request = f.body(parent, 'else if (pMsg->IsType(CDVDMsg::PLAYER_VIDEO_RECOVERY))
 seek = f.body(parent, 'else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||')
 admission = seek[:seek.index('      if (!m_State.canseek)')]
 execute = seek[seek.index('      if (msg.IsVideoRecovery())\n        m_videoRecoveryGate.OnExecute('):seek.index('      const ECacheState cacheStateBeforeSeek')]
+# The rewind resync owed by an executing seek is used outside these slices.
+if 'owedResync' in execute:
+    execute += '      (void)owedResync;\n'
 source += 'void Parent::ExecuteRecovery(CDVDMsgPlayerSeek msg) {\n' + execute + '}\n'
 conversion = seek[seek.index('      double time = msg.GetTime();'):seek.index('      CLog::Log(LOGDEBUG, "demuxer seek to:')]
 chapter = f.body(parent, 'else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER))')
 chapter_guard = chapter[:chapter.index('      m_processInfo->SeekFinished(0);')]
+if 'owedResync' in chapter_guard:
+    chapter_guard += '      (void)owedResync;\n'
 source += '''
 void Parent::DrainControls() {
   std::shared_ptr<CDVDMsg> pMsg;int priority=0;

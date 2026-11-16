@@ -68,6 +68,7 @@ struct CPlayerCoreFactory {
 };
 struct Timer {int expires=0;void SetExpired(){++expires;}};
 struct CApplicationPlayer {
+  struct {void Reset() {}} m_seekHandler;
   mutable CCriticalSection m_playerLock;
   std::shared_ptr<IPlayer> m_pPlayer,m_closingPlayer;
   std::vector<std::shared_ptr<CEvent>> m_closeCompletionEvents,m_retiredCloseCompletionEvents;
