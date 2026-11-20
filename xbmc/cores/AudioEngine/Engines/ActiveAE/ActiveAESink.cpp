@@ -340,7 +340,15 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           if (m_extPaused)
           {
             SetSilenceTimer();
-            m_extTimeout = 0ms;
+            // Re-evaluate the open transport now. An idle device keeps its normal close
+            // grace, unless the new keep-alive owns the paused transport again.
+            if (m_state == S_TOP_CONFIGURED_PLAY || m_state == S_TOP_CONFIGURED_SILENCE)
+              m_extTimeout = 0ms;
+            else if (m_state == S_TOP_CONFIGURED_IDLE && !m_extSilenceTimer.IsTimePast())
+            {
+              m_state = S_TOP_CONFIGURED_PLAY;
+              m_extTimeout = 0ms;
+            }
           }
           return;
 
@@ -1270,18 +1278,19 @@ void CActiveAESink::SetSilenceTimer()
     m_extSilenceTimeout = XbmcThreads::EndTime<decltype(m_extSilenceTimeout)>::Max();
   else if (m_extAppFocused) // handles no playback/GUI and playback in pause and seek
   {
-    // A resumable IEC TrueHD stream still owns the transport, unlike GUI idle.
-    const bool keepTrueHDTransport =
-        m_extPaused && m_silenceTimeOut > std::chrono::minutes::zero() && m_needIecPack &&
-        m_requestedFormat.m_dataFormat == AE_FMT_RAW &&
-        m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
+    // A paused stream still owns the transport, unlike GUI idle. Keep it for the whole
+    // pause so resuming does not reopen the device and make the receiver lock on again.
+    // AudioTrack RAW passthrough (no IEC packing) keeps its own pause policy.
+    const bool keepPausedTransport =
+        m_extPaused && m_silenceTimeOut > std::chrono::minutes::zero() &&
+        (m_requestedFormat.m_dataFormat != AE_FMT_RAW || m_needIecPack);
 
     // only true with AudioTrack RAW + passthrough + TrueHD
     const bool noSilenceOnPause =
         !m_needIecPack && m_requestedFormat.m_dataFormat == AE_FMT_RAW &&
         m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
 
-    if (keepTrueHDTransport)
+    if (keepPausedTransport)
       m_extSilenceTimeout = XbmcThreads::EndTime<decltype(m_extSilenceTimeout)>::Max();
     else
       m_extSilenceTimeout = (noSilenceOnPause) ? 0ms : m_silenceTimeOut;
