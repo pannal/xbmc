@@ -181,6 +181,8 @@ private:
   void OnVolumeControlConnected(CEC::cec_logical_address target,
                                 uint64_t volumeGeneration,
                                 uint64_t sourceGeneration);
+  void OnVolumeSendFailure(CEC::cec_logical_address target);
+  void OnVolumeSendSuccess(CEC::cec_logical_address target);
   void InvalidateVolumeControl(void);
   void ResetVolumeControl(void);
   bool ReleaseVolumeKey(std::unique_lock<CCriticalSection>& lock);
@@ -227,6 +229,10 @@ private:
   uint64_t m_pressedVolumeGeneration{0};
   unsigned int m_volumeReleaseFailures{0};
   bool m_audioNormalizationPending{false};
+  // A detected target that stopped acknowledging keeps the route; see OnVolumeSendFailure.
+  bool m_volumeTargetUnresponsive{false};
+  // Set by the command callback when the volume target sends a frame.
+  std::atomic<bool> m_volumeTargetSeen{false};
   std::chrono::time_point<std::chrono::steady_clock> m_lastKeypress;
   std::chrono::time_point<std::chrono::steady_clock> m_lastVolumeInput;
   CecVolumeChange m_lastChange;
@@ -277,6 +283,7 @@ public:
   ~CPeripheralCecAdapterUpdateThread(void) override;
 
   void RefreshAudioControl(void);
+  void RecoverAudioControl(void);
   bool UpdateConfiguration(CEC::libcec_configuration* configuration);
 
 protected:
@@ -294,6 +301,7 @@ protected:
   bool m_bNextConfigurationScheduled = false;
   bool m_bIsUpdating = true;
   std::atomic<bool> m_audioControlRefreshPending{false};
+  std::chrono::time_point<std::chrono::steady_clock> m_lastAudioRecovery{};
 };
 } // namespace PERIPHERALS
 

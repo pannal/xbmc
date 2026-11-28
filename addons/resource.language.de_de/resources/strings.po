@@ -14649,8 +14649,13 @@ msgstr "TV-Lautsprecher über CEC steuern"
 
 #: system/peripherals.xml
 msgctxt "#36063"
-msgid "Send volume and mute keys to the TV over HDMI-CEC. Leave off for an AVR or soundbar. Kodi unmutes and sets its volume to maximum when CEC control starts. If CEC fails, the keys control Kodi."
-msgstr "Sendet Lautstärke- und Stummschalttasten per HDMI-CEC an den Fernseher. Für AV-Receiver oder Soundbar ausgeschaltet lassen. Sobald CEC die Steuerung übernimmt, hebt Kodi die Stummschaltung auf und stellt auf volle Lautstärke. Fällt CEC aus, steuern die Tasten Kodi."
+msgid "Send volume and mute keys to the TV over HDMI-CEC. Leave off for an AVR or soundbar. Kodi unmutes and sets its volume to maximum when CEC control starts. If no CEC target is found, the keys control Kodi. If the target stops responding, the keys stay with the target and Kodi shows a notice."
+msgstr "Sendet Lautstärke- und Stummschalttasten per HDMI-CEC an den Fernseher. Für AV-Receiver oder Soundbar ausgeschaltet lassen. Sobald CEC die Steuerung übernimmt, hebt Kodi die Stummschaltung auf und stellt auf volle Lautstärke. Wird kein CEC-Ziel gefunden, steuern die Tasten Kodi. Antwortet das Ziel nicht mehr, bleiben die Tasten beim Ziel und Kodi zeigt einen Hinweis."
+
+#: xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+msgctxt "#36064"
+msgid "Volume device does not respond over CEC. Kodi volume is not changed."
+msgstr "Das Lautstärkegerät antwortet nicht über CEC. Die Kodi-Lautstärke bleibt unverändert."
 
 msgctxt "#36096"
 msgid "Use system HDR/SDR brightness balance"
