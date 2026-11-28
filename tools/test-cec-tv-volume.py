@@ -47,9 +47,9 @@ PRELUDE = r'''
 using namespace CEC;
 using namespace std::chrono_literals;
 using CCriticalSection=std::recursive_mutex;
-constexpr int LOGDEBUG=0, LOGERROR=1, LOGWARNING=2, FEATURE_CEC=1;
+constexpr int LOGDEBUG=0, LOGERROR=1, LOGWARNING=2, LOGINFO=3, FEATURE_CEC=1;
 constexpr int ACTION_MUTE=1,ACTION_VOLUME_UP=2,ACTION_VOLUME_DOWN=3;
-constexpr int VOLUME_REFRESH_TIMEOUT=100,VOLUME_CHANGE_TIMEOUT=250;
+constexpr int VOLUME_REFRESH_TIMEOUT=100,VOLUME_CHANGE_TIMEOUT=250,VOLUME_RECOVERY_INTERVAL=1000;
 std::function<void()> beforeMappedKey;
 struct CLog { template<class... T> static void Log(int,const char* format,T&&...) {
  if(std::string(format).find("received key")!=std::string::npos && beforeMappedKey)beforeMappedKey();
@@ -81,6 +81,12 @@ struct Native {
  }
  std::string GetDeviceOSDName(cec_logical_address target) { return target==CECDEVICE_TV?"TV":"AVR"; }
 };
+struct CGUIDialogKaiToast {
+ enum eMessageType {Default,Info,Warning,Error};
+ static inline int notices=0;
+ static void QueueNotification(eMessageType,const std::string&,const std::string&){++notices;}
+};
+struct CLocalizeStrings {std::string Get(int)const{return {};}} g_localizeStrings;
 struct CAction { int id; float amount=1.0f; int GetID() const{return id;} float GetAmount()const{return amount;} };
 struct CApplicationVolumeHandling {
  static constexpr float VOLUME_MAXIMUM=1.0f;
@@ -126,6 +132,7 @@ public:
  bool HasAudioControl();bool HasAudioControlLocked()const;
  void SetTvVolumeControl(bool);void InvalidateVolumeControl();void ResetVolumeControl();
  void OnVolumeControlConnected(cec_logical_address,uint64_t,uint64_t);
+ void OnVolumeSendFailure(cec_logical_address);void OnVolumeSendSuccess(cec_logical_address);
  bool ReleaseVolumeKey(std::unique_lock<CCriticalSection>&);void ProcessVolumeChange(bool stopping=false);
  bool QueueVolumeChange(CecVolumeChange);bool VolumeUp();bool VolumeDown();bool ToggleMute();bool IsMuted();
  bool SuppressCecVolumeKey(cec_user_control_code)const;
@@ -135,8 +142,9 @@ public:
 class CPeripheralCecAdapterUpdateThread {
 public:
  CPeripheralCecAdapter* m_adapter;std::atomic<bool> m_audioControlRefreshPending{false};
+ std::chrono::steady_clock::time_point m_lastAudioRecovery{};
  explicit CPeripheralCecAdapterUpdateThread(CPeripheralCecAdapter* a):m_adapter(a){}
- void RefreshAudioControl();std::string UpdateAudioSystemStatus();
+ void RefreshAudioControl();std::string UpdateAudioSystemStatus();void RecoverAudioControl();
 };
 using PeripheralVector=std::vector<std::shared_ptr<CPeripheralCecAdapter>>;
 class CPeripherals {
@@ -158,11 +166,13 @@ struct Fixture {
  std::shared_ptr<CPeripheralCecAdapter> a=std::make_shared<CPeripheralCecAdapter>();
  CPeripheralCecAdapterUpdateThread q{a.get()};CPeripherals p;
  Fixture(){TestClock::ms=1000;a->m_queryThread=&q;a->m_volumeEnabled=true;p.devices={a};currentManager=&p;
- CServiceBroker::GetAppComponents().app=std::make_shared<CApplicationVolumeHandling>();CServiceBroker::GetActiveAE()->muted=true;}
+ CServiceBroker::GetAppComponents().app=std::make_shared<CApplicationVolumeHandling>();CServiceBroker::GetActiveAE()->muted=true;
+ CGUIDialogKaiToast::notices=0;}
  ~Fixture(){currentManager=nullptr;}
  void tv(){a->SetTvVolumeControl(true);q.UpdateAudioSystemStatus();CServiceBroker::GetAppMessenger()->Drain();}
  void avr(){a->native.avr=true;q.UpdateAudioSystemStatus();CServiceBroker::GetAppMessenger()->Drain();}
  void step(int ms=0){TestClock::ms+=ms;a->ProcessVolumeChange();}
+ void seen(int ms=0){TestClock::ms+=ms;a->m_volumeTargetSeen=true;q.RecoverAudioControl();CServiceBroker::GetAppMessenger()->Drain();}
  bool up(){return p.OnAction({ACTION_VOLUME_UP});}
  bool down(){return p.OnAction({ACTION_VOLUME_DOWN});}
  bool mute(){return p.OnAction({ACTION_MUTE});}
@@ -212,19 +222,24 @@ int main(){
  f.q.UpdateAudioSystemStatus();CServiceBroker::GetAppMessenger()->Drain();f.down();f.step();f.step(251);
  f.expect({{'P',0,0x41},{'P',0,0x42},{'R',0,0}},"no old release enters reconnected session");}
  {Fixture f;f.tv();f.a->native.pressOK=false;f.mute();f.step();
- f.expect({{'P',0,0x43},{'R',0,0}},"failed press attempts release");check(!f.up()&&!f.a->IsMuted(),"failed send local fallback and no mute claim");}
+ f.expect({{'P',0,0x43},{'R',0,0}},"failed press attempts release");check(f.up()&&!f.a->IsMuted(),"failed send keeps the CEC route and claims no mute");}
  {Fixture f;f.tv();f.up();f.step();f.a->native.releaseOK=false;f.down();f.step(120);
- check(!f.up(),"failed release closes admission");f.a->native.releaseOK=true;f.step(120);
- f.expect({{'P',0,0x41},{'R',0,0},{'R',0,0}},"failed release retries only saved recipient; no next press");}
+ check(f.up(),"failed release keeps the CEC route");f.a->native.releaseOK=true;f.step(120);
+ f.expect({{'P',0,0x41},{'R',0,0},{'R',0,0},{'P',0,0x41}},"failed release retries saved recipient before the next press");}
  {Fixture f;f.tv();f.up();f.step();f.a->native.releaseOK=false;
  for(int i=0;i<10;i++)f.step(300);
- check(f.a->native.traffic.size()==4,"failed release retries bounded to three");check(!f.up(),"release exhaustion uses local fallback");
+ check(f.a->native.traffic.size()==4,"failed release retries bounded to three");check(f.up(),"release exhaustion keeps the CEC route");
  f.a->ProcessVolumeChange(true);check(f.a->native.traffic.size()==5,"shutdown final release attempt after exhaustion");}
  {Fixture f;f.tv();f.up();f.step();f.a->native.releaseOK=false;
  for(int i=0;i<3;i++){f.step(300);}f.a->ProcessVolumeChange(true);
  f.a->ResetVolumeControl();f.a->native.traffic.clear();f.a->native.releaseOK=true;f.a->m_volumeEnabled=true;
  f.q.UpdateAudioSystemStatus();CServiceBroker::GetAppMessenger()->Drain();check(f.up(),"new enabled native session recovers from exhausted release");f.step();f.step(251);
  f.expect({{'P',0,0x41},{'R',0,0}},"new session never releases old native recipient");}
+ {Fixture f;f.tv();f.up();f.step();f.a->native.releaseOK=false;for(int i=0;i<3;i++)f.step(300);
+ f.a->ProcessVolumeChange(true);f.a->ResetVolumeControl();f.a->native.traffic.clear();f.a->m_volumeEnabled=true;
+ f.q.UpdateAudioSystemStatus();CServiceBroker::GetAppMessenger()->Drain();f.a->native.pressOK=false;f.up();f.step();
+ for(int i=0;i<5;i++){f.step(300);}
+ f.expect({{'P',0,0x41},{'R',0,0},{'R',0,0},{'R',0,0}},"new session release retries start from zero");}
  {Fixture f;f.tv();f.a->native.onPress=[&]{f.a->m_volumeConnectionLost=true;};f.up();f.step();
  check(!f.down(),"synchronous callback closes admission without lock deadlock");f.step(300);
  f.expect({{'P',0,0x41}},"no native send after connection-loss callback");}
@@ -303,6 +318,58 @@ int main(){
  release.release();worker.join();f.a->native.onRelease={};
  f.expect({{'P',5,0x41},{'R',5,0}},"direction queued before target change cannot press new target after release");
  f.mute();f.step();f.expect({{'P',5,0x41},{'R',5,0},{'P',0,0x43}},"fresh-generation command uses new target");}
+
+ // 2026-11-28 13:17: the soundbar stopped acknowledging after CEC volume worked.
+ {Fixture f;f.avr();auto app=CServiceBroker::GetAppComponents().app;const int changes=app->changes;
+ f.up();f.step();f.step(251);f.a->native.pressOK=f.a->native.releaseOK=false;
+ f.up();f.step();check(f.up(),"unacknowledged press keeps the soundbar route");f.step(120);
+ for(int i=0;i<10;i++)f.step(300);
+ f.expect({{'P',5,0x41},{'R',5,0},{'P',5,0x41},{'R',5,0},{'R',5,0},{'R',5,0}},"outage release retries stay bounded");
+ check(app->changes==changes&&app->gain==1.0f,"outage never changes Kodi volume");
+ check(CGUIDialogKaiToast::notices==1,"one notice per outage");
+ check(f.down(),"key during outage stays with the soundbar");f.step();
+ for(int i=0;i<10;i++)f.step(300);
+ check(f.a->native.traffic.size()==7,"each key during outage makes one release attempt and no press");
+ check(CGUIDialogKaiToast::notices==1,"repeated failures in one outage add no notice");
+ f.a->native.pressOK=f.a->native.releaseOK=true;
+ check(f.up(),"soundbar return needs no restart");f.step();f.step(251);
+ f.expect({{'P',5,0x41},{'R',5,0},{'P',5,0x41},{'R',5,0},{'R',5,0},{'R',5,0},{'R',5,0},{'R',5,0},{'P',5,0x41},{'R',5,0}},
+ "first key after return releases the stale press, then presses and releases");
+ check(f.a->HasAudioControl()&&f.a->m_volumeReleaseFailures==0,"route restored and failure count reset");
+ f.a->native.pressOK=false;f.up();f.step();check(CGUIDialogKaiToast::notices==2,"a new outage gives a new notice");}
+ {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;for(int i=0;i<5;i++)f.step(300);
+ check(f.a->m_volumeReleaseFailures==3,"release exhausted");f.a->native.releaseOK=true;
+ f.step(300);f.expect({{'P',5,0x41},{'R',5,0},{'R',5,0},{'R',5,0}},"no timer retry after exhaustion");
+ f.seen();check(f.a->m_volumeReleaseFailures==0,"frame from the soundbar resets the failure count");f.step();
+ f.expect({{'P',5,0x41},{'R',5,0},{'R',5,0},{'R',5,0},{'R',5,0}},"frame from the soundbar releases the stale press");
+ check(f.a->HasAudioControl(),"route kept after recovery");}
+ {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;for(int i=0;i<5;i++)f.step(300);
+ const auto before=f.a->native.traffic.size();f.seen();for(int i=0;i<4;i++)f.step(110);
+ const auto sent=f.a->native.traffic.size();check(sent==before+3,"frame allows three more release attempts");
+ f.a->m_volumeTargetSeen=true;TestClock::ms+=60;f.q.RecoverAudioControl();for(int i=0;i<5;i++)f.step(1);
+ check(f.a->native.traffic.size()==sent,"frames within the recovery interval add no bus traffic");
+ TestClock::ms+=500;f.q.RecoverAudioControl();for(int i=0;i<4;i++)f.step(110);
+ check(f.a->native.traffic.size()==sent+3,"a held observation is used after the interval");}
+ {Fixture f;f.a->native.avr=false;f.q.UpdateAudioSystemStatus();check(!f.up(),"absent soundbar at discovery uses Kodi volume");
+ f.a->native.avr=true;f.seen();check(f.a->HasAudioControl()&&CServiceBroker::GetAppComponents().app->gain==1.0f,
+ "frame from a returned soundbar restores the route");check(f.up(),"returned soundbar receives keys");}
+ {Fixture f;f.avr();auto app=CServiceBroker::GetAppComponents().app;const int changes=app->changes;const auto probes=f.a->native.probes.size();
+ f.seen();check(app->changes==changes&&f.a->native.probes.size()==probes&&f.a->HasAudioControl(),"frame on a healthy route does no discovery or normalization");}
+ {Fixture f;f.a->native.avr=true;f.q.UpdateAudioSystemStatus();f.seen();
+ check(f.a->native.probes.size()==1,"frame during pending normalization starts no second discovery");}
+ {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;f.step(251);
+ for(int i=0;i<5;i++){f.step(1);}
+ check(f.a->native.traffic.size()==2,"failed release retry waits for the refresh interval on a kept route");
+ f.step(100);check(f.a->native.traffic.size()==3,"failed release retried after the refresh interval");}
+ {Fixture f;f.avr();f.mute();f.step();f.step(251);check(f.a->IsMuted(),"mute estimate before outage");
+ f.a->native.pressOK=false;f.up();f.step();check(!f.a->IsMuted(),"failure resets the mute estimate");}
+ {Fixture f;f.avr();f.a->native.pressOK=false;f.up();f.down();f.step();f.a->native.pressOK=true;for(int i=0;i<5;i++)f.step(300);
+ f.expect({{'P',5,0x41},{'R',5,0}},"failed press drops queued keys without replay");}
+ {Fixture f;f.tv();f.a->native.pressOK=false;f.up();f.step();auto app=CServiceBroker::GetAppComponents().app;
+ check(f.up()&&app->gain==1.0f,"TV speaker failure keeps the TV route");}
+ {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;f.a->ProcessVolumeChange(true);
+ check(CGUIDialogKaiToast::notices==0,"shutdown release failure shows no notice");}
+ {Fixture f;f.avr();f.a->m_volumeConnectionLost=true;f.seen();check(!f.a->HasAudioControl(),"frame cannot reopen a lost connection");}
  {Fixture f;f.tv();for(int i=0;i<200;i++) {if(i%2)f.up();else f.down();}
  check(f.a->m_volumeChangeQueue.size()<=32,"bounded alternating producer backlog");}
  std::cout<<"PASS "<<checks<<" CEC routing/queue/discovery/feedback/lifecycle assertions\n";
@@ -321,6 +388,8 @@ def source_text():
         'void CPeripheralCecAdapter::ResetVolumeControl(',
         'void CPeripheralCecAdapter::SetTvVolumeControl(',
         'void CPeripheralCecAdapter::OnVolumeControlConnected(',
+        'void CPeripheralCecAdapter::OnVolumeSendFailure(',
+        'void CPeripheralCecAdapter::OnVolumeSendSuccess(',
         'bool CPeripheralCecAdapter::ReleaseVolumeKey(',
         'void CPeripheralCecAdapter::ProcessVolumeChange(',
         'bool CPeripheralCecAdapter::QueueVolumeChange(',
@@ -337,6 +406,7 @@ def source_text():
         'void CPeripheralCecAdapter::ResetButton(',
         'void CPeripheralCecAdapterUpdateThread::RefreshAudioControl(',
         'std::string CPeripheralCecAdapterUpdateThread::UpdateAudioSystemStatus(',
+        'void CPeripheralCecAdapterUpdateThread::RecoverAudioControl(',
     ]
     state = header[header.index('  std::queue<CecVolumeChange>'):header.index('  bool m_bGoingToStandby;')]
     bodies = '\n'.join(block(adapter, m) for m in methods)
@@ -360,6 +430,11 @@ def source_text():
     alert = block(adapter, 'void CPeripheralCecAdapter::CecAlert(')
     assert alert.index('m_volumeConnectionLost = true') < alert.index('ReopenConnection(true)')
     assert 'm_volumeSection' not in block(adapter, 'void CPeripheralCecAdapter::CecKeyPress(')
+    command = block(adapter, 'void CPeripheralCecAdapter::CecCommand(')
+    assert 'm_volumeTargetSeen = true' in command and 'm_volumeSection' not in command
+    assert command.index('m_volumeTargetSeen = true') < command.index('if (adapter->m_bIsReady)')
+    query = block(adapter, 'void CPeripheralCecAdapterUpdateThread::Process(')
+    assert query.index('SetInitialConfiguration()') < query.index('RecoverAudioControl()')
     return PRELUDE.replace('/*STATE*/', state) + bodies.replace('std::chrono::steady_clock::now()', 'TestClock::now()') + TEST
 
 
@@ -384,6 +459,19 @@ CONTROLS = {
     'stale-main-normalization': ('if (!current())', 'if (false)'),
     'retain-superseded-normalization': (' || m_adapter->m_audioNormalizationPending)', ')'),
     'route-local-unmute-to-peripheral': ('appVolume->SetLocalMute(false)', 'appVolume->SetMute(false)'),
+    'local-fallback-on-send-failure': ('OnVolumeSendFailure(target);', 'InvalidateVolumeControl();'),
+    'close-admission-after-release-exhaustion': ('m_volumeTarget != CECDEVICE_UNKNOWN;', 'm_volumeTarget != CECDEVICE_UNKNOWN && m_volumeReleaseFailures < 3;'),
+    'press-before-failed-release': (' && m_volumeReleaseFailures == 0)', ')'),
+    'fast-release-retry': ('(!ready || m_volumeReleaseFailures > 0)', '!ready'),
+    'ignore-target-frame': ('m_adapter->m_volumeReleaseFailures = 0;', '/* unsafe: ignore frame */'),
+    'unbounded-frame-recovery': ('now - m_lastAudioRecovery < std::chrono::milliseconds(VOLUME_RECOVERY_INTERVAL)', 'false'),
+    'drop-held-frame': ('if (now - m_lastAudioRecovery < std::chrono::milliseconds(VOLUME_RECOVERY_INTERVAL) ||\n      !m_adapter->m_volumeTargetSeen.exchange(false))',
+                        'if (!m_adapter->m_volumeTargetSeen.exchange(false) ||\n      now - m_lastAudioRecovery < std::chrono::milliseconds(VOLUME_RECOVERY_INTERVAL))'),
+    'rediscover-healthy-route': ('if (m_adapter->m_volumeTarget == CECDEVICE_UNKNOWN)\n    {', 'if (true)\n    {'),
+    'rediscover-during-normalization': ('discover = !m_adapter->m_audioNormalizationPending;', 'discover = true;'),
+    'notice-every-failure': ('if (m_volumeTargetUnresponsive)\n    return;', '/* unsafe: notice every failure */'),
+    'keep-mute-estimate-on-failure': ('  m_bIsMuted = false;\n  if (m_volumeTargetUnresponsive)', '  if (m_volumeTargetUnresponsive)'),
+    'notice-at-shutdown': ('if (m_bStop || !m_volumeEnabled)\n    return;', '/* unsafe: notice at shutdown */'),
     'consume-local-fallback': ('if (action.GetID() == ACTION_VOLUME_UP ? cecDevice->VolumeUp() : cecDevice->VolumeDown())', 'if (true)'),
 }
 

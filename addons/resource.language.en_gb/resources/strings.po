@@ -27723,7 +27723,12 @@ msgstr ""
 
 #: system/peripherals.xml
 msgctxt "#36063"
-msgid "Send volume and mute keys to the TV over HDMI-CEC. Leave off for an AVR or soundbar. Kodi unmutes and sets its volume to maximum when CEC control starts. If CEC fails, the keys control Kodi."
+msgid "Send volume and mute keys to the TV over HDMI-CEC. Leave off for an AVR or soundbar. Kodi unmutes and sets its volume to maximum when CEC control starts. If no CEC target is found, the keys control Kodi. If the target stops responding, the keys stay with the target and Kodi shows a notice."
+msgstr ""
+
+#: xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+msgctxt "#36064"
+msgid "Volume device does not respond over CEC. Kodi volume is not changed."
 msgstr ""
 
 msgctxt "#69240"
