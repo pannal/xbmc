@@ -201,7 +201,7 @@ private:
 
   private:
     friend class CGUILargeTextureManager;
-    static const unsigned int TIME_TO_DELETE = 2000;
+    static const unsigned int TIME_TO_DELETE = 5000;
 
     unsigned int m_refCount;
     std::string m_path;
