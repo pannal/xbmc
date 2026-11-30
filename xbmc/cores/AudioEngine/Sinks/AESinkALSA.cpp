@@ -1210,6 +1210,25 @@ void CAESinkALSA::Stop()
   snd_pcm_drop(m_pcm);
 }
 
+bool CAESinkALSA::GetStartupDelay(AEDelayStatus& status)
+{
+  if (!m_pcm || snd_pcm_state(m_pcm) != SND_PCM_STATE_RUNNING)
+  {
+    CLog::Log(LOGERROR, "CAESinkALSA::GetStartupDelay - transport is not running");
+    return false;
+  }
+  snd_pcm_sframes_t frames = 0;
+  const int result = snd_pcm_delay(m_pcm, &frames);
+  if (result < 0 || frames < 0)
+  {
+    CLog::Log(LOGERROR, "CAESinkALSA::GetStartupDelay - invalid native delay: {} frames {}",
+              result, frames);
+    return false;
+  }
+  status.SetDelay(static_cast<double>(frames) * m_formatSampleRateMul);
+  return true;
+}
+
 void CAESinkALSA::GetDelay(AEDelayStatus& status)
 {
   if (!m_pcm)
