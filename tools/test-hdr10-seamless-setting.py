@@ -19,6 +19,7 @@ PREVIOUS = 'coreelec.amlogic.dolbyvision.reassert.after.modeswitch'
 NODE = '/sys/class/amhdmitx/amhdmitx0/native_hdr_mute_bypass'
 SDR = '/sys/module/am_vecm/parameters/sdr_bt2020_out'
 ARM = '/sys/class/amhdmitx/amhdmitx0/hdr_prearm'
+GATE = '/sys/class/amhdmitx/amhdmitx0/seamless_mode_refresh'
 
 KODI = r'''
 #include <atomic>
@@ -76,18 +77,20 @@ static void route_cases(){
 }
 int main(){
  route_cases();
- const std::string node="@NODE@", sdr="@SDR@", arm="@ARM@";
- for(bool present:{false,true})for(bool extra:{false,true})for(bool enabled:{false,true})for(int repeat=0;repeat<2;repeat++){
+ const std::string node="@NODE@", sdr="@SDR@", arm="@ARM@", gate="@GATE@";
+ for(bool present:{false,true})for(bool extra:{false,true})for(bool gatePresent:{false,true})
+ for(bool enabled:{false,true})for(int repeat=0;repeat<2;repeat++){
   nodes.clear();nodes[node]=present;nodes[sdr]=present&&extra;nodes[arm]=present&&extra;
+  nodes[gate]=gatePresent;
   storage.values={{"s",enabled}};writes.clear();
   assert(aml_hdr10_seamless_transitions_supported()==present);
   aml_apply_hdr10_seamless_transitions();
   std::vector<std::pair<std::string,int>> expected;
-  if(present&&enabled){expected.push_back({node,1});if(extra)expected.push_back({sdr,1});}
-  if(present&&!enabled){if(extra){expected.push_back({arm,0});expected.push_back({sdr,0});}expected.push_back({node,0});}
+  if(present&&enabled){expected.push_back({node,1});if(extra)expected.push_back({sdr,1});if(gatePresent)expected.push_back({gate,1});}
+  if(present&&!enabled){if(gatePresent)expected.push_back({gate,0});if(extra){expected.push_back({arm,0});expected.push_back({sdr,0});}expected.push_back({node,0});}
   assert(writes==expected);
  }
- std::cout<<"PASS: knobs on (bypass then BT.2020 SDR) / off (cancel, BT.2020 SDR, bypass); missing knobs skipped\n";
+ std::cout<<"PASS: knobs on (bypass, BT.2020 SDR, gate) / off (gate, cancel, BT.2020 SDR, bypass); missing knobs skipped\n";
  for(bool present:{false,true})for(bool enabled:{false,true})for(bool rej:{false,true}){
   nodes.clear();nodes[arm]=present;storage.values={{"s",enabled}};writes.clear();reject=rej;
   const bool eligible=present&&enabled;
@@ -135,7 +138,8 @@ def run(code, negative=False):
 def kodi_code():
     source = (ROOT / 'xbmc/utils/AMLUtils.cpp').read_text()
     constants = []
-    for name in ('AML_NATIVE_HDR_MUTE_BYPASS', 'AML_SDR_BT2020_OUT', 'AML_HDR_PREARM'):
+    for name in ('AML_NATIVE_HDR_MUTE_BYPASS', 'AML_SDR_BT2020_OUT', 'AML_HDR_PREARM',
+                 'AML_SEAMLESS_MODE_REFRESH'):
         constant = re.search(r'static const char\* const ' + name + r' =\s*"[^"]+";', source)
         assert constant, 'sysfs path constant ' + name
         constants.append(constant.group(0))
@@ -156,7 +160,7 @@ def kodi_code():
     methods = (owner.group(0) + '\nCheckedMutex s_hdrPrearmMutex;\n' + methods[:split] + '\n' +
                locked + methods[split:])
     return KODI.replace('@METHODS@', methods).replace('@NODE@', NODE).replace(
-        '@SDR@', SDR).replace('@ARM@', ARM)
+        '@SDR@', SDR).replace('@ARM@', ARM).replace('@GATE@', GATE)
 
 
 def codec_check(source):
@@ -204,12 +208,12 @@ def settings_check(xml_text):
     node = group.find(f'setting[@id="{SETTING}"]')
     assert node.get('type') == 'boolean' and node.get('parent') is None
     assert node.findtext('requirement') == 'HAVE_AMCODEC' and node.findtext('visible') == 'false'
-    assert node.findtext('level') == '2' and node.findtext('default') == 'false'
+    assert node.findtext('level') == '2' and node.findtext('default') == 'true'
     assert node.find('control').get('type') == 'toggle' and node.find('dependencies') is None
     en = po_entries(ROOT / 'addons/resource.language.en_gb/resources/strings.po')
     for field in ('label', 'help'):
         assert en['#' + node.get(field)]['msgid'], field
-    print('PASS: setting directly follows HDR re-assert, defaults off, hidden until kernel support, EN strings')
+    print('PASS: setting directly follows HDR re-assert, defaults on, hidden until kernel support, EN strings')
 
 
 def wiring_check(source):
@@ -261,6 +265,13 @@ def main():
         ('arm outside lock', '  std::lock_guard<CheckedMutex> lock(s_hdrPrearmMutex);\n  FakeOut file(AML_HDR_PREARM);', '  FakeOut file(AML_HDR_PREARM);'),
         ('owner cancel outside lock', '    return;\n  std::lock_guard<CheckedMutex> lock(s_hdrPrearmMutex);\n', '    return;\n'),
         ('setting cancel outside lock', '{\n  std::lock_guard<CheckedMutex> lock(s_hdrPrearmMutex);\n  aml_hdr10_prearm_cancel_locked();', '{\n  aml_hdr10_prearm_cancel_locked();'),
+        ('gate ignores missing node', 'if (sameModeGate.Exists())', 'if (true)'),
+        ('enabled leaves gate off', 'sameModeGate.Set(1);', 'sameModeGate.Set(0);'),
+        ('disabled leaves gate on', 'sameModeGate.Set(0);', 'sameModeGate.Set(1);'),
+        ('gate enabled before bypass', 'CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Set(1);',
+         'if (sameModeGate.Exists()) sameModeGate.Set(1);\n    CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Set(1);'),
+        ('gate disabled after cancel', '    if (sameModeGate.Exists())\n      sameModeGate.Set(0);\n    aml_hdr10_prearm_cancel();',
+         '    aml_hdr10_prearm_cancel();\n    if (sameModeGate.Exists())\n      sameModeGate.Set(0);'),
     ]:
         assert old in code, label
         run(code.replace(old, new), negative=True)
@@ -284,7 +295,7 @@ def main():
     moved = xml_text.replace(block, '', 1).replace(anchor, block.strip() + '\n        ' + anchor, 1)
     for label, mutant in [
         ('moved before re-assert setting', moved),
-        ('default on', xml_text.replace(block, block.replace('<default>false</default>', '<default>true</default>'), 1)),
+        ('default off', xml_text.replace(block, block.replace('<default>true</default>', '<default>false</default>'), 1)),
         ('parented to DV type', xml_text.replace(block, block.replace('type="boolean"', 'type="boolean" parent="coreelec.amlogic.dolbyvision.type"'), 1)),
     ]:
         assert mutant != xml_text, label

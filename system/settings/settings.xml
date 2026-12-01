@@ -4811,7 +4811,7 @@
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
-          <default>false</default>
+          <default>true</default>
           <control type="toggle" />
         </setting>
         <setting id="coreelec.amlogic.lldv.vsif.suppress" type="boolean" label="60652" help="60653">

@@ -1525,6 +1525,8 @@ static const char* const AML_NATIVE_HDR_MUTE_BYPASS =
     "/sys/class/amhdmitx/amhdmitx0/native_hdr_mute_bypass";
 static const char* const AML_SDR_BT2020_OUT = "/sys/module/am_vecm/parameters/sdr_bt2020_out";
 static const char* const AML_HDR_PREARM = "/sys/class/amhdmitx/amhdmitx0/hdr_prearm";
+static const char* const AML_SEAMLESS_MODE_REFRESH =
+    "/sys/class/amhdmitx/amhdmitx0/seamless_mode_refresh";
 
 bool aml_hdr10_seamless_transitions_supported()
 {
@@ -1541,14 +1543,20 @@ void aml_apply_hdr10_seamless_transitions()
   // bypass and disable it first so a mode-4 endpoint never exists without the bypass.
   const bool enabled = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS);
   CSysfsPath sdrBt2020(AML_SDR_BT2020_OUT);
+  // Same-mode gate: skips the full HDMI reset when resolution, rate and colour format are unchanged.
+  CSysfsPath sameModeGate(AML_SEAMLESS_MODE_REFRESH);
   if (enabled)
   {
     CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Set(1);
     if (sdrBt2020.Exists())
       sdrBt2020.Set(1);
+    if (sameModeGate.Exists())
+      sameModeGate.Set(1);
   }
   else
   {
+    if (sameModeGate.Exists())
+      sameModeGate.Set(0);
     aml_hdr10_prearm_cancel();
     if (sdrBt2020.Exists())
       sdrBt2020.Set(0);
