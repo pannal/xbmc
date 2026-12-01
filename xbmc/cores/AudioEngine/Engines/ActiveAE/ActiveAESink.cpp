@@ -1270,7 +1270,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       g_startupPrimePending && frames > 0)
   {
     g_startupPrimePending = false;
-    // The player only arms the hold for AC-3/E-AC-3 when the opt-in setting is on;
+    // The player only arms the hold for AC-3/E-AC-3/DTS when the opt-in setting is on;
     // the sink re-checks the type so no other format is ever primed.
     const unsigned int codecMs =
         AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type) ? AEStartupPrime::PRIME_MS
@@ -1292,6 +1292,19 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     {
       // The packer gathers several E-AC-3 frames into one burst; the per-frame prime cannot.
       source = fmt::format("eac3-repeat-{}", m_sinkFormat.m_streamInfo.m_repeat);
+    }
+    else if (codecMs > 0 && AEStartupPrime::IsDtsType(m_sinkFormat.m_streamInfo.m_type))
+    {
+      std::vector<uint8_t> frame;
+      if (AEStartupPrime::MakeDtsSilence(buffer[0], frames, m_sinkFormat.m_streamInfo.m_dataIsLE,
+                                         frame))
+      {
+        source = fmt::format("dts-core-silence type={} frame_bytes={}",
+                             static_cast<int>(m_sinkFormat.m_streamInfo.m_type), frame.size());
+        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate), frame);
+      }
+      else
+        source = "dts-frame-unsupported";
     }
     else if (codecMs > 0)
     {

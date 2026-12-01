@@ -57,26 +57,152 @@ TEST(TestAEStartupPrime, SettingIsVisibleAndDefaultsOff)
   EXPECT_NE(nullptr, setting->FirstChildElement("control"));
 }
 
-TEST(TestAEStartupPrime, OnlyAc3AndEac3CodecsArePrimed)
+TEST(TestAEStartupPrime, OnlyAc3Eac3AndDtsCodecsArePrimed)
 {
-  EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(AV_CODEC_ID_AC3));
-  EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(AV_CODEC_ID_EAC3));
-  for (AVCodecID codec : {AV_CODEC_ID_DTS, AV_CODEC_ID_TRUEHD, AV_CODEC_ID_MLP,
-                          AV_CODEC_ID_PCM_S16LE, AV_CODEC_ID_AAC, AV_CODEC_ID_NONE})
+  for (AVCodecID codec : {AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_DTS})
+    EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(codec)) << static_cast<int>(codec);
+  for (AVCodecID codec : {AV_CODEC_ID_TRUEHD, AV_CODEC_ID_MLP, AV_CODEC_ID_PCM_S16LE,
+                          AV_CODEC_ID_AAC, AV_CODEC_ID_NONE})
     EXPECT_FALSE(AEStartupPrime::IsPrimeCodec(codec)) << static_cast<int>(codec);
 }
 
-TEST(TestAEStartupPrime, OnlyAc3AndEac3StreamsArePrimed)
+TEST(TestAEStartupPrime, OnlyAc3Eac3AndDtsStreamsArePrimed)
 {
-  EXPECT_TRUE(AEStartupPrime::IsPrimeType(CAEStreamInfo::STREAM_TYPE_AC3));
-  EXPECT_TRUE(AEStartupPrime::IsPrimeType(CAEStreamInfo::STREAM_TYPE_EAC3));
   for (CAEStreamInfo::DataType type :
-       {CAEStreamInfo::STREAM_TYPE_NULL, CAEStreamInfo::STREAM_TYPE_DTS_512,
-        CAEStreamInfo::STREAM_TYPE_DTS_1024, CAEStreamInfo::STREAM_TYPE_DTS_2048,
-        CAEStreamInfo::STREAM_TYPE_DTSHD_CORE, CAEStreamInfo::STREAM_TYPE_DTSHD,
-        CAEStreamInfo::STREAM_TYPE_DTSHD_MA, CAEStreamInfo::STREAM_TYPE_TRUEHD,
+       {CAEStreamInfo::STREAM_TYPE_AC3, CAEStreamInfo::STREAM_TYPE_EAC3,
+        CAEStreamInfo::STREAM_TYPE_DTS_512, CAEStreamInfo::STREAM_TYPE_DTS_1024,
+        CAEStreamInfo::STREAM_TYPE_DTS_2048, CAEStreamInfo::STREAM_TYPE_DTSHD_CORE,
+        CAEStreamInfo::STREAM_TYPE_DTSHD, CAEStreamInfo::STREAM_TYPE_DTSHD_MA})
+    EXPECT_TRUE(AEStartupPrime::IsPrimeType(type)) << static_cast<int>(type);
+  for (CAEStreamInfo::DataType type :
+       {CAEStreamInfo::STREAM_TYPE_NULL, CAEStreamInfo::STREAM_TYPE_TRUEHD,
         CAEStreamInfo::STREAM_TYPE_MLP})
     EXPECT_FALSE(AEStartupPrime::IsPrimeType(type)) << static_cast<int>(type);
+}
+
+namespace
+{
+class BitWriter
+{
+public:
+  explicit BitWriter(std::vector<uint8_t>& out) : m_out(out) {}
+  void Put(unsigned int bits, uint32_t value)
+  {
+    for (; bits > 0; --bits, ++m_pos)
+    {
+      if ((value >> (bits - 1)) & 1)
+        m_out[m_pos >> 3] |= 0x80 >> (m_pos & 7);
+    }
+  }
+
+private:
+  std::vector<uint8_t>& m_out;
+  unsigned int m_pos = 0;
+};
+
+// 48 kHz, 512-sample DTS core frame; the audio data after the header is filler.
+std::vector<uint8_t> DtsCoreFrame(unsigned int amode = 2,
+                                  unsigned int lfe = 0,
+                                  bool extAudio = false,
+                                  unsigned int size = 1006)
+{
+  std::vector<uint8_t> frame(size, 0x5A);
+  std::fill_n(frame.begin(), 14, 0);
+  BitWriter w(frame);
+  w.Put(32, 0x7FFE8001);
+  w.Put(1, 1); // FTYPE
+  w.Put(5, 31); // SHORT
+  w.Put(1, 0); // CPF
+  w.Put(7, 15); // NBLKS
+  w.Put(14, size - 1); // FSIZE
+  w.Put(6, amode);
+  w.Put(4, 13); // SFREQ 48 kHz
+  w.Put(5, 15); // RATE
+  w.Put(8, 0); // FixedBit .. EXT_AUDIO_ID
+  w.Put(1, extAudio ? 1 : 0);
+  w.Put(1, 1); // ASPF
+  w.Put(2, lfe);
+  w.Put(1, 0); // HFLAG
+  w.Put(1, 0); // FILTS
+  w.Put(4, 7); // VERNUM
+  return frame;
+}
+
+std::vector<uint8_t> Swapped(std::vector<uint8_t> data)
+{
+  for (size_t i = 0; i + 1 < data.size(); i += 2)
+    std::swap(data[i], data[i + 1]);
+  return data;
+}
+} // namespace
+
+TEST(TestAEStartupPrime, DtsSilenceKeepsTheCoreHeaderAndDropsTheAudio)
+{
+  for (const unsigned int amode : {0u, 2u, 9u})
+  {
+    for (const unsigned int lfe : {0u, 1u, 2u})
+    {
+      const auto frame = DtsCoreFrame(amode, lfe);
+      std::vector<uint8_t> out;
+      ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(frame.data(), frame.size(), false, out))
+          << amode << " " << lfe;
+      ASSERT_EQ(frame.size(), out.size());
+      EXPECT_TRUE(std::equal(frame.begin(), frame.begin() + 4, out.begin()));
+      EXPECT_EQ(frame[5] & 0xFC, out[5] & 0xFC); // NBLKS, CPF cleared
+      EXPECT_TRUE(std::equal(frame.begin() + 6, frame.begin() + 10, out.begin() + 6));
+      EXPECT_EQ(0, std::count(out.begin(), out.end(), 0x5A));
+    }
+  }
+}
+
+TEST(TestAEStartupPrime, DtsSilenceMatchesForLittleEndianAndDtsHdPackets)
+{
+  const auto core = DtsCoreFrame();
+  std::vector<uint8_t> expected;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(core.data(), core.size(), false, expected));
+
+  const auto le = Swapped(core);
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(le.data(), le.size(), true, out));
+  EXPECT_EQ(Swapped(expected), out);
+
+  auto hd = core;
+  hd.insert(hd.end(), {0x64, 0x58, 0x20, 0x25, 0x00, 0x00, 0x00, 0x00});
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(hd.data(), hd.size(), false, out));
+  EXPECT_EQ(expected, out);
+}
+
+TEST(TestAEStartupPrime, UnsupportedDtsFramesAreRejected)
+{
+  std::vector<std::vector<uint8_t>> frames;
+  frames.push_back(DtsCoreFrame(2, 0, true)); // EXT_AUDIO
+  frames.push_back(DtsCoreFrame(10)); // user defined layout
+  frames.push_back(DtsCoreFrame(2, 3)); // invalid LFE
+  auto shortPacket = DtsCoreFrame();
+  shortPacket.pop_back();
+  frames.push_back(shortPacket);
+  auto badExtension = DtsCoreFrame();
+  badExtension.insert(badExtension.end(), {0x00, 0x00, 0x00, 0x00});
+  frames.push_back(badExtension);
+  auto fourteenBit = DtsCoreFrame();
+  fourteenBit[0] = 0x1F;
+  fourteenBit[1] = 0xFF;
+  frames.push_back(fourteenBit);
+  for (size_t i = 0; i < frames.size(); ++i)
+  {
+    std::vector<uint8_t> out{1};
+    EXPECT_FALSE(AEStartupPrime::MakeDtsSilence(frames[i].data(), frames[i].size(), false, out))
+        << i;
+    EXPECT_TRUE(out.empty()) << i;
+  }
+}
+
+TEST(TestAEStartupPrime, DtsSilenceCoversThePrimeForTheShortestFrames)
+{
+  for (const unsigned int rate : {32000u, 44100u, 48000u, 96000u, 192000u})
+    EXPECT_GE(AEStartupPrime::DtsPrimeFrames(rate) * 256 * 1000,
+              uint64_t{AEStartupPrime::PRIME_MS} * rate)
+        << rate;
 }
 
 namespace
@@ -124,12 +250,14 @@ TEST(TestAEStartupPrime, WholeBurstsNeverPassTheRequestedDuration)
     unsigned int bursts;
   };
   // AC-3 at 32/44.1/48 kHz; E-AC-3 is packed at 4x the rate with 4x the burst length.
+  // DTS 512-sample frames at 44.1/48 kHz; DTS-HD at 48 kHz is packed at 4x the rate.
   for (const Case& c : {Case{32000, 1536, 31}, Case{44100, 1536, 43}, Case{48000, 1536, 46},
-                        Case{128000, 6144, 31}, Case{176400, 6144, 43}, Case{192000, 6144, 46}})
+                        Case{128000, 6144, 31}, Case{176400, 6144, 43}, Case{192000, 6144, 46},
+                        Case{44100, 512, 129}, Case{48000, 512, 140}, Case{192000, 2048, 140}})
   {
     FakeSink sink;
     const bool cancelled = false;
-    const auto result = Prime(64, c.sinkRate, c.burstFrames, sink, cancelled);
+    const auto result = Prime(512, c.sinkRate, c.burstFrames, sink, cancelled);
     EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop) << c.sinkRate;
     EXPECT_EQ(c.bursts, result.bursts) << c.sinkRate;
     EXPECT_EQ(static_cast<uint64_t>(c.bursts) * c.burstFrames, result.sinkFrames) << c.sinkRate;

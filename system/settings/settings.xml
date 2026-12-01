@@ -4070,6 +4070,7 @@
                 <or>
                   <condition setting="audiooutput.ac3passthrough" operator="is">true</condition>
                   <condition setting="audiooutput.eac3passthrough" operator="is">true</condition>
+                  <condition setting="audiooutput.dtspassthrough" operator="is">true</condition>
                 </or>
               </and>
             </dependency>
