@@ -279,6 +279,7 @@ constexpr unsigned int XLL_MAX_CHANNEL_SETS = 16;
 constexpr unsigned int XLL_MAX_CHANNELS = 16;
 constexpr unsigned int EXSS_COMPONENTS_BEFORE_XLL = 0x1F0; // core, XBR, XXCH, X96, LBR
 constexpr unsigned int CORE_SUBSTREAM_COMPONENTS = 0x00F; // in the core frame, not the asset
+constexpr unsigned int EXSS_XBR = 0x020;
 constexpr unsigned int EXSS_XXCH = 0x040;
 constexpr unsigned int EXSS_XLL = 0x200;
 
@@ -621,10 +622,74 @@ bool SilentXxchFrame(const uint8_t* data,
   return true;
 }
 
+// Rewrites an XBR (DTS-HD HRA 5.1 extra resolution) frame without allocated bits.
+// Mirrors parse_xbr_frame() and parse_xbr_subframe() of FFmpeg's dca_core.c.
+bool SilentXbrFrame(const uint8_t* data,
+                    unsigned int size,
+                    unsigned int coreChannels,
+                    unsigned int coreBlocks,
+                    bool coreSyncEverySubsubframe,
+                    std::vector<uint8_t>& out)
+{
+  CBitReader bits(data, size);
+  if (bits.Read(32) != 0x655E315E)
+    return false;
+  const unsigned int headerSize = bits.Read(6) + 1;
+  const unsigned int channelSets = bits.Read(2) + 1;
+  const unsigned int setSizePos = bits.Pos();
+  bits.Skip(14 * channelSets);
+  bits.Read(1); // transition mode
+  unsigned int setChannels[4] = {};
+  unsigned int setSubbands[4] = {};
+  for (unsigned int set = 0; set < channelSets; ++set)
+  {
+    setChannels[set] = bits.Read(3) + 1;
+    const unsigned int bandBits = bits.Read(2) + 5;
+    for (unsigned int ch = 0; ch < setChannels[set]; ++ch)
+      setSubbands[set] += bits.Read(bandBits) + 1;
+  }
+  if (bits.Failed() || headerSize > size || bits.Pos() > headerSize * 8 ||
+      Crc16(data + 4, headerSize - 4) != 0)
+    return false;
+
+  out.assign(data, data + headerSize);
+  for (unsigned int set = 0, baseChannel = 0; set < channelSets; ++set)
+  {
+    std::vector<uint8_t> setOut;
+    CBitWriter writer(setOut);
+    const unsigned int channels = setChannels[set];
+    if (baseChannel + channels <= coreChannels)
+    {
+      for (unsigned int subsubframes = coreBlocks / 8; subsubframes;)
+      {
+        const unsigned int count = std::min(subsubframes, 4u);
+        subsubframes -= count;
+        writer.Write(2 * channels, 0); // 2-bit allocation indexes
+        writer.Write(2 * setSubbands[set], 0); // no bits allocated
+        for (unsigned int ch = 0; ch < channels; ++ch)
+          writer.Write(3, 1); // scale index bits, never 0
+        for (unsigned int ssf = 0; ssf < count; ++ssf)
+        {
+          if (coreSyncEverySubsubframe || ssf == count - 1)
+            writer.Write(16, 0xFFFF); // DSYNC
+        }
+      }
+    }
+    if (setOut.empty())
+      setOut.push_back(0);
+    baseChannel += channels;
+    PutBits(out.data(), setSizePos + 14 * set, 14, setOut.size() - 1);
+    out.insert(out.end(), setOut.begin(), setOut.end());
+  }
+  PutCrc16(out.data() + 4, headerSize - 6);
+  return true;
+}
+
 // Rewrites a DTS-HD extension substream that carries one lossless (XLL) asset or one
-// XXCH asset. Mirrors ff_dca_exss_parse() and parse_descriptor() of FFmpeg's dca_exss.c.
+// XXCH or XBR asset. Mirrors ff_dca_exss_parse() and parse_descriptor() of FFmpeg's dca_exss.c.
 bool SilentExtensionSubstream(const uint8_t* data,
                               unsigned int size,
+                              unsigned int coreChannels,
                               unsigned int coreBlocks,
                               bool coreSyncEverySubsubframe,
                               std::vector<uint8_t>& out)
@@ -719,28 +784,32 @@ bool SilentExtensionSubstream(const uint8_t* data,
   else if (codingMode != 1)
     return false;
 
-  if ((extensions & ~CORE_SUBSTREAM_COMPONENTS) == EXSS_XXCH)
+  const unsigned int hdExtensions = extensions & ~CORE_SUBSTREAM_COMPONENTS;
+  if (hdExtensions == EXSS_XXCH || hdExtensions == EXSS_XBR)
   {
-    // DTS-HD HRA 7.1. DTS:X data follows the asset and is kept, as with XLL.
-    const unsigned int xxchSizePos = bits.Pos();
-    const unsigned int xxchSize = bits.Read(14) + 1;
-    if (bits.Failed() || bits.Pos() > headerSize * 8 || xxchSize > assetSize ||
+    // DTS-HD HRA. DTS:X data follows the asset and is kept, as with XLL.
+    const unsigned int componentSizePos = bits.Pos();
+    const unsigned int componentSize = bits.Read(14) + 1;
+    if (bits.Failed() || bits.Pos() > headerSize * 8 || componentSize > assetSize ||
         assetSize > exssSize - headerSize)
       return false;
-    std::vector<uint8_t> xxch;
-    if (!SilentXxchFrame(data + headerSize, xxchSize, coreBlocks, coreSyncEverySubsubframe,
-                         xxch))
+    std::vector<uint8_t> component;
+    if (hdExtensions == EXSS_XXCH
+            ? !SilentXxchFrame(data + headerSize, componentSize, coreBlocks,
+                               coreSyncEverySubsubframe, component)
+            : !SilentXbrFrame(data + headerSize, componentSize, coreChannels, coreBlocks,
+                              coreSyncEverySubsubframe, component))
       return false;
-    xxch.resize((xxch.size() + 3) & ~3u, 0);
+    component.resize((component.size() + 3) & ~3u, 0);
     const uint8_t* tail = data + headerSize + assetSize;
     const unsigned int tailSize = exssSize - headerSize - assetSize;
 
     out.assign(data, data + headerSize);
-    PutBits(out.data(), exssSizePos, sizeBits, headerSize + xxch.size() + tailSize - 1);
-    PutBits(out.data(), assetSizePos, sizeBits, xxch.size() - 1);
-    PutBits(out.data(), xxchSizePos, 14, xxch.size() - 1);
+    PutBits(out.data(), exssSizePos, sizeBits, headerSize + component.size() + tailSize - 1);
+    PutBits(out.data(), assetSizePos, sizeBits, component.size() - 1);
+    PutBits(out.data(), componentSizePos, 14, component.size() - 1);
     PutCrc16(out.data() + 5, headerSize - 7);
-    out.insert(out.end(), xxch.begin(), xxch.end());
+    out.insert(out.end(), component.begin(), component.end());
     out.insert(out.end(), tail, tail + tailSize);
     return true;
   }
@@ -804,13 +873,15 @@ bool AEStartupPrime::MakeDtsSilence(const uint8_t* data,
     return false; // 14-bit streams are not supported
 
   // A DTS-HD packet is the core frame followed by an extension substream. A lossless
-  // (DTS-HD MA) or XXCH (DTS-HD HRA 7.1) substream is rewritten with silent data, keeping
-  // any DTS:X data, so the receiver sees the stream's own format; other extensions are
-  // dropped and only the core is sent.
+  // (DTS-HD MA), XXCH (DTS-HD HRA 6.1/7.1) or XBR (DTS-HD HRA 5.1) substream is rewritten
+  // with silent data, keeping any DTS:X data, so the receiver sees the stream's own
+  // format; other extensions are dropped and only the core is sent.
   const unsigned int coreSize =
       (((frame[5] & 0x03) << 12) | (frame[6] << 4) | (frame[7] >> 4)) + 1; // FSIZE
   const unsigned int coreBlocks = (((frame[4] & 0x01) << 6) | (frame[5] >> 2)) + 1; // NBLKS
   const bool coreSyncEverySubsubframe = (frame[10] >> 3) & 1; // ASPF
+  const unsigned int amode = ((frame[7] & 0x0F) << 2) | (frame[8] >> 6);
+  const unsigned int coreChannels = amode < 10 ? DTS_CHANNELS[amode] : 0;
   if (coreSize > size)
     return false;
   std::vector<uint8_t> exss;
@@ -820,8 +891,8 @@ bool AEStartupPrime::MakeDtsSilence(const uint8_t* data,
     if (dataIsLE || size - coreSize < 4 || ext[0] != 0x64 || ext[1] != 0x58 ||
         ext[2] != 0x20 || ext[3] != 0x25)
       return false;
-    if (!SilentExtensionSubstream(ext, size - coreSize, coreBlocks, coreSyncEverySubsubframe,
-                                  exss))
+    if (!SilentExtensionSubstream(ext, size - coreSize, coreChannels, coreBlocks,
+                                  coreSyncEverySubsubframe, exss))
       exss.clear();
   }
 

@@ -75,10 +75,11 @@ constexpr size_t DtsPrimeFrames(unsigned int contentRate)
  * layout, bitrate and size and codes no subband samples. A DTS-HD MA packet whose
  * extension substream carries only a lossless (XLL) asset keeps that asset's headers,
  * with zero residuals in every segment and any DTS:X data after the band data copied
- * as is, so the receiver locks to the stream's own format. A DTS-HD HRA 7.1 packet whose
- * extension substream carries only an XXCH asset likewise keeps its headers with silent
- * extra channels and any DTS:X data after the asset. Other DTS-HD packets yield
- * a silent copy of their core frame without the extension substream.
+ * as is, so the receiver locks to the stream's own format. A DTS-HD HRA packet whose
+ * extension substream carries only an XXCH (6.1/7.1) or XBR (5.1) asset likewise keeps
+ * its headers with silent extra channels or no extra resolution bits, and any DTS:X data
+ * after the asset. Other DTS-HD packets yield a silent copy of their core frame without
+ * the extension substream.
  * \return false with an empty out for 14-bit, EXT_AUDIO or otherwise unsupported frames
  */
 bool MakeDtsSilence(const uint8_t* data,
