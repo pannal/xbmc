@@ -63,6 +63,8 @@ CAEStreamParser::CAEStreamParser() : m_syncFunc(&CAEStreamParser::DetectType)
   av_crc_init(m_crcTrueHD, 0, 16, 0x2D, sizeof(m_crcTrueHD));
 }
 
+static constexpr unsigned int DTSHD_MA_CARRIER_WORD_PAIRS_PER_SECOND = 192000 * (8 / 2);
+
 double CAEStreamInfo::GetDuration() const
 {
   double duration = 0;
@@ -83,7 +85,12 @@ double CAEStreamInfo::GetDuration() const
       duration = 3840.0 / rate;
       break;
     case STREAM_TYPE_DTSHD_MA:
-      duration = ((m_dtsSamplesPerFrame != 0) ? static_cast<double>(m_dtsSamplesPerFrame) : 512.0) / m_sampleRate;
+      // The XLL sample count can use a higher rate than the DTS core.
+      // The IEC 61937 burst period describes the actual passthrough duration.
+      if (m_dtsPeriod != 0)
+        duration = static_cast<double>(m_dtsPeriod) / DTSHD_MA_CARRIER_WORD_PAIRS_PER_SECOND;
+      else
+        duration = (m_dtsSamplesPerFrame != 0 ? m_dtsSamplesPerFrame : 512.0) / m_sampleRate;
       break;
     case STREAM_TYPE_DTS_512:
     case STREAM_TYPE_DTSHD_CORE:
@@ -1930,7 +1937,8 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
       if (dataType == CAEStreamInfo::STREAM_TYPE_DTSHD_MA)
       {
         m_info.m_channels += 2; // FIXME: this needs to be read out, not sure how to do that yet
-        m_info.m_dtsPeriod = (192000 * (8 >> 1)) * (m_dtsBlocks << 5) / m_info.m_sampleRate;
+        m_info.m_dtsPeriod =
+            DTSHD_MA_CARRIER_WORD_PAIRS_PER_SECOND * (m_dtsBlocks << 5) / m_info.m_sampleRate;
       }
       else if (dataType == CAEStreamInfo::STREAM_TYPE_DTSHD)
       {
