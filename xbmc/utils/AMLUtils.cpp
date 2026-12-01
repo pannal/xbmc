@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <fcntl.h>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -7272,25 +7273,95 @@ static void aml_apply_native_gui_osd(const std::string& fb0, int width, int heig
   aml_native_gui_osd_unblank(fb0);
 }
 
+static const char* const s_nativeGuiOsdNodes[] = {"osd_background_size", "fix_target_size",
+                                                   "osd_display_fb", "osd_hwc_enable"};
+static constexpr size_t NATIVE_GUI_OSD_NODES = std::size(s_nativeGuiOsdNodes);
+
+// The OSD keeps the native GUI setup when Kodi exits or is restarted
+// (aml-hdmimonitor restarts it once a sink appears), so a later instance would
+// read that setup as the boot values. The first instance of a boot to set up
+// the native GUI records them here; /run is emptied at boot.
+static const char* const BOOT_OSD_FILE = "/run/kodi/aml-native-gui-boot-osd";
+
+static std::vector<std::string> aml_read_native_gui_osd(const std::string& fb0)
+{
+  std::vector<std::string> values;
+  for (const char* node : s_nativeGuiOsdNodes)
+  {
+    CSysfsPath path{fb0 + node};
+    std::string value = path.Exists() ? path.Get<std::string>().value_or("") : "";
+    values.push_back(StringUtils::Trim(value));
+  }
+  return values;
+}
+
+static bool aml_native_gui_osd_complete(const std::vector<std::string>& values)
+{
+  return values.size() == NATIVE_GUI_OSD_NODES &&
+         std::none_of(values.begin(), values.end(), [](const std::string& v) { return v.empty(); });
+}
+
+static std::vector<std::string> aml_load_boot_osd()
+{
+  std::vector<std::string> values;
+  std::ifstream file(BOOT_OSD_FILE);
+  for (std::string line; std::getline(file, line);)
+    values.push_back(StringUtils::Trim(line));
+  if (aml_native_gui_osd_complete(values))
+    return values;
+  if (file.is_open())
+    CLog::Log(LOGWARNING, "AMLUtils::{}: {} is malformed, ignored", __FUNCTION__, BOOT_OSD_FILE);
+  return {};
+}
+
+static void aml_save_boot_osd(const std::vector<std::string>& values)
+{
+  // written whole, then renamed: a reader never sees a partial file
+  const std::string tmp = std::string(BOOT_OSD_FILE) + ".tmp";
+  std::ofstream file(tmp, std::ios::trunc);
+  for (const std::string& value : values)
+    file << value << '\n';
+  file.close();
+  if (!file.fail() && std::rename(tmp.c_str(), BOOT_OSD_FILE) == 0)
+    return;
+  std::remove(tmp.c_str());
+  CLog::Log(LOGWARNING,
+            "AMLUtils::{}: could not write {}, a Kodi restart may take the native GUI "
+            "setup for the boot values",
+            __FUNCTION__, BOOT_OSD_FILE);
+}
+
+// A native GUI above 1080p gets the hwc OSD setup (aml_apply_native_gui_osd).
+static bool aml_native_gui_osd_wanted(const RESOLUTION_INFO& res)
+{
+  return ((LINUX_VERSION_CODE >> 16) & 0xFF) < 5 && res.iWidth == res.iScreenWidth &&
+         res.iWidth > 1920;
+}
+
 static void aml_handle_native_gui_osd(const RESOLUTION_INFO &res)
 {
   if (((LINUX_VERSION_CODE >> 16) & 0xFF) >= 5)
     return;
 
-  static const char* const nodes[] = {"osd_background_size", "fix_target_size",
-                                      "osd_display_fb", "osd_hwc_enable"};
   static std::vector<std::string> bootValues;
+  // An earlier Kodi may have left the native GUI set up, so check once.
+  static bool nativeSetUp = true;
   const std::string fb0 = "/sys/class/graphics/fb0/";
-  const bool native4k = res.iWidth == res.iScreenWidth && res.iWidth > 1920;
+  const bool native4k = aml_native_gui_osd_wanted(res);
 
   if (!native4k)
   {
-    if (bootValues.empty())
+    if (!nativeSetUp)
       return;
-    for (size_t i = 0; i < bootValues.size(); i++)
-      CSysfsPath(fb0 + nodes[i], bootValues[i]);
-    bootValues.clear();
+    nativeSetUp = false;
     s_nativeGuiWidth = s_nativeGuiHeight = 0;
+    // without a file no Kodi of this boot set the native GUI up
+    if (bootValues.empty())
+      bootValues = aml_load_boot_osd();
+    if (bootValues.empty() || aml_read_native_gui_osd(fb0) == bootValues)
+      return;
+    for (size_t i = 0; i < NATIVE_GUI_OSD_NODES; i++)
+      CSysfsPath(fb0 + s_nativeGuiOsdNodes[i], bootValues[i]);
     CSysfsPath(fb0 + "blank", 1);
     aml_native_gui_osd_unblank(fb0);
     CLog::Log(LOGDEBUG, "AMLUtils::{}: OSD back to its boot configuration", __FUNCTION__);
@@ -7298,23 +7369,23 @@ static void aml_handle_native_gui_osd(const RESOLUTION_INFO &res)
   }
 
   if (bootValues.empty())
+    bootValues = aml_load_boot_osd();
+  if (bootValues.empty())
   {
-    for (const char* node : nodes)
-    {
-      CSysfsPath path{fb0 + node};
-      std::string value = path.Exists() ? path.Get<std::string>().value_or("") : "";
-      bootValues.push_back(StringUtils::Trim(value));
-    }
+    // no Kodi of this boot set the native GUI up yet: these are the boot values
+    std::vector<std::string> values = aml_read_native_gui_osd(fb0);
     // reject a partial read rather than restore garbage later
-    if (std::any_of(bootValues.begin(), bootValues.end(), [](const std::string& v) { return v.empty(); }))
+    if (!aml_native_gui_osd_complete(values))
     {
       CLog::Log(LOGWARNING, "AMLUtils::{}: OSD sysfs nodes missing, native GUI left as is", __FUNCTION__);
-      bootValues.clear();
       return;
     }
+    aml_save_boot_osd(values);
+    bootValues = std::move(values);
   }
 
   aml_apply_native_gui_osd(fb0, res.iWidth, res.iHeight);
+  nativeSetUp = true;
   s_nativeGuiWidth = res.iWidth;
   s_nativeGuiHeight = res.iHeight;
 
@@ -7339,7 +7410,22 @@ void aml_handle_scale(const RESOLUTION_INFO &res)
   if (res.iScreenWidth > res.iWidth && res.iScreenHeight > res.iHeight)
     aml_enable_freeScale(res);
   else
+  {
     aml_disable_freeScale();
+    // Turning the scaler off leaves its axes as they were, e.g. a 1920x1080 GUI
+    // scaled to a 3840x2160 window, and the OSD driver turns the scaler back on
+    // with them (hwc mode). The kernel no longer resets osd0 on a mode change
+    // once fb0 took it over from the boot logo, so set the axes to the GUI size
+    // here: a 1:1 output then stays 1:1 whoever enables the scaler. The native
+    // GUI setup writes them itself; in hwc mode each write updates the blend.
+    if (res.iScreenWidth == res.iWidth && res.iScreenHeight == res.iHeight &&
+        !aml_native_gui_osd_wanted(res))
+    {
+      const std::string axis = StringUtils::Format("0 0 {} {}", res.iWidth - 1, res.iHeight - 1);
+      CSysfsPath("/sys/class/graphics/fb0/free_scale_axis", axis);
+      CSysfsPath("/sys/class/graphics/fb0/window_axis", axis);
+    }
+  }
 
   aml_handle_native_gui_osd(res);
 }
