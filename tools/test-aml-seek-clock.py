@@ -111,8 +111,12 @@ def main():
     video=(ROOT/'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
     for name in ['resync','reset-complete','flush-complete','waitsync']:
         assert video.count('LogSyncTransition("'+name+'"')==1
-    waiting=video[video.index('m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;'):]
-    assert waiting.index('msg.timestamp = hasTimestamp') < waiting.index('LogSyncTransition("waitsync"') < waiting.index('m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>')
+    waiting=extract(video, 'if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&\n'
+                          '        m_outputSate != OUTPUT_DROPPED')
+    assert (waiting.index('m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;')
+            < waiting.index('msg.timestamp = hasTimestamp')
+            < waiting.index('LogSyncTransition("waitsync"')
+            < waiting.index('m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>'))
     helper=extract(video,'void CVideoPlayerVideo::LogSyncTransition(')
     code=HARNESS.replace('@CLOCK@',methods).replace('@VIDEO@',helper)
     with tempfile.TemporaryDirectory(prefix='seek-clock-') as tmp:
