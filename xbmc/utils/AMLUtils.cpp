@@ -111,6 +111,10 @@ static bool s_dvDiscHold = false;
 // A GUI restore in that gap would cycle DV under the starting stream. Guarded
 // by the DV-core lock.
 static int s_dvCodecsPending = 0;
+// DV_MODE_ON playback ended with the DV core disabled (SDR bypassed it): the
+// GUI stays SDR unless the user chose to return to Dolby Vision. Cleared by
+// the next DV start. Guarded by the DV-core lock.
+static bool s_dvGuiSdrHold = false;
 // The first DV engage of a disc session or blacked-out native-DV startup, deferred to the
 // mode set that follows (aml_dv_engage_deferred_disc). Guarded by the DV-core
 // lock.
@@ -2048,6 +2052,7 @@ void aml_dv_close()
   // in CDolbyVisionAML when playback truly ends.
   if (aml_dv_mode() == DV_MODE_ON)
   {
+    s_dvGuiSdrHold = !aml_is_dv_enable();
     aml_dv_dump_state("dv_close/post(dv_mode_on_skip)");
     return;
   }
@@ -2398,6 +2403,7 @@ static std::mutex s_dvStartMutex;
 // s_dvCoreMutex (ordering: start -> core, never the reverse).
 static void _dv_start_locked()
 {
+  s_dvGuiSdrHold = false;
   if (aml_is_dv_enable())
   {
     unsigned int mode = aml_dv_dolby_vision_mode();
@@ -2448,6 +2454,9 @@ void aml_dv_start()
 
 bool aml_dv_restore_gui_ipt(const char* reason)
 {
+  // Read the user's choice before taking the DV locks.
+  const bool returnToDv = settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_AFTER_SDR) ==
+                          DV_GUI_AFTER_SDR_RETURN_TO_DV;
   std::lock_guard<std::mutex> lock(s_dvStartMutex);
   CDVCoreGuard dvlock(__FUNCTION__);
 
@@ -2476,6 +2485,12 @@ bool aml_dv_restore_gui_ipt(const char* reason)
   }
 
   const bool dv_enabled = aml_is_dv_enable();
+  if (s_dvGuiSdrHold && !dv_enabled && !returnToDv)
+  {
+    CLog::Log(LOGINFO, "AMLUtils::{} - [{}] keeping SDR GUI after bypassed playback",
+              __FUNCTION__, reason);
+    return false;
+  }
   unsigned int mode = aml_dv_dolby_vision_mode();
   bool needs_mode_switch = !dv_enabled ||
                            (mode != DOLBY_VISION_OUTPUT_MODE_IPT &&

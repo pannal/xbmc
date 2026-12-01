@@ -27558,6 +27558,26 @@ msgctxt "#69197"
 msgid "Convert DV profile 7 FEL to MEL or to profile 8.1. Only use this setting if needed for audio sync issues with SoC S905X4. There is no need to use this setting with SoC S922X."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#60690"
+msgid "GUI after SDR playback"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60691"
+msgid "In On mode, choose what the menus do when playback that left Dolby Vision off (for example SDR with VS10 set to bypass) stops. Stay in SDR avoids another display resync; Return to Dolby Vision switches the menus back to Dolby Vision. Takes effect the next time playback stops."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60692"
+msgid "Stay in SDR"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60693"
+msgid "Return to Dolby Vision"
+msgstr ""
+
 #. Dolby Vision RPU Conversion
 #: system/settings/settings.xml
 msgctxt "#69300"

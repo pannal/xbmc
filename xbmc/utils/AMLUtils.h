@@ -207,6 +207,13 @@ bool aml_dv_playback_active();
 // An Amlogic codec is open but its decoder has not reached aml_dv_open() yet
 // (true), or it did or closed (false). GUI restores skip while any is pending.
 void aml_dv_codec_pending(bool pending);
+// coreelec.amlogic.dolbyvision.gui.after.sdr: what the Always-On DV GUI does
+// after playback that left the DV core disabled (e.g. SDR with VS10 bypass).
+enum DV_GUI_AFTER_SDR
+{
+  DV_GUI_AFTER_SDR_STAY_SDR = 0,
+  DV_GUI_AFTER_SDR_RETURN_TO_DV = 1,
+};
 // Hold DV_MODE_ON_DEMAND's DV output across the decoder closes of a Blu-ray
 // disc session's segment swaps; false releases it (DV off if no decoder is open).
 void aml_dv_set_disc_hold(bool hold);
