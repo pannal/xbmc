@@ -1199,6 +1199,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     m_isEOS = true;
     if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
     {
+      m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
       SStartMsg msg;
       msg.epoch = m_syncEpoch;
       msg.player = VideoPlayer_VIDEO;

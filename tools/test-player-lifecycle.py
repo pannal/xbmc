@@ -2,7 +2,7 @@
 """Run production queue filtering and player reset/flush continuations under ASan/UBSan.
 
 Extracts whole DVDMessageQueue Put/Get/Flush methods, the production decode-loop
-lifecycle selection, GENERAL_RESET/FLUSH and VC_FLUSHED/REOPEN handlers,
+lifecycle selection, GENERAL_RESET/FLUSH and VC_FLUSHED/REOPEN/EOF handlers,
 Flush and receipt queries, CloseStream's cancellation fragment, and the parent's
 pending flush, startup handlers and clock/resync policy. Queue metadata, threading/event
 primitives, codec, renderer and unrelated message handlers are recording stubs.
@@ -71,7 +71,8 @@ struct Event { void Set() {} void Reset() {} bool Wait(std::chrono::milliseconds
 struct CDVDMsg {
   enum Message { DEMUXER_PACKET, GENERAL_RESYNC, GENERAL_PAUSE, GENERAL_RESET,
     GENERAL_FLUSH, GENERAL_SYNCHRONIZE, GENERAL_STREAMCHANGE, VIDEO_DRAIN,
-    PLAYER_STARTED, PLAYER_REPORT_STATE, PLAYER_ABORT, PLAYER_SEEK, PLAYER_VIDEO_RECOVERY, PLAYER_VIDEO_RECOVERY_SEEK, GENERAL_EOF, NONE };
+    PLAYER_STARTED, PLAYER_REQUEST_STATE, PLAYER_REPORT_STATE,
+    PLAYER_ABORT, PLAYER_SEEK, PLAYER_VIDEO_RECOVERY, PLAYER_VIDEO_RECOVERY_SEEK, GENERAL_EOF, NONE };
   explicit CDVDMsg(Message type): type(type) {}
   virtual ~CDVDMsg()=default;
   bool IsType(Message candidate) const { return type==candidate; }
@@ -135,7 +136,7 @@ struct CVideoPlayerAudio {
   @AUDIO_FLUSH_MESSAGES@
 };
 @AUDIO_FLUSH@
-struct CDVDVideoCodec { enum VCReturn { VC_FLUSHED, VC_FLUSHED_TIMEOUT, VC_REOPEN }; };
+struct CDVDVideoCodec { enum VCReturn { VC_FLUSHED, VC_FLUSHED_TIMEOUT, VC_REOPEN, VC_EOF }; };
 struct FakeCodec {
   bool pending=false, ready=false, failed=false, asynchronous=true; int resets=0, aborts=0, reopens=0;
   double prerollTarget=DVD_NOPTS_VALUE;
@@ -151,6 +152,8 @@ struct VideoBuffer { int releases=0; void Release() { ++releases; } };
 struct Stats { int resets=0; void Reset() { ++resets; } void Flush() { ++resets; } };
 struct Renderer { int discards=0, hides=0; void DiscardBuffer() { ++discards; } void ShowVideo(bool show) { if(!show) ++hides; } };
 struct IDVDStreamPlayer { enum ESyncState { SYNC_STARTING, SYNC_WAITSYNC, SYNC_INSYNC }; };
+@START_MSG@
+@STATE_MSG@
 struct CVideoPlayerVideo {
   struct Diagnostics {
     struct Counter { void Add(int64_t) {} } lifecycle, input;
@@ -169,6 +172,12 @@ struct CVideoPlayerVideo {
     [[maybe_unused]] double frametime=DVD_TIME_BASE/m_fFrameRate;
     if (decoderState == CDVDVideoCodec::VC_FLUSHED || decoderState == CDVDVideoCodec::VC_FLUSHED_TIMEOUT) { @VC_FLUSHED@ }
     if (decoderState == CDVDVideoCodec::VC_REOPEN) { @VC_REOPEN@ }
+    if (decoderState == CDVDVideoCodec::VC_EOF) {
+      struct { std::shared_ptr<const void> subtitleProbeSource; } m_hints;
+      struct { void Drain() {} } m_mpeg2Cadence;
+      const auto DVD_MSEC_TO_TIME = [](double value) { return value*1000; };
+      @VC_EOF@
+    }
     return false;
   }
   bool IsFlushPending() const { @IS_PENDING@ }
@@ -193,6 +202,7 @@ struct CVideoPlayerVideo {
       if(beforeDispatch)beforeDispatch();
       if(pMsg->IsType(CDVDMsg::GENERAL_RESET)) { @RESET@ }
       else if(pMsg->IsType(CDVDMsg::GENERAL_FLUSH)) { @FLUSH_HANDLER@ }
+      else if(pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE)) { @REQUEST_STATE@ }
       else if(pMsg->IsType(CDVDMsg::GENERAL_RESYNC)) ++resyncs;
       else if(pMsg->IsType(CDVDMsg::GENERAL_PAUSE)) ++pauses;
       else if(pMsg->IsType(CDVDMsg::GENERAL_SYNCHRONIZE)) ++synchronizes;
@@ -221,7 +231,7 @@ struct CVideoPlayerVideo {
   void AbortDrain() { m_drain={}; m_draining=false; }
   bool CanOutputPicture() const {@CAN_OUTPUT@}
   bool m_pendingRecoveryDiscard=false,m_isEOS=false,m_inputEnded=false,m_rewindStalled=true,m_stalled=false,m_bAbortOutput=false;
-  bool aborted=false; int m_syncState=IDVDStreamPlayer::SYNC_INSYNC;
+  bool aborted=false; IDVDStreamPlayer::ESyncState m_syncState=IDVDStreamPlayer::SYNC_INSYNC;
   struct { VideoBuffer* videoBuffer=nullptr; } m_picture;
   std::list<DVDMessageListItem> m_packets; Stats m_droppingStats,m_ptsTracker;
   std::shared_ptr<CVideoFlushRequest> m_flushRequest;
@@ -231,8 +241,6 @@ struct CVideoPlayerVideo {
 };
 @FLUSH@
 @PUBLISH_RECOVERY@
-@START_MSG@
-@STATE_MSG@
 struct Settings {
   bool GetBool(int) const {return false;} int GetInt(int) const {return algorithm;}
   Settings* GetSettings() {return this;} int algorithm=0;
@@ -645,6 +653,46 @@ static void stale_and_clock_policy() {
   }
 }
 
+static void audio_resync_after_startup_eof() {
+  CVideoPlayerVideo video;
+  Parent parent(video);
+  auto* settings = CServiceBroker::GetSettingsComponent();
+  const int savedAlgorithm = std::exchange(settings->algorithm, 5); // LAV Full.
+  parent.m_CurrentVideo.packets = parent.m_CurrentAudio.packets = 16;
+  start(parent, VideoPlayer_AUDIO, parent.audio.GetSyncEpoch(), 10000000);
+
+  video.m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+  video.Recover(CDVDVideoCodec::VC_EOF);
+  std::shared_ptr<CDVDMsg> started;
+  int priority = 0;
+  assert(video.m_messageParent.Get(started, 0ms, priority) == MSGQ_OK);
+  assert(started->IsType(CDVDMsg::PLAYER_STARTED));
+  parent.queue.Put(started);
+  parent.HandleMessages();
+
+  // Capture the report before video consumes its resync, then deliver it late.
+  video.SendMessage(message(CDVDMsg::PLAYER_REQUEST_STATE), 1);
+  video.Step();
+  std::shared_ptr<CDVDMsg> report;
+  priority = 0;
+  assert(video.m_messageParent.Get(report, 0ms, priority) == MSGQ_OK);
+  assert(report->IsType(CDVDMsg::PLAYER_REPORT_STATE));
+  const auto audioResyncs = [&parent] {
+    return std::count_if(parent.audio.sent.begin(), parent.audio.sent.end(),
+                         [](const auto& msg) { return msg->IsType(CDVDMsg::GENERAL_RESYNC); });
+  };
+  parent.SynchronizeStreams(false);
+  assert(video.m_messageQueue.GetPacketCount(CDVDMsg::GENERAL_RESYNC) == 1);
+  assert(audioResyncs() == 0);
+
+  parent.queue.Put(report);
+  parent.HandleMessages();
+  parent.SynchronizeStreams(false);
+  parent.SynchronizeStreams(false);
+  assert(audioResyncs() == 1 && "late startup EOF report blocked deferred audio resync");
+  settings->algorithm = savedAlgorithm;
+}
+
 static void subtitle_geometry_intent() {
   for(bool first:{false,true})for(bool second:{false,true}) {
     subtitleInvalidations.clear();CVideoPlayerVideo video;Parent parent(video);
@@ -774,7 +822,12 @@ void paused_input() {
  video.m_processInfo.speed=1;video.Step();video.Step();
  assert(video.delivered==std::vector<int>({1,2,1,2}));
 }
-int main() { paused_input(); startup_timeout_wait(); timeout_recovery(); subtitle_geometry_intent(); audio_seek_eof(); queues(); continuation(); multiple_flushes(); failed_lifecycle(); cancelled_session(); parent_wait(); nested_and_renderer(); stale_and_clock_policy(); }
+int main() {
+  paused_input(); startup_timeout_wait(); timeout_recovery(); subtitle_geometry_intent();
+  audio_seek_eof(); queues(); continuation(); multiple_flushes(); failed_lifecycle();
+  cancelled_session(); parent_wait(); nested_and_renderer(); stale_and_clock_policy();
+  audio_resync_after_startup_eof();
+}
 '''
 
 
@@ -810,6 +863,7 @@ def harness(root=ROOT):
         '@RECOVERY_MESSAGE@': block(messages, 'class CDVDMsgVideoRecoveryRequest') + ';',
         '@PUBLISH_RECOVERY@': (block(video, 'void CVideoPlayerVideo::PublishNoOutputRecovery()') if 'void CVideoPlayerVideo::PublishNoOutputRecovery()' in video else 'void CVideoPlayerVideo::PublishNoOutputRecovery() {}'),
         '@VC_REOPEN@': body(video, 'if (decoderState == CDVDVideoCodec::VC_REOPEN)'),
+        '@VC_EOF@': body(video, 'if (decoderState == CDVDVideoCodec::VC_EOF)\n  {'),
         '@FLUSH@': block(video, 'void CVideoPlayerVideo::Flush(bool sync)'),
         '@FLUSH_RECEIPT@': block(messages, 'struct CVideoFlushRequest') + ';',
         '@FLUSH_FAILED@': body(video, 'bool CVideoPlayerVideo::FlushFailed() const'),
@@ -823,6 +877,7 @@ def harness(root=ROOT):
         '@SEND_BACK@': body(video,'inline void CVideoPlayerVideo::SendMessageBack('),
         '@RESET@': body(video, 'else if (pMsg->IsType(CDVDMsg::GENERAL_RESET))'),
         '@FLUSH_HANDLER@': body(video, 'else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))'),
+        '@REQUEST_STATE@': body(video, 'else if (pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE))'),
         '@STREAM_FLUSH_MESSAGE@': block(messages, 'class CDVDMsgStreamFlush') + ';',
         '@START_MSG@': block(interface, 'struct SStartMsg') + ';',
         '@STATE_MSG@': block(interface, 'struct SStateMsg') + ';',
@@ -873,6 +928,7 @@ def main():
                 'ignore-real-error-during-wait': ('if (decoderState == CDVDVideoCodec::VC_FLUSHED_TIMEOUT &&\n        m_syncState ==', 'if (m_syncState =='),
                 'ignore-timeout-before-first-picture': ('m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC)\n    {', 'm_syncState != IDVDStreamPlayer::SYNC_INSYNC)\n    {'),
                 'carry-wait-timeout-into-playback': ('      m_decoderFlushRecovery.OnStreamFlush();\n      m_pendingNoOutputRecovery.reset();\n      return false;', '      m_pendingNoOutputRecovery.reset();\n      return false;'),
+                'startup-eof-leaves-stale-state': ('m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;\n      SStartMsg msg;', 'SStartMsg msg;'),
                 'subtitle-deferred-forces-retention': ('deferred.preserveSubtitleGeometry);', 'true);'),
                 'subtitle-deferred-discards-geometry': ('deferred.preserveSubtitleGeometry);', 'false);'),
                 'subtitle-default-retains-geometry': ('bool preserveSubtitleGeometry=false);', 'bool preserveSubtitleGeometry=true);'),
