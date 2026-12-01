@@ -63,7 +63,8 @@ public:
   std::string GetDescription() const override;
   void SaveStates(std::vector<CControlState> &states) override;
   virtual int GetSelectedItem() const;
-  /*! \brief First item and slot count covered by the current viewport and its scroll target. */
+  /*! \brief First item and slot count drawn for the current viewport and its scroll target,
+   *  preloaded items included. */
   virtual std::pair<int, int> GetVisibleItemRange() const;
 
   void DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
