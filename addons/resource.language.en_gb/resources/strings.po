@@ -25907,7 +25907,7 @@ msgstr ""
 #. Setting help for the passthrough startup prime
 #: system/settings/settings.xml
 msgctxt "#55014"
-msgid "Some receivers mute the first second of a new bitstream while they lock on. When starting AC3, EAC3 or DTS passthrough, send up to 1.5 seconds of encoded silence in the same format first, so the start of the soundtrack is heard. DTS-HD MA and DTS:X are primed with silent lossless frames, other DTS-HD streams with silent DTS core frames. Playback may start slightly later. TrueHD and PCM are not affected. Tested with only a few receivers; turn off if audio starts late or drops out."
+msgid "Some receivers mute the first second of a new bitstream while they lock on. When starting AC3, EAC3 or DTS passthrough, send up to 1.5 seconds of encoded silence in the same format first, so the start of the soundtrack is heard. DTS-HD MA, 7.1 DTS-HD HRA and DTS:X are primed with silent frames of the same type, other DTS-HD streams with silent DTS core frames. Playback may start slightly later. TrueHD and PCM are not affected. Tested with only a few receivers; turn off if audio starts late or drops out."
 msgstr ""
 
 #. "Dolby Vision"
