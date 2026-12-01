@@ -376,3 +376,17 @@ TEST(TestAEStreamParser, MalformedFirstDependentPreservesPrimary)
     EXPECT_EQ(packet, ParseFirstPacket(parser, packet));
   }
 }
+
+TEST(TestAEStreamParser, DTSHDMasterAudioDurationMatchesCarrierBurst)
+{
+  CAEStreamInfo info;
+  info.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
+  info.m_sampleRate = 48000;
+  info.m_dtsPeriod = 8192;
+
+  // A 48 kHz presentation and its 96 kHz counterpart occupy the same burst.
+  info.m_dtsSamplesPerFrame = 512;
+  EXPECT_NEAR(1000.0 * 512 / 48000, info.GetDuration(), 1e-9);
+  info.m_dtsSamplesPerFrame = 1024;
+  EXPECT_NEAR(1000.0 * 1024 / 96000, info.GetDuration(), 1e-9);
+}
