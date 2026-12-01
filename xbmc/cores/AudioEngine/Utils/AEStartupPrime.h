@@ -25,7 +25,7 @@ extern "C"
  * When enabled, the sink sends encoded silence in the content's format before the
  * first content burst and the player holds its clock until the content reaches the
  * sink. AC-3 and E-AC-3 silence is made by the on-device encoder, DTS and DTS-HD
- * silence from the first frame's header; every other format keeps the stock start.
+ * silence from the first packet's headers; every other format keeps the stock start.
  */
 namespace AEStartupPrime
 {
@@ -38,7 +38,7 @@ constexpr bool IsPrimeCodec(AVCodecID codec)
   return codec == AV_CODEC_ID_AC3 || codec == AV_CODEC_ID_EAC3 || codec == AV_CODEC_ID_DTS;
 }
 
-//! DTS and DTS-HD are primed with silent DTS core frames, packed as the stream's own type.
+//! DTS and DTS-HD are primed with silent copies of the first packet, packed as the stream's own type.
 constexpr bool IsDtsType(CAEStreamInfo::DataType type)
 {
   switch (type)
@@ -69,11 +69,14 @@ constexpr size_t DtsPrimeFrames(unsigned int contentRate)
 }
 
 /*!
- * \brief Makes a silent DTS core frame with the header of a DTS or DTS-HD packet.
+ * \brief Makes a silent packet with the headers of a DTS or DTS-HD packet.
  *
- * There is no DTS encoder on the device, so the frame keeps the source's rate, layout,
- * bitrate and size and codes no subband samples. A DTS-HD packet yields a silent copy of
- * its core frame without the extension substream.
+ * There is no DTS encoder on the device, so the core frame keeps the source's rate,
+ * layout, bitrate and size and codes no subband samples. A DTS-HD MA packet whose
+ * extension substream carries only a lossless (XLL) asset keeps that asset's headers,
+ * with zero residuals in every segment and any DTS:X data after the band data copied
+ * as is, so the receiver locks to the stream's own format. Other DTS-HD packets yield
+ * a silent copy of their core frame without the extension substream.
  * \return false with an empty out for 14-bit, EXT_AUDIO or otherwise unsupported frames
  */
 bool MakeDtsSilence(const uint8_t* data,

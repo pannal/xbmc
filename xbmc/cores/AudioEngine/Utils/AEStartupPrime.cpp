@@ -166,6 +166,478 @@ bool SilentCoreFrame(const uint8_t* src, uint8_t* dst, unsigned int size)
 
   return !bits.Failed();
 }
+
+// CRC16-CCITT as used by the DTS-HD headers; a block followed by its CRC sums to zero
+uint16_t Crc16(const uint8_t* data, size_t size)
+{
+  uint16_t crc = 0xFFFF;
+  for (size_t i = 0; i < size; ++i)
+  {
+    crc ^= data[i] << 8;
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+  }
+  return crc;
+}
+
+void PutCrc16(uint8_t* data, size_t size)
+{
+  const uint16_t crc = Crc16(data, size);
+  data[size] = crc >> 8;
+  data[size + 1] = crc & 0xFF;
+}
+
+class CBitReader
+{
+public:
+  CBitReader(const uint8_t* data, unsigned int size) : m_data(data), m_bits(size * 8) {}
+
+  uint32_t Read(unsigned int bits)
+  {
+    if (bits > 32 || bits > m_bits - m_pos)
+    {
+      m_failed = true;
+      m_pos = m_bits;
+      return 0;
+    }
+    uint32_t value = 0;
+    for (; bits > 0; --bits, ++m_pos)
+      value = (value << 1) | ((m_data[m_pos >> 3] >> (7 - (m_pos & 7))) & 1);
+    return value;
+  }
+
+  void Skip(unsigned int bits)
+  {
+    while (bits > 32)
+    {
+      Read(32);
+      bits -= 32;
+    }
+    Read(bits);
+  }
+
+  unsigned int Pos() const { return m_pos; }
+  bool Failed() const { return m_failed; }
+
+private:
+  const uint8_t* m_data;
+  unsigned int m_bits;
+  unsigned int m_pos = 0;
+  bool m_failed = false;
+};
+
+class CBitWriter
+{
+public:
+  explicit CBitWriter(std::vector<uint8_t>& out) : m_out(out) {}
+
+  void Write(unsigned int bits, uint32_t value)
+  {
+    for (; bits > 0; --bits, ++m_pos)
+    {
+      if ((m_pos & 7) == 0)
+        m_out.push_back(0);
+      if ((value >> (bits - 1)) & 1)
+        m_out.back() |= 0x80 >> (m_pos & 7);
+    }
+  }
+
+  void Align() { m_pos = (m_pos + 7) & ~7u; }
+
+private:
+  std::vector<uint8_t>& m_out;
+  unsigned int m_pos = 0;
+};
+
+// Overwrites a big-endian bit field at a bit position
+void PutBits(uint8_t* data, unsigned int pos, unsigned int bits, uint32_t value)
+{
+  for (; bits > 0; --bits, ++pos)
+  {
+    const uint8_t mask = 0x80 >> (pos & 7);
+    if ((value >> (bits - 1)) & 1)
+      data[pos >> 3] |= mask;
+    else
+      data[pos >> 3] &= ~mask;
+  }
+}
+
+unsigned int PopCount(uint32_t value)
+{
+  unsigned int count = 0;
+  for (; value; value &= value - 1)
+    ++count;
+  return count;
+}
+
+constexpr unsigned int DTS_SAMPLE_RATES[16] = {8000,  16000, 32000,  64000,  128000, 22050,
+                                               44100, 88200, 176400, 352800, 12000,  24000,
+                                               48000, 96000, 192000, 384000};
+constexpr unsigned int XLL_DMIX_PRIMARY_CHANNELS[8] = {1, 2, 2, 3, 3, 4, 4, 0};
+constexpr unsigned int XLL_DECI_HISTORY = 8;
+constexpr unsigned int XLL_MAX_CHANNEL_SETS = 16;
+constexpr unsigned int XLL_MAX_CHANNELS = 16;
+constexpr unsigned int EXSS_COMPONENTS_BEFORE_XLL = 0x1F0; // core, XBR, XXCH, X96, LBR
+constexpr unsigned int EXSS_XLL = 0x200;
+
+struct XllChannelSet
+{
+  unsigned int channels = 0;
+  unsigned int bands = 1;
+  unsigned int abits = 0;
+  unsigned int lsbBytes[2] = {};
+};
+
+// Reads a channel set sub-header for the band layout that silent band data must follow.
+// Mirrors chs_parse_header() of FFmpeg's dca_xll.c.
+bool ParseXllChannelSet(const uint8_t* data,
+                        unsigned int size,
+                        bool oneToOne,
+                        unsigned int chMaskBits,
+                        unsigned int segSizeBits,
+                        bool scalableLsbs,
+                        unsigned int setIndex,
+                        unsigned int channelSets,
+                        unsigned int hierChannels,
+                        XllChannelSet& set,
+                        unsigned int& headerSize)
+{
+  CBitReader bits(data, size);
+  headerSize = bits.Read(10) + 1;
+  if (headerSize > size || Crc16(data, headerSize) != 0)
+    return false;
+  const unsigned int channels = set.channels = bits.Read(4) + 1;
+  bits.Read(channels); // residual type
+  const unsigned int pcmBits = bits.Read(5) + 1;
+  const unsigned int storageBits = bits.Read(5) + 1;
+  const unsigned int rate = DTS_SAMPLE_RATES[bits.Read(4)];
+  if (channels > XLL_MAX_CHANNELS || pcmBits > storageBits ||
+      (storageBits != 16 && storageBits != 20 && storageBits != 24) || rate > 192000 ||
+      bits.Read(2) || bits.Read(2)) // frequency modifier, replacement set
+    return false;
+
+  bool dmixEmbedded = false;
+  if (oneToOne)
+  {
+    const bool primary = bits.Read(1);
+    const bool dmixCoeffs = bits.Read(1);
+    dmixEmbedded = dmixCoeffs && bits.Read(1);
+    unsigned int dmixType = 0;
+    if (dmixCoeffs && primary)
+      dmixType = bits.Read(3);
+    const bool hier = bits.Read(1);
+    if (primary != (setIndex == 0) || dmixType == 7 || (!hier && channelSets != 1))
+      return false;
+    if (dmixCoeffs)
+    {
+      const unsigned int rows = primary ? XLL_DMIX_PRIMARY_CHANNELS[dmixType] : hierChannels;
+      bits.Skip(rows * ((primary ? 0 : 9) + 9 * channels));
+    }
+    if (!bits.Read(1) || PopCount(bits.Read(chMaskBits)) != channels)
+      return false;
+  }
+  else if (channels != 2 || channelSets != 1 || bits.Read(1))
+    return false;
+
+  if (rate > 96000)
+  {
+    if (bits.Read(1)) // extra frequency bands
+      return false;
+    set.bands = 2;
+  }
+  set.abits = storageBits > 16 ? 5 : 4;
+  if ((channelSets > 1 || set.bands > 1) && set.abits < 5)
+    ++set.abits;
+
+  unsigned int orderBits = 0;
+  while ((1u << orderBits) < channels)
+    ++orderBits;
+  for (unsigned int band = 0; band < set.bands; ++band)
+  {
+    if (bits.Read(1) && channels > 1) // pairwise decorrelation
+    {
+      bits.Skip(orderBits * channels);
+      for (unsigned int i = 0; i < channels / 2; ++i)
+      {
+        if (bits.Read(1))
+          bits.Read(7);
+      }
+    }
+    unsigned int adaptiveOrders = 0;
+    unsigned int fixedOrders = 0;
+    for (unsigned int ch = 0; ch < channels; ++ch)
+    {
+      const unsigned int order = bits.Read(4);
+      adaptiveOrders += order;
+      if (!order)
+        fixedOrders++;
+    }
+    bits.Skip(2 * fixedOrders); // fixed predictor orders
+    bits.Skip(8 * adaptiveOrders); // reflection coefficients
+    if (band && dmixEmbedded)
+      bits.Read(1);
+    if ((band == 0 && scalableLsbs) || (band && bits.Read(1)))
+    {
+      set.lsbBytes[band] = bits.Read(segSizeBits);
+      bits.Skip(4 * channels); // LSB widths, zero bits of LSB data are silence too
+    }
+    if ((band == 0 && scalableLsbs) || (band && bits.Read(1)))
+      bits.Skip(4 * channels); // bit width adjustment
+  }
+  return !bits.Failed() && bits.Pos() + 16 <= headerSize * 8;
+}
+
+// Rewrites an XLL frame with the source's headers and zero residuals in every segment.
+// The data after the band data (DTS:X metadata) is kept, so the stream type is unchanged.
+bool SilentXllFrame(const uint8_t* data,
+                    unsigned int size,
+                    bool oneToOne,
+                    std::vector<uint8_t>& out)
+{
+  CBitReader bits(data, size);
+  if (bits.Read(32) != 0x41A29547 || bits.Read(4) != 0)
+    return false;
+  const unsigned int headerSize = bits.Read(8) + 1;
+  const unsigned int frameSizeBits = bits.Read(5) + 1;
+  const unsigned int frameSizePos = bits.Pos();
+  const unsigned int frameSize = bits.Read(frameSizeBits) + 1;
+  const unsigned int channelSets = bits.Read(4) + 1;
+  const unsigned int segments = 1u << bits.Read(4);
+  const unsigned int segSamplesLog2 = bits.Read(4);
+  const unsigned int segSizeBits = bits.Read(5) + 1;
+  const unsigned int bandCrc = bits.Read(2);
+  const bool scalableLsbs = bits.Read(1);
+  const unsigned int chMaskBits = bits.Read(5) + 1;
+  // Band CRCs would have to be computed over the new data, which is not done here
+  if (bits.Failed() || headerSize > size || Crc16(data + 4, headerSize - 4) != 0 ||
+      bandCrc != 0 || channelSets > XLL_MAX_CHANNEL_SETS || segments > 1024 || !segSamplesLog2 ||
+      frameSize > size)
+    return false;
+
+  XllChannelSet sets[XLL_MAX_CHANNEL_SETS];
+  unsigned int pos = headerSize;
+  unsigned int hierChannels = 0;
+  unsigned int bands = 1;
+  for (unsigned int i = 0; i < channelSets; ++i)
+  {
+    unsigned int setSize = 0;
+    if (!ParseXllChannelSet(data + pos, size - pos, oneToOne, chMaskBits, segSizeBits,
+                            scalableLsbs, i, channelSets, hierChannels, sets[i], setSize))
+      return false;
+    hierChannels += sets[i].channels;
+    bands = std::max(bands, sets[i].bands);
+    pos += setSize;
+  }
+  const unsigned int subHeadersEnd = pos;
+
+  // The source's navigation table gives where its band data ends and DTS:X data starts
+  CBitReader navi(data + pos, size - pos);
+  unsigned int bandData = 0;
+  for (unsigned int band = 0; band < bands; ++band)
+  {
+    for (unsigned int seg = 0; seg < segments; ++seg)
+    {
+      for (unsigned int i = 0; i < channelSets; ++i)
+      {
+        if (sets[i].bands > band)
+          bandData += navi.Read(segSizeBits) + 1;
+      }
+    }
+  }
+  const unsigned int naviSize = (navi.Pos() + 7) / 8 + 2;
+  if (navi.Failed() || naviSize > size - pos || Crc16(data + pos, naviSize) != 0)
+    return false;
+  const unsigned int tailStart = (pos + naviSize + bandData + 3) & ~3u;
+  const unsigned int tailSize = frameSize > tailStart ? frameSize - tailStart : 0;
+
+  out.assign(data, data + subHeadersEnd);
+  std::vector<uint8_t> segmentData;
+  std::vector<uint8_t> naviBits;
+  CBitWriter naviWriter(naviBits);
+  for (unsigned int band = 0; band < bands; ++band)
+  {
+    for (unsigned int seg = 0; seg < segments; ++seg)
+    {
+      for (unsigned int i = 0; i < channelSets; ++i)
+      {
+        const XllChannelSet& set = sets[i];
+        if (set.bands <= band)
+          continue;
+        std::vector<uint8_t> msb;
+        CBitWriter writer(msb);
+        if (seg == 0)
+        {
+          writer.Write(1, 1); // common coding parameters for all channels
+          writer.Write(1, 0); // linear code
+          writer.Write(2 * set.abits, 0); // no bits for parts A and B
+          if (band == 1)
+          {
+            writer.Write(5, 0); // 1-bit decimator history
+            writer.Write(set.channels * (XLL_DECI_HISTORY - 1), 0);
+          }
+        }
+        else
+        {
+          // New all-zero parameters as the reference encoder writes them
+          writer.Write(1, 0);
+          writer.Write(1, 1);
+          writer.Write(1 + set.abits, 0);
+        }
+        const unsigned int segSize = msb.size() + set.lsbBytes[band];
+        if (segSize - 1 >= (1u << segSizeBits))
+          return false;
+        naviWriter.Write(segSizeBits, segSize - 1);
+        segmentData.insert(segmentData.end(), msb.begin(), msb.end());
+        segmentData.resize(segmentData.size() + set.lsbBytes[band], 0);
+      }
+    }
+  }
+  naviBits.resize(naviBits.size() + 2);
+  PutCrc16(naviBits.data(), naviBits.size() - 2);
+  out.insert(out.end(), naviBits.begin(), naviBits.end());
+  out.insert(out.end(), segmentData.begin(), segmentData.end());
+  out.resize((out.size() + 3) & ~3u, 0);
+  out.insert(out.end(), data + tailStart, data + tailStart + tailSize);
+  out.resize((out.size() + 3) & ~3u, 0);
+
+  if (out.size() - 1 >= (1ull << frameSizeBits))
+    return false;
+  PutBits(out.data(), frameSizePos, frameSizeBits, out.size() - 1);
+  PutCrc16(out.data() + 4, headerSize - 6);
+  return true;
+}
+
+// Rewrites a DTS-HD extension substream that carries one lossless (XLL) asset.
+// Mirrors ff_dca_exss_parse() and parse_descriptor() of FFmpeg's dca_exss.c.
+bool SilentExtensionSubstream(const uint8_t* data, unsigned int size, std::vector<uint8_t>& out)
+{
+  CBitReader bits(data, size);
+  if (bits.Read(32) != 0x64582025)
+    return false;
+  bits.Read(8); // user defined bits
+  const unsigned int index = bits.Read(2);
+  const unsigned int wide = bits.Read(1);
+  const unsigned int headerSize = bits.Read(8 + 4 * wide) + 1;
+  const unsigned int sizeBits = 16 + 4 * wide;
+  const unsigned int exssSizePos = bits.Pos();
+  const unsigned int exssSize = bits.Read(sizeBits) + 1;
+  if (bits.Failed() || exssSize > size || headerSize > exssSize ||
+      Crc16(data + 5, headerSize - 5) != 0)
+    return false;
+
+  // Without static fields the channel mapping is only known from an earlier frame
+  if (!bits.Read(1))
+    return false;
+  {
+    bits.Read(2); // reference clock
+    bits.Read(3); // frame duration
+    if (bits.Read(1))
+      bits.Skip(36); // timecode
+    if (bits.Read(3) != 0 || bits.Read(3) != 0) // one presentation with one asset
+      return false;
+    const unsigned int activeMask = bits.Read(index + 1);
+    bits.Skip(8 * PopCount(activeMask));
+    if (bits.Read(1)) // mixing metadata
+      return false;
+  }
+  const unsigned int assetSizePos = bits.Pos();
+  const unsigned int assetSize = bits.Read(sizeBits) + 1;
+
+  // Audio asset descriptor
+  bits.Read(9); // descriptor size
+  bits.Read(3); // asset index
+  bool oneToOne = false;
+  bool embeddedStereo = false;
+  {
+    if (bits.Read(1))
+      bits.Read(4); // asset type
+    if (bits.Read(1))
+      bits.Read(24); // language
+    if (bits.Read(1))
+      bits.Skip(8 * (bits.Read(10) + 1)); // text
+    bits.Read(5); // PCM bit resolution
+    bits.Read(4); // maximum sample rate
+    const unsigned int channels = bits.Read(8) + 1;
+    oneToOne = bits.Read(1);
+    if (oneToOne)
+    {
+      embeddedStereo = channels > 2 && bits.Read(1);
+      if (channels > 6)
+        bits.Read(1); // embedded 6 channels
+      unsigned int maskBits = 0;
+      if (bits.Read(1))
+      {
+        maskBits = (bits.Read(2) + 1) << 2;
+        bits.Read(maskBits);
+      }
+      const unsigned int remapSets = bits.Read(3);
+      if (remapSets && !maskBits)
+        return false;
+      unsigned int speakers[8] = {};
+      for (unsigned int i = 0; i < remapSets; ++i)
+        speakers[i] = PopCount(bits.Read(maskBits));
+      for (unsigned int i = 0; i < remapSets; ++i)
+      {
+        const unsigned int remapChannels = bits.Read(5) + 1;
+        for (unsigned int j = 0; j < speakers[i]; ++j)
+          bits.Skip(5 * PopCount(bits.Read(remapChannels)));
+      }
+    }
+    else
+      bits.Read(3); // representation type
+  }
+  const bool drc = bits.Read(1);
+  if (drc)
+    bits.Read(8);
+  if (bits.Read(1))
+    bits.Read(5); // dialog normalisation
+  if (drc && embeddedStereo)
+    bits.Read(8);
+
+  const unsigned int codingMode = bits.Read(2);
+  unsigned int extensions = EXSS_XLL;
+  if (codingMode == 0)
+    extensions = bits.Read(12);
+  else if (codingMode != 1)
+    return false;
+  if ((extensions & EXSS_COMPONENTS_BEFORE_XLL) || !(extensions & EXSS_XLL))
+    return false;
+  const unsigned int xllSizePos = bits.Pos();
+  const unsigned int xllSize = bits.Read(sizeBits) + 1;
+  unsigned int xllDelayPos = 0, xllDelayBits = 0, xllSyncOffsetPos = 0;
+  const bool xllSync = bits.Read(1);
+  if (xllSync)
+  {
+    bits.Read(4); // peak bit rate smoothing buffer size
+    xllDelayBits = bits.Read(5) + 1;
+    xllDelayPos = bits.Pos();
+    bits.Read(xllDelayBits);
+    xllSyncOffsetPos = bits.Pos();
+    bits.Read(sizeBits);
+  }
+  if (bits.Failed() || bits.Pos() > headerSize * 8 || xllSize > assetSize ||
+      assetSize > exssSize - headerSize)
+    return false;
+
+  std::vector<uint8_t> xll;
+  if (!SilentXllFrame(data + headerSize, xllSize, oneToOne, xll))
+    return false;
+
+  out.assign(data, data + headerSize);
+  if (out.size() + xll.size() - 1 >= (1ull << sizeBits))
+    return false;
+  PutBits(out.data(), exssSizePos, sizeBits, headerSize + xll.size() - 1);
+  PutBits(out.data(), assetSizePos, sizeBits, xll.size() - 1);
+  PutBits(out.data(), xllSizePos, sizeBits, xll.size() - 1);
+  if (xllSync)
+  {
+    PutBits(out.data(), xllDelayPos, xllDelayBits, 0);
+    PutBits(out.data(), xllSyncOffsetPos, sizeBits, 0);
+  }
+  PutCrc16(out.data() + 5, headerSize - 7);
+  out.insert(out.end(), xll.begin(), xll.end());
+  return true;
+}
 } // namespace
 
 bool AEStartupPrime::MakeDtsSilence(const uint8_t* data,
@@ -186,18 +658,22 @@ bool AEStartupPrime::MakeDtsSilence(const uint8_t* data,
   if (frame[0] != 0x7F || frame[1] != 0xFE || frame[2] != 0x80 || frame[3] != 0x01)
     return false; // 14-bit streams are not supported
 
-  // A DTS-HD packet is the core frame followed by an extension substream; only the core
-  // is made silent. The packer still sends it as the stream's own IEC type.
+  // A DTS-HD packet is the core frame followed by an extension substream. A lossless
+  // (DTS-HD MA, DTS:X) substream is rewritten with silent XLL data so the receiver sees
+  // the stream's own format; other extensions are dropped and only the core is sent.
   const unsigned int coreSize =
       (((frame[5] & 0x03) << 12) | (frame[6] << 4) | (frame[7] >> 4)) + 1; // FSIZE
   if (coreSize > size)
     return false;
+  std::vector<uint8_t> exss;
   if (coreSize < size)
   {
-    const uint8_t* exss = frame.data() + coreSize;
-    if (dataIsLE || size - coreSize < 4 || exss[0] != 0x64 || exss[1] != 0x58 ||
-        exss[2] != 0x20 || exss[3] != 0x25)
+    const uint8_t* ext = frame.data() + coreSize;
+    if (dataIsLE || size - coreSize < 4 || ext[0] != 0x64 || ext[1] != 0x58 ||
+        ext[2] != 0x20 || ext[3] != 0x25)
       return false;
+    if (!SilentExtensionSubstream(ext, size - coreSize, exss))
+      exss.clear();
   }
 
   out.assign(coreSize, 0);
@@ -211,5 +687,6 @@ bool AEStartupPrime::MakeDtsSilence(const uint8_t* data,
     for (unsigned int i = 0; i < coreSize; i += 2)
       std::swap(out[i], out[i + 1]);
   }
+  out.insert(out.end(), exss.begin(), exss.end());
   return true;
 }

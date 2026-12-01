@@ -1299,7 +1299,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       if (AEStartupPrime::MakeDtsSilence(buffer[0], frames, m_sinkFormat.m_streamInfo.m_dataIsLE,
                                          frame))
       {
-        source = fmt::format("dts-core-silence type={} frame_bytes={}",
+        source = fmt::format("dts-silence type={} frame_bytes={}",
                              static_cast<int>(m_sinkFormat.m_streamInfo.m_type), frame.size());
         silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate), frame);
       }
