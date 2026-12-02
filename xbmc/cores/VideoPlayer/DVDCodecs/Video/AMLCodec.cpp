@@ -2946,7 +2946,7 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
   // The elementary-stream parser used by FEL does not enforce the configured
   // delay limit. Apply it once decoder output reaches the current input timeline.
   // A seek or a DTS discontinuity starts a new timeline.
-  const bool felBufferAhead = continuousFEL && m_speed == DVD_PLAYSPEED_NORMAL &&
+  const bool felBufferAhead = continuousFEL && DVD_IsNormalSpeed(m_speed) &&
                               m_cur_pts != DVD_NOPTS_VALUE &&
                               decodedPts >= m_felInputStartDts - maxFELLead &&
                               dts - decodedPts >= maxFELLead;
@@ -3514,7 +3514,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
     // of step while every Kodi-side sync metric stays clean, so flag the
     // picture and let the video player run a recovery reseek. VC-1 excluded:
     // its interlaced modes emit legitimate out-of-order pts (handled below).
-    if (pts_reversal && !is_vc1 && m_speed == DVD_PLAYSPEED_NORMAL)
+    if (pts_reversal && !is_vc1 && DVD_IsNormalSpeed(m_speed))
     {
       for (size_t i = 0; i < m_outPtsRingCount; i++)
       {
@@ -3583,7 +3583,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       // the decoder's value leaked them straight to the screen as raw gaps and
       // reversals. A real seek jumps by hundreds of frames at the least, so it
       // still escapes the bound and re-anchors as before.
-      const bool repair_speed = (m_speed == DVD_PLAYSPEED_NORMAL) ||
+      const bool repair_speed = DVD_IsNormalSpeed(m_speed) ||
                                 (m_speed == DVD_PLAYSPEED_PAUSE);
 
       // Signed step, computed either side of the reversal: both timestamps are
@@ -3821,6 +3821,13 @@ void CAMLCodec::SetSpeedInternal(int speed)
       m_tp_last_frame = std::chrono::system_clock::now();
       break;
     default:
+      // tempo is normal playback at a different clock speed: decode every frame
+      if (DVD_IsTempoSpeed(speed))
+      {
+        m_dll->codec_set_cntl_mode(&am_private->vcodec, TRICKMODE_NONE);
+        m_tp_last_frame = std::chrono::system_clock::now();
+        break;
+      }
       //m_dll->codec_resume(&am_private->vcodec);
       if ((am_private->video_format == VFORMAT_H264) || (am_private->video_format == VFORMAT_H264_4K2K))
         m_dll->codec_set_cntl_mode(&am_private->vcodec, TRICKMODE_FFFB);
@@ -4268,7 +4275,7 @@ unsigned int CAMLCodec::GetDecoderVideoRate()
   // permit (presentation or main control). Reset/close cannot mutate the codec
   // or poll device until those permits drain. Do not take pollSyncMutex here:
   // another session's PollFrame can hold it across a 50 ms device poll.
-  if (!m_opened || m_speed.load(std::memory_order_relaxed) != DVD_PLAYSPEED_NORMAL ||
+  if (!m_opened || !DVD_IsNormalSpeed(m_speed.load(std::memory_order_relaxed)) ||
       m_pollDevice < 0)
     return 0;
 

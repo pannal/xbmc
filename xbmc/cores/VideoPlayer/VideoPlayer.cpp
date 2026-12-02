@@ -7502,7 +7502,11 @@ void CVideoPlayer::UpdatePlayState(double timeout)
 
     bool realtime = m_pInputStream->IsRealtime();
 
-    state.cantempo = false;
+    // Tempo (pitch-corrected speed change) needs decoded audio: bitstreamed
+    // (passthrough) audio cannot be time-stretched. The display-as-clock gate
+    // upstream used here is gone on Amlogic (A/V sync is the software presenter
+    // against CDVDClock, which follows the tempo speed).
+    state.cantempo = !realtime && !m_VideoPlayerAudio->IsPassthrough();
 
     m_processInfo->SetStateRealtime(realtime);
   }
