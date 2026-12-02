@@ -8,6 +8,7 @@
 
 #include "AEBitstreamSilence.h"
 
+#include "AEStartupPrime.h"
 #include "AEStreamInfo.h"
 
 #include <algorithm>
@@ -700,13 +701,17 @@ bool GenerateDTS(const CAEStreamInfo& info,
 }
 
 // A DTS-HD packet is a core frame followed by an extension substream. Its
-// silent packet is a silent copy of the core alone, which the packer still
-// sends as DTS-HD so the receiver sees no format change.
+// silent packet keeps a silent lossless, XXCH or XBR extension where the startup
+// prime can make one, so receivers stay locked to DTS-HD MA, HRA or DTS:X across a
+// pause; otherwise it is a silent copy of the core alone, which the packer still
+// sends as DTS-HD.
 bool GenerateDTSHD(const CAEStreamInfo& info,
                    const uint8_t* data,
                    unsigned int size,
                    std::vector<uint8_t>& out)
 {
+  if (AEStartupPrime::MakeDtsSilence(data, size, info.m_dataIsLE, out))
+    return true;
   if (info.m_dataIsLE || size < 8)
     return false;
   if (data[0] != 0x7F || data[1] != 0xFE || data[2] != 0x80 || data[3] != 0x01)
