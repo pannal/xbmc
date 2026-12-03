@@ -20,14 +20,15 @@ namespace
 using Result = CAEDtsLsbDetector::Result;
 
 // 24-bit audio: a tone plus random low bits; with layer set, part of the lowest bit
-// repeats every 1024 samples like an embedded data stream.
+// repeats every period samples like an embedded data stream.
 std::vector<std::vector<int32_t>> MakeAudio(unsigned int channels,
                                             unsigned int samples,
                                             bool layer,
-                                            uint32_t seed = 1)
+                                            uint32_t seed = 1,
+                                            unsigned int period = CAEDtsLsbDetector::LAG)
 {
   std::mt19937 rng(seed);
-  std::vector<uint8_t> pattern(CAEDtsLsbDetector::LAG);
+  std::vector<uint8_t> pattern(period);
   for (auto& b : pattern)
     b = rng() & 1;
   std::vector<std::vector<int32_t>> audio(channels, std::vector<int32_t>(samples));
@@ -36,7 +37,7 @@ std::vector<std::vector<int32_t>> MakeAudio(unsigned int channels,
     {
       int32_t v = static_cast<int32_t>(400000.0 * ((s * (c + 3)) % 97) / 97.0) & ~1;
       const bool repeat = layer && rng() % 3 == 0;
-      v |= repeat ? pattern[s % CAEDtsLsbDetector::LAG] : (rng() & 1);
+      v |= repeat ? pattern[s % period] : (rng() & 1);
       audio[c][s] = v;
     }
   return audio;
@@ -64,6 +65,29 @@ TEST(TestAEDtsLsbDetector, FindsPeriodicLowBitLayer)
   CAEDtsLsbDetector detector;
   EXPECT_EQ(FeedAudio(detector, MakeAudio(6, CAEDtsLsbDetector::WINDOW, true)), Result::PRESENT);
   EXPECT_GT(detector.GetScore(), 0.08);
+}
+
+TEST(TestAEDtsLsbDetector, FindsLayerRepeatingEvery1000Samples)
+{
+  CAEDtsLsbDetector detector;
+  EXPECT_EQ(FeedAudio(detector, MakeAudio(6, CAEDtsLsbDetector::WINDOW, true, 1, 1000)),
+            Result::PRESENT);
+  EXPECT_GT(detector.GetScore(), 0.08);
+}
+
+TEST(TestAEDtsLsbDetector, FindsLayerMarksInNearSilence)
+{
+  // A quiet passage that is silent apart from a short burst of small values each period
+  std::mt19937 rng(3);
+  std::vector<int32_t> burst(40);
+  for (auto& v : burst)
+    v = static_cast<int32_t>(rng() % 15) - 7;
+  std::vector<std::vector<int32_t>> audio(6, std::vector<int32_t>(3 * CAEDtsLsbDetector::WINDOW));
+  for (auto& channel : audio)
+    for (size_t s = 0; s < channel.size(); s++)
+      channel[s] = s % 1000 < burst.size() ? burst[s % 1000] : 0;
+  CAEDtsLsbDetector detector;
+  EXPECT_EQ(FeedAudio(detector, audio), Result::PRESENT);
 }
 
 TEST(TestAEDtsLsbDetector, ShorterSourceWordIsAbsent)

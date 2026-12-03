@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 
 extern "C"
 {
@@ -194,7 +195,9 @@ void CAEDtsLsbDetector::Evaluate()
   for (size_t c = 0; c < m_lsb.size(); c++)
     if (m_hasSilence[c])
       m_lsb[c].clear();
-  m_score = Score(m_lsb, LAG);
+  m_score = std::numeric_limits<double>::quiet_NaN();
+  for (unsigned int lag : LAGS)
+    m_score = std::fmax(m_score, Score(m_lsb, lag));
   const bool padded = m_audible && !m_lsbUsed;
   ClearWindow();
   // Audio whose lowest bit is always zero has a shorter source word length and no layer
@@ -215,7 +218,7 @@ double CAEDtsLsbDetector::Score(const std::vector<std::vector<uint8_t>>& lsb, un
   for (const auto& bits : lsb)
   {
     const size_t n = bits.size();
-    if (n <= lag * 2)
+    if (n <= std::max(lag, BASELINE_LAGS[std::size(BASELINE_LAGS) - 1]) * 2)
       continue;
     // with x = 2 * bit - 1: mean(x) = 2 * p - 1 and mean(x[i] * x[i + lag]) = 1 - 2 * P(differ)
     size_t ones = 0;
@@ -225,11 +228,20 @@ double CAEDtsLsbDetector::Score(const std::vector<std::vector<uint8_t>>& lsb, un
     const double variance = 1.0 - mean * mean;
     if (variance < 0.05)
       continue;
-    size_t differ = 0;
-    for (size_t i = 0; i + lag < n; i++)
-      differ += bits[i] ^ bits[i + lag];
-    const double product = 1.0 - 2.0 * static_cast<double>(differ) / (n - lag);
-    scores.push_back((product - mean * mean) / variance);
+    auto correlation = [&](unsigned int l) {
+      size_t differ = 0;
+      for (size_t i = 0; i + l < n; i++)
+        differ += bits[i] ^ bits[i + l];
+      const double product = 1.0 - 2.0 * static_cast<double>(differ) / (n - l);
+      return (product - mean * mean) / variance;
+    };
+    // A lowest bit whose statistics change within the window (silence giving way to audio)
+    // correlates at every lag; only the excess over unrelated lags counts
+    double baseline[std::size(BASELINE_LAGS)];
+    for (size_t i = 0; i < std::size(BASELINE_LAGS); i++)
+      baseline[i] = correlation(BASELINE_LAGS[i]);
+    std::sort(std::begin(baseline), std::end(baseline));
+    scores.push_back(correlation(lag) - baseline[std::size(BASELINE_LAGS) / 2]);
   }
   // most channels must be scorable, so a single noisy channel cannot decide
   if (scores.empty() || scores.size() * 2 < lsb.size())

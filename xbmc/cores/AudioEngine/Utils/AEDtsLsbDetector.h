@@ -23,8 +23,9 @@ struct AVPacket;
  * receiver detects after the audio starts (Auro-3D is one). The silent packets sent while
  * paused carry no such layer, so a receiver that has detected it drops it during the pause and
  * needs seconds to detect it again on resume. The layer shows as a correlation of the lowest
- * bit with itself 1024 samples later, which plain audio and dither do not have. This decodes
- * the first half second of a stream to measure that correlation; it does not decode the layer.
+ * bit with itself one period later (1000 or 1024 samples, both occur), which plain audio and
+ * dither do not have. This decodes the first half second of a stream to measure that
+ * correlation; it does not decode the layer.
  */
 class CAEDtsLsbDetector
 {
@@ -37,10 +38,14 @@ public:
   };
 
   static constexpr unsigned int LAG = 1024;
+  static constexpr unsigned int LAGS[] = {1000, LAG}; // layer periods seen in the wild
+  static constexpr unsigned int BASELINE_LAGS[] = {700, 1300, 1500}; // away from both periods
   static constexpr unsigned int WINDOW = 24000; // samples per channel, 0.5 s at 48 kHz
   static constexpr double THRESHOLD = 0.05;
   static constexpr unsigned int MAX_PACKETS = 1000; // give up after ~10 s without a verdict
-  static constexpr unsigned int BLOCK = 512; // digital silence is checked per block
+  // digital silence is checked per block; longer than a period, so a layer's sparse marks in
+  // otherwise silent audio leave no block empty
+  static constexpr unsigned int BLOCK = 2048;
 
   CAEDtsLsbDetector();
   ~CAEDtsLsbDetector();
@@ -62,8 +67,9 @@ public:
   Result AddSamples(const int32_t* const* channels, unsigned int count, unsigned int samples);
 
   /*!
-   * \brief Median over channels of the lag correlation of the lowest bit; channels whose
-   *        lowest bit hardly changes are left out.
+   * \brief Median over channels of the lag correlation of the lowest bit, less the channel's
+   *        median correlation at BASELINE_LAGS; channels whose lowest bit hardly changes are
+   *        left out.
    * \return the median, or NaN if too few channels can be scored
    */
   static double Score(const std::vector<std::vector<uint8_t>>& lsb, unsigned int lag);
