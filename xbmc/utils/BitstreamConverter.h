@@ -299,4 +299,4 @@ void aml_dv_send_md_levels();
 void aml_dv_send_hdr10_data();
 void aml_dv_send_el_type();
 void aml_dv_send_profile(int dvprofile);
-void aml_kodi_set_cd_cs(int cd_cs_type);
+void aml_kodi_set_cd_cs(int cd_cs_type, unsigned int output_mode);

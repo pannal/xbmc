@@ -8741,7 +8741,7 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#14287"
-msgid "Force display colour depth to set value if display mode does support it. Requires resolution change to get active."
+msgid "Last resort for displays that need it; ideally leave on Auto. Meant for playback resolutions. Where the display or HDMI bandwidth does not allow it, as for 4:4:4 or RGB above 8-bit at 2160p50/60, another format may be sent, usually a lower depth or 4:2:2. Applies from the next resolution change."
 msgstr ""
 
 #: system/settings/settings.xml
@@ -8751,7 +8751,7 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#14289"
-msgid "Force colour subsampling to set value. Requires resolution change to get active."
+msgid "Last resort for displays that need it; ideally leave on Auto. Meant for playback resolutions. Where the display or HDMI bandwidth does not allow it, as for 4:4:4 or RGB above 8-bit at 2160p50/60, another format may be sent, usually 4:2:2 or a lower colour depth. Applies from the next resolution change."
 msgstr ""
 
 #: system/settings/settings.xml
@@ -27424,7 +27424,7 @@ msgid "12-bit Deep Color pipeline"
 msgstr ""
 
 msgctxt "#60615"
-msgid "When enabled and the TV advertises 12-bit support on 4:4:4, 4:2:2, or RGB chroma in its EDID, Kodi forces 4:2:2 12-bit HDMI output and preserves full 12-bit precision through the DV VPP during VS10 playback. Because the HDMI output is already 12-bit, no 12→10 truncation happens at the HDMI TX — no dither noise reaches the wire, so there is no oversharpening side effect on TVs with aggressive detail/edge enhancement.[CR][CR]Improves 8-bit and 10-bit content too, not just 12-bit sources: VPP scaling, tone mapping, and colour/gain math generate sub-source-bit precision that Auto would otherwise crush to 10-bit. At 4K50/60 on TVs preferring 4:4:4, Auto additionally drops HDMI output to 8-bit due to a kernel bandwidth rule — this setting works around that.[CR][CR]Interaction with the colour-space and bit-depth settings: bit depth is forced to 12-bit while this is on (overrides the bit-depth setting — disable this toggle to use 8/10/16-bit). Colour space is set to 4:2:2 only when on Auto; an explicit RGB / 4:2:0 / 4:4:4 choice wins. 4:2:2 is preferred over 4:4:4 because it sidesteps the 4K50/60 bandwidth clamp; chroma-detail loss vs 4:4:4 is invisible on video content.[CR][CR]Falls back silently to Auto if the sink does not support 12-bit on a non-4:2:0 chroma. Enabled by default."
+msgid "When enabled and the TV advertises 12-bit support on 4:4:4, 4:2:2, or RGB chroma in its EDID, Kodi forces 4:2:2 12-bit HDMI output and preserves full 12-bit precision through the DV VPP during VS10 playback. Because the HDMI output is already 12-bit, no 12→10 truncation happens at the HDMI TX — no dither noise reaches the wire, so there is no oversharpening side effect on TVs with aggressive detail/edge enhancement.[CR][CR]Improves 8-bit and 10-bit content too, not just 12-bit sources: VPP scaling, tone mapping, and colour/gain math generate sub-source-bit precision that Auto would otherwise crush to 10-bit. At 4K50/60 on TVs preferring 4:4:4, Auto additionally drops HDMI output to 8-bit due to a kernel bandwidth rule — this setting works around that.[CR][CR]Interaction with the colour-space and bit-depth settings: bit depth is forced to 12-bit while this is on (overrides the bit-depth setting — disable this toggle to use 8/10/16-bit). Colour space is set to 4:2:2 only when on Auto; an explicit RGB / 4:2:0 / 4:4:4 choice wins where the display and HDMI bandwidth allow it (at 4K50/60, 4:4:4 is usually sent as 4:2:2 12-bit and RGB as 8-bit). 4:2:2 is preferred over 4:4:4 because it sidesteps the 4K50/60 bandwidth clamp; chroma-detail loss vs 4:4:4 is invisible on video content.[CR][CR]Falls back silently to Auto if the sink does not support 12-bit on a non-4:2:0 chroma. Enabled by default."
 msgstr ""
 
 #. TV preset label
