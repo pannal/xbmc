@@ -437,6 +437,11 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
   // send abort message to the audio queue
   ++m_syncRequest; // Reject reports still queued by the retiring stream.
   m_messageQueue.Abort();
+  // A sink still sending its startup prime takes no data for up to its length; with the
+  // queue aborted, the thread exits as soon as AddPackets lets go. At the end of the
+  // stream the last frame is still played out.
+  if (!bWait)
+    m_audioSink.AbortAddPackets();
 
   CLog::Log(LOGINFO, "Waiting for audio thread to exit");
 
@@ -590,8 +595,9 @@ void CVideoPlayerAudio::Process()
       // reconfigured, see GENERAL_PAUSE. A decoder that holds a reserve
       // would otherwise go on handing blocks over until the sink is full, and
       // then park this thread in AddPackets until it times out. CloseStream
-      // does not abort that wait, so stopping from pause would hang for the
-      // length of it. What stays in the decoder is served on resume.
+      // aborts that wait only if it has already begun, so stopping from pause
+      // could hang for the length of it. What stays in the decoder is served
+      // on resume.
       const bool sinkPaused =
           (m_paused ||
            !m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL)) &&
