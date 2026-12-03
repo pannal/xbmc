@@ -1214,7 +1214,8 @@ bool CAESinkALSA::GetStartupDelay(AEDelayStatus& status)
 {
   if (!m_pcm || snd_pcm_state(m_pcm) != SND_PCM_STATE_RUNNING)
   {
-    CLog::Log(LOGERROR, "CAESinkALSA::GetStartupDelay - transport is not running");
+    CLog::Log(LOGWARNING, "CAESinkALSA::GetStartupDelay - transport is not running ({})",
+              m_pcm ? static_cast<int>(snd_pcm_state(m_pcm)) : -1);
     return false;
   }
   snd_pcm_sframes_t frames = 0;

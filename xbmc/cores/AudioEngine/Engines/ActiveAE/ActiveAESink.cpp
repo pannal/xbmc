@@ -548,8 +548,35 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         case CSinkControlProtocol::STARTUPDELAY:
         {
           AEDelayStatus status;
-          if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack &&
-              m_sink && m_sink->GetStartupDelay(status))
+          const bool native =
+              m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_sink;
+          bool ready = native && m_sink->GetStartupDelay(status);
+          if (native && !ready)
+          {
+            // A sink configured again during startup - after a display reset - may not have
+            // started its transport yet, or let it run dry. One burst of silence restarts it,
+            // as when the first sample reaches an idle sink.
+            CLog::Log(LOGINFO, "ActiveAESink - restarting transport for startup, state {}",
+                      m_state);
+            OutputSamples(&m_sampleOfSilence);
+            if (m_extError)
+            {
+              m_sink->Deinitialize();
+              m_sink.reset();
+              m_state = S_TOP_CONFIGURED_SUSPEND;
+              m_extTimeout = 0ms;
+            }
+            else
+            {
+              if (m_state == S_TOP_CONFIGURED_IDLE || m_state == S_TOP_CONFIGURED_SILENCE)
+              {
+                m_state = S_TOP_CONFIGURED_PLAY;
+                m_extTimeout = 0ms;
+              }
+              ready = m_sink->GetStartupDelay(status);
+            }
+          }
+          if (ready)
           {
             // Keep this native queue position stable until the first real burst is submitted.
             m_startupHold = true;
