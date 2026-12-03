@@ -22,6 +22,9 @@
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "cores/AudioEngine/Utils/PackerMAT.h"
+#include "ServiceBroker.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 #include "utils/EndianSwap.h"
 #include "utils/MemUtils.h"
 #include "utils/log.h"
@@ -1386,9 +1389,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     g_startupPrimePending = false;
     // The player only arms the hold for AC-3/E-AC-3/DTS/TrueHD when the opt-in setting is on;
     // the sink re-checks the type so no other format is ever primed.
-    const unsigned int codecMs =
-        AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type) ? AEStartupPrime::PRIME_MS
-                                                                       : 0;
+    unsigned int codecMs = 0;
+    if (AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type))
+    {
+      const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+      codecMs = AEStartupPrime::ClampPrimeMs(
+          settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS)
+                   : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS));
+    }
     const unsigned int contentRate = m_sinkFormat.m_streamInfo.m_sampleRate;
     std::vector<std::vector<uint8_t>> silence;
     std::string source;
@@ -1415,7 +1423,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       {
         source = fmt::format("dts-silence type={} frame_bytes={}",
                              static_cast<int>(m_sinkFormat.m_streamInfo.m_type), frame.size());
-        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate), frame);
+        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate, codecMs), frame);
       }
       else
         source = "dts-frame-unsupported";
@@ -1480,7 +1488,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
         }
       };
       const auto result = AEStartupPrime::WritePrimeBursts(
-          silence.size(), AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate), primeCancelled,
+          silence.size(), AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, codecMs), primeCancelled,
           prepareBurst, writeBurst);
       size_t bytes = 0;
       for (size_t i = 0; i < result.codecFrames; ++i)

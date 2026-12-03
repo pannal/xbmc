@@ -31,9 +31,21 @@ extern "C"
  */
 namespace AEStartupPrime
 {
-//! Silence sent ahead of the content. Stays below the 2 s synchronous sink timeouts.
-constexpr unsigned int PRIME_MS = 1500;
-static_assert(PRIME_MS < 2000, "the prime must finish within the sink message timeouts");
+//! Silence sent ahead of the content, as chosen by the user (coreelec.audio.startupprimems).
+//! Every synchronous sink command cancels the prime between bursts, so its length is not
+//! bound by their 2 s timeouts; the cap keeps the content well inside the player's 5 s
+//! startup hold, and each step delays the start of playback by the same amount.
+constexpr unsigned int DEFAULT_PRIME_MS = 1500;
+constexpr unsigned int MIN_PRIME_MS = 500;
+constexpr unsigned int MAX_PRIME_MS = 3000;
+static_assert(MAX_PRIME_MS <= 3000, "the content must reach the sink within the 5 s startup hold");
+
+constexpr unsigned int ClampPrimeMs(int ms)
+{
+  return ms < static_cast<int>(MIN_PRIME_MS)   ? MIN_PRIME_MS
+         : ms > static_cast<int>(MAX_PRIME_MS) ? MAX_PRIME_MS
+                                               : static_cast<unsigned int>(ms);
+}
 
 constexpr bool IsPrimeCodec(AVCodecID codec)
 {
@@ -64,11 +76,11 @@ constexpr bool IsPrimeType(CAEStreamInfo::DataType type)
          type == CAEStreamInfo::STREAM_TYPE_TRUEHD || IsDtsType(type);
 }
 
-//! Silent DTS frames that cover PRIME_MS, assuming the shortest core frame of 256 samples.
+//! Silent DTS frames that cover primeMs, assuming the shortest core frame of 256 samples.
 //! The burst cap trims the surplus.
-constexpr size_t DtsPrimeFrames(unsigned int contentRate)
+constexpr size_t DtsPrimeFrames(unsigned int contentRate, unsigned int primeMs)
 {
-  return static_cast<size_t>(PRIME_MS) * contentRate / 1000 / 256 + 1;
+  return static_cast<size_t>(primeMs) * contentRate / 1000 / 256 + 1;
 }
 
 /*!
@@ -147,10 +159,10 @@ void AppendTrueHDSilenceUnit(std::vector<uint8_t>& out,
                              size_t index,
                              uint16_t timing);
 
-//! Sink frames the prime may write: whole bursts never run past PRIME_MS.
-constexpr uint64_t MaxPrimeFrames(unsigned int sinkRate)
+//! Sink frames the prime may write: whole bursts never run past primeMs.
+constexpr uint64_t MaxPrimeFrames(unsigned int sinkRate, unsigned int primeMs)
 {
-  return static_cast<uint64_t>(PRIME_MS) * sinkRate / 1000;
+  return static_cast<uint64_t>(primeMs) * sinkRate / 1000;
 }
 
 enum class PrimeStop
