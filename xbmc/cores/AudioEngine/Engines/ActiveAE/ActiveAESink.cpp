@@ -18,6 +18,7 @@
 #include "ActiveAE.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
 #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
+#include "cores/AudioEngine/Utils/AEDtsLsbDetector.h"
 #include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
@@ -1466,6 +1467,7 @@ void CActiveAESink::OpenSink()
     {
       m_packer = std::make_unique<CAEBitstreamPacker>();
       m_thdPause = std::make_unique<TrueHDPause>();
+      m_lsbDetector = std::make_unique<CAEDtsLsbDetector>();
       m_requestedFormat.m_sampleRate = CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo);
       m_requestedFormat.m_channelLayout = CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo);
     }
@@ -1738,6 +1740,23 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
         {
           m_thdPause->active = false;
           m_thdPause->Track(buffer[0], frames);
+        }
+        // A receiver that found a data layer in the low bits of the audio loses it during
+        // silent DTS-HD MA packets, so those streams pause with core-only silence.
+        if (m_lsbDetector &&
+            m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA &&
+            !m_sinkFormat.m_streamInfo.m_dataIsLE &&
+            m_lsbDetector->GetResult() == CAEDtsLsbDetector::Result::UNKNOWN)
+        {
+          const auto result = m_lsbDetector->Feed(buffer[0], frames);
+          if (result != CAEDtsLsbDetector::Result::UNKNOWN)
+          {
+            CLog::Log(LOGINFO, "CActiveAESink::OutputSamples - DTS-HD MA low-bit data layer {} (score {:.3f})",
+                      result == CAEDtsLsbDetector::Result::PRESENT ? "found, pause silence keeps core only"
+                                                                   : "not found",
+                      m_lsbDetector->GetScore());
+            m_packer->SetDTSHDExtensionSilence(result != CAEDtsLsbDetector::Result::PRESENT);
+          }
         }
         // Resume padding is queued ahead of the first packet that plays after a pause.
         if (!m_extPaused)

@@ -34,6 +34,11 @@ public:
    * \brief Forget the last packet, so PackSilence fails until the next one is packed.
    */
   void ResetSilence();
+  /*!
+   * \brief Choose whether silent DTS-HD packets keep a silent extension substream (default)
+   *        or carry the core frame only.
+   */
+  void SetDTSHDExtensionSilence(bool extension);
   void Reset();
   uint8_t* GetBuffer();
   unsigned int GetSize() const;
@@ -55,6 +60,7 @@ private:
 
   std::vector<uint8_t> m_lastPacket;
   std::vector<uint8_t> m_silence;
+  bool m_dtsHDExtensionSilence = true;
 
   unsigned int  m_dataSize = 0;
   uint8_t       m_packedBuffer[MAX_IEC61937_PACKET];
