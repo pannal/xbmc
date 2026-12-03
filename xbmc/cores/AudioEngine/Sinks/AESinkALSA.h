@@ -48,6 +48,7 @@ public:
 
   virtual void Stop ();
   void GetDelay(AEDelayStatus& status) override;
+  bool GetStartupDelay(AEDelayStatus& status) override;
   double GetCacheTotal() override;
   unsigned int AddPackets(uint8_t **data, unsigned int frames, unsigned int offset) override;
   void Drain() override;
