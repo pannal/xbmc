@@ -57,6 +57,34 @@ CActiveAESink::CActiveAESink(CEvent* inMsgEvent)
   m_streamNoise = true;
 }
 
+// Silent TrueHD carried across a pause. The content's MAT frames are walked to follow the
+// input_timing of its last access unit, so the silence continues that timeline.
+struct CActiveAESink::TrueHDPause
+{
+  void Track(const uint8_t* frame, unsigned int size);
+  void Untrack()
+  {
+    synced = valid = false;
+    hdrHave = 0;
+    left = 0;
+  }
+
+  bool synced{false};
+  bool valid{false};
+  uint8_t hdr[4]{};
+  unsigned int hdrHave{0};
+  size_t left{0};
+  uint16_t last{0};
+  //! The content's layout, from its latest major sync, for silence with more than 5.1
+  AEStartupPrime::TrueHDLayout layout;
+  bool hasLayout{false};
+
+  bool active{false};
+  size_t next{0};
+  uint16_t timing{0};
+  CPackerMAT mat;
+};
+
 CActiveAESink::~CActiveAESink() = default;
 
 void CActiveAESink::Start()
@@ -473,6 +501,125 @@ std::vector<std::vector<uint8_t>> LoadTrueHDSilence(std::string& source,
 }
 } // unnamed namespace
 
+void CActiveAESink::TrueHDPause::Track(const uint8_t* f, unsigned int size)
+{
+  // Payload regions of a MAT frame behind the IEC header: start code, middle code, end code.
+  constexpr unsigned int start = 8 + 20, middle = 30708 + 8, end = 61440 - 24;
+  if (size != 61440 || memcmp(f + 8, MAT_START_CODE, sizeof(MAT_START_CODE)) != 0)
+  {
+    Untrack();
+    return;
+  }
+  unsigned int from = start;
+  if (!synced)
+  {
+    // Resynchronise on a major sync unit.
+    unsigned int p = start;
+    for (; p + 8 <= end; p += 2)
+      if (!(p >= middle - 4 && p < middle + 12) && f[p + 4] == 0xF8 && f[p + 5] == 0x72 &&
+          f[p + 6] == 0x6F && f[p + 7] == 0xBA)
+        break;
+    if (p + 8 > end)
+      return;
+    synced = true;
+    hdrHave = 0;
+    left = 0;
+    from = p;
+  }
+  const unsigned int regions[2][2] = {{start, middle}, {middle + 12, end}};
+  for (const auto& r : regions)
+  {
+    unsigned int p = std::max(r[0], from);
+    while (p < r[1])
+    {
+      if (left > 0)
+      {
+        const size_t n = std::min<size_t>(left, r[1] - p);
+        p += static_cast<unsigned int>(n);
+        left -= n;
+        continue;
+      }
+      if (hdrHave == 0 && p + 1 < r[1] && f[p] == 0 && f[p + 1] == 0)
+      {
+        p += 2;
+        continue;
+      }
+      hdr[hdrHave++] = f[p++];
+      if (hdrHave < 4)
+        continue;
+      hdrHave = 0;
+      // The header check nibble also covers the substream directory, so units are validated
+      // by their length and by input_timing moving forward by a plausible step (~40 at 48 kHz).
+      const size_t len = static_cast<size_t>((hdr[0] << 8 | hdr[1]) & 0xfff) * 2;
+      const uint16_t timing = static_cast<uint16_t>(hdr[2] << 8 | hdr[3]);
+      const uint16_t step = static_cast<uint16_t>(timing - last);
+      if (len < 8 || (valid && (step == 0 || step > 255)))
+      {
+        Untrack();
+        return;
+      }
+      last = timing;
+      valid = true;
+      left = len - 4;
+      // A major sync unit wholly inside this region gives the layout pause silence uses.
+      if (p >= r[0] + 4 && p + 4 <= r[1] && f[p] == 0xF8 && f[p + 1] == 0x72 &&
+          f[p + 2] == 0x6F && f[p + 3] == 0xBA)
+      {
+        AEStartupPrime::TrueHDLayout l;
+        if (AEStartupPrime::ParseTrueHDLayout(f + p - 4, r[1] - (p - 4), l))
+        {
+          layout = std::move(l);
+          hasLayout = true;
+        }
+      }
+    }
+  }
+}
+
+bool CActiveAESink::PackTrueHDPauseSilence()
+{
+  // The built-in silence is 48 kHz 5.1, and content with more substreams (7.1, Atmos) gets
+  // silence in its own layout. Receivers relock when the layout changes (with 7.1 and Atmos
+  // that loses more audio on resume than the pause bursts do), so other content keeps those.
+  if (!m_thdPause || m_sinkFormat.m_streamInfo.m_sampleRate != 48000)
+    return false;
+  TrueHDPause& t = *m_thdPause;
+  const bool own = t.hasLayout && t.layout.substreams.size() > 2;
+  if (!own && m_sinkFormat.m_streamInfo.m_channels != 6)
+    return false;
+  if (!t.active && !t.valid)
+    return false;
+  if (!t.active)
+  {
+    t.active = true;
+    t.mat.Reset();
+    t.next = 0;
+    t.timing = t.last;
+    CLog::Log(LOGINFO,
+              "ActiveAESink - pause truehd silence from timing={} channels={} substreams={}",
+              t.timing, m_sinkFormat.m_streamInfo.m_channels,
+              own ? t.layout.substreams.size() : 2);
+  }
+  std::vector<uint8_t> frame = t.mat.GetOutputFrame();
+  for (int i = 0; frame.empty() && i < 256; ++i)
+  {
+    // Built per unit so restart output_timing follows the content's timeline too.
+    std::vector<uint8_t> unit;
+    t.timing += 40;
+    if (own)
+      AEStartupPrime::AppendTrueHDSilenceUnit(unit, t.layout, t.next, t.timing);
+    else
+      AEStartupPrime::AppendTrueHDSilenceUnit(unit, t.next, t.timing);
+    t.next = (t.next + 1) % 16;
+    if (t.mat.PackTrueHD(unit.data(), static_cast<int>(unit.size())))
+      frame = t.mat.GetOutputFrame();
+  }
+  if (frame.empty())
+    return false;
+  m_packer->Reset();
+  m_packer->Pack(m_sinkFormat.m_streamInfo, frame.data(), static_cast<int>(frame.size()));
+  return m_packer->GetSize() > 0;
+}
 
 void CActiveAESink::FailStartupHandoff()
 {
@@ -589,6 +736,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::STREAMING:
+          if (*(bool*)msg->data && !m_extPaused)
+            ResetStreamState();
           m_extStreaming = *(bool*)msg->data;
           if (m_extStreaming)
             m_extPaused = false;
@@ -752,6 +901,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           m_startupHold = false;
           return;
         case CSinkControlProtocol::STREAMING:
+          if (*(bool*)msg->data && !m_extPaused)
+            ResetStreamState();
           m_extStreaming = *(bool*)msg->data;
           if (!m_extStreaming)
             FailStartupHandoff();
@@ -835,6 +986,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkControlProtocol::STREAMING:
+          if (*(bool*)msg->data && !m_extPaused)
+            ResetStreamState();
           m_extStreaming = *(bool*)msg->data;
           if (m_extStreaming)
             m_extPaused = false;
@@ -1312,6 +1465,7 @@ void CActiveAESink::OpenSink()
     if (m_needIecPack)
     {
       m_packer = std::make_unique<CAEBitstreamPacker>();
+      m_thdPause = std::make_unique<TrueHDPause>();
       m_requestedFormat.m_sampleRate = CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo);
       m_requestedFormat.m_channelLayout = CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo);
     }
@@ -1580,6 +1734,11 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       {
         m_packer->Reset();
         m_packer->Pack(m_sinkFormat.m_streamInfo, buffer[0], frames);
+        if (m_thdPause && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+        {
+          m_thdPause->active = false;
+          m_thdPause->Track(buffer[0], frames);
+        }
         // Resume padding is queued ahead of the first packet that plays after a pause.
         if (!m_extPaused)
           m_pauseBridge = false;
@@ -1588,11 +1747,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       {
         // Across a pause, whole-packet gaps carry silent packets of the same format, because
         // some receivers discard the audio they still hold when the bitstream stops.
+        // TrueHD carries silent access units in MAT frames that continue the content's timing.
         const bool silence =
             m_pauseBridge &&
             samples->pkt->pause_burst_ms ==
                 static_cast<int>(m_sinkFormat.m_streamInfo.GetDuration()) &&
-            m_packer->PackSilence(m_sinkFormat.m_streamInfo);
+            (m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD
+                 ? PackTrueHDPauseSilence()
+                 : m_packer->PackSilence(m_sinkFormat.m_streamInfo));
         if (!silence)
         {
           // construct a pause burst if we have already output valid audio
@@ -1790,6 +1952,14 @@ void CActiveAESink::GenerateNoise()
                      (uint8_t**)&noise, m_sampleOfSilence.pkt->max_nb_samples, 1.0);
 
   KODI::MEMORY::AlignedFree(noise);
+}
+
+void CActiveAESink::ResetStreamState()
+{
+  // Streaming that starts other than by resuming a pause is a new stream: per-stream
+  // findings must not carry over from the previous title in the same format.
+  if (m_thdPause)
+    m_thdPause->hasLayout = false;
 }
 
 void CActiveAESink::SetPaused(bool paused)
