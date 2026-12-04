@@ -4814,6 +4814,16 @@
           <default>true</default>
           <control type="toggle" />
         </setting>
+        <setting id="coreelec.amlogic.hdr10.seamless.sdr.bt2020" type="boolean" label="60656" help="60657" parent="coreelec.amlogic.hdr10.seamless.transitions">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="enable" setting="coreelec.amlogic.hdr10.seamless.transitions">true</dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
         <setting id="coreelec.amlogic.lldv.vsif.suppress" type="boolean" label="60652" help="60653">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>

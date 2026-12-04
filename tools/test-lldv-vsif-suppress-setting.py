@@ -220,12 +220,15 @@ def check(cond, msg):
     if not cond:
         fail.append(msg)
 
-# settings.xml: new toggle immediately follows the seamless toggle, default off, independent.
+# settings.xml: new toggle immediately follows the seamless toggle (and its BT.2020 SDR child),
+# default off, independent.
 tree = ET.parse(root / "system/settings/settings.xml")
 for group in tree.iter("group"):
     ids = [s.get("id") for s in group.findall("setting")]
     if "coreelec.amlogic.hdr10.seamless.transitions" in ids:
         i = ids.index("coreelec.amlogic.hdr10.seamless.transitions")
+        if ids[i + 1:i + 2] == ["coreelec.amlogic.hdr10.seamless.sdr.bt2020"]:
+            i += 1
         check(ids[i + 1:i + 2] == ["coreelec.amlogic.lldv.vsif.suppress"], "toggle not adjacent to seamless")
         break
 else:

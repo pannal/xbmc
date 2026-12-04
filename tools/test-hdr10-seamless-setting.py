@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 function = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
 SETTING = 'coreelec.amlogic.hdr10.seamless.transitions'
+BT2020 = 'coreelec.amlogic.hdr10.seamless.sdr.bt2020'
 PREVIOUS = 'coreelec.amlogic.dolbyvision.reassert.after.modeswitch'
 NODE = '/sys/class/amhdmitx/amhdmitx0/native_hdr_mute_bypass'
 SDR = '/sys/module/am_vecm/parameters/sdr_bt2020_out'
@@ -33,6 +34,7 @@ KODI = r'''
 // Records whether the pre-arm lock is held, so every pre-arm write can prove it.
 struct CheckedMutex {bool held=false;void lock(){assert(!held);held=true;}void unlock(){assert(held);held=false;}};
 struct CSettings {static constexpr const char* SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS="s";
+ static constexpr const char* SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020="b";
  static constexpr const char* SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10="vs10.hdr10";
  static constexpr const char* SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS="vs10.hdr10plus";
  static constexpr const char* SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_CONVERT="convert";};
@@ -79,18 +81,19 @@ int main(){
  route_cases();
  const std::string node="@NODE@", sdr="@SDR@", arm="@ARM@", gate="@GATE@";
  for(bool present:{false,true})for(bool extra:{false,true})for(bool gatePresent:{false,true})
- for(bool enabled:{false,true})for(int repeat=0;repeat<2;repeat++){
+ for(bool enabled:{false,true})for(bool bt:{false,true})for(int repeat=0;repeat<2;repeat++){
   nodes.clear();nodes[node]=present;nodes[sdr]=present&&extra;nodes[arm]=present&&extra;
   nodes[gate]=gatePresent;
-  storage.values={{"s",enabled}};writes.clear();
+  storage.values={{"s",enabled},{"b",bt}};writes.clear();
   assert(aml_hdr10_seamless_transitions_supported()==present);
+  assert(aml_sdr_bt2020_out_supported()==(present&&extra));
   aml_apply_hdr10_seamless_transitions();
   std::vector<std::pair<std::string,int>> expected;
-  if(present&&enabled){expected.push_back({node,1});if(extra)expected.push_back({sdr,1});if(gatePresent)expected.push_back({gate,1});}
+  if(present&&enabled){expected.push_back({node,1});if(extra)expected.push_back({sdr,bt?1:0});if(gatePresent)expected.push_back({gate,1});}
   if(present&&!enabled){if(gatePresent)expected.push_back({gate,0});if(extra){expected.push_back({arm,0});expected.push_back({sdr,0});}expected.push_back({node,0});}
   assert(writes==expected);
  }
- std::cout<<"PASS: knobs on (bypass, BT.2020 SDR, gate) / off (gate, cancel, BT.2020 SDR, bypass); missing knobs skipped\n";
+ std::cout<<"PASS: knobs on (bypass, opt-in BT.2020 SDR, gate) / off (gate, cancel, BT.2020 SDR, bypass); missing knobs skipped\n";
  for(bool present:{false,true})for(bool enabled:{false,true})for(bool rej:{false,true}){
   nodes.clear();nodes[arm]=present;storage.values={{"s",enabled}};writes.clear();reject=rej;
   const bool eligible=present&&enabled;
@@ -145,6 +148,7 @@ def kodi_code():
         constants.append(constant.group(0))
     methods = '\n'.join(constants + [function(source, sig) for sig in (
         'bool aml_hdr10_seamless_transitions_supported()',
+        'bool aml_sdr_bt2020_out_supported()',
         'void aml_apply_hdr10_seamless_transitions()',
         'bool aml_hdr10_prearm_plain_route(StreamHdrType hdrType)',
         'uint64_t aml_hdr10_prearm()',
@@ -210,28 +214,45 @@ def settings_check(xml_text):
     assert node.findtext('requirement') == 'HAVE_AMCODEC' and node.findtext('visible') == 'false'
     assert node.findtext('level') == '2' and node.findtext('default') == 'true'
     assert node.find('control').get('type') == 'toggle' and node.find('dependencies') is None
+    assert siblings[siblings.index(SETTING) + 1] == BT2020, 'BT.2020 SDR opt-in must directly follow seamless setting'
+    opt = group.find(f'setting[@id="{BT2020}"]')
+    assert opt.get('type') == 'boolean' and opt.get('parent') == SETTING
+    assert opt.findtext('requirement') == 'HAVE_AMCODEC' and opt.findtext('visible') == 'false'
+    assert opt.findtext('level') == '2' and opt.findtext('default') == 'false', 'BT.2020 SDR is opt-in'
+    assert opt.find('control').get('type') == 'toggle'
+    deps = [(d.get('type'), d.get('setting'), (d.text or '').strip()) for d in opt.iter('dependency')]
+    assert deps == [('enable', SETTING, 'true')], 'opt-in only enabled with seamless switching'
     en = po_entries(ROOT / 'addons/resource.language.en_gb/resources/strings.po')
-    for field in ('label', 'help'):
-        assert en['#' + node.get(field)]['msgid'], field
-    print('PASS: setting directly follows HDR re-assert, defaults on, hidden until kernel support, EN strings')
+    for item in (node, opt):
+        for field in ('label', 'help'):
+            assert en['#' + item.get(field)]['msgid'], field
+    assert 'BT.2020' not in en['#' + node.get('help')]['msgid'], 'seamless help must not claim BT.2020 SDR'
+    print('PASS: setting directly follows HDR re-assert, defaults on; BT.2020 SDR opt-in follows it, defaults off, '
+          'enabled only with it; both hidden until kernel support, EN strings')
 
 
 def wiring_check(source):
     header = (ROOT / 'xbmc/settings/Settings.h').read_text()
     assert re.search(r'SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS =\s*"' + re.escape(SETTING) + '"', header)
+    assert re.search(r'SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020 =\s*"' + re.escape(BT2020) + '"', header)
     name = 'CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS'
+    bt = 'CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020'
     setup = source[:source.index('settingsManager->RegisterCallback(this, settingSet);')]
-    assert f'settingSet.insert({name});' in setup, 'callback registration'
+    for key in (name, bt):
+        assert f'settingSet.insert({key});' in setup, 'callback registration ' + key
     assert re.search(r'set_visible\(' + re.escape(name) + r',\s*aml_hdr10_seamless_transitions_supported\(\)\);\s*'
+                     r'set_visible\(' + re.escape(bt) + r',\s*aml_sdr_bt2020_out_supported\(\)\);\s*'
                      r'aml_apply_hdr10_seamless_transitions\(\);', source), 'startup visibility/apply'
     apply = function(source, 'void CDolbyVisionAML::apply_native_setting(const std::string& settingId)\n{')
-    assert re.search(r'settingId == ' + re.escape(name) + r'\)\s*\{\s*aml_apply_hdr10_seamless_transitions\(\);', apply)
+    assert re.search(r'settingId == ' + re.escape(name) + r' \|\|\s*settingId == ' + re.escape(bt) +
+                     r'\)\s*\{\s*aml_apply_hdr10_seamless_transitions\(\);', apply), 'apply routing'
     changed = source[source.index('// Queue independent native switches'):]
     changed = changed[:changed.index('schedule_native_setting_apply(setting->GetId());')]
-    assert f'setting->GetId() == {name}' in changed, 'change routing'
+    for key in (name, bt):
+        assert f'setting->GetId() == {key} ' in changed, 'change routing ' + key
     dv_visible = function(source, 'static void set_dv_settings_visible(bool show)\n{')
-    assert name not in dv_visible, 'must not be hidden with Dolby Vision controls'
-    print('PASS: startup apply, change callback routing and DV-independent visibility')
+    assert name not in dv_visible and bt not in dv_visible, 'must not be hidden with Dolby Vision controls'
+    print('PASS: startup apply, change callback routing and DV-independent visibility (seamless + BT.2020 opt-in)')
 
 
 def main():
@@ -251,8 +272,12 @@ def main():
     for label, old, new in [
         ('ignore missing knob', 'if (!aml_hdr10_seamless_transitions_supported())', 'if (false)'),
         ('invert setting', 'Set(1);\n    if', 'Set(0);\n    if'),
-        ('BT.2020 SDR without bypass', 'CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Set(1);\n    if (sdrBt2020.Exists())\n      sdrBt2020.Set(1);',
-         'if (sdrBt2020.Exists())\n      sdrBt2020.Set(1);\n    CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Set(1);'),
+        ('BT.2020 SDR without bypass', 'CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Set(1);\n    if (sdrBt2020.Exists())\n      sdrBt2020.Set(bt2020 ? 1 : 0);',
+         'if (sdrBt2020.Exists())\n      sdrBt2020.Set(bt2020 ? 1 : 0);\n    CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Set(1);'),
+        ('BT.2020 SDR ignores opt-in', 'sdrBt2020.Set(bt2020 ? 1 : 0);', 'sdrBt2020.Set(bt2020 ? 1 : 1);'),
+        ('BT.2020 opt-in inverted', 'sdrBt2020.Set(bt2020 ? 1 : 0);', 'sdrBt2020.Set(bt2020 ? 0 : 1);'),
+        ('opt-in support ignores node', 'return aml_hdr10_seamless_transitions_supported() && CSysfsPath(AML_SDR_BT2020_OUT).Exists();',
+         'return aml_hdr10_seamless_transitions_supported();'),
         ('disable leaves pre-arm', '    aml_hdr10_prearm_cancel();\n    if (sdrBt2020', '    if (sdrBt2020'),
         ('pre-arm ignores setting', '!settings()->GetBool', '!!settings()->GetBool'),
         ('pre-arm hides rejection', 'const bool armed = static_cast<bool>(file);', 'const bool armed = true;'),
@@ -291,12 +316,17 @@ def main():
         else:
             raise AssertionError('mutant passed: ' + label)
     block = re.search(r'\s*<setting id="' + re.escape(SETTING) + r'".*?</setting>', xml_text, re.S).group(0)
+    opt = re.search(r'\s*<setting id="' + re.escape(BT2020) + r'".*?</setting>', xml_text, re.S).group(0)
     anchor = f'<setting id="{PREVIOUS}"'
     moved = xml_text.replace(block, '', 1).replace(anchor, block.strip() + '\n        ' + anchor, 1)
     for label, mutant in [
         ('moved before re-assert setting', moved),
         ('default off', xml_text.replace(block, block.replace('<default>true</default>', '<default>false</default>'), 1)),
         ('parented to DV type', xml_text.replace(block, block.replace('type="boolean"', 'type="boolean" parent="coreelec.amlogic.dolbyvision.type"'), 1)),
+        ('opt-in defaults on', xml_text.replace(opt, opt.replace('<default>false</default>', '<default>true</default>'), 1)),
+        ('opt-in without enable dependency', xml_text.replace(opt, re.sub(r'\s*<dependencies>.*?</dependencies>', '', opt, flags=re.S), 1)),
+        ('opt-in shown without kernel support', xml_text.replace(opt, opt.replace('<visible>false</visible>', ''), 1)),
+        ('opt-in moved away', xml_text.replace(opt, '', 1).replace(anchor, opt.strip() + '\n        ' + anchor, 1)),
     ]:
         assert mutant != xml_text, label
         try:
@@ -306,10 +336,15 @@ def main():
         else:
             raise AssertionError('mutant passed: ' + label)
     name = 'CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS'
+    bt = 'CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020'
     for label, old, new in [
-        ('no startup apply', '  aml_apply_hdr10_seamless_transitions();\n\n', '\n'),
+        ('no startup apply', '  aml_apply_hdr10_seamless_transitions();\n  aml_apply_lldv_vsif_suppress(false);', '  aml_apply_lldv_vsif_suppress(false);'),
         ('no callback', f'  settingSet.insert({name});\n', ''),
-        ('no change routing', f' ||\n      setting->GetId() == {name})', ')'),
+        ('no change routing', f'      setting->GetId() == {name} ||\n', ''),
+        ('no opt-in callback', f'  settingSet.insert({bt});\n', ''),
+        ('no opt-in change routing', f'      setting->GetId() == {bt} ||\n', ''),
+        ('no opt-in apply', f' ||\n           settingId == {bt})', ')'),
+        ('opt-in visible without node', 'aml_sdr_bt2020_out_supported());\n  aml_apply', 'aml_hdr10_seamless_transitions_supported());\n  aml_apply'),
     ]:
         assert old in dv, label
         try:

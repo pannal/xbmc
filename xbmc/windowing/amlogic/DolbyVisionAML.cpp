@@ -1010,6 +1010,7 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_LLDV_VSIF_SUPPRESS);
   settingsManager->RegisterCallback(this, settingSet);
 
@@ -1021,6 +1022,8 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   aml_apply_hdr10_metadata_limits();
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS,
               aml_hdr10_seamless_transitions_supported());
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020,
+              aml_sdr_bt2020_out_supported());
   aml_apply_hdr10_seamless_transitions();
   aml_apply_lldv_vsif_suppress(false);
   // Stays visible while enabled on an unsupported kernel so it can be turned off.
@@ -1127,7 +1130,8 @@ void CDolbyVisionAML::apply_native_setting(const std::string& settingId)
   {
     aml_apply_hdr10_metadata_limits();
   }
-  else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS)
+  else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS ||
+           settingId == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020)
   {
     aml_apply_hdr10_seamless_transitions();
   }
@@ -1226,6 +1230,7 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS ||
+      setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020 ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_LLDV_VSIF_SUPPRESS)
   {
     schedule_native_setting_apply(setting->GetId());

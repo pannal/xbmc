@@ -518,6 +518,8 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL = "coreelec.amlogic.hdr10.max.cll";
   static constexpr auto SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS =
       "coreelec.amlogic.hdr10.seamless.transitions";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020 =
+      "coreelec.amlogic.hdr10.seamless.sdr.bt2020";
   static constexpr auto SETTING_COREELEC_AMLOGIC_LLDV_VSIF_SUPPRESS =
       "coreelec.amlogic.lldv.vsif.suppress";
   static constexpr auto SETTING_COREELEC_AMLOGIC_LLDV_VSIF_SUPPRESS_ADOPTED =

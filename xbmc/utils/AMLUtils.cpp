@@ -1533,15 +1533,23 @@ bool aml_hdr10_seamless_transitions_supported()
   return CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Exists();
 }
 
+bool aml_sdr_bt2020_out_supported()
+{
+  return aml_hdr10_seamless_transitions_supported() && CSysfsPath(AML_SDR_BT2020_OUT).Exists();
+}
+
 void aml_apply_hdr10_seamless_transitions()
 {
   if (!aml_hdr10_seamless_transitions_supported())
     return;
 
   // The kernel only skips the mute when transport is unchanged and the target is plain HDR10.
-  // BT.2020 SDR output keeps colourimetry fixed across SDR/HDR10 changes; enable it after the
-  // bypass and disable it first so a mode-4 endpoint never exists without the bypass.
+  // Opt-in BT.2020 SDR output keeps colourimetry fixed across SDR/HDR10 changes, which also
+  // makes the HDR10 exit native; enable it after the bypass and disable it first so a mode-4
+  // endpoint never exists without the bypass.
   const bool enabled = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS);
+  const bool bt2020 =
+      enabled && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020);
   CSysfsPath sdrBt2020(AML_SDR_BT2020_OUT);
   // Same-mode gate: skips the full HDMI reset when resolution, rate and colour format are unchanged.
   CSysfsPath sameModeGate(AML_SEAMLESS_MODE_REFRESH);
@@ -1549,7 +1557,7 @@ void aml_apply_hdr10_seamless_transitions()
   {
     CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Set(1);
     if (sdrBt2020.Exists())
-      sdrBt2020.Set(1);
+      sdrBt2020.Set(bt2020 ? 1 : 0);
     if (sameModeGate.Exists())
       sameModeGate.Set(1);
   }

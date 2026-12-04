@@ -51,6 +51,7 @@ int limitApplies=0;
 bool aml_hdr10_metadata_limits_supported(){return limitsSupported;}
 void aml_apply_hdr10_metadata_limits(){++limitApplies;}
 bool aml_hdr10_seamless_transitions_supported(){return true;}
+bool aml_sdr_bt2020_out_supported(){return true;}
 void aml_apply_hdr10_seamless_transitions(){}
 bool aml_lldv_vsif_suppress_supported(){return false;}
 void aml_apply_lldv_vsif_suppress(bool){}

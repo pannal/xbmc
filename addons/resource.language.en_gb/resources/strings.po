@@ -27506,7 +27506,18 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#60629"
-msgid "Avoids display resyncs when switching between SDR and HDR10 at the same resolution and refresh rate. SDR is sent with BT.2020 colourimetry (colour-converted, so it should look unchanged), and HDR10 is signalled while the video loads so the display can switch before the picture appears. Only plain HDR10 (or a Dolby Vision base layer when Dolby Vision output is off) is affected; HDR10+, HLG, Dolby Vision output and display mode changes use the normal path. Turn off if menus show wrong colours, the display fails to enter HDR, or the picture is corrupted."
+msgid "Avoids display resyncs when switching between SDR and HDR10 at the same resolution and refresh rate. HDR10 is signalled while the video loads so the display can switch before the picture appears. Only plain HDR10 (or a Dolby Vision base layer when Dolby Vision output is off) is affected; HDR10+, HLG, Dolby Vision output and display mode changes use the normal path. Turn off if the display fails to enter HDR or the picture is corrupted."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60656"
+msgid "Send SDR as BT.2020"
+msgstr ""
+
+#. Help text for setting "Send SDR as BT.2020" of label #60656
+#: system/settings/settings.xml
+msgctxt "#60657"
+msgid "Sends SDR video and menus with BT.2020 colour signalling (colour-converted, so they should look unchanged) on displays that accept HDR10 and BT.2020. The colour signalling then stays the same between SDR and HDR10, so returning from HDR10 to SDR can also avoid a display resync. Some displays show SDR with wrong colours this way; leave off unless returning to SDR after HDR10 causes a resync."
 msgstr ""
 
 #. "Dolby Vision HDR Bypass"
