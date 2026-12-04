@@ -548,6 +548,24 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         case CSinkControlProtocol::STARTUPDELAY:
         {
           AEDelayStatus status;
+          if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND &&
+              m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+          {
+            // A sink suspended after idling is reopened here, as the first sample would
+            // reopen it; the transport is then started below.
+            CLog::Log(LOGINFO, "ActiveAESink - reopening suspended sink for startup");
+            m_extError = false;
+            OpenSink();
+            if (m_extError)
+            {
+              m_state = S_TOP_UNCONFIGURED;
+              CLog::Log(LOGWARNING, "ActiveAESink - startup handoff unavailable");
+              msg->Reply(CSinkControlProtocol::ERR);
+              return;
+            }
+            m_state = S_TOP_CONFIGURED_IDLE;
+            m_extTimeout = 0ms;
+          }
           const bool native =
               m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_sink;
           bool ready = native && m_sink->GetStartupDelay(status);

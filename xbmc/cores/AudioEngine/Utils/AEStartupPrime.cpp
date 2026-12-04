@@ -237,7 +237,8 @@ public:
     {
       if ((m_pos & 7) == 0)
         m_out.push_back(0);
-      if ((value >> (bits - 1)) & 1)
+      // fields wider than 32 bits are zero runs
+      if (bits <= 32 && ((value >> (bits - 1)) & 1))
         m_out.back() |= 0x80 >> (m_pos & 7);
     }
   }
@@ -382,6 +383,8 @@ bool ParseXllChannelSet(const uint8_t* data,
     if ((band == 0 && scalableLsbs) || (band && bits.Read(1)))
     {
       set.lsbBytes[band] = bits.Read(segSizeBits);
+      if (set.lsbBytes[band] > size)
+        return false;
       bits.Skip(4 * channels); // LSB widths, zero bits of LSB data are silence too
     }
     if ((band == 0 && scalableLsbs) || (band && bits.Read(1)))
@@ -412,8 +415,8 @@ bool SilentXllFrame(const uint8_t* data,
   const bool scalableLsbs = bits.Read(1);
   const unsigned int chMaskBits = bits.Read(5) + 1;
   // Band CRCs would have to be computed over the new data, which is not done here
-  if (bits.Failed() || headerSize > size || Crc16(data + 4, headerSize - 4) != 0 ||
-      bandCrc != 0 || channelSets > XLL_MAX_CHANNEL_SETS || segments > 1024 || !segSamplesLog2 ||
+  if (bits.Failed() || headerSize > size || headerSize * 8 < bits.Pos() + 16 ||
+      Crc16(data + 4, headerSize - 4) != 0 || bandCrc != 0 || channelSets > XLL_MAX_CHANNEL_SETS || segments > 1024 || !segSamplesLog2 ||
       frameSize > size)
     return false;
 
@@ -435,7 +438,7 @@ bool SilentXllFrame(const uint8_t* data,
 
   // The source's navigation table gives where its band data ends and DTS:X data starts
   CBitReader navi(data + pos, size - pos);
-  unsigned int bandData = 0;
+  uint64_t bandData = 0;
   for (unsigned int band = 0; band < bands; ++band)
   {
     for (unsigned int seg = 0; seg < segments; ++seg)
@@ -448,9 +451,11 @@ bool SilentXllFrame(const uint8_t* data,
     }
   }
   const unsigned int naviSize = (navi.Pos() + 7) / 8 + 2;
-  if (navi.Failed() || naviSize > size - pos || Crc16(data + pos, naviSize) != 0)
+  if (navi.Failed() || naviSize > size - pos || Crc16(data + pos, naviSize) != 0 ||
+      pos + naviSize + bandData > frameSize)
     return false;
-  const unsigned int tailStart = (pos + naviSize + bandData + 3) & ~3u;
+  const unsigned int tailStart =
+      std::min((pos + naviSize + static_cast<unsigned int>(bandData) + 3) & ~3u, frameSize);
   const unsigned int tailSize = frameSize > tailStart ? frameSize - tailStart : 0;
 
   out.assign(data, data + subHeadersEnd);
@@ -487,7 +492,7 @@ bool SilentXllFrame(const uint8_t* data,
           writer.Write(1 + set.abits, 0);
         }
         const unsigned int segSize = msb.size() + set.lsbBytes[band];
-        if (segSize - 1 >= (1u << segSizeBits))
+        if (segSize - 1 >= (1ull << segSizeBits))
           return false;
         naviWriter.Write(segSizeBits, segSize - 1);
         segmentData.insert(segmentData.end(), msb.begin(), msb.end());
@@ -570,8 +575,8 @@ bool SilentXxchFrame(const uint8_t* data,
   const unsigned int setSizePos = bits.Pos();
   const unsigned int setSize = bits.Read(14) + 1;
   bits.Read(maskBits); // core speaker mask
-  if (bits.Failed() || headerSize > size || Crc16(data + 4, headerSize - 4) != 0 ||
-      maskBits <= 6 || channelSets != 1 || setSize > size - headerSize)
+  if (bits.Failed() || headerSize > size || headerSize * 8 < bits.Pos() + 16 ||
+      Crc16(data + 4, headerSize - 4) != 0 || maskBits <= 6 || channelSets != 1 || setSize > size - headerSize)
     return false;
 
   const uint8_t* set = data + headerSize;
@@ -705,7 +710,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
   const unsigned int exssSizePos = bits.Pos();
   const unsigned int exssSize = bits.Read(sizeBits) + 1;
   if (bits.Failed() || exssSize > size || headerSize > exssSize ||
-      Crc16(data + 5, headerSize - 5) != 0)
+      headerSize * 8 < bits.Pos() + 16 || Crc16(data + 5, headerSize - 5) != 0)
     return false;
 
   // Without static fields the channel mapping is only known from an earlier frame

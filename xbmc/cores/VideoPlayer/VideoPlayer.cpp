@@ -4157,6 +4157,10 @@ void CVideoPlayer::CompleteFileReplacement()
 
   m_SelectionStreams.Clear(STREAM_NONE, STREAM_SOURCE_NONE);
 
+  // The replacement file starts like a fresh open: its first sync runs the startup handoff.
+  m_startupSyncPending = true;
+  ResetStartupWindow(this);
+
   Prepare();
 }
 

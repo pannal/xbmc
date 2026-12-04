@@ -307,6 +307,73 @@ TEST(TestAEStartupPrime, DtsHdHraSilenceKeepsTheXbrExtension)
   EXPECT_EQ(silentCore, out);
 }
 
+TEST(TestAEStartupPrime, DtsExtensionHeadersTooShortForTheirFieldsAreRejected)
+{
+  auto setBits = [](std::vector<uint8_t>& data, size_t pos, unsigned int bits, unsigned int value)
+  {
+    for (; bits > 0; --bits, ++pos)
+    {
+      const uint8_t mask = 0x80 >> (pos & 7);
+      data[pos >> 3] = ((value >> (bits - 1)) & 1) ? (data[pos >> 3] | mask)
+                                                   : (data[pos >> 3] & ~mask);
+    }
+  };
+  auto find = [](const std::vector<uint8_t>& data, uint32_t sync)
+  {
+    for (size_t i = 0; i + 4 <= data.size(); ++i)
+      if ((uint32_t{data[i]} << 24 | data[i + 1] << 16 | data[i + 2] << 8 | data[i + 3]) == sync)
+        return i;
+    return data.size();
+  };
+
+  // Header sizes below the fields they hold would underflow the CRC length.
+  struct Case
+  {
+    std::vector<uint8_t> core;
+    std::vector<uint8_t> exss;
+    uint32_t sync;
+    unsigned int sizePos;
+    unsigned int sizeBits;
+  };
+  const Case cases[] = {
+      {DtsCoreFrame(), PaddedSilentDtsXExss, 0x41A29547, 36, 8}, // XLL
+      {DtsCoreFrame(9, 1, false, 1008), PaddedSilentDtsHraExss, 0x47004A03, 32, 6}, // XXCH
+  };
+  for (const auto& c : cases)
+  {
+    std::vector<uint8_t> silentCore;
+    ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(c.core.data(), c.core.size(), false, silentCore));
+    for (const unsigned int size : {0u, 1u, 3u})
+    {
+      auto exss = c.exss;
+      const size_t at = find(exss, c.sync);
+      ASSERT_LT(at, exss.size());
+      setBits(exss, at * 8 + c.sizePos, c.sizeBits, size);
+      auto packet = c.core;
+      packet.insert(packet.end(), exss.begin(), exss.end());
+      std::vector<uint8_t> out;
+      ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+      EXPECT_EQ(silentCore, out) << std::hex << c.sync << " " << size;
+    }
+  }
+
+  // The same for the extension substream header itself.
+  for (const unsigned int size : {0u, 1u, 3u})
+  {
+    auto exss = PaddedSilentDtsXExss;
+    const bool wide = exss[5] & 0x20;
+    setBits(exss, 43, 8 + 4 * wide, size);
+    auto packet = DtsCoreFrame();
+    std::vector<uint8_t> silentCore;
+    ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, silentCore));
+    packet.insert(packet.end(), exss.begin(), exss.end());
+    std::vector<uint8_t> out;
+    EXPECT_TRUE(!AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out) ||
+                out == silentCore)
+        << size;
+  }
+}
+
 TEST(TestAEStartupPrime, UnsupportedDtsFramesAreRejected)
 {
   std::vector<std::vector<uint8_t>> frames;
