@@ -2370,6 +2370,18 @@ bool CAMLCodec::OpenDecoderInternal()
   std::string hdrType = CStreamDetails::HdrTypeToString(hints.hdrType);
   if (hdrType.size())
     CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder hdr type: {}", hdrType);
+
+  // Written before the decoder starts, so the video layer sites the first frame by it.
+  // Without an SPS in the extradata, AddData looks for one in the first packets.
+  bool chromaLocSignalled;
+  const int chromaLocType = CBitstreamConverter::GetChromaSampleLocType(
+      hints.codec, hints.extradata.GetData(), hints.extradata.GetSize(), &chromaLocSignalled);
+  m_chromaLocPackets =
+      chromaLocType == CBitstreamConverter::CHROMA_LOC_NO_SPS ? CHROMA_LOC_MAX_PACKETS : 0;
+  CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder chroma_sample_loc_type: {}{}",
+            m_chromaLocPackets ? "SPS in-band" : std::to_string(chromaLocType),
+            chromaLocType >= 0 && !chromaLocSignalled ? " (default)" : "");
+  aml_set_chroma_loc_type(m_chromaLocPackets ? -1 : chromaLocType);
   if (hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
     CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder DOVI: version {:d}.{:d}, profile {:d}, el type {:d}",
       hints.dovi.dv_version_major, hints.dovi.dv_version_minor, hints.dovi.dv_profile, hints.dovi_el_type);
@@ -2736,6 +2748,7 @@ void CAMLCodec::CloseDecoderInternal()
   aml_dv_detect_active_area_stop();
   aml_subtitle_active_area_configure(0, 0, false, false, m_hints.subtitleProbeSource);
   aml_video_fps_reset();
+  aml_set_chroma_loc_type(-1);
   CLog::Log(LOGINFO, "CAMLCodec::CloseDecoder");
 
   {
@@ -2982,6 +2995,23 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
   if (!m_inputPending)
   {
     m_no_data_since_reset = false;
+
+    if (m_chromaLocPackets > 0)
+    {
+      // Before the decoder gets this packet, so before its first frame is shown.
+      bool signalled;
+      const int type =
+          CBitstreamConverter::GetChromaSampleLocType(m_hints.codec, pData, iSize, &signalled);
+      if (type != CBitstreamConverter::CHROMA_LOC_NO_SPS)
+      {
+        CLog::Log(LOGINFO, "CAMLCodec::{}: in-band chroma_sample_loc_type: {}{}", __FUNCTION__,
+                  type, type >= 0 && !signalled ? " (default)" : "");
+        aml_set_chroma_loc_type(type);
+        m_chromaLocPackets = 0;
+      }
+      else
+        m_chromaLocPackets--;
+    }
 
     if (am_private->hdr_buf.size > 0)
     {

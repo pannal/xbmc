@@ -318,6 +318,10 @@ private:
 
   static std::atomic_flag  m_pollSync;
   int m_pollDevice{-1};
+  // Packets AddData still searches for an in-band SPS when the extradata held
+  // none, so the chroma location is known before the decoder gets the stream.
+  static constexpr int CHROMA_LOC_MAX_PACKETS = 32;
+  std::atomic<int> m_chromaLocPackets{0};
   static double m_ttd;
 
   CDVDStreamInfo  &m_hints;         // Reference as values can change.
