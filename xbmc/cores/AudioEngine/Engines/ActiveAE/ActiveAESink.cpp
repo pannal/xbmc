@@ -1977,6 +1977,10 @@ void CActiveAESink::ResetStreamState()
 {
   // Streaming that starts other than by resuming a pause is a new stream: per-stream
   // findings must not carry over from the previous title in the same format.
+  if (m_lsbDetector)
+    m_lsbDetector->Reset();
+  if (m_packer)
+    m_packer->SetDTSHDExtensionSilence(true);
   if (m_thdPause)
     m_thdPause->hasLayout = false;
 }

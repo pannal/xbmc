@@ -43,6 +43,9 @@ public:
   static constexpr unsigned int WINDOW = 24000; // samples per channel, 0.5 s at 48 kHz
   static constexpr double THRESHOLD = 0.05;
   static constexpr unsigned int MAX_PACKETS = 1000; // give up after ~10 s without a verdict
+  // decoded frames that cannot be judged (lossy, 16-bit, high rate) before giving up; a
+  // lossless stream can start with core-only output while the decoder syncs
+  static constexpr unsigned int MAX_UNJUDGED = 16;
   // digital silence is checked per block; longer than a period, so a layer's sparse marks in
   // otherwise silent audio leave no block empty
   static constexpr unsigned int BLOCK = 2048;
@@ -86,6 +89,7 @@ private:
   Result m_result = Result::UNKNOWN;
   double m_score = std::numeric_limits<double>::quiet_NaN();
   unsigned int m_packets = 0;
+  unsigned int m_unjudged = 0;
   std::vector<std::vector<uint8_t>> m_lsb;
   bool m_audible = false;
   bool m_lsbUsed = false;

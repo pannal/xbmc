@@ -32,6 +32,7 @@ void CAEDtsLsbDetector::Reset()
   m_result = Result::UNKNOWN;
   m_score = std::numeric_limits<double>::quiet_NaN();
   m_packets = 0;
+  m_unjudged = 0;
   m_lsb.clear();
   m_audible = false;
   m_lsbUsed = false;
@@ -98,8 +99,10 @@ CAEDtsLsbDetector::Result CAEDtsLsbDetector::Feed(const uint8_t* data, unsigned 
     if (m_frame->format != AV_SAMPLE_FMT_S32P || m_codec->bits_per_raw_sample != 24 ||
         m_frame->sample_rate != 48000)
     {
-      m_result = Result::ABSENT;
-      break;
+      av_frame_unref(m_frame);
+      if (++m_unjudged > MAX_UNJUDGED)
+        m_result = Result::ABSENT;
+      continue;
     }
     const int channels = m_frame->ch_layout.nb_channels;
     std::vector<const int32_t*> planes(channels);
