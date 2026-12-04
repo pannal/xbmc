@@ -29,8 +29,10 @@ static int s_dvCodecsPending = 0;
 static bool s_dvGuiSdrHold = false;
 enum DV_GUI_AFTER_SDR {DV_GUI_AFTER_SDR_STAY_SDR=0,DV_GUI_AFTER_SDR_RETURN_TO_DV=1};
 struct CSettings {static constexpr auto SETTING_COREELEC_AMLOGIC_DV_GUI_AFTER_SDR="g";
- int after=DV_GUI_AFTER_SDR_STAY_SDR;bool locked=false;
- int GetInt(const char*) const {assert(!locked);return after;}};
+ static constexpr auto SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID="o";
+ int after=DV_GUI_AFTER_SDR_STAY_SDR;bool override=false,locked=false;
+ int GetInt(const char*) const {assert(!locked);return after;}
+ bool GetBool(const char*) const {assert(!locked);return override;}};
 static CSettings s_settings;
 static CSettings* settings(){return &s_settings;}
 struct StartMutex {void lock(){s_settings.locked=true;} void unlock(){s_settings.locked=false;}};
@@ -38,6 +40,8 @@ static StartMutex s_dvStartMutex;
 int aml_dv_mode(){return kodiMode;}
 bool aml_dv_playback_active(){return playing;}
 bool aml_is_dv_enable(){return dvOn;}
+bool sinkDv=true;
+bool aml_display_support_dv(){assert(!s_settings.locked);return sinkDv;}
 unsigned int aml_dv_dolby_vision_mode(){return coreMode;}
 const char* aml_dv_output_mode_to_string(unsigned){return "";}
 void _dv_start_locked(){s_dvGuiSdrHold=false;starts++;}
@@ -45,19 +49,21 @@ void _dv_start_locked(){s_dvGuiSdrHold=false;starts++;}
 @PENDING@
 int main(){
  for(int m:{DV_MODE_ON,DV_MODE_ON_DEMAND,DV_MODE_OFF})for(bool p:{false,true})for(bool e:{false,true})for(unsigned c:{0u,1u,2u,5u})for(int q:{0,1})for(bool hold:{false,true})
- for(int after:{DV_GUI_AFTER_SDR_STAY_SDR,DV_GUI_AFTER_SDR_RETURN_TO_DV}){
+ for(int after:{DV_GUI_AFTER_SDR_STAY_SDR,DV_GUI_AFTER_SDR_RETURN_TO_DV})for(bool sink:{false,true})for(bool ovr:{false,true}){
   kodiMode=m;playing=p;dvOn=e;coreMode=c;starts=0;s_dvCodecsPending=q;s_dvGuiSdrHold=hold;s_settings.after=after;
-  const bool sticky=hold&&!e&&after==DV_GUI_AFTER_SDR_STAY_SDR;
+  sinkDv=sink;s_settings.override=ovr;
+  const bool sticky=hold&&!e&&!(after==DV_GUI_AFTER_SDR_RETURN_TO_DV&&(sink||ovr));
   const bool restore=m==DV_MODE_ON&&!p&&!q&&!sticky;
   const bool switched=aml_dv_restore_gui_ipt("t");
   assert(starts==(restore?1:0));
   assert(switched==(restore&&(!e||c>1u)));
   assert(s_dvGuiSdrHold==(restore?false:hold));
  }
- std::cout<<"PASS: after SDR playback the always-on GUI stays SDR by default and returns to DV when chosen; "
+ std::cout<<"PASS: after SDR playback the always-on GUI stays SDR by default and returns to DV when chosen "
+            "and the display supports DV (or Override EDID is on); "
             "playback/codec-pending and Off/On-demand guards retained; setting read outside the DV locks\n";
  // Stream change: B opens before A's decoder starts; one release must not unblock restores.
- kodiMode=DV_MODE_ON;playing=false;dvOn=false;s_dvCodecsPending=0;s_dvGuiSdrHold=false;
+ kodiMode=DV_MODE_ON;playing=false;dvOn=false;s_dvCodecsPending=0;s_dvGuiSdrHold=false;sinkDv=true;
  aml_dv_codec_pending(true);aml_dv_codec_pending(true);aml_dv_codec_pending(false);
  starts=0;aml_dv_restore_gui_ipt("t");assert(starts==0);
  aml_dv_codec_pending(false);aml_dv_restore_gui_ipt("t");assert(starts==1);
@@ -158,9 +164,14 @@ def main():
         ('pending release underflows', '  else if (s_dvCodecsPending > 0)\n', '  else\n'),
         ('pending not counted', '    ++s_dvCodecsPending;', '    s_dvCodecsPending = 1;'),
         ('DV-disabled not reported as switch', 'needs_mode_switch = !dv_enabled ||', 'needs_mode_switch = '),
-        ('sticky SDR ignored', 'if (s_dvGuiSdrHold && !dv_enabled && !returnToDv)', 'if (returnToDv && false)'),
-        ('sticky hold suppresses enabled DV', 'if (s_dvGuiSdrHold && !dv_enabled && !returnToDv)', 'if (s_dvGuiSdrHold && !returnToDv)'),
-        ('return-to-DV ignored', 'if (s_dvGuiSdrHold && !dv_enabled && !returnToDv)', 'if (s_dvGuiSdrHold && !dv_enabled && (returnToDv || true))'),
+        ('sticky SDR ignored', 'if (s_dvGuiSdrHold && !dv_enabled && !displayDv)', 'if (displayDv && false)'),
+        ('sticky hold suppresses enabled DV', 'if (s_dvGuiSdrHold && !dv_enabled && !displayDv)', 'if (s_dvGuiSdrHold && !displayDv)'),
+        ('return-to-DV ignored', 'const bool displayDv =\n      returnToDv &&', 'const bool displayDv =\n      false && returnToDv &&'),
+        ('display DV support ignored', 'returnToDv && (aml_display_support_dv() ||', 'returnToDv && (true ||'),
+        ('Override EDID ignored', 'settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID));', 'false);'),
+        ('DV support gates already-enabled DV', 'if (s_dvGuiSdrHold && !dv_enabled && !displayDv)', 'if ((s_dvGuiSdrHold || returnToDv) && !displayDv)'),
+        ('DV support read under DV locks', '  std::lock_guard<StartMutex> lock(s_dvStartMutex);\n',
+         '  std::lock_guard<StartMutex> lock(s_dvStartMutex);\n  if (aml_display_support_dv() && returnToDv && displayDv) CLog::Log(LOGDEBUG, "x");\n'),
         ('setting read under DV locks', "{\n  // Read the user's choice before taking the DV locks.\n",
          '{\n  std::lock_guard<StartMutex> early(s_dvStartMutex);\n'),
     ]:

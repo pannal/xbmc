@@ -2457,6 +2457,10 @@ bool aml_dv_restore_gui_ipt(const char* reason)
   // Read the user's choice before taking the DV locks.
   const bool returnToDv = settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_AFTER_SDR) ==
                           DV_GUI_AFTER_SDR_RETURN_TO_DV;
+  // Returning to DV needs a display that accepts it (or the user's EDID override).
+  const bool displayDv =
+      returnToDv && (aml_display_support_dv() ||
+                     settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID));
   std::lock_guard<std::mutex> lock(s_dvStartMutex);
   CDVCoreGuard dvlock(__FUNCTION__);
 
@@ -2485,10 +2489,10 @@ bool aml_dv_restore_gui_ipt(const char* reason)
   }
 
   const bool dv_enabled = aml_is_dv_enable();
-  if (s_dvGuiSdrHold && !dv_enabled && !returnToDv)
+  if (s_dvGuiSdrHold && !dv_enabled && !displayDv)
   {
-    CLog::Log(LOGINFO, "AMLUtils::{} - [{}] keeping SDR GUI after bypassed playback",
-              __FUNCTION__, reason);
+    CLog::Log(LOGINFO, "AMLUtils::{} - [{}] keeping SDR GUI after bypassed playback{}",
+              __FUNCTION__, reason, returnToDv ? " (display does not support Dolby Vision)" : "");
     return false;
   }
   unsigned int mode = aml_dv_dolby_vision_mode();
