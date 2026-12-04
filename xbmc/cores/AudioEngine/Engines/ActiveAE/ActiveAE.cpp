@@ -1790,19 +1790,22 @@ bool CActiveAE::RunResumeEpoch()
   double pts = 0.0;
   bool found = false;
   int index = 0;
+  double leadingMs = 0.0;
   for (const auto* buf : outputs)
   {
     if (buf->timestamp)
     {
       pts = buf->timestamp - (buf->pkt_start_offset * 1000.0 / buf->pkt->config.sample_rate);
       // Untimed pause bursts ahead of the first timed packet are not counted in m_stats.
-      pts -= index * duration;
+      // Untimed PCM ahead of it is the rest of a frame split across buffers.
+      pts -= raw ? index * duration : leadingMs;
       found = true;
       break;
     }
-    if (!raw)
-      break;
-    index++;
+    if (raw)
+      index++;
+    else if (buf->pkt->config.sample_rate > 0)
+      leadingMs += buf->pkt->nb_samples * 1000.0 / buf->pkt->config.sample_rate;
   }
 
   if (!found)
