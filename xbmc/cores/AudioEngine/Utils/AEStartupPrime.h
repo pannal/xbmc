@@ -25,7 +25,8 @@ extern "C"
  * When enabled, the sink sends encoded silence in the content's format before the
  * first content burst and the player holds its clock until the content reaches the
  * sink. AC-3 and E-AC-3 silence is made by the on-device encoder, DTS and DTS-HD
- * silence from the first packet's headers; every other format keeps the stock start.
+ * silence from the first packet's headers, and 48 kHz TrueHD silence from built-in silent
+ * TrueHD access units retimed to the content; every other format keeps the stock start.
  */
 namespace AEStartupPrime
 {
@@ -35,7 +36,8 @@ static_assert(PRIME_MS < 2000, "the prime must finish within the sink message ti
 
 constexpr bool IsPrimeCodec(AVCodecID codec)
 {
-  return codec == AV_CODEC_ID_AC3 || codec == AV_CODEC_ID_EAC3 || codec == AV_CODEC_ID_DTS;
+  return codec == AV_CODEC_ID_AC3 || codec == AV_CODEC_ID_EAC3 || codec == AV_CODEC_ID_DTS ||
+         codec == AV_CODEC_ID_TRUEHD;
 }
 
 //! DTS and DTS-HD are primed with silent copies of the first packet, packed as the stream's own type.
@@ -58,7 +60,7 @@ constexpr bool IsDtsType(CAEStreamInfo::DataType type)
 constexpr bool IsPrimeType(CAEStreamInfo::DataType type)
 {
   return type == CAEStreamInfo::STREAM_TYPE_AC3 || type == CAEStreamInfo::STREAM_TYPE_EAC3 ||
-         IsDtsType(type);
+         type == CAEStreamInfo::STREAM_TYPE_TRUEHD || IsDtsType(type);
 }
 
 //! Silent DTS frames that cover PRIME_MS, assuming the shortest core frame of 256 samples.
@@ -86,6 +88,23 @@ bool MakeDtsSilence(const uint8_t* data,
                     unsigned int size,
                     bool dataIsLE,
                     std::vector<uint8_t>& out);
+
+/*!
+ * \brief Builds 48 kHz 5.1 TrueHD silence without a file or an encoder.
+ *
+ * Writes units 40-sample access units whose input_timing starts at firstTiming and steps
+ * by 40. The units are ffmpeg's TrueHD encoding of digital silence (a major sync unit
+ * with restart headers every 16 units), so only the timing fields, restart header
+ * checksums, substream parity and checksum bytes and header check nibbles are computed.
+ * Restart headers carry output_timing = input_timing + 40, as the encoder writes them.
+ */
+std::vector<uint8_t> MakeTrueHDSilence(size_t units, uint16_t firstTiming);
+
+/*!
+ * \brief Appends silence unit index (of the 16-unit restart cycle) with the given
+ * input_timing, its restart output_timing and all checksums made consistent with it.
+ */
+void AppendTrueHDSilenceUnit(std::vector<uint8_t>& out, size_t index, uint16_t timing);
 
 //! Sink frames the prime may write: whole bursts never run past PRIME_MS.
 constexpr uint64_t MaxPrimeFrames(unsigned int sinkRate)

@@ -57,26 +57,25 @@ TEST(TestAEStartupPrime, SettingIsVisibleAndDefaultsOff)
   EXPECT_NE(nullptr, setting->FirstChildElement("control"));
 }
 
-TEST(TestAEStartupPrime, OnlyAc3Eac3AndDtsCodecsArePrimed)
+TEST(TestAEStartupPrime, OnlyAc3Eac3DtsAndTrueHDCodecsArePrimed)
 {
-  for (AVCodecID codec : {AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_DTS})
+  for (AVCodecID codec : {AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_DTS, AV_CODEC_ID_TRUEHD})
     EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(codec)) << static_cast<int>(codec);
-  for (AVCodecID codec : {AV_CODEC_ID_TRUEHD, AV_CODEC_ID_MLP, AV_CODEC_ID_PCM_S16LE,
-                          AV_CODEC_ID_AAC, AV_CODEC_ID_NONE})
+  for (AVCodecID codec : {AV_CODEC_ID_MLP, AV_CODEC_ID_PCM_S16LE, AV_CODEC_ID_AAC, AV_CODEC_ID_NONE})
     EXPECT_FALSE(AEStartupPrime::IsPrimeCodec(codec)) << static_cast<int>(codec);
 }
 
-TEST(TestAEStartupPrime, OnlyAc3Eac3AndDtsStreamsArePrimed)
+TEST(TestAEStartupPrime, OnlyAc3Eac3DtsAndTrueHDStreamsArePrimed)
 {
   for (CAEStreamInfo::DataType type :
        {CAEStreamInfo::STREAM_TYPE_AC3, CAEStreamInfo::STREAM_TYPE_EAC3,
         CAEStreamInfo::STREAM_TYPE_DTS_512, CAEStreamInfo::STREAM_TYPE_DTS_1024,
         CAEStreamInfo::STREAM_TYPE_DTS_2048, CAEStreamInfo::STREAM_TYPE_DTSHD_CORE,
-        CAEStreamInfo::STREAM_TYPE_DTSHD, CAEStreamInfo::STREAM_TYPE_DTSHD_MA})
+        CAEStreamInfo::STREAM_TYPE_DTSHD, CAEStreamInfo::STREAM_TYPE_DTSHD_MA,
+        CAEStreamInfo::STREAM_TYPE_TRUEHD})
     EXPECT_TRUE(AEStartupPrime::IsPrimeType(type)) << static_cast<int>(type);
   for (CAEStreamInfo::DataType type :
-       {CAEStreamInfo::STREAM_TYPE_NULL, CAEStreamInfo::STREAM_TYPE_TRUEHD,
-        CAEStreamInfo::STREAM_TYPE_MLP})
+       {CAEStreamInfo::STREAM_TYPE_NULL, CAEStreamInfo::STREAM_TYPE_MLP})
     EXPECT_FALSE(AEStartupPrime::IsPrimeType(type)) << static_cast<int>(type);
 }
 
@@ -702,4 +701,72 @@ TEST(TestAEStartupPrime, ClockRejectsAnExpiredCommitWithoutAnEarlierClockRead)
 
   EXPECT_FALSE(clock.StartupDiscontinuity(DVD_TIME_BASE, clock.GetAbsoluteClock(), generation));
   EXPECT_FALSE(clock.IsStartupHeld());
+}
+
+TEST(TestAEStartupPrime, TrueHDSilenceMatchesTheEncoderWithDolbyChecksums)
+{
+  // ffmpeg's TrueHD encoding of 48 kHz 5.1 silence (byte-identical to ffmpeg 8.1+ output),
+  // its 8th major sync unit (unit 112).
+  const std::vector<uint8_t> major = {
+      0x50, 0x4C, 0x11, 0x58, 0xF8, 0x72, 0x6F, 0xBA, 0x00, 0x07, 0x80, 0x0F,
+      0xB7, 0x52, 0x00, 0x00, 0x00, 0x00, 0x8C, 0x7F, 0x20, 0x3C, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE4, 0xD1, 0x20, 0x17, 0x20, 0x3A,
+      0xF1, 0xEA, 0x11, 0x80, 0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 0x08, 0x40,
+      0x00, 0x00, 0x00, 0x02, 0x22, 0x82, 0x04, 0x80, 0x01, 0x03, 0x20, 0x00,
+      0x40, 0x80, 0x00, 0x24, 0x40, 0x31, 0xD4, 0x74, 0x02, 0x00, 0x00, 0x06,
+      0x3A, 0x8E, 0x80, 0x40, 0x00, 0x00, 0x80, 0x00, 0xBA, 0x15, 0xF1, 0xEA,
+      0x11, 0x80, 0x25, 0x50, 0x00, 0x00, 0x00, 0x01, 0x08, 0x40, 0x00, 0x00,
+      0x00, 0x02, 0x10, 0x62, 0x0B, 0x8A, 0x82, 0x04, 0x80, 0x01, 0x03, 0x20,
+      0x00, 0x40, 0xC8, 0x00, 0x10, 0x32, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00,
+      0x02, 0x44, 0x03, 0x1D, 0x47, 0x40, 0x20, 0x00, 0x00, 0x63, 0xA8, 0xE8,
+      0x04, 0x00, 0x00, 0x0C, 0x75, 0x1D, 0x00, 0x80, 0x00, 0x01, 0x8E, 0xA3,
+      0xA0, 0x10, 0x00, 0x00, 0x20, 0x00, 0x6C, 0x9A,
+  };
+  const std::vector<uint8_t> out = AEStartupPrime::MakeTrueHDSilence(2640, 0xFFD8);
+  ASSERT_EQ(out.size(), 66330u);
+
+  size_t pos = 0;
+  for (size_t k = 0; k < 2640; ++k)
+  {
+    ASSERT_LE(pos + 4, out.size());
+    const size_t len = static_cast<size_t>((out[pos] << 8 | out[pos + 1]) & 0xfff) * 2;
+    EXPECT_EQ(static_cast<uint16_t>(out[pos + 2] << 8 | out[pos + 3]),
+              static_cast<uint16_t>(0xFFD8 + 40 * k));
+    EXPECT_EQ(memcmp(&out[pos + 4], "\xF8\x72\x6F\xBA", 4) == 0, k % 16 == 0);
+    if (k == 112)
+    {
+      EXPECT_EQ(std::vector<uint8_t>(out.begin() + pos, out.begin() + pos + len), major);
+    }
+    pos += len;
+  }
+  EXPECT_EQ(pos, out.size());
+}
+
+TEST(TestAEStartupPrime, TrueHDSilenceKeepsOutputTimingOnTheInputTimeline)
+{
+  // Retimed silence must carry restart output_timing on the same timeline as input_timing,
+  // with checksums still valid, or the decoder restarts at the content's first restart header.
+  const uint16_t first = 62414 - 40 * 32;
+  const std::vector<uint8_t> out = AEStartupPrime::MakeTrueHDSilence(32, first);
+  std::vector<uint8_t> perUnit;
+  for (size_t k = 0; k < 32; ++k)
+    AEStartupPrime::AppendTrueHDSilenceUnit(perUnit, k, static_cast<uint16_t>(first + 40 * k));
+  EXPECT_EQ(perUnit, out);
+
+  size_t p = 0;
+  for (size_t k = 0; k < 32; ++k)
+  {
+    const uint8_t* u = &out[p];
+    const uint16_t timing = static_cast<uint16_t>(u[2] << 8 | u[3]);
+    EXPECT_EQ(static_cast<uint16_t>(first + 40 * k), timing);
+    if (k % 16 == 0)
+    {
+      // First substream starts after the unit header, major sync and two directory entries.
+      const uint8_t* sub = u + 4 + 28 + 4;
+      const uint16_t outputTiming = static_cast<uint16_t>((sub[2] << 8 | sub[3]));
+      EXPECT_EQ(static_cast<uint16_t>(timing + 40), outputTiming);
+    }
+    p += static_cast<size_t>((u[0] << 8 | u[1]) & 0xfff) * 2;
+  }
+  EXPECT_EQ(out.size(), p);
 }

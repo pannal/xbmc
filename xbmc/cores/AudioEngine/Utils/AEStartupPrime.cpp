@@ -948,3 +948,135 @@ bool AEStartupPrime::MakeDtsSilence(const uint8_t* data,
   out.insert(out.end(), exss.begin(), exss.end());
   return true;
 }
+
+namespace
+{
+// One 16-unit cycle of ffmpeg's TrueHD (mlpenc) encoding of 48 kHz 5.1 digital silence:
+// a major sync unit, one unit that ends the restart block and 14 identical units.
+// The restart header checksums and substream check bytes are recomputed below.
+constexpr uint8_t THD_MAJOR_UNIT[] = {
+    0xD0, 0x4C, 0xFF, 0xD8, 0xF8, 0x72, 0x6F, 0xBA, 0x00, 0x07, 0x80, 0x0F,
+    0xB7, 0x52, 0x00, 0x00, 0x00, 0x00, 0x8C, 0x7F, 0x20, 0x3C, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE4, 0xD1, 0x20, 0x17, 0x20, 0x3A,
+    0xF1, 0xEA, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 0x08, 0x40,
+    0x00, 0x00, 0x00, 0x02, 0xE8, 0x82, 0x04, 0x80, 0x01, 0x03, 0x20, 0x00,
+    0x40, 0x80, 0x00, 0x24, 0x40, 0x31, 0xD4, 0x74, 0x02, 0x00, 0x00, 0x06,
+    0x3A, 0x8E, 0x80, 0x40, 0x00, 0x00, 0x80, 0x00, 0xE1, 0x8A, 0xF1, 0xEA,
+    0x00, 0x00, 0x25, 0x50, 0x00, 0x00, 0x00, 0x01, 0x08, 0x40, 0x00, 0x00,
+    0x00, 0x02, 0x10, 0x62, 0x0A, 0x38, 0x82, 0x04, 0x80, 0x01, 0x03, 0x20,
+    0x00, 0x40, 0xC8, 0x00, 0x10, 0x32, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00,
+    0x02, 0x44, 0x03, 0x1D, 0x47, 0x40, 0x20, 0x00, 0x00, 0x63, 0xA8, 0xE8,
+    0x04, 0x00, 0x00, 0x0C, 0x75, 0x1D, 0x00, 0x80, 0x00, 0x01, 0x8E, 0xA3,
+    0xA0, 0x10, 0x00, 0x00, 0x20, 0x00, 0x4E, 0x63,
+};
+constexpr uint8_t THD_SECOND_UNIT[] = {
+    0xF0, 0x0D, 0x00, 0x00, 0x60, 0x04, 0x60, 0x09, 0x91, 0x40, 0x80, 0x10,
+    0x02, 0x00, 0xEA, 0xDA, 0x91, 0x40, 0x80, 0x10, 0x02, 0x00, 0x40, 0x08,
+    0xA2, 0x54,
+};
+constexpr uint8_t THD_UNIT[] = {
+    0xB0, 0x08, 0x00, 0x28, 0x60, 0x02, 0x60, 0x04, 0x40, 0x00, 0xE9, 0x1D,
+    0x40, 0x00, 0xE9, 0x1D,
+};
+
+uint8_t ThdCrc8(uint8_t poly, uint8_t crc, const uint8_t* data, size_t size)
+{
+  for (size_t i = 0; i < size; ++i)
+  {
+    crc ^= data[i];
+    for (int b = 0; b < 8; ++b)
+      crc = static_cast<uint8_t>(crc & 0x80 ? (crc << 1) ^ poly : crc << 1);
+  }
+  return crc;
+}
+
+unsigned int ThdGetBits(const uint8_t* buf, size_t pos, unsigned int bits)
+{
+  unsigned int v = 0;
+  for (; bits > 0; --bits, ++pos)
+    v = (v << 1) | ((buf[pos >> 3] >> (7 - (pos & 7))) & 1);
+  return v;
+}
+
+void ThdPutBits(uint8_t* buf, size_t pos, unsigned int bits, unsigned int value)
+{
+  for (; bits > 0; --bits, ++pos)
+  {
+    const uint8_t mask = static_cast<uint8_t>(0x80 >> (pos & 7));
+    buf[pos >> 3] = static_cast<uint8_t>(((value >> (bits - 1)) & 1) ? buf[pos >> 3] | mask
+                                                                     : buf[pos >> 3] & ~mask);
+  }
+}
+
+// Restart header checksum, as ffmpeg's ff_mlp_restart_checksum and Dolby encoders compute
+// it: CRC-8 0x1D over the header bits after the substream's two leading flag bits,
+// including the top of the sync word in the first byte. Dolby decoders that find a wrong
+// checksum lock to the stream but keep the output muted.
+uint8_t TrueHDRestartChecksum(const uint8_t* sub, unsigned int headerBits)
+{
+  const unsigned int bytes = (headerBits + 2) / 8;
+  unsigned int crc = ThdCrc8(0x1D, sub[0] & 0xC0, sub, bytes - 1) ^ sub[bytes - 1];
+  for (unsigned int i = 0; i < ((headerBits + 2) & 7); ++i)
+  {
+    crc <<= 1;
+    if (crc & 0x100)
+      crc ^= 0x11D;
+    crc ^= (sub[bytes] >> (7 - i)) & 1;
+  }
+  return static_cast<uint8_t>(crc);
+}
+} // unnamed namespace
+
+void AEStartupPrime::AppendTrueHDSilenceUnit(std::vector<uint8_t>& out,
+                                             size_t index,
+                                             uint16_t timing)
+{
+  const size_t k = index % 16;
+  const uint8_t* tmpl = k == 0 ? THD_MAJOR_UNIT : k == 1 ? THD_SECOND_UNIT : THD_UNIT;
+  const size_t len = k == 0   ? sizeof(THD_MAJOR_UNIT)
+                     : k == 1 ? sizeof(THD_SECOND_UNIT)
+                              : sizeof(THD_UNIT);
+  const size_t at = out.size();
+  out.insert(out.end(), tmpl, tmpl + len);
+  uint8_t* u = &out[at];
+  u[2] = static_cast<uint8_t>(timing >> 8);
+  u[3] = static_cast<uint8_t>(timing & 0xff);
+  // Access unit header, a major sync on restart units, then two substream headers.
+  const size_t headers = 4 + (k == 0 ? 28 : 0);
+  uint16_t nibble = static_cast<uint16_t>(timing ^ (len / 2));
+  size_t start = headers + 4;
+  for (int s = 0; s < 2; ++s)
+  {
+    const uint16_t header = static_cast<uint16_t>(u[headers + 2 * s] << 8 | u[headers + 2 * s + 1]);
+    nibble ^= header;
+    const size_t end = headers + 4 + (header & 0xfff) * 2;
+    uint8_t* sub = u + start;
+    if (k == 0)
+    {
+      // output_timing must follow input_timing: a decoder that sees the two timelines
+      // disagree restarts when the content's own restart header arrives.
+      ThdPutBits(sub, 16, 16, static_cast<uint16_t>(timing + 40));
+      const unsigned int headerBits = 113 + 6 * (ThdGetBits(sub, 40, 4) + 1);
+      ThdPutBits(sub, 2 + headerBits, 8, TrueHDRestartChecksum(sub, headerBits));
+    }
+    const size_t body = end - start - 2;
+    uint8_t parity = 0;
+    for (size_t i = 0; i < body; ++i)
+      parity ^= sub[i];
+    sub[body] = parity ^ 0xA9;
+    sub[body + 1] = ThdCrc8(0x63, 0x3C, sub, body - 1) ^ sub[body - 1];
+    start = end;
+  }
+  nibble ^= nibble >> 8;
+  nibble ^= nibble >> 4;
+  u[0] = static_cast<uint8_t>((((nibble & 0xf) ^ 0xf) << 4) | (u[0] & 0x0f));
+}
+
+std::vector<uint8_t> AEStartupPrime::MakeTrueHDSilence(size_t units, uint16_t firstTiming)
+{
+  std::vector<uint8_t> out;
+  out.reserve(units * sizeof(THD_UNIT) + (units / 16 + 1) * sizeof(THD_MAJOR_UNIT));
+  for (size_t k = 0; k < units; ++k)
+    AppendTrueHDSilenceUnit(out, k, static_cast<uint16_t>(firstTiming + 40 * k));
+  return out;
+}
