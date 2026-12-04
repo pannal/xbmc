@@ -929,3 +929,14 @@ TEST(TestAEStartupPrime, BurstCapFollowsThePrimeLength)
     EXPECT_GT((result.sinkFrames + 1536) * 1000, uint64_t{ms} * 48000) << ms;
   }
 }
+
+TEST(TestAEStartupPrime, TrueHDPrimeUnitsMatchTheWrittenMatBursts)
+{
+  // A MAT burst is 20 ms (3840 frames at 192 kHz) of 24 units; the units placed before the
+  // content's timeline must be exactly those the burst cap lets through.
+  for (unsigned int ms = AEStartupPrime::MIN_PRIME_MS; ms <= AEStartupPrime::MAX_PRIME_MS;
+       ms += 250)
+    EXPECT_EQ(AEStartupPrime::MaxPrimeFrames(192000, ms) / 3840 * 24,
+              AEStartupPrime::TrueHDPrimeUnits(ms))
+        << ms;
+}

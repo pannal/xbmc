@@ -165,6 +165,12 @@ constexpr uint64_t MaxPrimeFrames(unsigned int sinkRate, unsigned int primeMs)
   return static_cast<uint64_t>(primeMs) * sinkRate / 1000;
 }
 
+//! TrueHD access units the prime writes: 24 per whole 20 ms MAT burst within primeMs.
+constexpr size_t TrueHDPrimeUnits(unsigned int primeMs)
+{
+  return static_cast<size_t>(primeMs / 20) * 24;
+}
+
 enum class PrimeStop
 {
   Complete, //!< all frames written, or the next burst would pass the cap
