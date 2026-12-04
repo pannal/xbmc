@@ -317,6 +317,8 @@ int cpu=AML_G12B;
 int aml_get_cpufamily_id() {return cpu;}
 struct Bitstream {int resets{0}; void ResetStartDecode() {++resets;}};
 int freed=0;
+int dvCodecPendingCalls=0;
+void aml_dv_codec_pending(bool) {++dvCodecPendingCalls;}
 namespace KODI {namespace MEMORY {
 void AlignedFree(uint8_t* data) {++freed; delete[] data;}
 }}
@@ -326,6 +328,7 @@ public:
   std::shared_ptr<CAMLCodec> m_Codec{std::make_shared<CAMLCodec>()};
   struct {DOVIELType dovi_el_type{DOVIELType::NONE}; int codec{AV_CODEC_ID_H264};} m_hints;
   struct {float speed{1.0f}; float GetSpeed() const {return speed;}} m_dataCacheCore;
+  bool m_dvCodecPending{false};
   bool m_resetCleanupPending{false};
   std::optional<int> m_pendingInput;
   std::shared_ptr<int> m_videoBufferPool{std::make_shared<int>(1)};

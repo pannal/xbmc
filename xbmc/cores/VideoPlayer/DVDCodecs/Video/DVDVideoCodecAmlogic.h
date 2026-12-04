@@ -132,6 +132,7 @@ protected:
   const char     *m_pFormatName;
   VideoPicture m_videobuffer;
   bool            m_opened;
+  bool            m_dvCodecPending = false;
   int             m_codecControlFlags;
   CDVDStreamInfo  m_hints;
   double          m_framerate;

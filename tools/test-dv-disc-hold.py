@@ -171,6 +171,7 @@ bool aml_has_frac_rate_policy() { return g_fracPolicy; }
 
 @TRANSITION@
 static bool s_dvDiscHold = false;
+static bool s_dvGuiSdrHold = false;
 static std::atomic<bool> s_pm4kActive{false};
 static bool s_dvDiscDeferred = false;
 static std::shared_ptr<const void> s_dvPlaybackSession;

@@ -530,6 +530,7 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_TV_PRESET = "coreelec.amlogic.dolbyvision.tv.preset";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_MODE = "coreelec.amlogic.dolbyvision.mode";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_MODE_ON_LUMINANCE = "coreelec.amlogic.dolbyvision.mode.on.luminance";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_GUI_AFTER_SDR = "coreelec.amlogic.dolbyvision.gui.after.sdr";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_OSD_BRIGHTNESS = "coreelec.amlogic.dolbyvision.osd.brightness";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE = "coreelec.amlogic.dolbyvision.graphics.stable";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR = "coreelec.amlogic.dolbyvision.video.processor";
