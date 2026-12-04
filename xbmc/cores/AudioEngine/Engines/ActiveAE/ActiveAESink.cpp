@@ -570,6 +570,12 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::PAUSE:
+          FailStartupHandoff();
+          if (m_state == S_TOP_CONFIGURED_PRIMED)
+          {
+            m_state = S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = 0ms;
+          }
           ReturnBuffers(true);
           // Arm before STREAMING(false) and PAUSED(true) follow, so no gap precedes the bridge.
           m_pauseBridge = true;
@@ -760,6 +766,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
         case CSinkControlProtocol::PAUSED:
           SetPaused(*(bool*)msg->data);
+          if (m_extPaused)
+            FailStartupHandoff();
           SetSilenceTimer();
           if (!m_extSilenceTimer.IsTimePast())
             m_state = S_TOP_CONFIGURED_SILENCE;
