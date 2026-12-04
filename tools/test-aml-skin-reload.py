@@ -65,7 +65,8 @@ def main(negative_controls=False):
       void Flush(){for(auto& s:slots)s.clear();}''')
     picture = picture.replace('double GetClockSpeed() const {return 1;}', 'std::atomic<double> speed{1}; double GetClockSpeed() const {return speed;}')
     picture = picture.replace('bool IsPaused() const {return false;}', 'bool IsPaused() const {return speed == 0;}')
-    code += picture + function(adapter, 'class CAMLPresenterSession\n') + ';\n'
+    code += picture + function(adapter, 'inline bool IsAMLTimedTextBatch(') + '\n'
+    code += function(adapter, 'class CAMLPresenterSession\n') + ';\n'
     code += BOUNDARIES + RENDERER
     for signature in ['void ResumeIndependentPresentation(', 'std::shared_ptr<CAMLCodec> PresenterCodec()',
                       'CVideoBuffer* PresentationBuffer(', 'int PreviousPts()']:
@@ -98,6 +99,7 @@ def main(negative_controls=False):
                 'lying-save-buffers': ('if (!saveBuffers)\n    Reset();', 'Reset();'),
                 'stepped-selection-unbounded': ('timing.advanceCount != *consumed', 'true'),
                 'lost-stepped-frame-credit': ('frame->advanceCount = m_Queue[index].advanceCount;', 'frame->advanceCount = 0;'),
+                'lost-timed-text-migration': ('frame->overlayContent == CAMLPresenter::OverlayContent::TEXT,', 'false,'),
                 'synchronous-step-unbounded': ('if (paused && selectedValid && (!frameAdvance || advanceCount == consumedAdvances) && !m_forceNext)', 'if (false)'),
                 'lost-invalidated-step-baseline': ('if (consumedAdvances)\n          m_Queue[index].advanceCount', 'if (false)\n          m_Queue[index].advanceCount'),
                 'stale-player-restored': ('state.generation == m_openGeneration &&', 'true &&'),
@@ -308,6 +310,7 @@ void Reloads(bool paused){
     assert(app.BeginSkinReload(reload));assert(!manager.m_amlPresenter&&codec->GetDiagnostics().mainOwner);
     assert(manager.m_presentstarted&&manager.renderer.PresentationBuffer(manager.m_presentsource));
     assert(manager.m_overlays.GetOverlays(manager.m_presentsource)==std::vector<int>{1});
+    assert(manager.m_Queue[manager.m_presentsource].timedText);
     assert(CServiceBroker::system.graphics.pq); // Flush(true) did not reset PQ
     if(pass==0){for(int n=2;n<=5;++n)Put(manager,codec,n,true);}
     app.FinishSkinReload(reload,true);
@@ -322,6 +325,7 @@ void Reloads(bool paused){
     assert((frame->picture.amlFrameL5==AML_FRAME_L5::Bounds{{1,1,0,0}}));
     auto metadata=std::static_pointer_cast<const CAMLPresenterSession::OverlayObservation>(frame->observation);
     assert(metadata->liveL5==frame->picture.amlFrameL5);
+    assert(frame->overlayContent==CAMLPresenter::OverlayContent::TEXT);
     assert(codec->releases==1&&codec->drops==0);
     auto current=manager.m_amlPresenter;
     app.FinishSkinReload(reload,true);assert(manager.m_amlPresenter==current); // one-shot
