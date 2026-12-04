@@ -770,3 +770,117 @@ TEST(TestAEStartupPrime, TrueHDSilenceKeepsOutputTimingOnTheInputTimeline)
   }
   EXPECT_EQ(out.size(), p);
 }
+
+namespace
+{
+// A silent TrueHD Atmos restart unit with input_timing 59823, from the major sync and restart
+// headers of a 7.1 + Atmos (16-channel) title. ffmpeg's strict decoder and an independent
+// TrueHD verifier accept it, and every channel decodes to zero.
+const std::vector<uint8_t> atmosSilence = {
+    0x80, 0x58, 0xE9, 0xAF, 0xF8, 0x72, 0x6F, 0xBA, 0x00, 0x17, 0x80, 0x4F, 0xB7, 0x52, 0x10,
+    0x00, 0x00, 0x00, 0x88, 0x7D, 0x43, 0xFC, 0x00, 0x3E, 0xB4, 0xED, 0x23, 0x05, 0x23, 0x01,
+    0x1A, 0x46, 0xFC, 0x00, 0xA9, 0xAA, 0x20, 0x0C, 0x20, 0x1B, 0x20, 0x2A, 0x20, 0x42, 0xF1,
+    0xEA, 0xEA, 0x00, 0x01, 0x10, 0xB7, 0x4B, 0x4E, 0xAC, 0xB5, 0x80, 0x10, 0x00, 0x00, 0x03,
+    0x86, 0x8A, 0x20, 0x40, 0x08, 0x01, 0x14, 0xF4, 0xF1, 0xEB, 0xEA, 0x00, 0x25, 0x50, 0x1B,
+    0xFC, 0x34, 0x8C, 0xB5, 0x80, 0x10, 0x00, 0x00, 0x0A, 0x20, 0x21, 0x06, 0x8A, 0x8A, 0x20,
+    0x40, 0x08, 0x01, 0x00, 0x20, 0x04, 0x16, 0x94, 0xF1, 0xEB, 0xEA, 0x00, 0x67, 0x70, 0x16,
+    0x02, 0x2E, 0xCB, 0xB5, 0x80, 0x10, 0x00, 0x00, 0x0E, 0x30, 0x21, 0x06, 0x20, 0xB3, 0x68,
+    0xA2, 0x04, 0x00, 0x80, 0x10, 0x00, 0x4E, 0xF5, 0xF1, 0xEC, 0xEA, 0x00, 0x8F, 0xF0, 0xF9,
+    0x6B, 0x18, 0x88, 0xAD, 0x40, 0x10, 0x00, 0x01, 0x14, 0x39, 0x01, 0x80, 0x28, 0xC4, 0x96,
+    0x61, 0xA7, 0x1E, 0x20, 0x39, 0x88, 0xA3, 0x80, 0x01, 0x00, 0x00, 0x00, 0x40, 0x08, 0x01,
+    0x00, 0x20, 0x04, 0x00, 0x80, 0x10, 0x02, 0x00, 0x40, 0xDD, 0x40,
+};
+} // namespace
+
+TEST(TestAEStartupPrime, TrueHDAtmosLayoutIsReadFromTheMajorSyncUnit)
+{
+  AEStartupPrime::TrueHDLayout layout;
+  ASSERT_TRUE(AEStartupPrime::ParseTrueHDLayout(atmosSilence.data(), atmosSilence.size(), layout));
+  EXPECT_EQ(layout.majorSync.size(), 32u);
+  EXPECT_EQ(layout.latency, 81);
+  ASSERT_EQ(layout.substreams.size(), 4u);
+  const unsigned int sync[] = {0x31EA, 0x31EB, 0x31EB, 0x31EC};
+  const unsigned int minChan[] = {0, 2, 6, 8};
+  const unsigned int maxChan[] = {1, 5, 7, 15};
+  for (size_t i = 0; i < 4; ++i)
+  {
+    EXPECT_EQ(layout.substreams[i].sync, sync[i]);
+    EXPECT_EQ(layout.substreams[i].minChan, minChan[i]);
+    EXPECT_EQ(layout.substreams[i].maxChan, maxChan[i]);
+  }
+
+  // A damaged restart header, a truncated unit or a unit without a major sync is refused.
+  std::vector<uint8_t> bad = atmosSilence;
+  bad[50] ^= 0x01;
+  EXPECT_FALSE(AEStartupPrime::ParseTrueHDLayout(bad.data(), bad.size(), layout));
+  EXPECT_FALSE(AEStartupPrime::ParseTrueHDLayout(atmosSilence.data(), 100, layout));
+  bad = atmosSilence;
+  bad[4] = 0;
+  EXPECT_FALSE(AEStartupPrime::ParseTrueHDLayout(bad.data(), bad.size(), layout));
+}
+
+TEST(TestAEStartupPrime, TrueHDAtmosSilenceKeepsTheContentLayoutAndChecksums)
+{
+  AEStartupPrime::TrueHDLayout layout;
+  ASSERT_TRUE(AEStartupPrime::ParseTrueHDLayout(atmosSilence.data(), atmosSilence.size(), layout));
+
+  std::vector<uint8_t> out;
+  const uint16_t first = 59823;
+  for (size_t k = 0; k < 40; ++k)
+    AEStartupPrime::AppendTrueHDSilenceUnit(out, layout, k, static_cast<uint16_t>(first + 40 * k));
+  EXPECT_EQ(std::vector<uint8_t>(out.begin(), out.begin() + atmosSilence.size()), atmosSilence);
+
+  size_t p = 0;
+  for (size_t k = 0; k < 40; ++k)
+  {
+    ASSERT_LE(p + 4, out.size());
+    const uint8_t* u = &out[p];
+    const size_t len = static_cast<size_t>((u[0] << 8 | u[1]) & 0xfff) * 2;
+    ASSERT_LE(p + len, out.size());
+    const uint16_t timing = static_cast<uint16_t>(u[2] << 8 | u[3]);
+    EXPECT_EQ(timing, static_cast<uint16_t>(first + 40 * k));
+    const bool major = k % 16 == 0;
+    EXPECT_EQ(memcmp(u + 4, "\xF8\x72\x6F\xBA", 4) == 0, major);
+
+    // The check nibble makes the header and directory words XOR to 0xF.
+    const size_t dir = 4 + (major ? layout.majorSync.size() : 0);
+    unsigned int x = 0;
+    for (size_t i = 0; i < dir + 8; i += 2)
+      x ^= i < 4 || i >= dir ? static_cast<unsigned int>(u[i] << 8 | u[i + 1]) : 0;
+    x ^= x >> 8;
+    x ^= x >> 4;
+    EXPECT_EQ(x & 0xF, 0xFu) << "unit " << k;
+
+    // Every substream has check data whose parity holds, and a restart header only at a
+    // major sync.
+    size_t start = dir + 8;
+    for (size_t i = 0; i < 4; ++i)
+    {
+      const unsigned int word = u[dir + 2 * i] << 8 | u[dir + 2 * i + 1];
+      EXPECT_EQ(word & 0x2000, 0x2000u);
+      EXPECT_EQ((word & 0x4000) == 0, major);
+      const size_t end = dir + 8 + (word & 0xfff) * 2;
+      ASSERT_LT(start + 2, end);
+      ASSERT_LE(end, len);
+      uint8_t parity = 0;
+      for (size_t b = start; b < end - 1; ++b)
+        parity ^= u[b];
+      EXPECT_EQ(parity, 0xA9) << "unit " << k << " substream " << i;
+      start = end;
+    }
+    EXPECT_EQ(start, len);
+
+    if (major)
+    {
+      AEStartupPrime::TrueHDLayout again;
+      ASSERT_TRUE(AEStartupPrime::ParseTrueHDLayout(u, len, again));
+      EXPECT_EQ(again.latency, layout.latency);
+      EXPECT_EQ(again.majorSync, layout.majorSync);
+      ASSERT_EQ(again.substreams.size(), layout.substreams.size());
+      for (size_t i = 0; i < again.substreams.size(); ++i)
+        EXPECT_EQ(again.substreams[i].maxMatrixChan, layout.substreams[i].maxMatrixChan);
+    }
+    p += len;
+  }
+  EXPECT_EQ(p, out.size());
+}

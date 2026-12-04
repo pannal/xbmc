@@ -1080,3 +1080,200 @@ std::vector<uint8_t> AEStartupPrime::MakeTrueHDSilence(size_t units, uint16_t fi
     AppendTrueHDSilenceUnit(out, k, static_cast<uint16_t>(firstTiming + 40 * k));
   return out;
 }
+
+namespace
+{
+// Restart header fields, in bits from the restart sync word.
+constexpr unsigned int THD_RH_OUTPUT_TIMING = 14;
+constexpr unsigned int THD_RH_MIN_CHAN = 30;
+constexpr unsigned int THD_RH_MAX_CHAN = 34;
+constexpr unsigned int THD_RH_MAX_MATRIX_CHAN = 38;
+constexpr unsigned int THD_RH_LOSSLESS_CHECK = 89;
+//! hires_output_timing, 2 reserved bits, heavy_drc_present (or reserved) and 12 bits
+constexpr unsigned int THD_RH_TIMING_DRC = 97;
+
+class CThdBitWriter
+{
+public:
+  explicit CThdBitWriter(std::vector<uint8_t>& buf) : m_buf(buf) {}
+  void Put(unsigned int bits, unsigned int value)
+  {
+    m_buf.resize((m_pos + bits + 7) / 8, 0);
+    ThdPutBits(m_buf.data(), m_pos, bits, value);
+    m_pos += bits;
+  }
+  void Align16()
+  {
+    m_pos = (m_pos + 15) / 16 * 16;
+    m_buf.resize(m_pos / 8, 0);
+  }
+  size_t Pos() const { return m_pos; }
+
+private:
+  std::vector<uint8_t>& m_buf;
+  size_t m_pos{0};
+};
+
+// One substream's segment of a silent unit. A restart sets every parameter the following
+// units keep: 40-sample blocks, no filters, no output shift or quantiser step, zero
+// Huffman LSBs (no residual bits) and no noise, so the blocks carry no sample data.
+std::vector<uint8_t> TrueHDSilenceSegment(const AEStartupPrime::TrueHDLayout::Substream& ss,
+                                          bool restart,
+                                          uint16_t outputTiming)
+{
+  std::vector<uint8_t> seg;
+  CThdBitWriter w(seg);
+  w.Put(1, restart ? 1 : 0); // block_header_exists
+  if (restart)
+  {
+    w.Put(1, 1); // restart_header_exists
+    for (unsigned int i = 0; i < ss.restartBits; ++i)
+      w.Put(1, ThdGetBits(ss.restart.data(), i, 1));
+    w.Put(8, 0); // restart header CRC, set below
+    w.Put(1, 0); // new_guards: keep the default, every parameter may change
+    w.Put(1, 1); // new_block_size
+    w.Put(9, 40);
+    w.Put(1, 1); // new_matrixing
+    if (ss.sync == 0x31EC)
+    {
+      // The Atmos substream signals at least one primitive matrix: give it no coefficients.
+      w.Put(1, 1); // new_matrix
+      w.Put(1, 1); // new_matrix_config
+      w.Put(4, 0); // one primitive matrix
+      w.Put(4, 0); // matrix_ch
+      w.Put(4, 0); // frac_bits
+      w.Put(3, 1); // cf_shift_code 0
+      w.Put(2, 0); // lsb_bypass_bit_count
+      w.Put(4, 0); // dither_scale: no noise
+      w.Put(ss.maxMatrixChan + 1, 0); // cf_mask: all coefficients zero
+      w.Put(1, 0); // interpolation_used
+    }
+    else
+      w.Put(4, 0); // no primitive matrices
+    w.Put(1, 0); // new_output_shift
+    w.Put(1, 0); // new_quantiser_step_size
+    for (unsigned int ch = ss.minChan; ch <= ss.maxChan; ++ch)
+    {
+      w.Put(1, 1); // params_for_this_chan
+      w.Put(3, 0); // no new FIR, IIR or Huffman offset
+      w.Put(2, 0); // huff_type
+      w.Put(5, 0); // huff_lsbs
+    }
+  }
+  w.Put(1, 1); // last_block_in_segment
+  w.Align16();
+  if (restart)
+  {
+    uint8_t* rh = seg.data();
+    ThdPutBits(rh, 2 + THD_RH_OUTPUT_TIMING, 16, outputTiming);
+    // The check covers the decoded samples since the previous restart: zero for silence.
+    ThdPutBits(rh, 2 + THD_RH_LOSSLESS_CHECK, 8, 0);
+    // hires_output_timing set on every restart serialises no timing field; no heavy DRC.
+    ThdPutBits(rh, 2 + THD_RH_TIMING_DRC, 16, 0x8000);
+    ThdPutBits(rh, 2 + ss.restartBits, 8, TrueHDRestartChecksum(rh, ss.restartBits));
+  }
+  uint8_t parity = 0;
+  for (uint8_t b : seg)
+    parity ^= b;
+  const size_t body = seg.size();
+  seg.push_back(parity ^ 0xA9);
+  seg.push_back(ThdCrc8(0x63, 0x3C, seg.data(), body - 1) ^ seg[body - 1]);
+  return seg;
+}
+} // unnamed namespace
+
+bool AEStartupPrime::ParseTrueHDLayout(const uint8_t* unit, size_t size, TrueHDLayout& layout)
+{
+  if (!unit || size < 4 + 28)
+    return false;
+  const size_t len = static_cast<size_t>((unit[0] << 8 | unit[1]) & 0xfff) * 2;
+  const uint8_t* major = unit + 4;
+  if (len > size || len < 4 + 28 || major[0] != 0xF8 || major[1] != 0x72 || major[2] != 0x6F ||
+      major[3] != 0xBA)
+    return false;
+  size_t majorSize = 28;
+  if (major[25] & 1)
+    majorSize += 2 + (major[26] >> 4) * 2;
+  const size_t substreams = major[16] >> 4;
+  const size_t dir = 4 + majorSize;
+  if (substreams == 0 || substreams > 4 || dir + 2 * substreams > len)
+    return false;
+  TrueHDLayout l;
+  l.majorSync.assign(major, major + majorSize);
+  const uint16_t inputTiming = static_cast<uint16_t>(unit[2] << 8 | unit[3]);
+  const size_t data = dir + 2 * substreams;
+  size_t start = data;
+  for (size_t s = 0; s < substreams; ++s)
+  {
+    const unsigned int word = unit[dir + 2 * s] << 8 | unit[dir + 2 * s + 1];
+    // No extra substream word, a restart in this unit, check data present.
+    if ((word & 0xE000) != 0x2000)
+      return false;
+    const size_t end = data + (word & 0xfff) * 2;
+    // A restart header is longer than the fields read before its full size check.
+    if (end > len || end < start + 8)
+      return false;
+    const uint8_t* sub = unit + start;
+    TrueHDLayout::Substream ss;
+    ss.sync = ThdGetBits(sub, 2, 14);
+    ss.minChan = ThdGetBits(sub, 2 + THD_RH_MIN_CHAN, 4);
+    ss.maxChan = ThdGetBits(sub, 2 + THD_RH_MAX_CHAN, 4);
+    ss.maxMatrixChan = ThdGetBits(sub, 2 + THD_RH_MAX_MATRIX_CHAN, 4);
+    ss.restartBits = 113 + 6 * (ss.maxMatrixChan + 1);
+    if (ThdGetBits(sub, 0, 2) != 3 || ss.sync < 0x31EA || ss.sync > 0x31EC ||
+        ss.minChan > ss.maxChan || ss.maxChan > ss.maxMatrixChan ||
+        (2 + ss.restartBits + 8) > (end - start - 2) * 8 ||
+        TrueHDRestartChecksum(sub, ss.restartBits) != ThdGetBits(sub, 2 + ss.restartBits, 8))
+      return false;
+    ss.restart.assign((ss.restartBits + 7) / 8, 0);
+    for (unsigned int i = 0; i < ss.restartBits; ++i)
+      ThdPutBits(ss.restart.data(), i, 1, ThdGetBits(sub, 2 + i, 1));
+    if (s == 0)
+      l.latency =
+          static_cast<uint16_t>(ThdGetBits(sub, 2 + THD_RH_OUTPUT_TIMING, 16) - inputTiming);
+    l.substreams.push_back(std::move(ss));
+    start = end;
+  }
+  layout = std::move(l);
+  return true;
+}
+
+void AEStartupPrime::AppendTrueHDSilenceUnit(std::vector<uint8_t>& out,
+                                             const TrueHDLayout& layout,
+                                             size_t index,
+                                             uint16_t timing)
+{
+  const bool restart = index % 16 == 0;
+  const uint16_t outputTiming = static_cast<uint16_t>(timing + layout.latency);
+  std::vector<std::vector<uint8_t>> segs;
+  size_t bytes = 4 + (restart ? layout.majorSync.size() : 0) + 2 * layout.substreams.size();
+  for (const auto& ss : layout.substreams)
+  {
+    segs.push_back(TrueHDSilenceSegment(ss, restart, outputTiming));
+    bytes += segs.back().size();
+  }
+  const uint16_t words = static_cast<uint16_t>(bytes / 2);
+  uint16_t nibble = static_cast<uint16_t>(timing ^ words);
+  out.push_back(static_cast<uint8_t>(words >> 8));
+  out.push_back(static_cast<uint8_t>(words & 0xff));
+  const size_t at = out.size() - 2;
+  out.push_back(static_cast<uint8_t>(timing >> 8));
+  out.push_back(static_cast<uint8_t>(timing & 0xff));
+  if (restart)
+    out.insert(out.end(), layout.majorSync.begin(), layout.majorSync.end());
+  size_t end = 0;
+  for (const auto& seg : segs)
+  {
+    end += seg.size() / 2;
+    // Units after a restart say so; every segment carries parity and a check byte.
+    const uint16_t word = static_cast<uint16_t>((restart ? 0 : 0x4000) | 0x2000 | end);
+    nibble ^= word;
+    out.push_back(static_cast<uint8_t>(word >> 8));
+    out.push_back(static_cast<uint8_t>(word & 0xff));
+  }
+  for (const auto& seg : segs)
+    out.insert(out.end(), seg.begin(), seg.end());
+  nibble ^= nibble >> 8;
+  nibble ^= nibble >> 4;
+  out[at] = static_cast<uint8_t>((((nibble & 0xf) ^ 0xf) << 4) | (out[at] & 0x0f));
+}

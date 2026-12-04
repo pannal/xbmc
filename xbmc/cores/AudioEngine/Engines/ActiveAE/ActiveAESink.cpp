@@ -385,9 +385,13 @@ constexpr uint16_t TRUEHD_SILENCE_TIMING = 0xFFD8;
 // 2.2 s, the length of the silence the prime was first measured with.
 constexpr size_t TRUEHD_SILENCE_UNITS = 2640;
 
-// Reads input_timing of the first access unit in the content's first MAT frame.
-// content starts with the IEC 61937 burst header the passthrough codec reserves.
-bool FindTrueHDContentTiming(const uint8_t* content, unsigned int contentSize, uint16_t& first)
+// Reads input_timing of the first access unit in the content's first MAT frame, and the
+// offset of that unit. content starts with the IEC 61937 burst header the passthrough
+// codec reserves.
+bool FindTrueHDContentTiming(const uint8_t* content,
+                             unsigned int contentSize,
+                             uint16_t& first,
+                             unsigned int& unit)
 {
   constexpr unsigned int mat = 8;
   if (!content || contentSize < mat + 28 ||
@@ -400,6 +404,7 @@ bool FindTrueHDContentTiming(const uint8_t* content, unsigned int contentSize, u
   if (au + 8 > contentSize || memcmp(content + au + 4, "\xF8\x72\x6F\xBA", 4) != 0)
     return false;
   first = static_cast<uint16_t>(content[au + 2] << 8 | content[au + 3]);
+  unit = au;
   return true;
 }
 
@@ -415,12 +420,28 @@ std::vector<std::vector<uint8_t>> LoadTrueHDSilence(std::string& source,
   // Each 20 ms MAT frame carries 24 units of 40 samples (48 kHz).
   const size_t sent = static_cast<size_t>((codecMs + 19) / 20) * 24;
   uint16_t first = 0;
-  const bool timed = FindTrueHDContentTiming(content, contentSize, first);
+  unsigned int unit = 0;
+  const bool timed = FindTrueHDContentTiming(content, contentSize, first, unit);
   const size_t units = timed ? sent : 0;
-  std::vector<uint8_t> data = AEStartupPrime::MakeTrueHDSilence(
-      std::max(TRUEHD_SILENCE_UNITS, sent),
-      timed ? static_cast<uint16_t>(first - 40 * sent) : TRUEHD_SILENCE_TIMING);
-  source = "generated";
+  const size_t total = std::max(TRUEHD_SILENCE_UNITS, sent);
+  const uint16_t start = timed ? static_cast<uint16_t>(first - 40 * sent) : TRUEHD_SILENCE_TIMING;
+  // The built-in units are 5.1. Content with more substreams (7.1, Atmos) gets silence in
+  // its own layout, or receivers relock when the content's own layout arrives.
+  AEStartupPrime::TrueHDLayout layout;
+  const bool own = timed &&
+                   AEStartupPrime::ParseTrueHDLayout(content + unit, contentSize - unit, layout) &&
+                   layout.substreams.size() > 2;
+  std::vector<uint8_t> data;
+  if (own)
+  {
+    for (size_t k = 0; k < total; ++k)
+      AEStartupPrime::AppendTrueHDSilenceUnit(data, layout, k,
+                                              static_cast<uint16_t>(start + 40 * k));
+  }
+  else
+    data = AEStartupPrime::MakeTrueHDSilence(total, start);
+  source = own ? fmt::format("generated layout substreams={}", layout.substreams.size())
+               : "generated";
   CAEStreamParser parser;
   parser.SetSyncFamily(CAEStreamParser::SyncFamily::TrueHD);
   CPackerMAT mat;

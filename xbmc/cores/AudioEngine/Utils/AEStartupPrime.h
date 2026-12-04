@@ -26,7 +26,8 @@ extern "C"
  * first content burst and the player holds its clock until the content reaches the
  * sink. AC-3 and E-AC-3 silence is made by the on-device encoder, DTS and DTS-HD
  * silence from the first packet's headers, and 48 kHz TrueHD silence from built-in silent
- * TrueHD access units retimed to the content; every other format keeps the stock start.
+ * 5.1 access units or, for 7.1 and Atmos, in the content's own layout, retimed to the
+ * content; every other format keeps the stock start.
  */
 namespace AEStartupPrime
 {
@@ -105,6 +106,46 @@ std::vector<uint8_t> MakeTrueHDSilence(size_t units, uint16_t firstTiming);
  * input_timing, its restart output_timing and all checksums made consistent with it.
  */
 void AppendTrueHDSilenceUnit(std::vector<uint8_t>& out, size_t index, uint16_t timing);
+
+/*!
+ * \brief The content's TrueHD layout that layout-matched silence copies: the major sync
+ * and each substream's restart header, taken from an access unit that starts with both.
+ */
+struct TrueHDLayout
+{
+  struct Substream
+  {
+    std::vector<uint8_t> restart; //!< restart header from the sync word, before its CRC
+    unsigned int restartBits{0};
+    unsigned int sync{0};
+    unsigned int minChan{0};
+    unsigned int maxChan{0};
+    unsigned int maxMatrixChan{0};
+  };
+  std::vector<uint8_t> majorSync;
+  std::vector<Substream> substreams;
+  uint16_t latency{0}; //!< output_timing - input_timing of the content
+};
+
+/*!
+ * \brief Reads the layout from a TrueHD access unit that starts with a major sync,
+ * 8-channel and 16-channel (Atmos) substreams included.
+ * \return false if the unit is truncated, is not a TrueHD major sync unit, or a substream
+ * lacks a restart header or check data
+ */
+bool ParseTrueHDLayout(const uint8_t* unit, size_t size, TrueHDLayout& layout);
+
+/*!
+ * \brief Appends silence unit index (of the 16-unit restart cycle) in the content's own
+ * layout: the content's major sync and restart headers with output_timing, the lossless
+ * check and checksums recomputed, and every substream coding zero samples (no filters,
+ * no residual bits, no noise and, in the Atmos substream, one all-zero matrix). The units
+ * carry no extra data, so Atmos object metadata starts with the content.
+ */
+void AppendTrueHDSilenceUnit(std::vector<uint8_t>& out,
+                             const TrueHDLayout& layout,
+                             size_t index,
+                             uint16_t timing);
 
 //! Sink frames the prime may write: whole bursts never run past PRIME_MS.
 constexpr uint64_t MaxPrimeFrames(unsigned int sinkRate)
