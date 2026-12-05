@@ -101,6 +101,8 @@ public:
            std::any_of(m_prioMessages.begin(), m_prioMessages.end(), other);
   }
   unsigned GetPacketCount(CDVDMsg::Message type);
+  // Counts queued messages of type, except the message identified by excluded.
+  unsigned GetPacketCount(CDVDMsg::Message type, const void* excluded);
   bool ReceivedAbortRequest() { return m_bAbortRequest; }
   void WaitUntilEmpty();
 
