@@ -398,6 +398,8 @@ protected:
   std::list<CActiveAEStream*> m_streams;
   std::list<std::unique_ptr<CActiveAEBufferPool>> m_discardBufferPools;
   unsigned int m_streamIdGen;
+  uint64_t m_startupEpoch{0};
+  void CancelStartupSync(CActiveAEStream* stream);
 
   // gui sounds
   struct SoundState

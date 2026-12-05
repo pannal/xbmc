@@ -8,14 +8,28 @@
 
 #include "ActiveAESink.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <vector>
+
 #include "ActiveAE.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
 #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
+#include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "utils/EndianSwap.h"
 #include "utils/MemUtils.h"
 #include "utils/log.h"
+
+extern "C"
+{
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/samplefmt.h>
+}
 
 #include <algorithm>
 #include <new> // for std::bad_alloc
@@ -228,6 +242,7 @@ enum SINK_STATES
   S_TOP_CONFIGURED_IDLE,          // 4
   S_TOP_CONFIGURED_PLAY,          // 5
   S_TOP_CONFIGURED_SILENCE,       // 6
+  S_TOP_CONFIGURED_PRIMED,
 };
 
 int SINK_parentStates[] = {
@@ -238,7 +253,141 @@ int SINK_parentStates[] = {
     2, //TOP_CONFIGURED_IDLE
     2, //TOP_CONFIGURED_PLAY
     2, //TOP_CONFIGURED_SILENCE
+    2, //TOP_CONFIGURED_PRIMED
 };
+
+namespace ActiveAE
+{
+// Set by CActiveAE::OnLostDisplay before the sink is unconfigured: a prime written
+// now would be discarded by the modeset and only delays it.
+std::atomic<bool> g_startupPrimeAbort{false};
+// Bumped by CActiveAE before a synchronous sink PAUSE/FLUSH/UNCONFIGURE so a running
+// prime yields within one burst instead of outlasting the sender's 2 s timeout.
+std::atomic<unsigned int> g_startupPrimeCancel{0};
+} // namespace ActiveAE
+
+namespace
+{
+bool g_startupPrimePending = false;
+
+struct SilenceParams
+{
+  AVCodecID codec = AV_CODEC_ID_NONE;
+  uint64_t layout = 0;
+  int64_t bitrate = 0;
+};
+
+uint64_t Ac3Layout(unsigned int acmod, bool lfe)
+{
+  static const uint64_t layouts[8] = {AV_CH_LAYOUT_STEREO,  AV_CH_LAYOUT_MONO,
+                                      AV_CH_LAYOUT_STEREO,  AV_CH_LAYOUT_SURROUND,
+                                      AV_CH_LAYOUT_2_1,     AV_CH_LAYOUT_4POINT0,
+                                      AV_CH_LAYOUT_2_2,     AV_CH_LAYOUT_5POINT0};
+  return layouts[acmod & 7] | (lfe ? AV_CH_LOW_FREQUENCY : 0);
+}
+
+// Silence parameters matching the first (independent) AC-3/E-AC-3 frame of the payload.
+bool ParseSilenceParams(const uint8_t* d, unsigned int size, unsigned int rate, SilenceParams& out)
+{
+  if (size < 8 || d[0] != 0x0B || d[1] != 0x77)
+    return false;
+  const unsigned int bsid = d[5] >> 3;
+  if (bsid <= 10)
+  {
+    static const int kbps[19] = {32,  40,  48,  56,  64,  80,  96,  112, 128, 160,
+                                 192, 224, 256, 320, 384, 448, 512, 576, 640};
+    const unsigned int frmsizecod = d[4] & 0x3F;
+    if (frmsizecod >= 38)
+      return false;
+    const unsigned int acmod = d[6] >> 5;
+    unsigned int bit = 3; // bits consumed in d[6]
+    if ((acmod & 1) && acmod != 1)
+      bit += 2;
+    if (acmod & 4)
+      bit += 2;
+    if (acmod == 2)
+      bit += 2;
+    const uint16_t w = (d[6] << 8) | d[7];
+    const bool lfe = (w >> (15 - bit)) & 1;
+    out = {AV_CODEC_ID_AC3, Ac3Layout(acmod, lfe), kbps[frmsizecod >> 1] * 1000LL};
+    return true;
+  }
+  if (bsid > 16)
+    return false;
+  const unsigned int frmsiz = ((d[2] & 0x07) << 8) | d[3];
+  const unsigned int fscod = d[4] >> 6;
+  const unsigned int numblkscod = (d[4] >> 4) & 3;
+  static const int blocks[4] = {1, 2, 3, 6};
+  const int nblk = fscod == 3 ? 6 : blocks[numblkscod];
+  const unsigned int acmod = (d[4] >> 1) & 7;
+  const bool lfe = d[4] & 1;
+  const int64_t bytes = (frmsiz + 1) * 2LL;
+  out = {AV_CODEC_ID_EAC3, Ac3Layout(acmod, lfe), bytes * 8 * rate / (256 * nblk)};
+  return true;
+}
+
+std::vector<std::vector<uint8_t>> EncodeSilence(const SilenceParams& p, unsigned int rate,
+                                                unsigned int count)
+{
+  std::vector<std::vector<uint8_t>> frames;
+  const AVCodec* codec = avcodec_find_encoder(p.codec);
+  AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
+  AVFrame* frame = av_frame_alloc();
+  AVPacket* pkt = av_packet_alloc();
+  if (ctx && frame && pkt)
+  {
+    ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    ctx->sample_rate = rate;
+    ctx->bit_rate = p.bitrate;
+    av_channel_layout_from_mask(&ctx->ch_layout, p.layout);
+    if (avcodec_open2(ctx, codec, nullptr) == 0)
+    {
+      frame->nb_samples = ctx->frame_size;
+      frame->format = ctx->sample_fmt;
+      frame->sample_rate = rate;
+      av_channel_layout_copy(&frame->ch_layout, &ctx->ch_layout);
+      if (av_frame_get_buffer(frame, 0) == 0)
+      {
+        av_samples_set_silence(frame->extended_data, 0, frame->nb_samples,
+                               ctx->ch_layout.nb_channels, ctx->sample_fmt);
+        for (int64_t i = 0; frames.size() < count && i < count + 8; ++i)
+        {
+          frame->pts = i * frame->nb_samples;
+          if (avcodec_send_frame(ctx, frame) < 0)
+            break;
+          while (frames.size() < count && avcodec_receive_packet(ctx, pkt) == 0)
+          {
+            frames.emplace_back(pkt->data, pkt->data + pkt->size);
+            av_packet_unref(pkt);
+          }
+        }
+      }
+    }
+    else
+      CLog::Log(LOGWARNING, "ActiveAESink - startup silence encoder open failed");
+  }
+  av_packet_free(&pkt);
+  av_frame_free(&frame);
+  avcodec_free_context(&ctx);
+  return frames;
+}
+} // unnamed namespace
+
+
+void CActiveAESink::FailStartupHandoff()
+{
+  g_startupPrimePending = false;
+  if (!m_startupHold)
+    return;
+  m_controlPort.SendInMessage(CSinkControlProtocol::STARTUPFAILED,
+                             &m_startupRequest, sizeof(m_startupRequest));
+  m_startupHold = false;
+  if (m_state == S_TOP_CONFIGURED_PRIMED)
+  {
+    m_state = S_TOP_CONFIGURED_PLAY;
+    m_extTimeout = 0ms;
+  }
+}
 
 void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
 {
@@ -252,6 +401,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkControlProtocol::CONFIGURE:
+          FailStartupHandoff();
           SinkConfig *data;
           data = reinterpret_cast<SinkConfig*>(msg->data);
           if (data)
@@ -294,6 +444,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::UNCONFIGURE:
+          FailStartupHandoff();
           ReturnBuffers();
           if (m_sink)
           {
@@ -306,6 +457,12 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::FLUSH:
+          FailStartupHandoff();
+          if (m_state == S_TOP_CONFIGURED_PRIMED)
+          {
+            m_state = S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = 0ms;
+          }
           ReturnBuffers();
           msg->Reply(CSinkControlProtocol::ACC);
           return;
@@ -388,8 +545,90 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
       {
         switch (signal)
         {
+        case CSinkControlProtocol::STARTUPDELAY:
+        {
+          AEDelayStatus status;
+          if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND &&
+              m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+          {
+            // A sink suspended after idling is reopened here, as the first sample would
+            // reopen it; the transport is then started below.
+            CLog::Log(LOGINFO, "ActiveAESink - reopening suspended sink for startup");
+            m_extError = false;
+            OpenSink();
+            if (m_extError)
+            {
+              m_state = S_TOP_UNCONFIGURED;
+              CLog::Log(LOGWARNING, "ActiveAESink - startup handoff unavailable");
+              msg->Reply(CSinkControlProtocol::ERR);
+              return;
+            }
+            m_state = S_TOP_CONFIGURED_IDLE;
+            m_extTimeout = 0ms;
+          }
+          const bool native =
+              m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_sink;
+          bool ready = native && m_sink->GetStartupDelay(status);
+          if (native && !ready)
+          {
+            // A sink configured again during startup - after a display reset - may not have
+            // started its transport yet, or let it run dry. One burst of silence restarts it,
+            // as when the first sample reaches an idle sink.
+            CLog::Log(LOGINFO, "ActiveAESink - restarting transport for startup, state {}",
+                      m_state);
+            OutputSamples(&m_sampleOfSilence);
+            if (m_extError)
+            {
+              m_sink->Deinitialize();
+              m_sink.reset();
+              m_state = S_TOP_CONFIGURED_SUSPEND;
+              m_extTimeout = 0ms;
+            }
+            else
+            {
+              if (m_state == S_TOP_CONFIGURED_IDLE || m_state == S_TOP_CONFIGURED_SILENCE)
+              {
+                m_state = S_TOP_CONFIGURED_PLAY;
+                m_extTimeout = 0ms;
+              }
+              ready = m_sink->GetStartupDelay(status);
+            }
+          }
+          if (ready)
+          {
+            // Keep this native queue position stable until the first real burst is submitted.
+            m_startupHold = true;
+            g_startupPrimePending = true;
+            m_startupRequest = *reinterpret_cast<const StartupRequest*>(msg->data);
+            m_startupDeadline.Set(2s);
+            m_state = S_TOP_CONFIGURED_PRIMED;
+            m_extTimeout = m_startupDeadline.GetTimeLeft();
+            msg->Reply(CSinkControlProtocol::ACC);
+          }
+          else
+          {
+            CLog::Log(LOGWARNING, "ActiveAESink - startup handoff unavailable");
+            msg->Reply(CSinkControlProtocol::ERR);
+          }
+          return;
+        }
+        case CSinkControlProtocol::CANCELSTARTUP:
+          if (*reinterpret_cast<const uint64_t*>(msg->data) != m_startupRequest.epoch)
+            return;
+          g_startupPrimePending = false;
+          // Only a live hold returns to PLAY: after a failed handoff the sink may already
+          // be suspended without m_sink, or idle/silent, and must keep that state.
+          if (m_startupHold && m_state == S_TOP_CONFIGURED_PRIMED)
+          {
+            m_state = S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = 0ms;
+          }
+          m_startupHold = false;
+          return;
         case CSinkControlProtocol::STREAMING:
           m_extStreaming = *(bool*)msg->data;
+          if (!m_extStreaming)
+            FailStartupHandoff();
           SetSilenceTimer();
           if (!m_extSilenceTimer.IsTimePast())
           {
@@ -441,8 +680,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           }
           else
           {
-            m_state = S_TOP_CONFIGURED_PLAY;
-            m_extTimeout = std::chrono::milliseconds(delay / 2);
+            m_state = m_startupHold ? S_TOP_CONFIGURED_PRIMED : S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = m_startupHold ? m_startupDeadline.GetTimeLeft()
+                                        : std::chrono::milliseconds(delay / 2);
             m_extSilenceTimer.Set(m_extSilenceTimeout);
           }
           return;
@@ -563,6 +803,22 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         default:
           break;
         }
+      }
+      break;
+
+    case S_TOP_CONFIGURED_PRIMED:
+      if (port == nullptr && signal == CSinkControlProtocol::TIMEOUT)
+      {
+        if (!m_startupDeadline.IsTimePast())
+        {
+          m_extTimeout = m_startupDeadline.GetTimeLeft();
+          return;
+        }
+        CLog::Log(LOGERROR, "ActiveAESink - startup payload handoff timed out");
+        FailStartupHandoff();
+        m_state = S_TOP_CONFIGURED_SILENCE;
+        m_extTimeout = 0ms;
+        return;
       }
       break;
 
@@ -1028,6 +1284,135 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
   unsigned int written = 0;
   AEDelayStatus status;
 
+  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_startupHold &&
+      g_startupPrimePending && frames > 0)
+  {
+    g_startupPrimePending = false;
+    // The player only arms the hold for AC-3/E-AC-3/DTS when the opt-in setting is on;
+    // the sink re-checks the type so no other format is ever primed.
+    const unsigned int codecMs =
+        AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type) ? AEStartupPrime::PRIME_MS
+                                                                       : 0;
+    const unsigned int contentRate = m_sinkFormat.m_streamInfo.m_sampleRate;
+    std::vector<std::vector<uint8_t>> silence;
+    std::string source;
+    // Captured before preparation: a command issued while encoding must still cancel.
+    const unsigned int cancelSeq = g_startupPrimeCancel.load();
+    auto primeCancelled = [cancelSeq]
+    { return g_startupPrimeAbort.load() || g_startupPrimeCancel.load() != cancelSeq; };
+    const auto codecStart = std::chrono::steady_clock::now();
+    if (codecMs > 0 && g_startupPrimeAbort.load())
+    {
+      source = "display-lost";
+    }
+    else if (codecMs > 0 && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3 &&
+             m_sinkFormat.m_streamInfo.m_repeat > 1)
+    {
+      // The packer gathers several E-AC-3 frames into one burst; the per-frame prime cannot.
+      source = fmt::format("eac3-repeat-{}", m_sinkFormat.m_streamInfo.m_repeat);
+    }
+    else if (codecMs > 0 && AEStartupPrime::IsDtsType(m_sinkFormat.m_streamInfo.m_type))
+    {
+      std::vector<uint8_t> frame;
+      if (AEStartupPrime::MakeDtsSilence(buffer[0], frames, m_sinkFormat.m_streamInfo.m_dataIsLE,
+                                         frame))
+      {
+        source = fmt::format("dts-silence type={} frame_bytes={}",
+                             static_cast<int>(m_sinkFormat.m_streamInfo.m_type), frame.size());
+        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate), frame);
+      }
+      else
+        source = "dts-frame-unsupported";
+    }
+    else if (codecMs > 0)
+    {
+      SilenceParams params;
+      if (ParseSilenceParams(buffer[0], frames, contentRate, params))
+      {
+        silence = EncodeSilence(params, contentRate, (codecMs + 31) / 32);
+        source = fmt::format("encoder codec={} layout=0x{:x} bitrate={}",
+                             avcodec_get_name(params.codec), params.layout, params.bitrate);
+      }
+      else
+        source = "not-ac3-eac3-frame";
+    }
+    const double encodeMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - codecStart)
+            .count();
+    if (codecMs > 0 && silence.empty())
+      CLog::Log(LOGWARNING, "ActiveAESink - startup codec silence epoch={} unavailable source={}",
+                m_startupRequest.epoch, source);
+    if (!silence.empty())
+    {
+      auto prepareBurst = [this, &silence](size_t i) -> unsigned int
+      {
+        m_packer->Reset();
+        m_packer->Pack(m_sinkFormat.m_streamInfo, silence[i].data(),
+                       static_cast<unsigned int>(silence[i].size()));
+        const unsigned int bytes = m_packer->GetSize();
+        if (bytes == 0)
+          return 0; // E-AC-3 accumulates frames into one burst
+        uint8_t* packed = m_packer->GetBuffer();
+        if (m_swapState == CHECK_SWAP)
+          SwapInit(&m_sampleOfSilence);
+        if (m_swapState == NEED_BYTESWAP)
+          Endian_Swap16_buf(reinterpret_cast<uint16_t*>(packed), reinterpret_cast<uint16_t*>(packed),
+                            bytes / 2);
+        return bytes / m_sinkFormat.m_frameSize;
+      };
+      auto writeBurst = [this](unsigned int offset, unsigned int remaining) -> unsigned int
+      {
+        uint8_t* packed = m_packer->GetBuffer();
+        const unsigned int n = std::min(remaining, m_sinkFormat.m_frames);
+        for (int retry = 0;; ++retry)
+        {
+          const unsigned int w = m_sink->AddPackets(&packed, n, offset);
+          if (w > n)
+            return 0;
+          if (w > 0 || retry >= 4)
+            return w;
+          CThread::Sleep(
+              std::chrono::milliseconds(500 * m_sinkFormat.m_frames / m_sinkFormat.m_sampleRate));
+        }
+      };
+      const auto result = AEStartupPrime::WritePrimeBursts(
+          silence.size(), AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate), primeCancelled,
+          prepareBurst, writeBurst);
+      size_t bytes = 0;
+      for (size_t i = 0; i < result.codecFrames; ++i)
+        bytes += silence[i].size();
+      m_packer->Reset();
+      if (result.stop != AEStartupPrime::PrimeStop::Complete)
+        // Release the hold now; a modeset, a pending sink command or the content's own
+        // write takes over.
+        FailStartupHandoff();
+      if (result.stop == AEStartupPrime::PrimeStop::Truncated)
+      {
+        // Content after a partial IEC burst would be misframed; recover the sink.
+        m_extError = true;
+        CLog::Log(LOGERROR,
+                  "ActiveAESink - startup codec silence write failed mid-burst epoch={} "
+                  "bursts={}",
+                  m_startupRequest.epoch, result.bursts);
+        return 0;
+      }
+      // A refused first write releases the hold and continues with the content; a sink
+      // that is really broken fails that write through the normal error path.
+      CLog::Log(LOGINFO,
+                "ActiveAESink - startup codec silence epoch={} source={} bursts={} frames={}/{} "
+                "bytes={} written_ms={:.1f} encode_ms={:.1f} elapsed_ms={:.1f} "
+                "content_channels={} content_atmos={}{}",
+                m_startupRequest.epoch, source, result.bursts, result.codecFrames, silence.size(),
+                bytes, result.sinkFrames * 1000.0 / m_sinkFormat.m_sampleRate, encodeMs,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - codecStart)
+                    .count(),
+                m_sinkFormat.m_streamInfo.m_channels, m_sinkFormat.m_streamInfo.m_hasAtmos,
+                result.stop == AEStartupPrime::PrimeStop::Cancelled     ? " aborted=cancelled"
+                : result.stop == AEStartupPrime::PrimeStop::WriteFailed ? " aborted=write-failed"
+                                                                        : "");
+    }
+  }
+
   if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
   {
     bool skipSwap = false;
@@ -1084,6 +1469,8 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
   }
 
   int framesOrPackets;
+  StartupCommit startupCommit{};
+  bool haveStartupCommit = false;
 
   while (frames > 0)
   {
@@ -1096,6 +1483,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       retry++;
       if (retry > 4)
       {
+        FailStartupHandoff();
         m_extError = true;
         CLog::Log(LOGERROR, "CActiveAESink::OutputSamples - failed");
         status.SetDelay(0);
@@ -1110,6 +1498,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     }
     else if (written > maxFrames)
     {
+      FailStartupHandoff();
       m_extError = true;
       CLog::Log(LOGERROR, "CActiveAESink::OutputSamples - sink returned error");
       status.SetDelay(0);
@@ -1121,10 +1510,36 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     }
     frames -= written;
 
+    if (m_startupHold && !haveStartupCommit && samples->pkt->nb_samples > 0)
+    {
+      if (!m_sink->GetStartupDelay(status))
+      {
+        FailStartupHandoff();
+        m_extError = true;
+        CLog::Log(LOGERROR, "ActiveAESink - first payload native delay could not be verified");
+        return 0;
+      }
+      // Remove the newly accepted segment to locate its first carrier sample, not its tail.
+      status.delay -= static_cast<double>(written) / m_sinkFormat.m_sampleRate;
+      startupCommit = {m_startupRequest, status};
+      haveStartupCommit = true;
+    }
+
     m_sink->GetDelay(status);
 
     if (m_requestedFormat.m_dataFormat != AE_FMT_RAW)
       m_stats->UpdateSinkDelay(status, samples->pool ? written : 0);
+  }
+
+  if (haveStartupCommit)
+  {
+    m_controlPort.SendInMessage(CSinkControlProtocol::STARTUPCOMMIT,
+                               &startupCommit, sizeof(startupCommit));
+    CLog::Log(LOGINFO,
+              "ActiveAESink - startup native write epoch={} pts={:.3f} frames={} head_ms={:.3f}",
+              m_startupRequest.epoch, m_startupRequest.pts, totalFrames,
+              startupCommit.status.delay * 1000);
+    m_startupHold = false;
   }
 
   if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)

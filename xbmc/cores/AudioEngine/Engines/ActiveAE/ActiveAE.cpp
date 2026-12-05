@@ -16,6 +16,7 @@
 #include "cores/AudioEngine/Encoders/AEEncoderFFmpeg.h"
 #include "cores/AudioEngine/Interfaces/IAudioCallback.h"
 #include "cores/AudioEngine/Utils/AEBluetooth.h"
+#include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "cores/AudioEngine/Utils/AEStreamData.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
@@ -29,6 +30,7 @@
 #include "utils/AMLUtils.h"
 #endif
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -36,6 +38,12 @@ using namespace AE;
 using namespace ActiveAE;
 
 using namespace std::chrono_literals;
+
+namespace ActiveAE
+{
+extern std::atomic<bool> g_startupPrimeAbort;
+extern std::atomic<unsigned int> g_startupPrimeCancel;
+} // namespace ActiveAE
 
 namespace
 {
@@ -345,6 +353,37 @@ int AE_parentStates[] = {
 
 void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
 {
+  if (port == &m_sink.m_controlPort &&
+      (signal == CSinkControlProtocol::STARTUPCOMMIT ||
+       signal == CSinkControlProtocol::STARTUPFAILED))
+  {
+    const auto* request = signal == CSinkControlProtocol::STARTUPCOMMIT
+        ? &reinterpret_cast<const StartupCommit*>(msg->data)->request
+        : reinterpret_cast<const StartupRequest*>(msg->data);
+    for (auto* stream : m_streams)
+    {
+      if (request->epoch != m_startupEpoch || request->streamId != stream->m_id ||
+          stream->m_syncState != CAESyncInfo::SYNC_STARTUP || !stream->m_pClock)
+        continue;
+      const bool committed = signal == CSinkControlProtocol::STARTUPCOMMIT &&
+          stream->m_pClock->SyncStartupClock(
+              request->pts, reinterpret_cast<const StartupCommit*>(msg->data)->status);
+      if (committed)
+      {
+        stream->m_syncState = CAESyncInfo::SYNC_INSYNC;
+        stream->m_syncError.Flush(stream->GetErrorInterval());
+        stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
+        stream->m_resampleIntegral = 0;
+      }
+      else
+      {
+        CancelStartupSync(stream);
+        CLog::Log(LOGWARNING, "ActiveAE - first-payload clock commitment failed");
+      }
+      break;
+    }
+    return;
+  }
   for (int state = m_state; ; state = AE_parentStates[state])
   {
     switch (state)
@@ -692,6 +731,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         case CActiveAEControlProtocol::PAUSESTREAM:
           CActiveAEStream *stream;
           stream = *(CActiveAEStream**)msg->data;
+          CancelStartupSync(stream);
           if (!stream->m_paused && m_streams.size() == 1)
           {
             FlushEngine();
@@ -1090,6 +1130,11 @@ void CActiveAE::Process()
     {
       gotMsg = true;
       port = &m_controlPort;
+    }
+    else if (m_sink.m_controlPort.ReceiveInMessage(&msg))
+    {
+      gotMsg = true;
+      port = &m_sink.m_controlPort;
     }
     // check sink data port
     else if (m_sink.m_dataPort.ReceiveInMessage(&msg))
@@ -1526,8 +1571,21 @@ CActiveAEStream* CActiveAE::CreateStream(MsgStreamNew *streamMsg)
   return stream;
 }
 
+void CActiveAE::CancelStartupSync(CActiveAEStream* stream)
+{
+  if (stream->m_syncState != CAESyncInfo::SYNC_STARTUP)
+    return;
+  if (stream->m_pClock)
+    stream->m_pClock->CancelStartupSync();
+  m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::CANCELSTARTUP,
+                                    &m_startupEpoch, sizeof(m_startupEpoch));
+  ++m_startupEpoch;
+  stream->m_syncState = CAESyncInfo::SYNC_START;
+}
+
 void CActiveAE::DiscardStream(CActiveAEStream *stream)
 {
+  CancelStartupSync(stream);
   std::list<CActiveAEStream*>::iterator it;
   for (it=m_streams.begin(); it!=m_streams.end(); )
   {
@@ -1560,6 +1618,7 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
 
 void CActiveAE::SFlushStream(CActiveAEStream *stream)
 {
+  CancelStartupSync(stream);
   while (!stream->m_processingSamples.empty())
   {
     stream->m_processingSamples.front()->Return();
@@ -1604,6 +1663,8 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
 
 void CActiveAE::FlushEngine()
 {
+  for (auto* stream : m_streams)
+    CancelStartupSync(stream);
   if (m_sinkBuffers)
     m_sinkBuffers->Flush();
   if (m_vizBuffers)
@@ -1611,6 +1672,7 @@ void CActiveAE::FlushEngine()
 
   // send message to sink
   Message *reply;
+  ++g_startupPrimeCancel;
   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::FLUSH, &reply, 2s))
   {
     bool success = reply->signal == CSinkControlProtocol::ACC;
@@ -1952,6 +2014,7 @@ void CActiveAE::UnconfigureSink()
 {
   // send message to sink
   Message *reply;
+  ++g_startupPrimeCancel;
   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::UNCONFIGURE, &reply, 2s))
   {
     bool success = reply->signal == CSinkControlProtocol::ACC;
@@ -2486,8 +2549,57 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
       (m_mode == MODE_RAW && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
           ? TRUEHD_SYNC_ERROR_SCALE : 1.0;
 
+  if (stream->m_syncState == CAESyncInfo::SYNC_STARTUP)
+  {
+    if (stream->m_pClock->WantsStartupSync())
+      return nullptr;
+    CancelStartupSync(stream);
+  }
+  else if (stream->m_syncState != CAESyncInfo::AESyncState::SYNC_START &&
+           stream->m_pClock->WantsStartupSync())
+  {
+    // The player re-armed its startup hold (display reset during startup) while this
+    // stream kept its sync state; prime again instead of letting the hold expire.
+    CLog::Log(LOGINFO, "ActiveAE - startup hold re-armed, restarting stream sync");
+    stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+  }
+
   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
   {
+    if (m_mode == MODE_RAW && stream->m_pClock->WantsStartupSync() &&
+        AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type))
+    {
+      Message* reply = nullptr;
+      const auto* first = stream->m_processingBuffers->m_outputSamples.front();
+      const double pts = first->timestamp -
+          static_cast<double>(first->pkt_start_offset) * 1000 / first->pkt->config.sample_rate;
+      const StartupRequest request{++m_startupEpoch, stream->m_id, pts};
+      const bool received = m_sink.m_controlPort.SendOutMessageSync(
+          CSinkControlProtocol::STARTUPDELAY, &reply, 2s, &request, sizeof(request));
+      bool ready = false;
+      if (received)
+      {
+        if (reply->signal == CSinkControlProtocol::ACC)
+        {
+          ready = true;
+        }
+        reply->Release();
+      }
+      if (ready)
+      {
+        stream->m_syncState = CAESyncInfo::SYNC_STARTUP;
+        return nullptr;
+      }
+      stream->m_pClock->CancelStartupSync();
+      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::CANCELSTARTUP,
+                                        &m_startupEpoch, sizeof(m_startupEpoch));
+      CLog::Log(LOGWARNING, "ActiveAE - startup handoff failed; retaining legacy synchronization");
+    }
+    else if (stream->m_pClock->WantsStartupSync())
+    {
+      // The engine did not open a native bitstream; release the player's startup hold.
+      stream->m_pClock->CancelStartupSync();
+    }
     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
     stream->m_syncError.Flush(100ms);
     stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
@@ -3208,6 +3320,7 @@ bool CActiveAE::GetCurrentSinkFormat(AEAudioFormat &SinkFormat)
 
 void CActiveAE::OnLostDisplay()
 {
+  g_startupPrimeAbort = true;
   Message *reply;
   if (m_controlPort.SendOutMessageSync(CActiveAEControlProtocol::DISPLAYLOST, &reply, 5s))
   {
@@ -3226,6 +3339,7 @@ void CActiveAE::OnLostDisplay()
 
 void CActiveAE::OnResetDisplay()
 {
+  g_startupPrimeAbort = false;
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DISPLAYRESET);
 }
 
