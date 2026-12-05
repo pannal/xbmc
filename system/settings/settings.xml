@@ -4060,6 +4060,25 @@
           </dependencies>
           <control type="toggle" />
         </setting>
+        <setting id="coreelec.audio.startupprime" type="boolean" label="55013" help="55014">
+          <level>2</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="enable">
+              <and>
+                <condition setting="audiooutput.passthrough" operator="is">true</condition>
+                <or>
+                  <condition setting="audiooutput.ac3passthrough" operator="is">true</condition>
+                  <condition setting="audiooutput.eac3passthrough" operator="is">true</condition>
+                  <condition setting="audiooutput.dtspassthrough" operator="is">true</condition>
+                  <condition setting="audiooutput.truehdpassthrough" operator="is">true</condition>
+                  <condition setting="audiooutput.dtshdpassthrough" operator="is">true</condition>
+                </or>
+              </and>
+            </dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
       </group>
       <group id="4" label="39309">
         <requirement>HAS_OMNIPHONY</requirement>

@@ -1,0 +1,220 @@
+/*
+ *  Copyright (C) 2026 Team Kodi
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#pragma once
+
+#include "cores/AudioEngine/Utils/AEStreamInfo.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+extern "C"
+{
+#include <libavcodec/codec_id.h>
+}
+
+/*!
+ * \brief Policy for the opt-in passthrough startup prime.
+ *
+ * When enabled, the sink sends encoded silence in the content's format before the
+ * first content burst and the player holds its clock until the content reaches the
+ * sink. AC-3 and E-AC-3 silence is made by the on-device encoder, DTS and DTS-HD
+ * silence from the first packet's headers, and 48 kHz TrueHD silence from built-in silent
+ * 5.1 access units or, for 7.1 and Atmos, in the content's own layout, retimed to the
+ * content; every other format keeps the stock start.
+ */
+namespace AEStartupPrime
+{
+//! Silence sent ahead of the content. Stays below the 2 s synchronous sink timeouts.
+constexpr unsigned int PRIME_MS = 1500;
+static_assert(PRIME_MS < 2000, "the prime must finish within the sink message timeouts");
+
+constexpr bool IsPrimeCodec(AVCodecID codec)
+{
+  return codec == AV_CODEC_ID_AC3 || codec == AV_CODEC_ID_EAC3 || codec == AV_CODEC_ID_DTS ||
+         codec == AV_CODEC_ID_TRUEHD;
+}
+
+//! DTS and DTS-HD are primed with silent copies of the first packet, packed as the stream's own type.
+constexpr bool IsDtsType(CAEStreamInfo::DataType type)
+{
+  switch (type)
+  {
+    case CAEStreamInfo::STREAM_TYPE_DTS_512:
+    case CAEStreamInfo::STREAM_TYPE_DTS_1024:
+    case CAEStreamInfo::STREAM_TYPE_DTS_2048:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+      return true;
+    default:
+      return false;
+  }
+}
+
+constexpr bool IsPrimeType(CAEStreamInfo::DataType type)
+{
+  return type == CAEStreamInfo::STREAM_TYPE_AC3 || type == CAEStreamInfo::STREAM_TYPE_EAC3 ||
+         type == CAEStreamInfo::STREAM_TYPE_TRUEHD || IsDtsType(type);
+}
+
+//! Silent DTS frames that cover PRIME_MS, assuming the shortest core frame of 256 samples.
+//! The burst cap trims the surplus.
+constexpr size_t DtsPrimeFrames(unsigned int contentRate)
+{
+  return static_cast<size_t>(PRIME_MS) * contentRate / 1000 / 256 + 1;
+}
+
+/*!
+ * \brief Makes a silent packet with the headers of a DTS or DTS-HD packet.
+ *
+ * There is no DTS encoder on the device, so the core frame keeps the source's rate,
+ * layout, bitrate and size and codes no subband samples. A DTS-HD MA packet whose
+ * extension substream carries only a lossless (XLL) asset keeps that asset's headers,
+ * with zero residuals in every segment and any DTS:X data after the band data copied
+ * as is, so the receiver locks to the stream's own format. A DTS-HD HRA packet whose
+ * extension substream carries only an XXCH (6.1/7.1) or XBR (5.1) asset likewise keeps
+ * its headers with silent extra channels or no extra resolution bits, and any DTS:X data
+ * after the asset. Other DTS-HD packets yield a silent copy of their core frame without
+ * the extension substream.
+ * \return false with an empty out for 14-bit, EXT_AUDIO or otherwise unsupported frames
+ */
+bool MakeDtsSilence(const uint8_t* data,
+                    unsigned int size,
+                    bool dataIsLE,
+                    std::vector<uint8_t>& out);
+
+/*!
+ * \brief Builds 48 kHz 5.1 TrueHD silence without a file or an encoder.
+ *
+ * Writes units 40-sample access units whose input_timing starts at firstTiming and steps
+ * by 40. The units are ffmpeg's TrueHD encoding of digital silence (a major sync unit
+ * with restart headers every 16 units), so only the timing fields, restart header
+ * checksums, substream parity and checksum bytes and header check nibbles are computed.
+ * Restart headers carry output_timing = input_timing + 40, as the encoder writes them.
+ */
+std::vector<uint8_t> MakeTrueHDSilence(size_t units, uint16_t firstTiming);
+
+/*!
+ * \brief Appends silence unit index (of the 16-unit restart cycle) with the given
+ * input_timing, its restart output_timing and all checksums made consistent with it.
+ */
+void AppendTrueHDSilenceUnit(std::vector<uint8_t>& out, size_t index, uint16_t timing);
+
+/*!
+ * \brief The content's TrueHD layout that layout-matched silence copies: the major sync
+ * and each substream's restart header, taken from an access unit that starts with both.
+ */
+struct TrueHDLayout
+{
+  struct Substream
+  {
+    std::vector<uint8_t> restart; //!< restart header from the sync word, before its CRC
+    unsigned int restartBits{0};
+    unsigned int sync{0};
+    unsigned int minChan{0};
+    unsigned int maxChan{0};
+    unsigned int maxMatrixChan{0};
+  };
+  std::vector<uint8_t> majorSync;
+  std::vector<Substream> substreams;
+  uint16_t latency{0}; //!< output_timing - input_timing of the content
+};
+
+/*!
+ * \brief Reads the layout from a TrueHD access unit that starts with a major sync,
+ * 8-channel and 16-channel (Atmos) substreams included.
+ * \return false if the unit is truncated, is not a TrueHD major sync unit, or a substream
+ * lacks a restart header or check data
+ */
+bool ParseTrueHDLayout(const uint8_t* unit, size_t size, TrueHDLayout& layout);
+
+/*!
+ * \brief Appends silence unit index (of the 16-unit restart cycle) in the content's own
+ * layout: the content's major sync and restart headers with output_timing, the lossless
+ * check and checksums recomputed, and every substream coding zero samples (no filters,
+ * no residual bits, no noise and, in the Atmos substream, one all-zero matrix). The units
+ * carry no extra data, so Atmos object metadata starts with the content.
+ */
+void AppendTrueHDSilenceUnit(std::vector<uint8_t>& out,
+                             const TrueHDLayout& layout,
+                             size_t index,
+                             uint16_t timing);
+
+//! Sink frames the prime may write: whole bursts never run past PRIME_MS.
+constexpr uint64_t MaxPrimeFrames(unsigned int sinkRate)
+{
+  return static_cast<uint64_t>(PRIME_MS) * sinkRate / 1000;
+}
+
+enum class PrimeStop
+{
+  Complete, //!< all frames written, or the next burst would pass the cap
+  Cancelled, //!< cancelled between bursts; the output is aligned
+  WriteFailed, //!< a burst was refused before any of it was written; the output is aligned
+  Truncated, //!< a burst was cut after a partial write; the output is misframed
+};
+
+struct PrimeResult
+{
+  PrimeStop stop{PrimeStop::Complete};
+  size_t codecFrames{0}; //!< encoded frames consumed
+  unsigned int bursts{0}; //!< complete IEC bursts written
+  uint64_t sinkFrames{0}; //!< sink frames written
+};
+
+/*!
+ * \brief Writes whole IEC bursts of encoded silence, at most maxFrames sink frames.
+ *
+ * Cancellation is only checked between bursts: a started burst is finished, because
+ * content after a partial burst is misframed.
+ *
+ * \param cancelled () -> bool
+ * \param prepare (index) -> sink frames of the burst for encoded frame index, 0 while
+ *        the packer accumulates frames
+ * \param write (offset, frames) -> sink frames accepted, 0 when the sink refused
+ */
+template<typename Cancelled, typename Prepare, typename Write>
+PrimeResult WritePrimeBursts(
+    size_t count, uint64_t maxFrames, Cancelled&& cancelled, Prepare&& prepare, Write&& write)
+{
+  PrimeResult result;
+  for (size_t i = 0; i < count; ++i)
+  {
+    if (cancelled())
+    {
+      result.stop = PrimeStop::Cancelled;
+      return result;
+    }
+    const unsigned int burst = prepare(i);
+    if (burst == 0)
+    {
+      result.codecFrames = i + 1;
+      continue;
+    }
+    if (result.sinkFrames + burst > maxFrames)
+      return result;
+    unsigned int done = 0;
+    while (done < burst)
+    {
+      const unsigned int accepted = write(done, burst - done);
+      if (accepted == 0 || accepted > burst - done)
+      {
+        result.stop = done > 0 ? PrimeStop::Truncated : PrimeStop::WriteFailed;
+        return result;
+      }
+      done += accepted;
+      result.sinkFrames += accepted;
+    }
+    ++result.bursts;
+    result.codecFrames = i + 1;
+  }
+  return result;
+}
+} // namespace AEStartupPrime
