@@ -43,6 +43,19 @@ struct SinkReply
   bool hasVolume;
 };
 
+struct StartupRequest
+{
+  uint64_t epoch;
+  unsigned int streamId;
+  double pts;
+};
+
+struct StartupCommit
+{
+  StartupRequest request;
+  AEDelayStatus status;
+};
+
 class CSinkControlProtocol : public Protocol
 {
 public:
@@ -61,12 +74,18 @@ public:
     TIMEOUT,
     SETSILENCETIMEOUT,
     SETNOISETYPE,
+    STARTUPDELAY,
+    CANCELSTARTUP,
+    PAUSE,
+    PAUSED,
   };
   enum InSignal
   {
     ACC,
     ERR,
     STATS,
+    STARTUPCOMMIT,
+    STARTUPFAILED,
   };
 };
 
@@ -86,6 +105,7 @@ public:
   {
     RETURNSAMPLE,
     ACC,
+    PAUSEDSAMPLE,
   };
 };
 
@@ -114,7 +134,9 @@ protected:
   void PrintSinks(std::string& driver);
   void GetDeviceFriendlyName(const std::string& device);
   void OpenSink();
-  void ReturnBuffers();
+  void ReturnBuffers(bool preserve = false);
+  void SetPaused(bool paused);
+  void ResetStreamState();
   void SetSilenceTimer();
   bool NeedIECPacking();
 
@@ -133,6 +155,12 @@ protected:
   std::chrono::milliseconds m_extSilenceTimeout;
   bool m_extAppFocused;
   bool m_extStreaming;
+  bool m_startupHold{false};
+  void FailStartupHandoff();
+  StartupRequest m_startupRequest{};
+  XbmcThreads::EndTime<> m_startupDeadline;
+  bool m_extPaused{false};
+  bool m_pauseBridge{false};
   XbmcThreads::EndTime<> m_extSilenceTimer;
 
   CSampleBuffer m_sampleOfSilence;
@@ -153,6 +181,9 @@ protected:
   float m_volume;
   int m_sinkLatency;
   std::unique_ptr<CAEBitstreamPacker> m_packer;
+  struct TrueHDPause;
+  std::unique_ptr<TrueHDPause> m_thdPause;
+  bool PackTrueHDPauseSilence();
   bool m_needIecPack{false};
   bool m_streamNoise;
 };

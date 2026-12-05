@@ -13,11 +13,13 @@ set(SOURCES AEResampleFactory.cpp
             Omniphony/OmniphonyRoom.cpp
             Omniphony/OmniphonyTool.cpp
             Utils/AEBitstreamPacker.cpp
+            Utils/AEBitstreamSilence.cpp
             Utils/AEBluetooth.cpp
             Utils/AEChannelInfo.cpp
             Utils/AEDeviceInfo.cpp
             Utils/AELimiter.cpp
             Utils/AEPackIEC61937.cpp
+            Utils/AEStartupPrime.cpp
             Utils/AEStreamInfo.cpp
             Utils/AEUtil.cpp
             Utils/PackerMAT.cpp)
@@ -46,6 +48,7 @@ set(HEADERS AEResampleFactory.h
             Interfaces/ThreadedAE.h
             Utils/AEAudioFormat.h
             Utils/AEBitstreamPacker.h
+            Utils/AEBitstreamSilence.h
             Utils/AEBluetooth.h
             Utils/AEChannelData.h
             Utils/AEChannelInfo.h
@@ -53,6 +56,7 @@ set(HEADERS AEResampleFactory.h
             Utils/AELimiter.h
             Utils/AEPackIEC61937.h
             Utils/AERingBuffer.h
+            Utils/AEStartupPrime.h
             Utils/AEStreamData.h
             Utils/AEStreamInfo.h
             Utils/AEUtil.h
