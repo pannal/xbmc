@@ -33,8 +33,10 @@
 #include "VideoPlayerAudio.h"
 #include "VideoPlayerRadioRDS.h"
 #include "VideoPlayerVideo.h"
+#include "StartupRestartSeek.h"
 #include "application/Application.h"
 #include "cores/DataCacheCore.h"
+#include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "cores/EdlEdit.h"
 #include "cores/FFmpeg.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
@@ -80,6 +82,104 @@
 #include <utility>
 
 using namespace std::chrono_literals;
+
+namespace
+{
+// Startup handoff re-prime bookkeeping, kept file-local so the experiment needs no
+// header change. A display modeset shortly after the startup hold was armed reopens
+// the HDMI sink and discards the prime, so the hold is armed again on display reset.
+// The window opens at the first hold of a file and is not renewed by re-arms, so a
+// display that keeps resetting cannot restart playback indefinitely.
+constexpr auto STARTUP_REPRIME_WINDOW = std::chrono::seconds(6);
+constexpr int STARTUP_RESTART_MAX = 2;
+std::mutex g_startupReprimeMutex;
+const void* g_startupReprimeOwner = nullptr;
+bool g_startupReprimePending = false;
+// Player-thread facts captured when the hold is armed; the display callbacks run on
+// another thread and must not read player state.
+bool g_startupReprimeCanRestart = false;
+// The sink reopen also discards the native audio already queued behind the prime, so
+// playback restarts from the held startup position instead of re-priming in place.
+int64_t g_startupRestartTime = -1;
+// Per-file restart window, reset only when a file is opened.
+const void* g_startupWindowOwner = nullptr;
+std::chrono::steady_clock::time_point g_startupWindowStart;
+int g_startupRestarts = 0;
+// The restart seek message itself: only that seek, once executed, re-runs startup.
+CStartupRestartSeek g_startupRestart;
+// Player thread only: set across the restart seek's FlushBuffers call, or carried
+// with that flush while it is deferred behind a pending lifecycle.
+const void* g_startupRestartFlush = nullptr;
+const void* g_startupRestartDeferred = nullptr;
+// Display reset with a restart keeps the clock paused until the player thread handles
+// the next seek or flush, so frames from the old position are not shown first. A new
+// display loss takes the pause over, so a late release cannot resume a newer hold.
+const void* g_startupRestartClockHeld = nullptr;
+
+void ReleaseStartupRestartClock(const void* owner, CDVDClock& clock)
+{
+  // The unpause stays under the mutex so it cannot interleave with a newer hold.
+  std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+  if (g_startupRestartClockHeld != owner)
+    return;
+  g_startupRestartClockHeld = nullptr;
+  clock.Pause(false);
+}
+
+void ClearStartupReprime(const void* owner)
+{
+  std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+  if (g_startupReprimeOwner == owner)
+  {
+    g_startupReprimeOwner = nullptr;
+    g_startupReprimePending = false;
+    g_startupRestartTime = -1;
+  }
+  // A display reset that read the cleared state must not queue a restart afterwards.
+  g_startupRestart.Invalidate(owner);
+}
+
+void ResetStartupWindow(const void* owner)
+{
+  std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+  if (g_startupReprimeOwner == owner)
+  {
+    g_startupReprimeOwner = nullptr;
+    g_startupReprimePending = false;
+    g_startupRestartTime = -1;
+  }
+  g_startupWindowOwner = owner;
+  g_startupWindowStart = {};
+  g_startupRestarts = 0;
+  g_startupRestart.Reset(owner);
+  if (g_startupRestartFlush == owner)
+    g_startupRestartFlush = nullptr;
+  if (g_startupRestartDeferred == owner)
+    g_startupRestartDeferred = nullptr;
+}
+
+CStartupRestartSeek::Take TakeStartupRestartMsg(const void* msg)
+{
+  std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+  return g_startupRestart.TakeMsg(msg);
+}
+
+void CancelStartupRestartSeek(const void* owner)
+{
+  std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+  g_startupRestart.OnFlush(owner);
+}
+
+// Requires g_startupReprimeMutex. The queued restart is excluded by message identity under
+// the queue lock, so a restart the player has already popped is not subtracted.
+CVideoSeekQueueState SeekQueueStateLocked(const void* owner, CDVDMessageQueue& messenger)
+{
+  CVideoSeekQueueState state;
+  state.userTimeSeeks = messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK, g_startupRestart.Excluded(owner));
+  state.userChapterSeeks = messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER);
+  return state;
+}
+} // namespace
 
 //------------------------------------------------------------------------------
 // selection streams
@@ -947,6 +1047,11 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
 
   m_item = file;
   m_playerOptions = options;
+  m_startupSyncPending = true;
+  m_clock.CancelStartupHold();
+  ClearStartupReprime(this);
+  ReleaseStartupRestartClock(this, m_clock);
+  ResetStartupWindow(this);
   m_processInfo->SetFullscreen(options.fullscreen);
   FinishActiveAreaProgress();
   m_detectorPlaybackId = aml_dv_detect_set_playback_file(file.GetDynPath(),
@@ -3015,6 +3120,27 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
                                         CSettings::SETTING_COREELEC_AMLOGIC_DV_AUDIO_SEAMLESSBRANCH);
       bool enableLavStyle = ((algoValue == 3) || (algoValue == 5));
       bool waitingForVideoPts = enableLavStyle && (m_CurrentVideo.id >= 0) && (m_CurrentVideo.starttime == DVD_NOPTS_VALUE);
+      const double firstAudioPts = m_VideoPlayerAudio->GetFirstSourcePts();
+      // Audio packets are quantized, so after a key-frame cut or resume seek the first
+      // audio frame may start up to one audio frame (32 ms AC3/EAC3) after the first
+      // video frame. The anchored clock then drops only that much leading video.
+      constexpr double startupAudioLeadTolerance = DVD_MSEC_TO_TIME(50);
+      const bool startupCodec = AEStartupPrime::IsPrimeCodec(m_CurrentAudio.hint.codec);
+      // Opt-in: without the setting the startup hold, prime and display-reset restart
+      // never run, so playback keeps the stock start.
+      const bool startupEnabled = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+          CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME);
+      const bool startupCandidate =
+          startupEnabled && m_startupSyncPending && !waitingForVideoPts &&
+          !m_pInputStream->IsRealtime() && m_playSpeed == DVD_PLAYSPEED_NORMAL &&
+          IsPassthrough() && firstAudioPts != DVD_NOPTS_VALUE && startupCodec;
+      const bool startupHandoff =
+          startupCandidate &&
+          (m_CurrentVideo.id < 0 ||
+           firstAudioPts <= m_CurrentVideo.starttime + startupAudioLeadTolerance);
+      if (startupCandidate && !startupHandoff)
+        CLog::Log(LOGINFO, "VideoPlayer::Sync - startup hold skipped, audio starts {:.3f}s after video",
+                  (firstAudioPts - m_CurrentVideo.starttime) / DVD_TIME_BASE);
 
       if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && m_CurrentVideo.packets > 0 &&
           m_playSpeed == DVD_PLAYSPEED_PAUSE)
@@ -3082,6 +3208,37 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
       }
 
       m_clock.Discontinuity(clock);
+      if (startupHandoff)
+      {
+        // Publish the owner before arming: a display loss racing the arm then still
+        // records a re-prime, which is dropped again if the arm fails.
+        const auto menus = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
+        const bool canRestart = CanSeek() && !IsInMenuInternal() &&
+                                (!menus || menus->IsTimeSearchAllowed());
+        {
+          std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+          if (g_startupWindowOwner != this)
+          {
+            g_startupWindowOwner = this;
+            g_startupWindowStart = {};
+            g_startupRestarts = 0;
+          }
+          if (g_startupWindowStart == std::chrono::steady_clock::time_point{})
+            g_startupWindowStart = std::chrono::steady_clock::now();
+          g_startupReprimeOwner = this;
+          g_startupReprimePending = false;
+          g_startupReprimeCanRestart = canRestart;
+        }
+        // The clock stays frozen at this position until AE commits the first
+        // native burst's presentation time, so video cannot move ahead of audio.
+        if (m_VideoPlayerAudio->ArmStartupSync())
+          SetCaching(CACHESTATE_DONE);
+        else
+        {
+          ClearStartupReprime(this);
+          CLog::Log(LOGDEBUG, "VideoPlayer::Sync - startup hold unavailable");
+        }
+      }
       m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_INSYNC;
       m_videoRecoveryStartPts = DVD_NOPTS_VALUE;
       m_videoRecoveryStartTime = DVD_NOPTS_VALUE;
@@ -3093,6 +3250,7 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
       // This prevents audio from syncing to garbage during video startup
       if (!waitingForVideoPts)
       {
+        m_startupSyncPending = false;
         m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
         m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
         m_VideoPlayerAudio->SendMessage(
@@ -3942,6 +4100,8 @@ void CVideoPlayer::OnExit()
   // clean up all selection streams
   m_SelectionStreams.Clear(STREAM_NONE, STREAM_SOURCE_NONE);
 
+  // A queued restart seek is discarded below and would leave its clock pause behind.
+  ReleaseStartupRestartClock(this, m_clock);
   m_messenger.End();
 
   CFFmpegLog::ClearLogLevel();
@@ -3997,16 +4157,19 @@ void CVideoPlayer::CompleteFileReplacement()
 
   m_SelectionStreams.Clear(STREAM_NONE, STREAM_SOURCE_NONE);
 
+  // The replacement file starts like a fresh open: its first sync runs the startup handoff.
+  m_startupSyncPending = true;
+  ResetStartupWindow(this);
+
   Prepare();
 }
 
 CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState()
 {
   // The recovery seek has its own message type so it cannot coalesce away a user seek.
-  CVideoSeekQueueState state;
-  state.userTimeSeeks = m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK);
-  state.userChapterSeeks = m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER);
-  return state;
+  // A queued startup restart seek is player bookkeeping and must never supersede user input.
+  std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+  return SeekQueueStateLocked(this, m_messenger);
 }
 
 std::optional<double> CVideoPlayer::GetVideoRecoveryStartupPosition() const
@@ -4160,6 +4323,25 @@ void CVideoPlayer::HandleMessages()
              pMsg->IsType(CDVDMsg::PLAYER_VIDEO_RECOVERY_SEEK))
     {
       CDVDMsgPlayerSeek& msg(*std::static_pointer_cast<CDVDMsgPlayerSeek>(pMsg));
+      // Taken at entry so a rejected or superseded restart seek drops its marker.
+      const auto restartTake = TakeStartupRestartMsg(pMsg.get());
+      const bool startupRestartSeek = restartTake == CStartupRestartSeek::Take::Run;
+      // Also covers a dropped or rejected restart seek, which has no flush.
+      struct ClockRelease
+      {
+        CVideoPlayer* player;
+        ~ClockRelease() { ReleaseStartupRestartClock(player, player->m_clock); }
+      } clockRelease{this};
+      if (restartTake == CStartupRestartSeek::Take::Drop ||
+          (startupRestartSeek && m_playSpeed != DVD_PLAYSPEED_NORMAL))
+      {
+        // A seek or flush since the display reset, or pause/trickplay: do not rewind
+        // behind the user.
+        CLog::Log(LOGINFO, "VideoPlayer: startup restart seek dropped, speed {} superseded {}",
+                  m_playSpeed, restartTake == CStartupRestartSeek::Take::Drop);
+        m_processInfo->SetStateSeeking(false);
+        continue;
+      }
 
       if (!msg.IsVideoRecovery())
         m_videoRecoveryGate.CancelPending();
@@ -4301,6 +4483,8 @@ void CVideoPlayer::HandleMessages()
         m_State.dts = start;
         m_State.lastSeek = m_clock.GetAbsoluteClock();
 
+        if (startupRestartSeek)
+          g_startupRestartFlush = this;
         FlushBuffers(start, msg.GetAccurate(), msg.GetSync(),
                      [this, start, time, trickplay = msg.GetTrickPlay()] {
           CLog::Log(LOGDEBUG, LOGVIDEO, "CVideoPlayer::HandleMessages: flush buffers: dts:{:.3f} lastSeek:{:.3f} clock:{:.3f}", start / 1000000., m_State.lastSeek / 1000000.0, m_clock.GetClock() / 1000000.0);
@@ -4312,6 +4496,9 @@ void CVideoPlayer::HandleMessages()
           RecallSubtitlesAfterSeek(start, time);
           FinishSeek(trickplay);
         }, true);
+        // A deferred nested flush must not carry the restart to an unrelated flush.
+        if (g_startupRestartFlush == this)
+          g_startupRestartFlush = nullptr;
       }
       else if (m_pDemuxer && m_pDemuxer->WasSeekRejectedWithoutChange())
       {
@@ -4667,6 +4854,9 @@ void CVideoPlayer::HandleMessages()
       m_processInfo->SetFrameAdvance(false);
 
       m_playSpeed = speed;
+      // A display reset re-primes only normal-speed startup playback.
+      if (speed != DVD_PLAYSPEED_NORMAL)
+        ClearStartupReprime(this);
 
       m_caching = CACHESTATE_DONE;
       if (WaitForActiveAreaDetection())
@@ -6079,6 +6269,13 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
 void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, std::function<void()> complete,
                                bool preserveSubtitleGeometry)
 {
+  m_startupSyncPending = false;
+  m_clock.CancelStartupHold();
+  ClearStartupReprime(this);
+  // A restart seek still queued would rewind behind this flush; its own flush has
+  // already taken the marker.
+  CancelStartupRestartSeek(this);
+  ReleaseStartupRestartClock(this, m_clock);
 #if defined(HAS_LIBAMCODEC)
   aml_subtitle_active_area_invalidate(preserveSubtitleGeometry, true);
 #endif
@@ -6092,10 +6289,20 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, std::funct
       return;
     }
     m_deferredFlush = DeferredFlush{pts, accurate, sync, std::move(complete), preserveSubtitleGeometry};
+    // The restart intent travels with this deferred flush (single slot).
+    g_startupRestartDeferred = std::exchange(g_startupRestartFlush, nullptr) == this ? this : nullptr;
     return;
   }
   m_pendingFlush.emplace();
   m_pendingFlush->complete = std::move(complete);
+  if (g_startupRestartFlush == this)
+  {
+    // This is the restart seek queued by a display reset during startup: the next
+    // sync runs the startup handoff (and its prime) again.
+    g_startupRestartFlush = nullptr;
+    m_startupSyncPending = true;
+    CLog::Log(LOGINFO, "CVideoPlayer::FlushBuffers - restarting startup handoff after display reset");
+  }
   CLog::Log(LOGDEBUG, "CVideoPlayer::FlushBuffers - flushing buffers");
 
   m_videoRecoveryGate.OnFlush();
@@ -6207,6 +6414,8 @@ void CVideoPlayer::CancelParentLifecycle()
   ++m_videoRecoveryGeneration;
   m_pendingFlush.reset();
   m_deferredFlush.reset();
+  if (g_startupRestartDeferred == this)
+    g_startupRestartDeferred = nullptr;
   m_rendererRetirement.reset();
 }
 
@@ -6250,6 +6459,11 @@ bool CVideoPlayer::ContinueParentLifecycle()
     {
       auto deferred = std::move(*m_deferredFlush);
       m_deferredFlush.reset();
+      if (g_startupRestartDeferred == this)
+      {
+        g_startupRestartDeferred = nullptr;
+        g_startupRestartFlush = this;
+      }
       FlushBuffers(deferred.pts, deferred.accurate, deferred.sync, std::move(deferred.complete),
                    deferred.preserveSubtitleGeometry);
       return false;
@@ -7772,7 +7986,37 @@ void CVideoPlayer::UpdateVideoRender(bool video)
 void CVideoPlayer::OnLostDisplay()
 {
   CLog::Log(LOGINFO, "VideoPlayer: OnLostDisplay received");
+  bool owned = false;
+  {
+    std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+    // The display pause below takes over a restart clock hold; reset decides again.
+    if (g_startupRestartClockHeld == this)
+      g_startupRestartClockHeld = nullptr;
+    owned = g_startupReprimeOwner == this && g_startupWindowOwner == this &&
+            std::chrono::steady_clock::now() - g_startupWindowStart < STARTUP_REPRIME_WINDOW;
+  }
+  if (owned)
+  {
+    // The clock is still held at the startup position here. Read outside the re-prime
+    // mutex: the lock order is state section, then re-prime mutex.
+    const int64_t heldTime = GetTime();
+    std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+    owned = g_startupReprimeOwner == this;
+    if (owned)
+    {
+      g_startupReprimePending = true;
+      // Negative while the prime leads pts 0; restart from the stream start then.
+      g_startupRestartTime = std::max<int64_t>(heldTime, 0);
+      CLog::Log(LOGINFO, "VideoPlayer: display lost during startup, re-prime on reset");
+    }
+  }
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
+  // Only while a startup prime is owned: the audio thread is usually parked in
+  // AddPackets on a full sink and would read the pause only at its ~2.4s deadline -
+  // after a modeset this long has already reset the display and re-armed the startup
+  // hold, which that late pause then cancels. The wake changes no player state.
+  if (owned)
+    m_VideoPlayerAudio->WakeForMessages();
   m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
   m_clock.Pause(true);
   m_displayLost = true;
@@ -7786,9 +8030,114 @@ void CVideoPlayer::OnResetDisplay()
     return;
 
   CLog::Log(LOGINFO, "VideoPlayer: OnResetDisplay received");
+  // Eligibility (codec, passthrough, normal speed, seekability) was captured on the
+  // player thread when the hold was armed; player state is not read here.
+  bool reprime = false;
+  bool restartEligible = false;
+  int64_t restartTime = -1;
+  uint64_t restartGeneration = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+    if (g_startupReprimeOwner == this && g_startupReprimePending)
+    {
+      g_startupReprimePending = false;
+      reprime = true;
+      restartGeneration = g_startupRestart.Generation();
+      restartTime = g_startupRestartTime;
+      g_startupRestartTime = -1;
+      restartEligible = g_startupReprimeCanRestart && restartTime >= 0 &&
+                        g_startupRestarts < STARTUP_RESTART_MAX;
+    }
+  }
+  if (!reprime)
+  {
+    m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
+    m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
+    m_clock.Pause(false);
+    m_displayLost = false;
+    m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
+    return;
+  }
+
+  // A startup prime owned this display loss. The clock must run again before the hold
+  // can freeze it; the hold is armed before the streams resume so AE restarts sync and
+  // primes the reopened sink. A restart keeps it paused until the restart seek is handled.
+  bool restart = false;
+  bool superseded = false;
+  const char* restartResult = "ineligible";
+  {
+    // Lock order: state section, then re-prime mutex. Admission is revalidated and the
+    // seek queued under both, so a flush or user seek cannot slip in between.
+    std::unique_lock<CCriticalSection> lock(m_StateSection);
+    std::lock_guard<std::mutex> restartLock(g_startupReprimeMutex);
+    if (g_startupRestart.HasLiveRestart(this))
+    {
+      // An earlier display reset's restart seek is still queued; it restarts from the same
+      // held position and keeps its restart semantics, so it is not replaced.
+      restart = true;
+      restartResult = "kept-queued";
+      g_startupRestartClockHeld = this;
+    }
+    else if (g_startupRestart.Generation() != restartGeneration)
+    {
+      // A flush, speed change or re-arm failure since this reset read the startup state;
+      // checked whether or not a restart is eligible, so a cleared startup is not re-armed.
+      restartResult = "superseded";
+      superseded = true;
+    }
+    else if (restartEligible && SeekQueueStateLocked(this, m_messenger).HasQueuedUserSeek())
+      // A user seek already queued would run first and then be rewound by the restart.
+      restartResult = "user-seek-queued";
+    else if (restartEligible)
+    {
+      CDVDMsgPlayerSeek::CMode mode;
+      mode.time = static_cast<double>(restartTime);
+      mode.backward = true;
+      mode.accurate = true;
+      mode.trickplay = false;
+      // GetTime() excludes EDL cuts.
+      mode.restore = true;
+      mode.sync = true;
+      auto request = std::make_shared<CDVDMsgPlayerSeek>(mode);
+      restartResult = "outstanding";
+      if (g_startupRestart.Queue(this, request.get(), restartGeneration))
+      {
+        if (m_messenger.Put(request) == MSGQ_OK)
+        {
+          restart = true;
+          restartResult = "queued";
+          g_startupRestartClockHeld = this;
+          ++g_startupRestarts;
+          m_pendingLargeSkip.reset();
+        }
+        else
+        {
+          g_startupRestart.Abandon(request.get());
+          restartResult = "rejected";
+        }
+      }
+    }
+  }
+  CLog::Log(LOGINFO, "VideoPlayer: startup reset restart_time={} restart={} ({})", restartTime,
+            restart, restartResult);
+  if (!restart)
+  {
+    {
+      std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
+      if (g_startupRestartClockHeld == this)
+        g_startupRestartClockHeld = nullptr;
+    }
+    m_clock.Pause(false);
+    if (superseded)
+      // The startup state this reset read is gone; that seek or flush owns the start now.
+      CLog::Log(LOGINFO, "VideoPlayer: startup hold not re-armed, superseded after display reset");
+    else if (m_VideoPlayerAudio->ArmStartupSync())
+      CLog::Log(LOGINFO, "VideoPlayer: startup hold re-armed after display reset");
+    else
+      CLog::Log(LOGINFO, "VideoPlayer: startup hold re-arm unavailable after display reset");
+  }
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
   m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
-  m_clock.Pause(false);
   m_displayLost = false;
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
 }

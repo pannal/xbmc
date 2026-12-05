@@ -18,6 +18,7 @@ set(SOURCES AEResampleFactory.cpp
             Utils/AEDeviceInfo.cpp
             Utils/AELimiter.cpp
             Utils/AEPackIEC61937.cpp
+            Utils/AEStartupPrime.cpp
             Utils/AEStreamInfo.cpp
             Utils/AEUtil.cpp
             Utils/PackerMAT.cpp)
@@ -53,6 +54,7 @@ set(HEADERS AEResampleFactory.h
             Utils/AELimiter.h
             Utils/AEPackIEC61937.h
             Utils/AERingBuffer.h
+            Utils/AEStartupPrime.h
             Utils/AEStreamData.h
             Utils/AEStreamInfo.h
             Utils/AEUtil.h

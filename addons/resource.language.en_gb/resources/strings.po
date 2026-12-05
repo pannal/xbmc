@@ -25898,6 +25898,30 @@ msgctxt "#55012"
 msgid "Disable dialogue normalisation during DTS and DTS-HD passthrough, including DTS:X. Only tracks that use it become louder."
 msgstr ""
 
+#. Setting label for the passthrough startup prime
+#: system/settings/settings.xml
+msgctxt "#55013"
+msgid "Prime receiver before AC3 / EAC3 / DTS / TrueHD playback (experimental)"
+msgstr ""
+
+#. Setting help for the passthrough startup prime
+#: system/settings/settings.xml
+msgctxt "#55014"
+msgid "Some receivers mute the first second of a new bitstream while they lock on. When starting AC3, EAC3, DTS or TrueHD passthrough, send encoded silence in the same format first (1.5 seconds by default, see Receiver prime length), so the start of the soundtrack is heard. DTS-HD MA, DTS-HD HRA and DTS:X are primed with silent frames of the same type, other DTS-HD streams with silent DTS core frames. 48 kHz TrueHD and Dolby Atmos are primed with silent TrueHD frames in the layout of the content. Playback may start slightly later. PCM is not affected. Tested with only a few receivers; turn off if audio starts late or drops out."
+msgstr ""
+
+#. Setting label for the passthrough startup prime length
+#: system/settings/settings.xml
+msgctxt "#55015"
+msgid "Receiver prime length"
+msgstr ""
+
+#. Setting help for the passthrough startup prime length
+#: system/settings/settings.xml
+msgctxt "#55016"
+msgid "How much encoded silence to send before AC3, EAC3, DTS or TrueHD passthrough starts. Receivers that take longer to lock on need more; some need over 2.5 seconds for TrueHD. Playback starts later by the same amount."
+msgstr ""
+
 #. "Dolby Vision"
 #: system/settings/settings.xml
 msgctxt "#60001"
