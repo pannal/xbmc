@@ -393,12 +393,20 @@ bool ParseXllChannelSet(const uint8_t* data,
   return !bits.Failed() && bits.Pos() + 16 <= headerSize * 8;
 }
 
+struct DtsXData
+{
+  unsigned int sourceOffset = 0; // bytes from the XLL sync word
+  unsigned int offset = 0;
+  unsigned int size = 0;
+};
+
 // Rewrites an XLL frame with the source's headers and zero residuals in every segment.
 // The data after the band data (DTS:X metadata) is kept, so the stream type is unchanged.
 bool SilentXllFrame(const uint8_t* data,
                     unsigned int size,
                     bool oneToOne,
-                    std::vector<uint8_t>& out)
+                    std::vector<uint8_t>& out,
+                    DtsXData& dtsX)
 {
   CBitReader bits(data, size);
   if (bits.Read(32) != 0x41A29547 || bits.Read(4) != 0)
@@ -505,6 +513,7 @@ bool SilentXllFrame(const uint8_t* data,
   out.insert(out.end(), naviBits.begin(), naviBits.end());
   out.insert(out.end(), segmentData.begin(), segmentData.end());
   out.resize((out.size() + 3) & ~3u, 0);
+  dtsX = {tailStart, static_cast<unsigned int>(out.size()), tailSize};
   out.insert(out.end(), data + tailStart, data + tailStart + tailSize);
   out.resize((out.size() + 3) & ~3u, 0);
 
@@ -732,7 +741,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
   const unsigned int assetSize = bits.Read(sizeBits) + 1;
 
   // Audio asset descriptor
-  bits.Read(9); // descriptor size
+  const unsigned int descriptorEnd = bits.Pos() + 8 * (bits.Read(9) + 1);
   bits.Read(3); // asset index
   bool oneToOne = false;
   bool embeddedStereo = false;
@@ -838,8 +847,28 @@ bool SilentExtensionSubstream(const uint8_t* data,
       assetSize > exssSize - headerSize)
     return false;
 
+  // DTS:X encoders follow the DTS-HD stream ID with where the DTS:X data starts in the
+  // XLL frame (14 bits, in 4-byte units) and, 26 bits later, its size (13 bits, in
+  // 4-byte units, less 6). The silent band data is shorter, so the start moves, and a
+  // stale start leaves the receiver's DTS:X decoder misreading every prime frame. That
+  // costs ~0.5 s of the real stream while it recovers. Both fields are checked
+  // against the source before the start is rewritten.
+  const unsigned int reservedBits = 16 * PopCount(extensions & 0xC00); // RSV1, RSV2
+  const unsigned int dtsXOffsetPos = bits.Pos() + reservedBits + 3 + 7;
+  const unsigned int dtsXSizePos = dtsXOffsetPos + 14 + 26;
+  const bool hasDtsXFields = dtsXSizePos + 13 <= descriptorEnd;
+  unsigned int dtsXOffset = 0, dtsXSize = 0;
+  if (hasDtsXFields)
+  {
+    bits.Skip(dtsXOffsetPos - bits.Pos());
+    dtsXOffset = bits.Read(14);
+    bits.Read(26);
+    dtsXSize = bits.Read(13);
+  }
+
   std::vector<uint8_t> xll;
-  if (!SilentXllFrame(data + headerSize, xllSize, oneToOne, xll))
+  DtsXData dtsX;
+  if (!SilentXllFrame(data + headerSize, xllSize, oneToOne, xll, dtsX))
     return false;
 
   out.assign(data, data + headerSize);
@@ -853,6 +882,10 @@ bool SilentExtensionSubstream(const uint8_t* data,
     PutBits(out.data(), xllDelayPos, xllDelayBits, 0);
     PutBits(out.data(), xllSyncOffsetPos, sizeBits, 0);
   }
+  if (hasDtsXFields && !bits.Failed() && dtsX.size >= 24 && dtsX.size % 4 == 0 &&
+      dtsX.sourceOffset % 4 == 0 && dtsXOffset == dtsX.sourceOffset / 4 &&
+      dtsXSize == dtsX.size / 4 - 6)
+    PutBits(out.data(), dtsXOffsetPos, 14, dtsX.offset / 4);
   PutCrc16(out.data() + 5, headerSize - 7);
   out.insert(out.end(), xll.begin(), xll.end());
   return true;
