@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
+#include "cores/AudioEngine/Utils/PackerMAT.h"
 #include "utils/EndianSwap.h"
 #include "utils/MemUtils.h"
 #include "utils/log.h"
@@ -370,6 +372,100 @@ std::vector<std::vector<uint8_t>> EncodeSilence(const SilenceParams& p, unsigned
   av_frame_free(&frame);
   avcodec_free_context(&ctx);
   return frames;
+}
+// TrueHD has no on-device encoder, so its silence is built from silent 48 kHz 5.1 TrueHD
+// access units and assembled into MAT frames exactly as the passthrough codec does.
+
+constexpr uint8_t MAT_START_CODE[20] = {0x07, 0x9E, 0x00, 0x03, 0x84, 0x01, 0x01,
+                                        0x01, 0x80, 0x00, 0x56, 0xA5, 0x3B, 0xF4,
+                                        0x81, 0x83, 0x49, 0x80, 0x77, 0xE0};
+
+// Timeline used when the content's first access unit cannot be found.
+constexpr uint16_t TRUEHD_SILENCE_TIMING = 0xFFD8;
+// 2.2 s, the length of the silence the prime was first measured with.
+constexpr size_t TRUEHD_SILENCE_UNITS = 2640;
+
+// Reads input_timing of the first access unit in the content's first MAT frame, and the
+// offset of that unit. content starts with the IEC 61937 burst header the passthrough
+// codec reserves.
+bool FindTrueHDContentTiming(const uint8_t* content,
+                             unsigned int contentSize,
+                             uint16_t& first,
+                             unsigned int& unit)
+{
+  constexpr unsigned int mat = 8;
+  if (!content || contentSize < mat + 28 ||
+      memcmp(content + mat, MAT_START_CODE, sizeof(MAT_START_CODE)) != 0)
+    return false;
+  // A frame that is not the stream's first may begin with padding of the previous unit.
+  unsigned int au = mat + sizeof(MAT_START_CODE);
+  while (au + 8 <= contentSize && content[au] == 0 && content[au + 1] == 0)
+    au += 2;
+  if (au + 8 > contentSize || memcmp(content + au + 4, "\xF8\x72\x6F\xBA", 4) != 0)
+    return false;
+  first = static_cast<uint16_t>(content[au + 2] << 8 | content[au + 3]);
+  unit = au;
+  return true;
+}
+
+std::vector<std::vector<uint8_t>> LoadTrueHDSilence(std::string& source,
+                                                    const uint8_t* content,
+                                                    unsigned int contentSize,
+                                                    unsigned int codecMs)
+{
+  std::vector<std::vector<uint8_t>> out;
+  // TrueHD decoders restart (re-muting for most of a second) at the content's first restart
+  // header unless the silence ran on the same timeline, so the units sent end one unit
+  // before the content's first unit, with input and output timing both on that timeline.
+  // Each 20 ms MAT frame carries 24 units of 40 samples (48 kHz).
+  const size_t sent = static_cast<size_t>((codecMs + 19) / 20) * 24;
+  uint16_t first = 0;
+  unsigned int unit = 0;
+  const bool timed = FindTrueHDContentTiming(content, contentSize, first, unit);
+  const size_t units = timed ? sent : 0;
+  const size_t total = std::max(TRUEHD_SILENCE_UNITS, sent);
+  const uint16_t start = timed ? static_cast<uint16_t>(first - 40 * sent) : TRUEHD_SILENCE_TIMING;
+  // The built-in units are 5.1. Content with more substreams (7.1, Atmos) gets silence in
+  // its own layout, or receivers relock when the content's own layout arrives.
+  AEStartupPrime::TrueHDLayout layout;
+  const bool own = timed &&
+                   AEStartupPrime::ParseTrueHDLayout(content + unit, contentSize - unit, layout) &&
+                   layout.substreams.size() > 2;
+  std::vector<uint8_t> data;
+  if (own)
+  {
+    for (size_t k = 0; k < total; ++k)
+      AEStartupPrime::AppendTrueHDSilenceUnit(data, layout, k,
+                                              static_cast<uint16_t>(start + 40 * k));
+  }
+  else
+    data = AEStartupPrime::MakeTrueHDSilence(total, start);
+  source = own ? fmt::format("generated layout substreams={}", layout.substreams.size())
+               : "generated";
+  CAEStreamParser parser;
+  parser.SetSyncFamily(CAEStreamParser::SyncFamily::TrueHD);
+  CPackerMAT mat;
+  uint8_t* buf = nullptr;
+  unsigned int cap = 0;
+  size_t off = 0;
+  while (off < data.size())
+  {
+    unsigned int size = cap;
+    // The parser emits at most one packet per call, so feed no more than the
+    // smallest unit per call or it buffers units it never returns.
+    const unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(16, data.size() - off));
+    const int used = parser.AddData(data.data() + off, chunk, &buf, &size);
+    cap = std::max(cap, size);
+    if (used <= 0 && size == 0)
+      break;
+    off += std::max(used, 0);
+    if (size > 0 && mat.PackTrueHD(buf, size))
+      out.push_back(mat.GetOutputFrame());
+  }
+  delete[] buf;
+  source += fmt::format(" bytes={} retimed_to={} units={}", data.size(),
+                        units ? std::to_string(first) : "none", units);
+  return out;
 }
 } // unnamed namespace
 
@@ -1288,7 +1384,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       g_startupPrimePending && frames > 0)
   {
     g_startupPrimePending = false;
-    // The player only arms the hold for AC-3/E-AC-3/DTS when the opt-in setting is on;
+    // The player only arms the hold for AC-3/E-AC-3/DTS/TrueHD when the opt-in setting is on;
     // the sink re-checks the type so no other format is ever primed.
     const unsigned int codecMs =
         AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type) ? AEStartupPrime::PRIME_MS
@@ -1323,6 +1419,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       }
       else
         source = "dts-frame-unsupported";
+    }
+    else if (codecMs > 0 && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+    {
+      // The silence and its retiming are 48 kHz only.
+      if (contentRate == 48000)
+        silence = LoadTrueHDSilence(source, buffer[0], frames, codecMs);
+      else
+        source = fmt::format("truehd-rate-{}", contentRate);
     }
     else if (codecMs > 0)
     {
