@@ -52,6 +52,7 @@ STUBS = r"""
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -124,6 +125,7 @@ struct Port : CSinkControlProtocol {
     return true;
   }
 };
+std::atomic<unsigned int> g_startupPrimeCancel{0};
 struct CActiveAE {
   enum Mode { MODE_PCM, MODE_RAW, MODE_TRANSCODE } m_mode = MODE_PCM;
   struct Buffer { void Flush() {} } *m_sinkBuffers = nullptr, *m_vizBuffers = nullptr;
@@ -139,6 +141,10 @@ struct CActiveAE {
   void ReleasePausedSinkSamples() {}
   AEAudioFormat m_sinkRequestFormat, m_sinkFormat;
   CEngineStats m_stats;
+  // Startup-prime hooks: every flush cancels a pending startup sync and prime.
+  std::list<CActiveAEStream*> m_streams;
+  int startupCancels = 0;
+  void CancelStartupSync(CActiveAEStream*) { ++startupCancels; }
   bool FlushEngine();
   bool InitSink();
 };
@@ -152,6 +158,7 @@ int main() {
   auto& port = ae.m_sink.m_controlPort;
   CActiveAEStream stream;
   stats.AddStream(stream.m_id);
+  ae.m_streams.push_back(&stream);
   auto near = [](double x, double expected) { assert(std::abs(x - expected) < 1e-6); };
   auto check = [&](double buffered, double latency) {
     AEDelayStatus d;
@@ -185,7 +192,10 @@ int main() {
     port.sink.format.m_streamInfo.m_sampleRate = 48000;
     port.sink.latency = .012f;
     port.sink.cacheTotal = .050f;
+    const auto cancels = ae.startupCancels;
+    const unsigned primeCancels = g_startupPrimeCancel;
     assert(ae.FlushEngine() && !ae.m_sinkFlushPending);
+    assert(ae.startupCancels == cancels + 1 && g_startupPrimeCancel > primeCancels);
     assert(ae.InitSink() == (result == Port::OK));
     if (result != Port::OK) {
       previousLatency = 0;

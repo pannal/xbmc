@@ -44,6 +44,19 @@ struct SinkReply
   bool hasVolume;
 };
 
+struct StartupRequest
+{
+  uint64_t epoch;
+  unsigned int streamId;
+  double pts;
+};
+
+struct StartupCommit
+{
+  StartupRequest request;
+  AEDelayStatus status;
+};
+
 class CSinkControlProtocol : public Protocol
 {
 public:
@@ -62,6 +75,8 @@ public:
     TIMEOUT,
     SETSILENCETIMEOUT,
     SETNOISETYPE,
+    STARTUPDELAY,
+    CANCELSTARTUP,
     PAUSE,
     PAUSED,
   };
@@ -70,6 +85,8 @@ public:
     ACC,
     ERR,
     STATS,
+    STARTUPCOMMIT,
+    STARTUPFAILED,
   };
 };
 
@@ -138,6 +155,10 @@ protected:
   std::chrono::milliseconds m_extSilenceTimeout;
   bool m_extAppFocused;
   bool m_extStreaming;
+  bool m_startupHold{false};
+  void FailStartupHandoff();
+  StartupRequest m_startupRequest{};
+  XbmcThreads::EndTime<> m_startupDeadline;
   bool m_extPaused{false};
   bool m_pauseBridge{false};
   CAEQueuedAudioTracker m_queuedAudio;
