@@ -57,6 +57,26 @@ TEST(TestAEStartupPrime, SettingIsVisibleAndDefaultsOff)
   EXPECT_NE(nullptr, setting->FirstChildElement("control"));
 }
 
+TEST(TestAEStartupPrime, LengthSettingMatchesTheSinkBounds)
+{
+  CXBMCTinyXML2 doc;
+  ASSERT_TRUE(doc.LoadFile(XBMC_REF_FILE_PATH("system/settings/settings.xml")));
+  const auto* setting =
+      FindSetting(doc.RootElement(), CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS);
+  ASSERT_NE(nullptr, setting);
+  EXPECT_STREQ("integer", setting->Attribute("type"));
+  EXPECT_STREQ(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME, setting->Attribute("parent"));
+  const auto* def = setting->FirstChildElement("default");
+  ASSERT_NE(nullptr, def);
+  EXPECT_EQ(std::to_string(AEStartupPrime::DEFAULT_PRIME_MS), def->GetText());
+  const auto* constraints = setting->FirstChildElement("constraints");
+  ASSERT_NE(nullptr, constraints);
+  EXPECT_EQ(std::to_string(AEStartupPrime::MIN_PRIME_MS),
+            constraints->FirstChildElement("minimum")->GetText());
+  EXPECT_EQ(std::to_string(AEStartupPrime::MAX_PRIME_MS),
+            constraints->FirstChildElement("maximum")->GetText());
+}
+
 TEST(TestAEStartupPrime, OnlyAc3Eac3DtsAndTrueHDCodecsArePrimed)
 {
   for (AVCodecID codec : {AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_DTS, AV_CODEC_ID_TRUEHD})
@@ -428,9 +448,10 @@ TEST(TestAEStartupPrime, UnsupportedDtsFramesAreRejected)
 TEST(TestAEStartupPrime, DtsSilenceCoversThePrimeForTheShortestFrames)
 {
   for (const unsigned int rate : {32000u, 44100u, 48000u, 96000u, 192000u})
-    EXPECT_GE(AEStartupPrime::DtsPrimeFrames(rate) * 256 * 1000,
-              uint64_t{AEStartupPrime::PRIME_MS} * rate)
-        << rate;
+    for (const unsigned int ms : {AEStartupPrime::MIN_PRIME_MS, AEStartupPrime::DEFAULT_PRIME_MS,
+                                  AEStartupPrime::MAX_PRIME_MS})
+      EXPECT_GE(AEStartupPrime::DtsPrimeFrames(rate, ms) * 256 * 1000, uint64_t{ms} * rate)
+          << rate << " " << ms;
 }
 
 namespace
@@ -462,7 +483,7 @@ AEStartupPrime::PrimeResult Prime(size_t count,
                                   const bool& cancelled)
 {
   return AEStartupPrime::WritePrimeBursts(
-      count, AEStartupPrime::MaxPrimeFrames(sinkRate), [&cancelled] { return cancelled; },
+      count, AEStartupPrime::MaxPrimeFrames(sinkRate, AEStartupPrime::DEFAULT_PRIME_MS), [&cancelled] { return cancelled; },
       [burstFrames](size_t) { return burstFrames; },
       [&sink](unsigned int offset, unsigned int remaining)
       { return sink.Write(offset, remaining); });
@@ -489,10 +510,10 @@ TEST(TestAEStartupPrime, WholeBurstsNeverPassTheRequestedDuration)
     EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop) << c.sinkRate;
     EXPECT_EQ(c.bursts, result.bursts) << c.sinkRate;
     EXPECT_EQ(static_cast<uint64_t>(c.bursts) * c.burstFrames, result.sinkFrames) << c.sinkRate;
-    EXPECT_LE(result.sinkFrames * 1000, uint64_t{AEStartupPrime::PRIME_MS} * c.sinkRate)
+    EXPECT_LE(result.sinkFrames * 1000, uint64_t{AEStartupPrime::DEFAULT_PRIME_MS} * c.sinkRate)
         << c.sinkRate;
     EXPECT_GT((result.sinkFrames + c.burstFrames) * 1000,
-              uint64_t{AEStartupPrime::PRIME_MS} * c.sinkRate)
+              uint64_t{AEStartupPrime::DEFAULT_PRIME_MS} * c.sinkRate)
         << c.sinkRate;
   }
 }
@@ -556,7 +577,7 @@ TEST(TestAEStartupPrime, OverlongWriteIsTreatedAsAFailure)
 {
   const bool cancelled = false;
   const auto result = AEStartupPrime::WritePrimeBursts(
-      4, AEStartupPrime::MaxPrimeFrames(48000), [&cancelled] { return cancelled; },
+      4, AEStartupPrime::MaxPrimeFrames(48000, AEStartupPrime::DEFAULT_PRIME_MS), [&cancelled] { return cancelled; },
       [](size_t) { return 1536u; }, [](unsigned int, unsigned int remaining)
       { return remaining + 1; });
   EXPECT_EQ(AEStartupPrime::PrimeStop::WriteFailed, result.stop);
@@ -568,7 +589,7 @@ TEST(TestAEStartupPrime, AccumulatedFramesAreConsumedWithoutWriting)
   FakeSink sink;
   const bool cancelled = false;
   const auto result = AEStartupPrime::WritePrimeBursts(
-      4, AEStartupPrime::MaxPrimeFrames(192000), [&cancelled] { return cancelled; },
+      4, AEStartupPrime::MaxPrimeFrames(192000, AEStartupPrime::DEFAULT_PRIME_MS), [&cancelled] { return cancelled; },
       [](size_t i) { return i % 2 ? 6144u : 0u; }, [&sink](unsigned int offset, unsigned int n)
       { return sink.Write(offset, n); });
   EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop);
@@ -908,4 +929,39 @@ TEST(TestAEStartupPrime, TrueHDAtmosSilenceKeepsTheContentLayoutAndChecksums)
     p += len;
   }
   EXPECT_EQ(p, out.size());
+}
+
+TEST(TestAEStartupPrime, PrimeLengthIsClampedToTheSettingRange)
+{
+  EXPECT_EQ(AEStartupPrime::MIN_PRIME_MS, AEStartupPrime::ClampPrimeMs(0));
+  EXPECT_EQ(AEStartupPrime::MIN_PRIME_MS, AEStartupPrime::ClampPrimeMs(-1));
+  EXPECT_EQ(1750u, AEStartupPrime::ClampPrimeMs(1750));
+  EXPECT_EQ(AEStartupPrime::MAX_PRIME_MS, AEStartupPrime::ClampPrimeMs(60000));
+}
+
+TEST(TestAEStartupPrime, BurstCapFollowsThePrimeLength)
+{
+  for (const unsigned int ms : {500u, 1500u, 2000u, 3000u})
+  {
+    FakeSink sink;
+    const auto result = AEStartupPrime::WritePrimeBursts(
+        1024, AEStartupPrime::MaxPrimeFrames(48000, ms), [] { return false; },
+        [](size_t) { return 1536u; },
+        [&sink](unsigned int offset, unsigned int remaining)
+        { return sink.Write(offset, remaining); });
+    EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop) << ms;
+    EXPECT_LE(result.sinkFrames * 1000, uint64_t{ms} * 48000) << ms;
+    EXPECT_GT((result.sinkFrames + 1536) * 1000, uint64_t{ms} * 48000) << ms;
+  }
+}
+
+TEST(TestAEStartupPrime, TrueHDPrimeUnitsMatchTheWrittenMatBursts)
+{
+  // A MAT burst is 20 ms (3840 frames at 192 kHz) of 24 units; the units placed before the
+  // content's timeline must be exactly those the burst cap lets through.
+  for (unsigned int ms = AEStartupPrime::MIN_PRIME_MS; ms <= AEStartupPrime::MAX_PRIME_MS;
+       ms += 250)
+    EXPECT_EQ(AEStartupPrime::MaxPrimeFrames(192000, ms) / 3840 * 24,
+              AEStartupPrime::TrueHDPrimeUnits(ms))
+        << ms;
 }
