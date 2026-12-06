@@ -136,6 +136,7 @@ protected:
   void OpenSink();
   void ReturnBuffers(bool preserve = false);
   void SetPaused(bool paused);
+  void ResetStreamState();
   void SetSilenceTimer();
   bool NeedIECPacking();
 
@@ -180,6 +181,9 @@ protected:
   float m_volume;
   int m_sinkLatency;
   std::unique_ptr<CAEBitstreamPacker> m_packer;
+  struct TrueHDPause;
+  std::unique_ptr<TrueHDPause> m_thdPause;
+  bool PackTrueHDPauseSilence();
   bool m_needIecPack{false};
   bool m_streamNoise;
 };
