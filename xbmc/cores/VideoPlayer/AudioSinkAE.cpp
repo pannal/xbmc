@@ -168,9 +168,17 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
 
     if (copied == 0 && std::chrono::steady_clock::now() >= deadline)
     {
-      if (!m_bAbort.exchange(false))
-        CLog::Log(LOGERROR, "CDVDAudio::AddPacketsRenderer - timeout adding data to renderer");
-      break;
+      // The sink takes no data while it sends its startup prime, which may run longer
+      // than the margin. The clock's startup hold bounds that wait instead.
+      lock.unlock();
+      const bool startupHeld = WantsStartupSync();
+      lock.lock();
+      if (!startupHeld)
+      {
+        if (!m_bAbort.exchange(false))
+          CLog::Log(LOGERROR, "CDVDAudio::AddPacketsRenderer - timeout adding data to renderer");
+        break;
+      }
     }
 
     lock.unlock();

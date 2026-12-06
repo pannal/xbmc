@@ -587,6 +587,7 @@ public:
   static constexpr auto SETTING_COREELEC_AUDIO_TRUEHD_ATMOS_DIALNORM = "coreelec.audio.truehd.atmos.dialnorm";
   static constexpr auto SETTING_COREELEC_AUDIO_DTS_DIALNORM = "coreelec.audio.dts.dialnorm";
   static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME = "coreelec.audio.startupprime";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS = "coreelec.audio.startupprimems";
   static constexpr auto SETTING_COREELEC_AUDIO_DDR_PRIORITY = "coreelec.audio.ddr_priority";
   static constexpr auto SETTING_COREELEC_AUDIO_CORRECT_5060HZ_SYNC = "coreelec.audio.correct_5060hz_sync";
 

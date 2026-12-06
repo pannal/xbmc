@@ -22,6 +22,9 @@
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "cores/AudioEngine/Utils/PackerMAT.h"
+#include "ServiceBroker.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 #include "utils/EndianSwap.h"
 #include "utils/MemUtils.h"
 #include "utils/log.h"
@@ -418,13 +421,14 @@ std::vector<std::vector<uint8_t>> LoadTrueHDSilence(std::string& source,
   // TrueHD decoders restart (re-muting for most of a second) at the content's first restart
   // header unless the silence ran on the same timeline, so the units sent end one unit
   // before the content's first unit, with input and output timing both on that timeline.
-  // Each 20 ms MAT frame carries 24 units of 40 samples (48 kHz).
-  const size_t sent = static_cast<size_t>((codecMs + 19) / 20) * 24;
+  // Each 20 ms MAT frame carries 24 units of 40 samples (48 kHz); only whole MAT bursts
+  // are written, and the packer needs the next frame's units to emit the last one.
+  const size_t sent = AEStartupPrime::TrueHDPrimeUnits(codecMs);
   uint16_t first = 0;
   unsigned int unit = 0;
   const bool timed = FindTrueHDContentTiming(content, contentSize, first, unit);
   const size_t units = timed ? sent : 0;
-  const size_t total = std::max(TRUEHD_SILENCE_UNITS, sent);
+  const size_t total = std::max(TRUEHD_SILENCE_UNITS, sent + 24);
   const uint16_t start = timed ? static_cast<uint16_t>(first - 40 * sent) : TRUEHD_SILENCE_TIMING;
   // The built-in units are 5.1. Content with more substreams (7.1, Atmos) gets silence in
   // its own layout, or receivers relock when the content's own layout arrives.
@@ -1394,9 +1398,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     g_startupPrimePending = false;
     // The player only arms the hold for AC-3/E-AC-3/DTS/TrueHD when the opt-in setting is on;
     // the sink re-checks the type so no other format is ever primed.
-    const unsigned int codecMs =
-        AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type) ? AEStartupPrime::PRIME_MS
-                                                                       : 0;
+    unsigned int codecMs = 0;
+    if (AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type))
+    {
+      const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+      codecMs = AEStartupPrime::ClampPrimeMs(
+          settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS)
+                   : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS));
+    }
     const unsigned int contentRate = m_sinkFormat.m_streamInfo.m_sampleRate;
     std::vector<std::vector<uint8_t>> silence;
     std::string source;
@@ -1423,7 +1432,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       {
         source = fmt::format("dts-silence type={} frame_bytes={}",
                              static_cast<int>(m_sinkFormat.m_streamInfo.m_type), frame.size());
-        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate), frame);
+        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate, codecMs), frame);
       }
       else
         source = "dts-frame-unsupported";
@@ -1489,7 +1498,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
         }
       };
       const auto result = AEStartupPrime::WritePrimeBursts(
-          silence.size(), AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate), primeCancelled,
+          silence.size(), AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, codecMs), primeCancelled,
           prepareBurst, writeBurst);
       size_t bytes = 0;
       for (size_t i = 0; i < result.codecFrames; ++i)

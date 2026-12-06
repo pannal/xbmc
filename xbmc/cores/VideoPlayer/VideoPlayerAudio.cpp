@@ -439,6 +439,11 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
   // send abort message to the audio queue
   ++m_syncRequest; // Reject reports still queued by the retiring stream.
   m_messageQueue.Abort();
+  // A sink still sending its startup prime takes no data for up to its length; with the
+  // queue aborted, the thread exits as soon as AddPackets lets go. At the end of the
+  // stream the last frame is still played out.
+  if (!bWait)
+    m_audioSink.AbortAddPackets();
 
   CLog::Log(LOGINFO, "Waiting for audio thread to exit");
 
