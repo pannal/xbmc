@@ -383,6 +383,8 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
       if (committed)
       {
         stream->m_syncState = CAESyncInfo::SYNC_INSYNC;
+        // The prime anchored the clock; a later resync must not add a TrueHD seek or start pause.
+        stream->m_resumeReason = AEStreamResume::NORMAL;
         stream->m_syncError.Flush(stream->GetErrorInterval());
         stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
         stream->m_resampleIntegral = 0;
@@ -1699,6 +1701,7 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
 void CActiveAE::SPreservePausedPackets(CActiveAEStream* stream)
 {
   Message* reply = nullptr;
+  ++g_startupPrimeCancel;
   const bool received =
       m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::PAUSE, &reply, 2s);
   const bool success = received && reply->signal == CSinkControlProtocol::ACC;
