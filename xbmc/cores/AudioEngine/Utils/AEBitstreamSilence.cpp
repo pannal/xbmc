@@ -708,9 +708,10 @@ bool GenerateDTS(const CAEStreamInfo& info,
 bool GenerateDTSHD(const CAEStreamInfo& info,
                    const uint8_t* data,
                    unsigned int size,
-                   std::vector<uint8_t>& out)
+                   std::vector<uint8_t>& out,
+                   bool extension)
 {
-  if (AEStartupPrime::MakeDtsSilence(data, size, info.m_dataIsLE, out))
+  if (extension && AEStartupPrime::MakeDtsSilence(data, size, info.m_dataIsLE, out))
     return true;
   if (info.m_dataIsLE || size < 8)
     return false;
@@ -732,7 +733,8 @@ bool GenerateDTSHD(const CAEStreamInfo& info,
 bool CAEBitstreamSilence::Generate(const CAEStreamInfo& info,
                                    const uint8_t* data,
                                    unsigned int size,
-                                   std::vector<uint8_t>& out)
+                                   std::vector<uint8_t>& out,
+                                   bool dtsHDExtension)
 {
   out.assign(size, 0);
 
@@ -755,7 +757,7 @@ bool CAEBitstreamSilence::Generate(const CAEStreamInfo& info,
 
       case CAEStreamInfo::STREAM_TYPE_DTSHD:
       case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
-        generated = GenerateDTSHD(info, data, size, out);
+        generated = GenerateDTSHD(info, data, size, out, dtsHDExtension);
         break;
 
       default:
