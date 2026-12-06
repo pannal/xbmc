@@ -4160,6 +4160,11 @@ void CVideoPlayer::CompleteFileReplacement()
   // A direct replacement skips CloseFile(). The next decoder may never publish
   // source HDR or DV details, so retire them before Prepare opens the new file.
   CServiceBroker::GetDataCacheCore().ResetVideoHdrMetadata();
+
+  // The replacement file starts like a fresh open: its first sync runs the startup handoff.
+  m_startupSyncPending = true;
+  ResetStartupWindow(this);
+
   Prepare();
 }
 
