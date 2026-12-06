@@ -1681,6 +1681,7 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
 void CActiveAE::SPreservePausedPackets(CActiveAEStream* stream)
 {
   Message* reply = nullptr;
+  ++g_startupPrimeCancel;
   const bool received =
       m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::PAUSE, &reply, 2s);
   const bool success = received && reply->signal == CSinkControlProtocol::ACC;
