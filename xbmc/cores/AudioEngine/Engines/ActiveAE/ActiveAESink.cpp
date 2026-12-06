@@ -422,6 +422,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkDataProtocol::DRAIN:
           m_sink->Drain();
+          m_queuedAudio.Reset();
           msg->Reply(CSinkDataProtocol::ACC);
           m_state = S_TOP_CONFIGURED_IDLE;
           m_extTimeout = 10s;
@@ -431,6 +432,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           unsigned int delay;
           samples = *((CSampleBuffer**)msg->data);
           delay = OutputSamples(samples);
+          m_queuedAudio.OnRealWrite(CAEQueuedAudioTracker::Clock::now(),
+                                    std::chrono::milliseconds(delay));
           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
           if (m_extError)
           {
@@ -921,10 +924,17 @@ void CActiveAESink::OpenSink()
 
   if (m_sink)
   {
-    m_sink->Drain();
+    // Some reopen paths (new stream, gapless format change) don't drain first, so real audio
+    // may still be queued and must be played out. If only keep-alive silence remains (e.g. an
+    // idle GUI with streamsilence), playing it out just delays the new stream.
+    if (m_queuedAudio.CanDropQueue(CAEQueuedAudioTracker::Clock::now()))
+      CLog::Log(LOGDEBUG, "CActiveAESink::OpenSink - dropping queued keep-alive silence");
+    else
+      m_sink->Drain();
     m_sink->Deinitialize();
     m_sink.reset();
   }
+  m_queuedAudio.Reset();
 
   // get the display name of the device
   GetDeviceFriendlyName(dev.name);
@@ -1019,6 +1029,8 @@ void CActiveAESink::ReturnBuffers()
 
 unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
 {
+  if (samples == &m_sampleOfSilence)
+    m_queuedAudio.OnSilenceWrite();
   uint8_t **buffer = samples->pkt->data;
   uint8_t *packBuffer;
   unsigned int frames = samples->pkt->nb_samples;
