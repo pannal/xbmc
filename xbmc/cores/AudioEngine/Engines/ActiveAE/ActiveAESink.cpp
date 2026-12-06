@@ -1503,7 +1503,9 @@ void CActiveAESink::OpenSink()
     if (m_needIecPack)
     {
       m_packer = std::make_unique<CAEBitstreamPacker>();
-      m_thdPause = std::make_unique<TrueHDPause>();
+      const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+      InitPauseSilence(settings &&
+                       settings->GetBool(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME));
       m_requestedFormat.m_sampleRate = CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo);
       m_requestedFormat.m_channelLayout = CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo);
     }
@@ -1788,11 +1790,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
       {
         m_packer->Reset();
         m_packer->Pack(m_sinkFormat.m_streamInfo, buffer[0], frames);
-        if (m_thdPause && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
-        {
-          m_thdPause->active = false;
-          m_thdPause->Track(buffer[0], frames);
-        }
+        TrackPausePacket(buffer[0], frames);
         // Resume padding is queued ahead of the first packet that plays after a pause.
         if (!m_extPaused)
           m_pauseBridge = false;
@@ -2010,6 +2008,26 @@ void CActiveAESink::GenerateNoise()
                      (uint8_t**)&noise, m_sampleOfSilence.pkt->max_nb_samples, 1.0);
 
   KODI::MEMORY::AlignedFree(noise);
+}
+
+void CActiveAESink::InitPauseSilence(bool formatMatched)
+{
+  // TrueHD pause silence in the content's layout comes with receiver priming. With
+  // priming off, nothing here runs: pauses use the pause silence and pause bursts of
+  // the plain passthrough pause handling. The setting is read when the sink opens.
+  if (formatMatched)
+    m_thdPause = std::make_unique<TrueHDPause>();
+  else
+    m_thdPause.reset();
+}
+
+void CActiveAESink::TrackPausePacket(const uint8_t* data, unsigned int size)
+{
+  if (m_thdPause && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+  {
+    m_thdPause->active = false;
+    m_thdPause->Track(data, size);
+  }
 }
 
 void CActiveAESink::ResetStreamState()
