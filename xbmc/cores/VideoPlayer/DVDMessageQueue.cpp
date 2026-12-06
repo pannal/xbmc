@@ -12,6 +12,7 @@
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <math.h>
 #include <mutex>
 
@@ -308,6 +309,19 @@ void CDVDMessageQueue::UpdateTimeBack()
       }
     }
   }
+}
+
+unsigned CDVDMessageQueue::GetPacketCount(CDVDMsg::Message type, const void* excluded)
+{
+  std::unique_lock<CCriticalSection> lock(m_section);
+
+  if (!m_bInitialized)
+    return 0;
+
+  const auto match = [type, excluded](const auto& item)
+  { return item.message->IsType(type) && item.message.get() != excluded; };
+  return std::count_if(m_messages.begin(), m_messages.end(), match) +
+         std::count_if(m_prioMessages.begin(), m_prioMessages.end(), match);
 }
 
 unsigned CDVDMessageQueue::GetPacketCount(CDVDMsg::Message type)

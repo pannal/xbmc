@@ -649,16 +649,18 @@ void CVideoPlayerAudio::Process()
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_RESYNC))
     { //player asked us to set internal clock
+      const bool preserveStartupClock = m_audioSink.ConsumeStartupResync();
       double pts = std::static_pointer_cast<CDVDMsgDouble>(pMsg)->m_value;
       CLog::Log(LOGDEBUG, LOGAUDIO, "CVideoPlayerAudio - CDVDMsg::GENERAL_RESYNC({:.3f} level: {:d} cache:{:.3f}",
                 pts / DVD_TIME_BASE, m_messageQueue.GetLevel(), m_audioSink.GetDelay() / DVD_TIME_BASE);
 
       double delay = m_audioSink.GetDelay();
-      if (pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE)
+      if (!preserveStartupClock && pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE)
       {
         m_audioSink.Flush();
       }
-      m_audioClock = pts + delay;
+      if (!preserveStartupClock)
+        m_audioClock = pts + delay;
       // Not while the display is lost: GENERAL_PAUSE resumes it when it returns.
       if (m_speed != DVD_PLAYSPEED_PAUSE && !m_paused)
         m_audioSink.Resume();
@@ -670,7 +672,7 @@ void CVideoPlayerAudio::Process()
       // can leave a permanent offset below the 100ms jitter threshold. A codec
       // reset clears the clock for the next source PTS.
       // Other LAV formats retain their coordinated reset, clearing jitter first.
-      if (m_pAudioCodec && m_pAudioCodec->NeedPassthrough())
+      if (!preserveStartupClock && m_pAudioCodec && m_pAudioCodec->NeedPassthrough())
       {
         CDVDAudioCodecPassthrough* passthroughCodec =
             dynamic_cast<CDVDAudioCodecPassthrough*>(m_pAudioCodec.get());
@@ -684,7 +686,7 @@ void CVideoPlayerAudio::Process()
         }
       }
       // LAV PCM: reset output clock to resync with new PTS baseline
-      else if (m_lavStylePcmSyncEnabled)
+      else if (!preserveStartupClock && m_lavStylePcmSyncEnabled)
       {
         m_pcmOutputClock = LOCAL_NOPTS;
         m_pcmResyncTimestamp = true;
@@ -864,6 +866,9 @@ void CVideoPlayerAudio::Process()
     else if (pMsg->IsType(CDVDMsg::PLAYER_DISPLAY_RESET))
     {
       m_displayReset = true;
+      // A display reset re-arms the startup hold without a RESYNC; the next RESYNC must
+      // not inherit the startup clock exemption.
+      m_audioSink.ConsumeStartupResync();
     }
   }
 }
