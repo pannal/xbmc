@@ -31,6 +31,7 @@ set(HEADERS AudioSinkAE.h
             PTSTracker.h
             PlayerNativeAction.h
             DecoderFlushRecovery.h
+            StartupRestartSeek.h
             VideoPlayer.h
             VideoPlayerAudio.h
             VideoPlayerAudioID3.h

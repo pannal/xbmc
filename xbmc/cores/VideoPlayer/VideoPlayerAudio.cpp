@@ -648,13 +648,16 @@ void CVideoPlayerAudio::Process()
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_RESYNC))
     { //player asked us to set internal clock
+      const bool preserveStartupClock = m_audioSink.ConsumeStartupResync();
       double pts = std::static_pointer_cast<CDVDMsgDouble>(pMsg)->m_value;
       CLog::Log(LOGDEBUG, LOGAUDIO, "CVideoPlayerAudio - CDVDMsg::GENERAL_RESYNC({:.3f} level: {:d} cache:{:.3f}",
                 pts / DVD_TIME_BASE, m_messageQueue.GetLevel(), m_audioSink.GetDelay() / DVD_TIME_BASE);
 
       double delay = m_audioSink.GetDelay();
-      const bool flushSink = pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE;
-      const bool bufferedSeek = m_seekResyncPending && !flushSink && m_hasAudioTimestamp &&
+      const bool flushSink =
+          !preserveStartupClock && pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE;
+      const bool bufferedSeek = !preserveStartupClock && m_seekResyncPending && !flushSink &&
+                                m_hasAudioTimestamp &&
                                 m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
                                 m_streaminfo.codec == AV_CODEC_ID_TRUEHD &&
                                 m_audioSink.GetCacheTime() > 0;
@@ -670,7 +673,8 @@ void CVideoPlayerAudio::Process()
       {
         m_audioSink.Flush();
       }
-      m_audioClock = pts + delay;
+      if (!preserveStartupClock)
+        m_audioClock = pts + delay;
       // Not while the display is lost: GENERAL_PAUSE resumes it when it returns.
       if (m_speed != DVD_PLAYSPEED_PAUSE && !m_paused)
         m_audioSink.Resume(trueHDSeek && m_speed == DVD_PLAYSPEED_NORMAL);
@@ -684,7 +688,8 @@ void CVideoPlayerAudio::Process()
       // On the first resync after a seek, timestamped TrueHD MAT bursts are
       // already queued. Keep the next burst on that timeline too. The player
       // clock and sink still follow the coordinated resync above.
-      if (passthrough)
+      // Other LAV formats retain their coordinated reset, clearing jitter first.
+      if (!preserveStartupClock && passthrough)
       {
         if (passthroughCodec && m_streaminfo.codec != AV_CODEC_ID_DTS &&
             passthroughCodec->IsLavStyleSyncEnabled() && !trueHDSeek)
@@ -696,7 +701,7 @@ void CVideoPlayerAudio::Process()
         }
       }
       // LAV PCM: reset output clock to resync with new PTS baseline
-      else if (m_lavStylePcmSyncEnabled)
+      else if (!preserveStartupClock && m_lavStylePcmSyncEnabled)
       {
         m_pcmOutputClock = LOCAL_NOPTS;
         m_pcmResyncTimestamp = true;
@@ -879,6 +884,9 @@ void CVideoPlayerAudio::Process()
     else if (pMsg->IsType(CDVDMsg::PLAYER_DISPLAY_RESET))
     {
       m_displayReset = true;
+      // A display reset re-arms the startup hold without a RESYNC; the next RESYNC must
+      // not inherit the startup clock exemption.
+      m_audioSink.ConsumeStartupResync();
     }
   }
 }

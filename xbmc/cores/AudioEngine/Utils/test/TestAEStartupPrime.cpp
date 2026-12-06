@@ -1,0 +1,373 @@
+/*
+ *  Copyright (C) 2026-present Team CoreELEC (https://coreelec.org)
+ *  This file is part of Kodi - https://kodi.tv
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  See LICENSES/README.md for more information.
+ */
+
+#include "cores/AudioEngine/Utils/AEStartupPrime.h"
+#include "cores/AudioEngine/Utils/AEUtil.h"
+#include "cores/VideoPlayer/AudioSinkAE.h"
+#include "cores/VideoPlayer/DVDClock.h"
+#include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "settings/Settings.h"
+#include "test/TestUtils.h"
+#include "utils/XBMCTinyXML2.h"
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace
+{
+const tinyxml2::XMLElement* FindSetting(const tinyxml2::XMLElement* element, const char* id)
+{
+  for (; element; element = element->NextSiblingElement())
+  {
+    const char* attr = element->Attribute("id");
+    if (std::strcmp(element->Name(), "setting") == 0 && attr && std::strcmp(attr, id) == 0)
+      return element;
+    if (const auto* found = FindSetting(element->FirstChildElement(), id))
+      return found;
+  }
+  return nullptr;
+}
+} // namespace
+
+TEST(TestAEStartupPrime, SettingIsVisibleAndDefaultsOff)
+{
+  CXBMCTinyXML2 doc;
+  ASSERT_TRUE(doc.LoadFile(XBMC_REF_FILE_PATH("system/settings/settings.xml")));
+  const auto* setting =
+      FindSetting(doc.RootElement(), CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME);
+  ASSERT_NE(nullptr, setting);
+  EXPECT_STREQ("boolean", setting->Attribute("type"));
+  const auto* def = setting->FirstChildElement("default");
+  ASSERT_NE(nullptr, def);
+  EXPECT_STREQ("false", def->GetText());
+  EXPECT_NE(nullptr, setting->FirstChildElement("control"));
+}
+
+TEST(TestAEStartupPrime, OnlyAc3AndEac3CodecsArePrimed)
+{
+  EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(AV_CODEC_ID_AC3));
+  EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(AV_CODEC_ID_EAC3));
+  for (AVCodecID codec : {AV_CODEC_ID_DTS, AV_CODEC_ID_TRUEHD, AV_CODEC_ID_MLP,
+                          AV_CODEC_ID_PCM_S16LE, AV_CODEC_ID_AAC, AV_CODEC_ID_NONE})
+    EXPECT_FALSE(AEStartupPrime::IsPrimeCodec(codec)) << static_cast<int>(codec);
+}
+
+TEST(TestAEStartupPrime, OnlyAc3AndEac3StreamsArePrimed)
+{
+  EXPECT_TRUE(AEStartupPrime::IsPrimeType(CAEStreamInfo::STREAM_TYPE_AC3));
+  EXPECT_TRUE(AEStartupPrime::IsPrimeType(CAEStreamInfo::STREAM_TYPE_EAC3));
+  for (CAEStreamInfo::DataType type :
+       {CAEStreamInfo::STREAM_TYPE_NULL, CAEStreamInfo::STREAM_TYPE_DTS_512,
+        CAEStreamInfo::STREAM_TYPE_DTS_1024, CAEStreamInfo::STREAM_TYPE_DTS_2048,
+        CAEStreamInfo::STREAM_TYPE_DTSHD_CORE, CAEStreamInfo::STREAM_TYPE_DTSHD,
+        CAEStreamInfo::STREAM_TYPE_DTSHD_MA, CAEStreamInfo::STREAM_TYPE_TRUEHD,
+        CAEStreamInfo::STREAM_TYPE_MLP})
+    EXPECT_FALSE(AEStartupPrime::IsPrimeType(type)) << static_cast<int>(type);
+}
+
+namespace
+{
+struct FakeSink
+{
+  // Frames accepted per write call; 0 refuses. The last entry repeats.
+  std::vector<unsigned int> accepts{UINT_MAX};
+  size_t calls{0};
+  uint64_t written{0};
+  std::function<void()> afterWrite;
+
+  unsigned int Write(unsigned int /*offset*/, unsigned int remaining)
+  {
+    const unsigned int limit = accepts[std::min(calls, accepts.size() - 1)];
+    ++calls;
+    const unsigned int w = std::min(limit, remaining);
+    written += w;
+    if (afterWrite)
+      afterWrite();
+    return w;
+  }
+};
+
+AEStartupPrime::PrimeResult Prime(size_t count,
+                                  unsigned int sinkRate,
+                                  unsigned int burstFrames,
+                                  FakeSink& sink,
+                                  const bool& cancelled)
+{
+  return AEStartupPrime::WritePrimeBursts(
+      count, AEStartupPrime::MaxPrimeFrames(sinkRate), [&cancelled] { return cancelled; },
+      [burstFrames](size_t) { return burstFrames; },
+      [&sink](unsigned int offset, unsigned int remaining)
+      { return sink.Write(offset, remaining); });
+}
+} // namespace
+
+TEST(TestAEStartupPrime, WholeBurstsNeverPassTheRequestedDuration)
+{
+  struct Case
+  {
+    unsigned int sinkRate;
+    unsigned int burstFrames;
+    unsigned int bursts;
+  };
+  // AC-3 at 32/44.1/48 kHz; E-AC-3 is packed at 4x the rate with 4x the burst length.
+  for (const Case& c : {Case{32000, 1536, 31}, Case{44100, 1536, 43}, Case{48000, 1536, 46},
+                        Case{128000, 6144, 31}, Case{176400, 6144, 43}, Case{192000, 6144, 46}})
+  {
+    FakeSink sink;
+    const bool cancelled = false;
+    const auto result = Prime(64, c.sinkRate, c.burstFrames, sink, cancelled);
+    EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop) << c.sinkRate;
+    EXPECT_EQ(c.bursts, result.bursts) << c.sinkRate;
+    EXPECT_EQ(static_cast<uint64_t>(c.bursts) * c.burstFrames, result.sinkFrames) << c.sinkRate;
+    EXPECT_LE(result.sinkFrames * 1000, uint64_t{AEStartupPrime::PRIME_MS} * c.sinkRate)
+        << c.sinkRate;
+    EXPECT_GT((result.sinkFrames + c.burstFrames) * 1000,
+              uint64_t{AEStartupPrime::PRIME_MS} * c.sinkRate)
+        << c.sinkRate;
+  }
+}
+
+TEST(TestAEStartupPrime, StopsWhenTheSilenceRunsOut)
+{
+  FakeSink sink;
+  const bool cancelled = false;
+  const auto result = Prime(3, 48000, 1536, sink, cancelled);
+  EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop);
+  EXPECT_EQ(3u, result.bursts);
+  EXPECT_EQ(3u, result.codecFrames);
+}
+
+TEST(TestAEStartupPrime, CancelAfterPartialWriteFinishesTheBurst)
+{
+  FakeSink sink;
+  sink.accepts = {512};
+  bool cancelled = false;
+  sink.afterWrite = [&] { cancelled = true; };
+  const auto result = Prime(64, 48000, 1536, sink, cancelled);
+  EXPECT_EQ(AEStartupPrime::PrimeStop::Cancelled, result.stop);
+  EXPECT_EQ(1u, result.bursts);
+  EXPECT_EQ(1536u, result.sinkFrames);
+  EXPECT_EQ(3u, sink.calls);
+}
+
+TEST(TestAEStartupPrime, CancelBeforeAnyBurstWritesNothing)
+{
+  FakeSink sink;
+  const bool cancelled = true;
+  const auto result = Prime(64, 48000, 1536, sink, cancelled);
+  EXPECT_EQ(AEStartupPrime::PrimeStop::Cancelled, result.stop);
+  EXPECT_EQ(0u, result.sinkFrames);
+  EXPECT_EQ(0u, sink.calls);
+}
+
+TEST(TestAEStartupPrime, RefusalBetweenBurstsKeepsTheOutputAligned)
+{
+  FakeSink sink;
+  sink.accepts = {1536, 1536, 0};
+  const bool cancelled = false;
+  const auto result = Prime(64, 48000, 1536, sink, cancelled);
+  EXPECT_EQ(AEStartupPrime::PrimeStop::WriteFailed, result.stop);
+  EXPECT_EQ(2u, result.bursts);
+  EXPECT_EQ(2u * 1536, result.sinkFrames);
+}
+
+TEST(TestAEStartupPrime, RefusalInsideABurstIsReportedAsTruncated)
+{
+  FakeSink sink;
+  sink.accepts = {1536, 1000, 0};
+  const bool cancelled = false;
+  const auto result = Prime(64, 48000, 1536, sink, cancelled);
+  EXPECT_EQ(AEStartupPrime::PrimeStop::Truncated, result.stop);
+  EXPECT_EQ(1u, result.bursts);
+  EXPECT_EQ(2536u, result.sinkFrames);
+}
+
+TEST(TestAEStartupPrime, OverlongWriteIsTreatedAsAFailure)
+{
+  const bool cancelled = false;
+  const auto result = AEStartupPrime::WritePrimeBursts(
+      4, AEStartupPrime::MaxPrimeFrames(48000), [&cancelled] { return cancelled; },
+      [](size_t) { return 1536u; }, [](unsigned int, unsigned int remaining)
+      { return remaining + 1; });
+  EXPECT_EQ(AEStartupPrime::PrimeStop::WriteFailed, result.stop);
+  EXPECT_EQ(0u, result.sinkFrames);
+}
+
+TEST(TestAEStartupPrime, AccumulatedFramesAreConsumedWithoutWriting)
+{
+  FakeSink sink;
+  const bool cancelled = false;
+  const auto result = AEStartupPrime::WritePrimeBursts(
+      4, AEStartupPrime::MaxPrimeFrames(192000), [&cancelled] { return cancelled; },
+      [](size_t i) { return i % 2 ? 6144u : 0u; }, [&sink](unsigned int offset, unsigned int n)
+      { return sink.Write(offset, n); });
+  EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop);
+  EXPECT_EQ(2u, result.bursts);
+  EXPECT_EQ(4u, result.codecFrames);
+  EXPECT_EQ(2u, sink.calls);
+}
+
+namespace
+{
+class StartupClock : public CDVDClock
+{
+public:
+  void ReachStartupDeadline()
+  {
+    std::unique_lock<CCriticalSection> lock(m_critSection);
+    // Exercise the real expiry path without a five-second sleep or a mock clock.
+    m_startupHoldDeadline = 0;
+  }
+
+  bool Paused()
+  {
+    std::unique_lock<CCriticalSection> lock(m_critSection);
+    return m_paused;
+  }
+};
+
+class StartupSink : public CAudioSinkAE
+{
+public:
+  using CAudioSinkAE::CAudioSinkAE;
+
+  bool HasStartupFlags() const
+  {
+    std::lock_guard<std::mutex> lock(m_startupMutex);
+    return m_startupSync.load() || m_startupResync.load();
+  }
+};
+
+AEDelayStatus StartupDelay()
+{
+  AEDelayStatus status;
+  status.startTime = std::chrono::steady_clock::now();
+  status.delay = 0.1;
+  return status;
+}
+} // namespace
+
+TEST(TestAEStartupPrime, ExpiredClockCannotRequestPrimeOrSuppressResync)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync());
+  clock.ReachStartupDeadline();
+
+  EXPECT_FALSE(sink.WantsStartupSync());
+  EXPECT_FALSE(sink.HasStartupFlags());
+  EXPECT_FALSE(sink.ConsumeStartupResync());
+  EXPECT_FALSE(sink.SyncStartupClock(1000.0, StartupDelay()));
+  EXPECT_FALSE(clock.IsStartupHeld());
+
+  ASSERT_TRUE(sink.ArmStartupSync());
+  EXPECT_TRUE(sink.WantsStartupSync());
+  ASSERT_TRUE(sink.SyncStartupClock(1000.0, StartupDelay()));
+  EXPECT_TRUE(sink.ConsumeStartupResync());
+}
+
+TEST(TestAEStartupPrime, ExpiredClockIsClearedWhenResyncArrivesFirst)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync());
+  clock.ReachStartupDeadline();
+
+  EXPECT_FALSE(sink.ConsumeStartupResync());
+  EXPECT_FALSE(sink.HasStartupFlags());
+  EXPECT_FALSE(sink.WantsStartupSync());
+}
+
+TEST(TestAEStartupPrime, SupersededHandoffCannotCommitOrCancelTheNewClockOwner)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync());
+  uint64_t replacement;
+  ASSERT_TRUE(clock.StartupHold(5.0, replacement));
+
+  EXPECT_FALSE(sink.WantsStartupSync());
+  EXPECT_FALSE(sink.HasStartupFlags());
+  EXPECT_FALSE(sink.SyncStartupClock(1000.0, StartupDelay()));
+  EXPECT_FALSE(sink.ConsumeStartupResync());
+  sink.CancelStartupSync();
+  EXPECT_TRUE(clock.IsStartupHeld(replacement));
+}
+
+TEST(TestAEStartupPrime, CancelSupersededHandoffLeavesTheNewClockOwnerHeld)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync());
+  uint64_t replacement;
+  ASSERT_TRUE(clock.StartupHold(5.0, replacement));
+
+  sink.CancelStartupSync();
+  EXPECT_FALSE(sink.HasStartupFlags());
+  EXPECT_TRUE(clock.IsStartupHeld(replacement));
+}
+
+TEST(TestAEStartupPrime, CommittedClockKeepsOneResyncExemption)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync());
+  ASSERT_TRUE(sink.SyncStartupClock(1000.0, StartupDelay()));
+
+  EXPECT_FALSE(clock.IsStartupHeld());
+  EXPECT_FALSE(sink.WantsStartupSync());
+  EXPECT_TRUE(sink.ConsumeStartupResync());
+  EXPECT_FALSE(sink.ConsumeStartupResync());
+  EXPECT_FALSE(sink.HasStartupFlags());
+}
+
+TEST(TestAEStartupPrime, PauseTakesClockOwnershipAndInvalidatesTheHandoff)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync());
+  clock.Pause(true);
+
+  EXPECT_FALSE(sink.WantsStartupSync());
+  EXPECT_FALSE(sink.HasStartupFlags());
+  EXPECT_FALSE(sink.SyncStartupClock(1000.0, StartupDelay()));
+  sink.CancelStartupSync();
+  EXPECT_TRUE(clock.Paused());
+}
+
+TEST(TestAEStartupPrime, InvalidPresentationAnchorClearsBothStartupFlags)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync());
+  EXPECT_FALSE(sink.SyncStartupClock(std::numeric_limits<double>::quiet_NaN(), StartupDelay()));
+
+  EXPECT_FALSE(sink.HasStartupFlags());
+  EXPECT_FALSE(sink.ConsumeStartupResync());
+  EXPECT_FALSE(clock.IsStartupHeld());
+}
+
+TEST(TestAEStartupPrime, ClockRejectsAnExpiredCommitWithoutAnEarlierClockRead)
+{
+  StartupClock clock;
+  uint64_t generation;
+  ASSERT_TRUE(clock.StartupHold(5.0, generation));
+  clock.ReachStartupDeadline();
+
+  EXPECT_FALSE(clock.StartupDiscontinuity(DVD_TIME_BASE, clock.GetAbsoluteClock(), generation));
+  EXPECT_FALSE(clock.IsStartupHeld());
+}
