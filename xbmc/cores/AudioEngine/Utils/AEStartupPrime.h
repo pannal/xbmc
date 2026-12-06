@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 extern "C"
 {
@@ -23,8 +24,8 @@ extern "C"
  *
  * When enabled, the sink sends encoded silence in the content's format before the
  * first content burst and the player holds its clock until the content reaches the
- * sink. Only AC-3 and E-AC-3 are primed, because the silence is made by the
- * on-device encoder; every other format keeps the stock start.
+ * sink. AC-3 and E-AC-3 silence is made by the on-device encoder, DTS and DTS-HD
+ * silence from the first packet's headers; every other format keeps the stock start.
  */
 namespace AEStartupPrime
 {
@@ -34,13 +35,57 @@ static_assert(PRIME_MS < 2000, "the prime must finish within the sink message ti
 
 constexpr bool IsPrimeCodec(AVCodecID codec)
 {
-  return codec == AV_CODEC_ID_AC3 || codec == AV_CODEC_ID_EAC3;
+  return codec == AV_CODEC_ID_AC3 || codec == AV_CODEC_ID_EAC3 || codec == AV_CODEC_ID_DTS;
+}
+
+//! DTS and DTS-HD are primed with silent copies of the first packet, packed as the stream's own type.
+constexpr bool IsDtsType(CAEStreamInfo::DataType type)
+{
+  switch (type)
+  {
+    case CAEStreamInfo::STREAM_TYPE_DTS_512:
+    case CAEStreamInfo::STREAM_TYPE_DTS_1024:
+    case CAEStreamInfo::STREAM_TYPE_DTS_2048:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+      return true;
+    default:
+      return false;
+  }
 }
 
 constexpr bool IsPrimeType(CAEStreamInfo::DataType type)
 {
-  return type == CAEStreamInfo::STREAM_TYPE_AC3 || type == CAEStreamInfo::STREAM_TYPE_EAC3;
+  return type == CAEStreamInfo::STREAM_TYPE_AC3 || type == CAEStreamInfo::STREAM_TYPE_EAC3 ||
+         IsDtsType(type);
 }
+
+//! Silent DTS frames that cover PRIME_MS, assuming the shortest core frame of 256 samples.
+//! The burst cap trims the surplus.
+constexpr size_t DtsPrimeFrames(unsigned int contentRate)
+{
+  return static_cast<size_t>(PRIME_MS) * contentRate / 1000 / 256 + 1;
+}
+
+/*!
+ * \brief Makes a silent packet with the headers of a DTS or DTS-HD packet.
+ *
+ * There is no DTS encoder on the device, so the core frame keeps the source's rate,
+ * layout, bitrate and size and codes no subband samples. A DTS-HD MA packet whose
+ * extension substream carries only a lossless (XLL) asset keeps that asset's headers,
+ * with zero residuals in every segment and any DTS:X data after the band data copied
+ * as is, so the receiver locks to the stream's own format. A DTS-HD HRA packet whose
+ * extension substream carries only an XXCH (6.1/7.1) or XBR (5.1) asset likewise keeps
+ * its headers with silent extra channels or no extra resolution bits, and any DTS:X data
+ * after the asset. Other DTS-HD packets yield a silent copy of their core frame without
+ * the extension substream.
+ * \return false with an empty out for 14-bit, EXT_AUDIO or otherwise unsupported frames
+ */
+bool MakeDtsSilence(const uint8_t* data,
+                    unsigned int size,
+                    bool dataIsLE,
+                    std::vector<uint8_t>& out);
 
 //! Sink frames the prime may write: whole bursts never run past PRIME_MS.
 constexpr uint64_t MaxPrimeFrames(unsigned int sinkRate)

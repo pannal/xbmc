@@ -57,26 +57,381 @@ TEST(TestAEStartupPrime, SettingIsVisibleAndDefaultsOff)
   EXPECT_NE(nullptr, setting->FirstChildElement("control"));
 }
 
-TEST(TestAEStartupPrime, OnlyAc3AndEac3CodecsArePrimed)
+TEST(TestAEStartupPrime, OnlyAc3Eac3AndDtsCodecsArePrimed)
 {
-  EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(AV_CODEC_ID_AC3));
-  EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(AV_CODEC_ID_EAC3));
-  for (AVCodecID codec : {AV_CODEC_ID_DTS, AV_CODEC_ID_TRUEHD, AV_CODEC_ID_MLP,
-                          AV_CODEC_ID_PCM_S16LE, AV_CODEC_ID_AAC, AV_CODEC_ID_NONE})
+  for (AVCodecID codec : {AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_DTS})
+    EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(codec)) << static_cast<int>(codec);
+  for (AVCodecID codec : {AV_CODEC_ID_TRUEHD, AV_CODEC_ID_MLP, AV_CODEC_ID_PCM_S16LE,
+                          AV_CODEC_ID_AAC, AV_CODEC_ID_NONE})
     EXPECT_FALSE(AEStartupPrime::IsPrimeCodec(codec)) << static_cast<int>(codec);
 }
 
-TEST(TestAEStartupPrime, OnlyAc3AndEac3StreamsArePrimed)
+TEST(TestAEStartupPrime, OnlyAc3Eac3AndDtsStreamsArePrimed)
 {
-  EXPECT_TRUE(AEStartupPrime::IsPrimeType(CAEStreamInfo::STREAM_TYPE_AC3));
-  EXPECT_TRUE(AEStartupPrime::IsPrimeType(CAEStreamInfo::STREAM_TYPE_EAC3));
   for (CAEStreamInfo::DataType type :
-       {CAEStreamInfo::STREAM_TYPE_NULL, CAEStreamInfo::STREAM_TYPE_DTS_512,
-        CAEStreamInfo::STREAM_TYPE_DTS_1024, CAEStreamInfo::STREAM_TYPE_DTS_2048,
-        CAEStreamInfo::STREAM_TYPE_DTSHD_CORE, CAEStreamInfo::STREAM_TYPE_DTSHD,
-        CAEStreamInfo::STREAM_TYPE_DTSHD_MA, CAEStreamInfo::STREAM_TYPE_TRUEHD,
+       {CAEStreamInfo::STREAM_TYPE_AC3, CAEStreamInfo::STREAM_TYPE_EAC3,
+        CAEStreamInfo::STREAM_TYPE_DTS_512, CAEStreamInfo::STREAM_TYPE_DTS_1024,
+        CAEStreamInfo::STREAM_TYPE_DTS_2048, CAEStreamInfo::STREAM_TYPE_DTSHD_CORE,
+        CAEStreamInfo::STREAM_TYPE_DTSHD, CAEStreamInfo::STREAM_TYPE_DTSHD_MA})
+    EXPECT_TRUE(AEStartupPrime::IsPrimeType(type)) << static_cast<int>(type);
+  for (CAEStreamInfo::DataType type :
+       {CAEStreamInfo::STREAM_TYPE_NULL, CAEStreamInfo::STREAM_TYPE_TRUEHD,
         CAEStreamInfo::STREAM_TYPE_MLP})
     EXPECT_FALSE(AEStartupPrime::IsPrimeType(type)) << static_cast<int>(type);
+}
+
+namespace
+{
+class BitWriter
+{
+public:
+  explicit BitWriter(std::vector<uint8_t>& out) : m_out(out) {}
+  void Put(unsigned int bits, uint32_t value)
+  {
+    for (; bits > 0; --bits, ++m_pos)
+    {
+      if ((value >> (bits - 1)) & 1)
+        m_out[m_pos >> 3] |= 0x80 >> (m_pos & 7);
+    }
+  }
+
+private:
+  std::vector<uint8_t>& m_out;
+  unsigned int m_pos = 0;
+};
+
+// 48 kHz, 512-sample DTS core frame; the audio data after the header is filler.
+std::vector<uint8_t> DtsCoreFrame(unsigned int amode = 2,
+                                  unsigned int lfe = 0,
+                                  bool extAudio = false,
+                                  unsigned int size = 1006)
+{
+  std::vector<uint8_t> frame(size, 0x5A);
+  std::fill_n(frame.begin(), 14, 0);
+  BitWriter w(frame);
+  w.Put(32, 0x7FFE8001);
+  w.Put(1, 1); // FTYPE
+  w.Put(5, 31); // SHORT
+  w.Put(1, 0); // CPF
+  w.Put(7, 15); // NBLKS
+  w.Put(14, size - 1); // FSIZE
+  w.Put(6, amode);
+  w.Put(4, 13); // SFREQ 48 kHz
+  w.Put(5, 15); // RATE
+  w.Put(8, 0); // FixedBit .. EXT_AUDIO_ID
+  w.Put(1, extAudio ? 1 : 0);
+  w.Put(1, 1); // ASPF
+  w.Put(2, lfe);
+  w.Put(1, 0); // HFLAG
+  w.Put(1, 0); // FILTS
+  w.Put(4, 7); // VERNUM
+  return frame;
+}
+
+// The first DTS-HD MA + DTS:X extension substream of a 7.1 encode, which the encoder
+// already made silent, with 8 filler bytes added to the first XLL segment. The asset
+// descriptor's DTS:X start moves with them (21 -> 23 four-byte units), so the silence
+// must move it back.
+const std::vector<uint8_t> PaddedSilentDtsXExss{
+    0x64, 0x58, 0x20, 0x25, 0x00, 0x04, 0xE0, 0x16, 0x78, 0x00, 0x80, 0x80,
+    0x22, 0xC2, 0xC0, 0x5F, 0x01, 0xEE, 0x84, 0xB0, 0x04, 0x02, 0x01, 0x17,
+    0x80, 0x00, 0x00, 0x00, 0x30, 0x05, 0xC0, 0x01, 0x14, 0x50, 0x03, 0x00,
+    0x20, 0x00, 0x40, 0xF2, 0x41, 0xA2, 0x95, 0x47, 0x00, 0xC3, 0xC5, 0x88,
+    0xC1, 0x8A, 0x80, 0xBD, 0x16, 0x05, 0x94, 0x0B, 0xDF, 0x02, 0xF1, 0x3C,
+    0x86, 0xAC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x92, 0xE3, 0x08, 0x47, 0xBD, 0xF0, 0x1F, 0xB3, 0x00, 0x80,
+    0x76, 0x60, 0x10, 0x0E, 0xCC, 0x02, 0x01, 0xD9, 0x80, 0x40, 0x3B, 0x3D,
+    0x98, 0x07, 0x66, 0x01, 0xD9, 0x98, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x2B, 0x2C, 0x12, 0x04, 0x00, 0x00, 0xAE, 0xCF, 0x80, 0x00, 0x5A, 0x5A,
+    0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x80, 0x00, 0x40, 0x40, 0x00, 0x00,
+    0x02, 0x00, 0x08, 0x50, 0x28, 0x4B, 0xFA, 0x71, 0x0D, 0x62, 0x02, 0xFA,
+    0x02, 0xDC, 0x13, 0x71, 0x0D, 0xC8, 0x37, 0x3C, 0xF1, 0x02, 0x03, 0xCF,
+    0xEF, 0x7C, 0x05, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x57, 0x9F, 0x02, 0x00, 0x7B, 0x6D, 0x80, 0x00, 0x40, 0x00, 0x00, 0x00};
+
+// The encoder's own silent extension substream, before the filler was added.
+const std::vector<uint8_t> SilentDtsXExss{
+    0x64, 0x58, 0x20, 0x25, 0x00, 0x04, 0xE0, 0x15, 0x78, 0x00, 0x80, 0x80,
+    0x20, 0xC2, 0xC0, 0x5F, 0x01, 0xEE, 0x84, 0xB0, 0x04, 0x02, 0x01, 0x07,
+    0x80, 0x00, 0x00, 0x00, 0x30, 0x05, 0x40, 0x01, 0x14, 0x50, 0x03, 0x00,
+    0x20, 0x00, 0x39, 0x40, 0x41, 0xA2, 0x95, 0x47, 0x00, 0xC3, 0xC1, 0x88,
+    0xC1, 0x8A, 0x80, 0x34, 0x10, 0x05, 0x94, 0x0B, 0xDF, 0x02, 0xF1, 0x3C,
+    0x86, 0xAC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x92, 0xE3, 0x08, 0x47, 0xBD, 0xF0, 0x1F, 0xB3, 0x00, 0x80,
+    0x76, 0x60, 0x10, 0x0E, 0xCC, 0x02, 0x01, 0xD9, 0x80, 0x40, 0x3B, 0x3D,
+    0x98, 0x07, 0x66, 0x01, 0xD9, 0x98, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x2B, 0x2C, 0x02, 0x04, 0x00, 0x00, 0xB5, 0x68, 0x80, 0x00, 0x80, 0x00,
+    0x40, 0x40, 0x00, 0x00, 0x02, 0x00, 0x08, 0x50, 0x28, 0x4B, 0xFA, 0x71,
+    0x0D, 0x62, 0x02, 0xFA, 0x02, 0xDC, 0x13, 0x71, 0x0D, 0xC8, 0x37, 0x3C,
+    0xF1, 0x02, 0x03, 0xCF, 0xEF, 0x7C, 0x05, 0x38, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x57, 0x9F, 0x02, 0x00, 0x7B, 0x6D, 0x80, 0x00,
+    0x40, 0x00, 0x00, 0x00};
+
+// The headers of a DTS-HD HRA 7.1 extension substream (one XXCH asset, DTS:X data
+// removed) with silent side and rear channels and 8 filler bytes in the audio data.
+const std::vector<uint8_t> PaddedSilentDtsHraExss{
+    0x64, 0x58, 0x20, 0x25, 0x00, 0x03, 0x60, 0x09, 0x78, 0x00, 0x80, 0x80, 0x0B, 0xC1, 0x40,
+    0x5F, 0x01, 0xEE, 0x84, 0xB0, 0x00, 0x82, 0x01, 0x78, 0x20, 0x00, 0x9A, 0x6E, 0x47, 0x00,
+    0x4A, 0x03, 0x2A, 0xA0, 0x02, 0x3C, 0x4E, 0x32, 0xF2, 0x28, 0x4D, 0xEE, 0x80, 0x20, 0x07,
+    0x7E, 0xE0, 0x00, 0x42, 0x00, 0x01, 0x6F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF8, 0x34, 0x46,
+    0x00, 0x00, 0x0F, 0xFF, 0xFF, 0xFF, 0xF0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A,
+    0x00};
+
+const std::vector<uint8_t> SilentDtsHraExss{
+    0x64, 0x58, 0x20, 0x25, 0x00, 0x03, 0x60, 0x08, 0x78, 0x00, 0x80, 0x80, 0x09, 0xC1, 0x40,
+    0x5F, 0x01, 0xEE, 0x84, 0xB0, 0x00, 0x82, 0x01, 0x38, 0x20, 0x00, 0xAF, 0x1E, 0x47, 0x00,
+    0x4A, 0x03, 0x2A, 0xA0, 0x01, 0xBC, 0x4E, 0x70, 0x3A, 0x28, 0x4D, 0xEE, 0x80, 0x20, 0x07,
+    0x7E, 0xE0, 0x00, 0x42, 0x00, 0x01, 0x6F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF8, 0x34, 0x46,
+    0x00, 0x00, 0x0F, 0xFF, 0xFF, 0xFF, 0xF0, 0x00};
+
+// The same for a DTS-HD HRA 5.1 extension substream (one XBR asset): no bits are
+// allocated in any subband, and the audio data has 8 filler bytes.
+const std::vector<uint8_t> PaddedSilentDtsHraXbrExss{
+    0x64, 0x58, 0x20, 0x25, 0x00, 0x03, 0x60, 0x0C, 0x78, 0x00, 0x80, 0x80, 0x11, 0xC1, 0x20,
+    0x5F, 0x01, 0x69, 0xE0, 0x00, 0x84, 0x04, 0x70, 0x20, 0x00, 0x00, 0xE2, 0xF4, 0x65, 0x5E,
+    0x31, 0x5E, 0x34, 0x00, 0xDD, 0x0F, 0xFF, 0xFF, 0xF8, 0x8C, 0xB9, 0x2D, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x24, 0xFF, 0xFF, 0xFF, 0xFF, 0x80,
+    0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x00, 0x00};
+
+const std::vector<uint8_t> SilentDtsHraXbrExss{
+    0x64, 0x58, 0x20, 0x25, 0x00, 0x03, 0x60, 0x0B, 0x78, 0x00, 0x80, 0x80, 0x0F, 0xC1, 0x20,
+    0x5F, 0x01, 0x69, 0xE0, 0x00, 0x84, 0x03, 0xF0, 0x20, 0x00, 0x00, 0x44, 0xFC, 0x65, 0x5E,
+    0x31, 0x5E, 0x34, 0x00, 0xBD, 0x0F, 0xFF, 0xFF, 0xF8, 0x8C, 0xE6, 0x35, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x24, 0xFF, 0xFF, 0xFF, 0xFF, 0x80,
+    0x00, 0x00};
+
+std::vector<uint8_t> Swapped(std::vector<uint8_t> data)
+{
+  for (size_t i = 0; i + 1 < data.size(); i += 2)
+    std::swap(data[i], data[i + 1]);
+  return data;
+}
+} // namespace
+
+TEST(TestAEStartupPrime, DtsSilenceKeepsTheCoreHeaderAndDropsTheAudio)
+{
+  for (const unsigned int amode : {0u, 2u, 9u})
+  {
+    for (const unsigned int lfe : {0u, 1u, 2u})
+    {
+      const auto frame = DtsCoreFrame(amode, lfe);
+      std::vector<uint8_t> out;
+      ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(frame.data(), frame.size(), false, out))
+          << amode << " " << lfe;
+      ASSERT_EQ(frame.size(), out.size());
+      EXPECT_TRUE(std::equal(frame.begin(), frame.begin() + 4, out.begin()));
+      EXPECT_EQ(frame[5] & 0xFC, out[5] & 0xFC); // NBLKS, CPF cleared
+      EXPECT_TRUE(std::equal(frame.begin() + 6, frame.begin() + 10, out.begin() + 6));
+      EXPECT_EQ(0, std::count(out.begin(), out.end(), 0x5A));
+    }
+  }
+}
+
+TEST(TestAEStartupPrime, DtsSilenceMatchesForLittleEndianAndDtsHdPackets)
+{
+  const auto core = DtsCoreFrame();
+  std::vector<uint8_t> expected;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(core.data(), core.size(), false, expected));
+
+  const auto le = Swapped(core);
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(le.data(), le.size(), true, out));
+  EXPECT_EQ(Swapped(expected), out);
+
+  auto hd = core;
+  hd.insert(hd.end(), {0x64, 0x58, 0x20, 0x25, 0x00, 0x00, 0x00, 0x00});
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(hd.data(), hd.size(), false, out));
+  EXPECT_EQ(expected, out);
+}
+
+TEST(TestAEStartupPrime, DtsHdMaSilenceKeepsTheLosslessExtension)
+{
+  const auto core = DtsCoreFrame();
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(core.data(), core.size(), false, silentCore));
+
+  auto packet = core;
+  packet.insert(packet.end(), PaddedSilentDtsXExss.begin(), PaddedSilentDtsXExss.end());
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+  auto expected = silentCore;
+  expected.insert(expected.end(), SilentDtsXExss.begin(), SilentDtsXExss.end());
+  EXPECT_EQ(expected, out);
+
+  // An asset descriptor that runs past the header CRC is rejected, so the DTS:X fields
+  // are never read from or written beyond the header.
+  {
+    auto exss = PaddedSilentDtsXExss;
+    const unsigned int headerSize = 40, descriptorSizePos = 106;
+    ASSERT_EQ(22u, (exss[descriptorSizePos / 8] & 0x3F) << 3 |
+                       exss[descriptorSizePos / 8 + 1] >> 5);
+    exss[descriptorSizePos / 8] |= 0x3F; // 9-bit size field = 511
+    exss[descriptorSizePos / 8 + 1] |= 0xE0;
+    uint16_t crc = 0xFFFF;
+    for (unsigned int i = 5; i < headerSize - 2; ++i)
+    {
+      crc ^= exss[i] << 8;
+      for (int bit = 0; bit < 8; ++bit)
+        crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+    }
+    exss[headerSize - 2] = crc >> 8;
+    exss[headerSize - 1] = crc & 0xFF;
+    auto oversized = core;
+    oversized.insert(oversized.end(), exss.begin(), exss.end());
+    ASSERT_TRUE(
+        AEStartupPrime::MakeDtsSilence(oversized.data(), oversized.size(), false, out));
+    EXPECT_EQ(silentCore, out);
+  }
+
+  // A lossless extension that fails its CRC falls back to the silent core alone.
+  packet[core.size() + 40 + 10] ^= 0x01;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+  EXPECT_EQ(silentCore, out);
+}
+
+TEST(TestAEStartupPrime, DtsHdHraSilenceKeepsTheXxchExtension)
+{
+  const auto core = DtsCoreFrame(9, 1, false, 1008);
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(core.data(), core.size(), false, silentCore));
+
+  auto packet = core;
+  packet.insert(packet.end(), PaddedSilentDtsHraExss.begin(), PaddedSilentDtsHraExss.end());
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+  auto expected = silentCore;
+  expected.insert(expected.end(), SilentDtsHraExss.begin(), SilentDtsHraExss.end());
+  EXPECT_EQ(expected, out);
+
+  // An XXCH header that fails its CRC falls back to the silent core alone.
+  packet[core.size() + 28 + 6] ^= 0x01;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+  EXPECT_EQ(silentCore, out);
+}
+
+TEST(TestAEStartupPrime, DtsHdHraSilenceKeepsTheXbrExtension)
+{
+  const auto core = DtsCoreFrame(9, 2, false, 1008);
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(core.data(), core.size(), false, silentCore));
+
+  auto packet = core;
+  packet.insert(packet.end(), PaddedSilentDtsHraXbrExss.begin(),
+                PaddedSilentDtsHraXbrExss.end());
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+  auto expected = silentCore;
+  expected.insert(expected.end(), SilentDtsHraXbrExss.begin(), SilentDtsHraXbrExss.end());
+  EXPECT_EQ(expected, out);
+
+  // An XBR header that fails its CRC falls back to the silent core alone.
+  packet[core.size() + 28 + 6] ^= 0x01;
+  ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+  EXPECT_EQ(silentCore, out);
+}
+
+TEST(TestAEStartupPrime, DtsExtensionHeadersTooShortForTheirFieldsAreRejected)
+{
+  auto setBits = [](std::vector<uint8_t>& data, size_t pos, unsigned int bits, unsigned int value)
+  {
+    for (; bits > 0; --bits, ++pos)
+    {
+      const uint8_t mask = 0x80 >> (pos & 7);
+      data[pos >> 3] = ((value >> (bits - 1)) & 1) ? (data[pos >> 3] | mask)
+                                                   : (data[pos >> 3] & ~mask);
+    }
+  };
+  auto find = [](const std::vector<uint8_t>& data, uint32_t sync)
+  {
+    for (size_t i = 0; i + 4 <= data.size(); ++i)
+      if ((uint32_t{data[i]} << 24 | data[i + 1] << 16 | data[i + 2] << 8 | data[i + 3]) == sync)
+        return i;
+    return data.size();
+  };
+
+  // Header sizes below the fields they hold would underflow the CRC length.
+  struct Case
+  {
+    std::vector<uint8_t> core;
+    std::vector<uint8_t> exss;
+    uint32_t sync;
+    unsigned int sizePos;
+    unsigned int sizeBits;
+  };
+  const Case cases[] = {
+      {DtsCoreFrame(), PaddedSilentDtsXExss, 0x41A29547, 36, 8}, // XLL
+      {DtsCoreFrame(9, 1, false, 1008), PaddedSilentDtsHraExss, 0x47004A03, 32, 6}, // XXCH
+  };
+  for (const auto& c : cases)
+  {
+    std::vector<uint8_t> silentCore;
+    ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(c.core.data(), c.core.size(), false, silentCore));
+    for (const unsigned int size : {0u, 1u, 3u})
+    {
+      auto exss = c.exss;
+      const size_t at = find(exss, c.sync);
+      ASSERT_LT(at, exss.size());
+      setBits(exss, at * 8 + c.sizePos, c.sizeBits, size);
+      auto packet = c.core;
+      packet.insert(packet.end(), exss.begin(), exss.end());
+      std::vector<uint8_t> out;
+      ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+      EXPECT_EQ(silentCore, out) << std::hex << c.sync << " " << size;
+    }
+  }
+
+  // The same for the extension substream header itself.
+  for (const unsigned int size : {0u, 1u, 3u})
+  {
+    auto exss = PaddedSilentDtsXExss;
+    const bool wide = exss[5] & 0x20;
+    setBits(exss, 43, 8 + 4 * wide, size);
+    auto packet = DtsCoreFrame();
+    std::vector<uint8_t> silentCore;
+    ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, silentCore));
+    packet.insert(packet.end(), exss.begin(), exss.end());
+    std::vector<uint8_t> out;
+    EXPECT_TRUE(!AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out) ||
+                out == silentCore)
+        << size;
+  }
+}
+
+TEST(TestAEStartupPrime, UnsupportedDtsFramesAreRejected)
+{
+  std::vector<std::vector<uint8_t>> frames;
+  frames.push_back(DtsCoreFrame(2, 0, true)); // EXT_AUDIO
+  frames.push_back(DtsCoreFrame(10)); // user defined layout
+  frames.push_back(DtsCoreFrame(2, 3)); // invalid LFE
+  auto shortPacket = DtsCoreFrame();
+  shortPacket.pop_back();
+  frames.push_back(shortPacket);
+  auto badExtension = DtsCoreFrame();
+  badExtension.insert(badExtension.end(), {0x00, 0x00, 0x00, 0x00});
+  frames.push_back(badExtension);
+  auto fourteenBit = DtsCoreFrame();
+  fourteenBit[0] = 0x1F;
+  fourteenBit[1] = 0xFF;
+  frames.push_back(fourteenBit);
+  for (size_t i = 0; i < frames.size(); ++i)
+  {
+    std::vector<uint8_t> out{1};
+    EXPECT_FALSE(AEStartupPrime::MakeDtsSilence(frames[i].data(), frames[i].size(), false, out))
+        << i;
+    EXPECT_TRUE(out.empty()) << i;
+  }
+}
+
+TEST(TestAEStartupPrime, DtsSilenceCoversThePrimeForTheShortestFrames)
+{
+  for (const unsigned int rate : {32000u, 44100u, 48000u, 96000u, 192000u})
+    EXPECT_GE(AEStartupPrime::DtsPrimeFrames(rate) * 256 * 1000,
+              uint64_t{AEStartupPrime::PRIME_MS} * rate)
+        << rate;
 }
 
 namespace
@@ -124,12 +479,14 @@ TEST(TestAEStartupPrime, WholeBurstsNeverPassTheRequestedDuration)
     unsigned int bursts;
   };
   // AC-3 at 32/44.1/48 kHz; E-AC-3 is packed at 4x the rate with 4x the burst length.
+  // DTS 512-sample frames at 44.1/48 kHz; DTS-HD at 48 kHz is packed at 4x the rate.
   for (const Case& c : {Case{32000, 1536, 31}, Case{44100, 1536, 43}, Case{48000, 1536, 46},
-                        Case{128000, 6144, 31}, Case{176400, 6144, 43}, Case{192000, 6144, 46}})
+                        Case{128000, 6144, 31}, Case{176400, 6144, 43}, Case{192000, 6144, 46},
+                        Case{44100, 512, 129}, Case{48000, 512, 140}, Case{192000, 2048, 140}})
   {
     FakeSink sink;
     const bool cancelled = false;
-    const auto result = Prime(64, c.sinkRate, c.burstFrames, sink, cancelled);
+    const auto result = Prime(512, c.sinkRate, c.burstFrames, sink, cancelled);
     EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop) << c.sinkRate;
     EXPECT_EQ(c.bursts, result.bursts) << c.sinkRate;
     EXPECT_EQ(static_cast<uint64_t>(c.bursts) * c.burstFrames, result.sinkFrames) << c.sinkRate;
