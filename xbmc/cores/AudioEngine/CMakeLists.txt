@@ -14,6 +14,7 @@ set(SOURCES AEResampleFactory.cpp
             Omniphony/OmniphonyTool.cpp
             Utils/AEBitstreamPacker.cpp
             Utils/AEBitstreamSilence.cpp
+            Utils/AEDtsLsbDetector.cpp
             Utils/AEBluetooth.cpp
             Utils/AEChannelInfo.cpp
             Utils/AEDeviceInfo.cpp
@@ -49,6 +50,7 @@ set(HEADERS AEResampleFactory.h
             Utils/AEAudioFormat.h
             Utils/AEBitstreamPacker.h
             Utils/AEBitstreamSilence.h
+            Utils/AEDtsLsbDetector.h
             Utils/AEBluetooth.h
             Utils/AEChannelData.h
             Utils/AEChannelInfo.h
