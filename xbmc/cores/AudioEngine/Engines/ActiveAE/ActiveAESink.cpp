@@ -548,6 +548,24 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         case CSinkControlProtocol::STARTUPDELAY:
         {
           AEDelayStatus status;
+          if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND &&
+              m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+          {
+            // A sink suspended after idling is reopened here, as the first sample would
+            // reopen it; the transport is then started below.
+            CLog::Log(LOGINFO, "ActiveAESink - reopening suspended sink for startup");
+            m_extError = false;
+            OpenSink();
+            if (m_extError)
+            {
+              m_state = S_TOP_UNCONFIGURED;
+              CLog::Log(LOGWARNING, "ActiveAESink - startup handoff unavailable");
+              msg->Reply(CSinkControlProtocol::ERR);
+              return;
+            }
+            m_state = S_TOP_CONFIGURED_IDLE;
+            m_extTimeout = 0ms;
+          }
           const bool native =
               m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_sink;
           bool ready = native && m_sink->GetStartupDelay(status);
@@ -1270,7 +1288,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       g_startupPrimePending && frames > 0)
   {
     g_startupPrimePending = false;
-    // The player only arms the hold for AC-3/E-AC-3 when the opt-in setting is on;
+    // The player only arms the hold for AC-3/E-AC-3/DTS when the opt-in setting is on;
     // the sink re-checks the type so no other format is ever primed.
     const unsigned int codecMs =
         AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type) ? AEStartupPrime::PRIME_MS
@@ -1292,6 +1310,19 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     {
       // The packer gathers several E-AC-3 frames into one burst; the per-frame prime cannot.
       source = fmt::format("eac3-repeat-{}", m_sinkFormat.m_streamInfo.m_repeat);
+    }
+    else if (codecMs > 0 && AEStartupPrime::IsDtsType(m_sinkFormat.m_streamInfo.m_type))
+    {
+      std::vector<uint8_t> frame;
+      if (AEStartupPrime::MakeDtsSilence(buffer[0], frames, m_sinkFormat.m_streamInfo.m_dataIsLE,
+                                         frame))
+      {
+        source = fmt::format("dts-silence type={} frame_bytes={}",
+                             static_cast<int>(m_sinkFormat.m_streamInfo.m_type), frame.size());
+        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate), frame);
+      }
+      else
+        source = "dts-frame-unsupported";
     }
     else if (codecMs > 0)
     {
