@@ -57,26 +57,25 @@ TEST(TestAEStartupPrime, SettingIsVisibleAndDefaultsOff)
   EXPECT_NE(nullptr, setting->FirstChildElement("control"));
 }
 
-TEST(TestAEStartupPrime, OnlyAc3Eac3AndDtsCodecsArePrimed)
+TEST(TestAEStartupPrime, OnlyAc3Eac3DtsAndTrueHDCodecsArePrimed)
 {
-  for (AVCodecID codec : {AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_DTS})
+  for (AVCodecID codec : {AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_DTS, AV_CODEC_ID_TRUEHD})
     EXPECT_TRUE(AEStartupPrime::IsPrimeCodec(codec)) << static_cast<int>(codec);
-  for (AVCodecID codec : {AV_CODEC_ID_TRUEHD, AV_CODEC_ID_MLP, AV_CODEC_ID_PCM_S16LE,
-                          AV_CODEC_ID_AAC, AV_CODEC_ID_NONE})
+  for (AVCodecID codec : {AV_CODEC_ID_MLP, AV_CODEC_ID_PCM_S16LE, AV_CODEC_ID_AAC, AV_CODEC_ID_NONE})
     EXPECT_FALSE(AEStartupPrime::IsPrimeCodec(codec)) << static_cast<int>(codec);
 }
 
-TEST(TestAEStartupPrime, OnlyAc3Eac3AndDtsStreamsArePrimed)
+TEST(TestAEStartupPrime, OnlyAc3Eac3DtsAndTrueHDStreamsArePrimed)
 {
   for (CAEStreamInfo::DataType type :
        {CAEStreamInfo::STREAM_TYPE_AC3, CAEStreamInfo::STREAM_TYPE_EAC3,
         CAEStreamInfo::STREAM_TYPE_DTS_512, CAEStreamInfo::STREAM_TYPE_DTS_1024,
         CAEStreamInfo::STREAM_TYPE_DTS_2048, CAEStreamInfo::STREAM_TYPE_DTSHD_CORE,
-        CAEStreamInfo::STREAM_TYPE_DTSHD, CAEStreamInfo::STREAM_TYPE_DTSHD_MA})
+        CAEStreamInfo::STREAM_TYPE_DTSHD, CAEStreamInfo::STREAM_TYPE_DTSHD_MA,
+        CAEStreamInfo::STREAM_TYPE_TRUEHD})
     EXPECT_TRUE(AEStartupPrime::IsPrimeType(type)) << static_cast<int>(type);
   for (CAEStreamInfo::DataType type :
-       {CAEStreamInfo::STREAM_TYPE_NULL, CAEStreamInfo::STREAM_TYPE_TRUEHD,
-        CAEStreamInfo::STREAM_TYPE_MLP})
+       {CAEStreamInfo::STREAM_TYPE_NULL, CAEStreamInfo::STREAM_TYPE_MLP})
     EXPECT_FALSE(AEStartupPrime::IsPrimeType(type)) << static_cast<int>(type);
 }
 
@@ -727,4 +726,186 @@ TEST(TestAEStartupPrime, ClockRejectsAnExpiredCommitWithoutAnEarlierClockRead)
 
   EXPECT_FALSE(clock.StartupDiscontinuity(DVD_TIME_BASE, clock.GetAbsoluteClock(), generation));
   EXPECT_FALSE(clock.IsStartupHeld());
+}
+
+TEST(TestAEStartupPrime, TrueHDSilenceMatchesTheEncoderWithDolbyChecksums)
+{
+  // ffmpeg's TrueHD encoding of 48 kHz 5.1 silence (byte-identical to ffmpeg 8.1+ output),
+  // its 8th major sync unit (unit 112).
+  const std::vector<uint8_t> major = {
+      0x50, 0x4C, 0x11, 0x58, 0xF8, 0x72, 0x6F, 0xBA, 0x00, 0x07, 0x80, 0x0F,
+      0xB7, 0x52, 0x00, 0x00, 0x00, 0x00, 0x8C, 0x7F, 0x20, 0x3C, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE4, 0xD1, 0x20, 0x17, 0x20, 0x3A,
+      0xF1, 0xEA, 0x11, 0x80, 0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 0x08, 0x40,
+      0x00, 0x00, 0x00, 0x02, 0x22, 0x82, 0x04, 0x80, 0x01, 0x03, 0x20, 0x00,
+      0x40, 0x80, 0x00, 0x24, 0x40, 0x31, 0xD4, 0x74, 0x02, 0x00, 0x00, 0x06,
+      0x3A, 0x8E, 0x80, 0x40, 0x00, 0x00, 0x80, 0x00, 0xBA, 0x15, 0xF1, 0xEA,
+      0x11, 0x80, 0x25, 0x50, 0x00, 0x00, 0x00, 0x01, 0x08, 0x40, 0x00, 0x00,
+      0x00, 0x02, 0x10, 0x62, 0x0B, 0x8A, 0x82, 0x04, 0x80, 0x01, 0x03, 0x20,
+      0x00, 0x40, 0xC8, 0x00, 0x10, 0x32, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00,
+      0x02, 0x44, 0x03, 0x1D, 0x47, 0x40, 0x20, 0x00, 0x00, 0x63, 0xA8, 0xE8,
+      0x04, 0x00, 0x00, 0x0C, 0x75, 0x1D, 0x00, 0x80, 0x00, 0x01, 0x8E, 0xA3,
+      0xA0, 0x10, 0x00, 0x00, 0x20, 0x00, 0x6C, 0x9A,
+  };
+  const std::vector<uint8_t> out = AEStartupPrime::MakeTrueHDSilence(2640, 0xFFD8);
+  ASSERT_EQ(out.size(), 66330u);
+
+  size_t pos = 0;
+  for (size_t k = 0; k < 2640; ++k)
+  {
+    ASSERT_LE(pos + 4, out.size());
+    const size_t len = static_cast<size_t>((out[pos] << 8 | out[pos + 1]) & 0xfff) * 2;
+    EXPECT_EQ(static_cast<uint16_t>(out[pos + 2] << 8 | out[pos + 3]),
+              static_cast<uint16_t>(0xFFD8 + 40 * k));
+    EXPECT_EQ(memcmp(&out[pos + 4], "\xF8\x72\x6F\xBA", 4) == 0, k % 16 == 0);
+    if (k == 112)
+    {
+      EXPECT_EQ(std::vector<uint8_t>(out.begin() + pos, out.begin() + pos + len), major);
+    }
+    pos += len;
+  }
+  EXPECT_EQ(pos, out.size());
+}
+
+TEST(TestAEStartupPrime, TrueHDSilenceKeepsOutputTimingOnTheInputTimeline)
+{
+  // Retimed silence must carry restart output_timing on the same timeline as input_timing,
+  // with checksums still valid, or the decoder restarts at the content's first restart header.
+  const uint16_t first = 62414 - 40 * 32;
+  const std::vector<uint8_t> out = AEStartupPrime::MakeTrueHDSilence(32, first);
+  std::vector<uint8_t> perUnit;
+  for (size_t k = 0; k < 32; ++k)
+    AEStartupPrime::AppendTrueHDSilenceUnit(perUnit, k, static_cast<uint16_t>(first + 40 * k));
+  EXPECT_EQ(perUnit, out);
+
+  size_t p = 0;
+  for (size_t k = 0; k < 32; ++k)
+  {
+    const uint8_t* u = &out[p];
+    const uint16_t timing = static_cast<uint16_t>(u[2] << 8 | u[3]);
+    EXPECT_EQ(static_cast<uint16_t>(first + 40 * k), timing);
+    if (k % 16 == 0)
+    {
+      // First substream starts after the unit header, major sync and two directory entries.
+      const uint8_t* sub = u + 4 + 28 + 4;
+      const uint16_t outputTiming = static_cast<uint16_t>((sub[2] << 8 | sub[3]));
+      EXPECT_EQ(static_cast<uint16_t>(timing + 40), outputTiming);
+    }
+    p += static_cast<size_t>((u[0] << 8 | u[1]) & 0xfff) * 2;
+  }
+  EXPECT_EQ(out.size(), p);
+}
+
+namespace
+{
+// A silent TrueHD Atmos restart unit with input_timing 59823, from the major sync and restart
+// headers of a 7.1 + Atmos (16-channel) title. ffmpeg's strict decoder and an independent
+// TrueHD verifier accept it, and every channel decodes to zero.
+const std::vector<uint8_t> atmosSilence = {
+    0x80, 0x58, 0xE9, 0xAF, 0xF8, 0x72, 0x6F, 0xBA, 0x00, 0x17, 0x80, 0x4F, 0xB7, 0x52, 0x10,
+    0x00, 0x00, 0x00, 0x88, 0x7D, 0x43, 0xFC, 0x00, 0x3E, 0xB4, 0xED, 0x23, 0x05, 0x23, 0x01,
+    0x1A, 0x46, 0xFC, 0x00, 0xA9, 0xAA, 0x20, 0x0C, 0x20, 0x1B, 0x20, 0x2A, 0x20, 0x42, 0xF1,
+    0xEA, 0xEA, 0x00, 0x01, 0x10, 0xB7, 0x4B, 0x4E, 0xAC, 0xB5, 0x80, 0x10, 0x00, 0x00, 0x03,
+    0x86, 0x8A, 0x20, 0x40, 0x08, 0x01, 0x14, 0xF4, 0xF1, 0xEB, 0xEA, 0x00, 0x25, 0x50, 0x1B,
+    0xFC, 0x34, 0x8C, 0xB5, 0x80, 0x10, 0x00, 0x00, 0x0A, 0x20, 0x21, 0x06, 0x8A, 0x8A, 0x20,
+    0x40, 0x08, 0x01, 0x00, 0x20, 0x04, 0x16, 0x94, 0xF1, 0xEB, 0xEA, 0x00, 0x67, 0x70, 0x16,
+    0x02, 0x2E, 0xCB, 0xB5, 0x80, 0x10, 0x00, 0x00, 0x0E, 0x30, 0x21, 0x06, 0x20, 0xB3, 0x68,
+    0xA2, 0x04, 0x00, 0x80, 0x10, 0x00, 0x4E, 0xF5, 0xF1, 0xEC, 0xEA, 0x00, 0x8F, 0xF0, 0xF9,
+    0x6B, 0x18, 0x88, 0xAD, 0x40, 0x10, 0x00, 0x01, 0x14, 0x39, 0x01, 0x80, 0x28, 0xC4, 0x96,
+    0x61, 0xA7, 0x1E, 0x20, 0x39, 0x88, 0xA3, 0x80, 0x01, 0x00, 0x00, 0x00, 0x40, 0x08, 0x01,
+    0x00, 0x20, 0x04, 0x00, 0x80, 0x10, 0x02, 0x00, 0x40, 0xDD, 0x40,
+};
+} // namespace
+
+TEST(TestAEStartupPrime, TrueHDAtmosLayoutIsReadFromTheMajorSyncUnit)
+{
+  AEStartupPrime::TrueHDLayout layout;
+  ASSERT_TRUE(AEStartupPrime::ParseTrueHDLayout(atmosSilence.data(), atmosSilence.size(), layout));
+  EXPECT_EQ(layout.majorSync.size(), 32u);
+  EXPECT_EQ(layout.latency, 81);
+  ASSERT_EQ(layout.substreams.size(), 4u);
+  const unsigned int sync[] = {0x31EA, 0x31EB, 0x31EB, 0x31EC};
+  const unsigned int minChan[] = {0, 2, 6, 8};
+  const unsigned int maxChan[] = {1, 5, 7, 15};
+  for (size_t i = 0; i < 4; ++i)
+  {
+    EXPECT_EQ(layout.substreams[i].sync, sync[i]);
+    EXPECT_EQ(layout.substreams[i].minChan, minChan[i]);
+    EXPECT_EQ(layout.substreams[i].maxChan, maxChan[i]);
+  }
+
+  // A damaged restart header, a truncated unit or a unit without a major sync is refused.
+  std::vector<uint8_t> bad = atmosSilence;
+  bad[50] ^= 0x01;
+  EXPECT_FALSE(AEStartupPrime::ParseTrueHDLayout(bad.data(), bad.size(), layout));
+  EXPECT_FALSE(AEStartupPrime::ParseTrueHDLayout(atmosSilence.data(), 100, layout));
+  bad = atmosSilence;
+  bad[4] = 0;
+  EXPECT_FALSE(AEStartupPrime::ParseTrueHDLayout(bad.data(), bad.size(), layout));
+}
+
+TEST(TestAEStartupPrime, TrueHDAtmosSilenceKeepsTheContentLayoutAndChecksums)
+{
+  AEStartupPrime::TrueHDLayout layout;
+  ASSERT_TRUE(AEStartupPrime::ParseTrueHDLayout(atmosSilence.data(), atmosSilence.size(), layout));
+
+  std::vector<uint8_t> out;
+  const uint16_t first = 59823;
+  for (size_t k = 0; k < 40; ++k)
+    AEStartupPrime::AppendTrueHDSilenceUnit(out, layout, k, static_cast<uint16_t>(first + 40 * k));
+  EXPECT_EQ(std::vector<uint8_t>(out.begin(), out.begin() + atmosSilence.size()), atmosSilence);
+
+  size_t p = 0;
+  for (size_t k = 0; k < 40; ++k)
+  {
+    ASSERT_LE(p + 4, out.size());
+    const uint8_t* u = &out[p];
+    const size_t len = static_cast<size_t>((u[0] << 8 | u[1]) & 0xfff) * 2;
+    ASSERT_LE(p + len, out.size());
+    const uint16_t timing = static_cast<uint16_t>(u[2] << 8 | u[3]);
+    EXPECT_EQ(timing, static_cast<uint16_t>(first + 40 * k));
+    const bool major = k % 16 == 0;
+    EXPECT_EQ(memcmp(u + 4, "\xF8\x72\x6F\xBA", 4) == 0, major);
+
+    // The check nibble makes the header and directory words XOR to 0xF.
+    const size_t dir = 4 + (major ? layout.majorSync.size() : 0);
+    unsigned int x = 0;
+    for (size_t i = 0; i < dir + 8; i += 2)
+      x ^= i < 4 || i >= dir ? static_cast<unsigned int>(u[i] << 8 | u[i + 1]) : 0;
+    x ^= x >> 8;
+    x ^= x >> 4;
+    EXPECT_EQ(x & 0xF, 0xFu) << "unit " << k;
+
+    // Every substream has check data whose parity holds, and a restart header only at a
+    // major sync.
+    size_t start = dir + 8;
+    for (size_t i = 0; i < 4; ++i)
+    {
+      const unsigned int word = u[dir + 2 * i] << 8 | u[dir + 2 * i + 1];
+      EXPECT_EQ(word & 0x2000, 0x2000u);
+      EXPECT_EQ((word & 0x4000) == 0, major);
+      const size_t end = dir + 8 + (word & 0xfff) * 2;
+      ASSERT_LT(start + 2, end);
+      ASSERT_LE(end, len);
+      uint8_t parity = 0;
+      for (size_t b = start; b < end - 1; ++b)
+        parity ^= u[b];
+      EXPECT_EQ(parity, 0xA9) << "unit " << k << " substream " << i;
+      start = end;
+    }
+    EXPECT_EQ(start, len);
+
+    if (major)
+    {
+      AEStartupPrime::TrueHDLayout again;
+      ASSERT_TRUE(AEStartupPrime::ParseTrueHDLayout(u, len, again));
+      EXPECT_EQ(again.latency, layout.latency);
+      EXPECT_EQ(again.majorSync, layout.majorSync);
+      ASSERT_EQ(again.substreams.size(), layout.substreams.size());
+      for (size_t i = 0; i < again.substreams.size(); ++i)
+        EXPECT_EQ(again.substreams[i].maxMatrixChan, layout.substreams[i].maxMatrixChan);
+    }
+    p += len;
+  }
+  EXPECT_EQ(p, out.size());
 }
