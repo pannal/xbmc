@@ -1962,6 +1962,7 @@ bool CActiveAE::InitSink()
                                       &m_settings.silenceTimeoutMinutes, sizeof(int));
 
   Message *reply;
+  ++g_startupPrimeCancel;
   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::CONFIGURE, &reply, 5s, &config,
                                               sizeof(config)))
   {
@@ -2006,6 +2007,8 @@ void CActiveAE::DrainSink()
 {
   // send message to sink
   Message *reply;
+  // Like pause, flush and unconfigure, stop a startup prime so the drain cannot time out.
+  ++g_startupPrimeCancel;
   if (m_sink.m_dataPort.SendOutMessageSync(CSinkDataProtocol::DRAIN, &reply, 2s))
   {
     bool success = reply->signal == CSinkDataProtocol::ACC;
