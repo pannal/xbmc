@@ -73,7 +73,8 @@ bool CAEBitstreamPacker::PackSilence(CAEStreamInfo& info)
   if (m_silence.empty())
   {
     if (!CAEBitstreamSilence::Generate(info, m_lastPacket.data(),
-                                       static_cast<unsigned int>(m_lastPacket.size()), m_silence))
+                                       static_cast<unsigned int>(m_lastPacket.size()), m_silence,
+                                       m_dtsHDExtensionSilence))
     {
       CLog::Log(LOGDEBUG, "CAEBitstreamPacker::PackSilence - unsupported packet of {} bytes",
                 m_lastPacket.size());
@@ -91,6 +92,13 @@ bool CAEBitstreamPacker::PackSilence(CAEStreamInfo& info)
 
   ResetSilence();
   return false;
+}
+
+void CAEBitstreamPacker::SetDTSHDExtensionSilence(bool extension)
+{
+  if (m_dtsHDExtensionSilence != extension)
+    m_silence.clear();
+  m_dtsHDExtensionSilence = extension;
 }
 
 void CAEBitstreamPacker::ResetSilence()

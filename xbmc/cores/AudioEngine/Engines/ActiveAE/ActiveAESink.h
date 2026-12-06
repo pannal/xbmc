@@ -186,6 +186,8 @@ protected:
   struct TrueHDPause;
   std::unique_ptr<TrueHDPause> m_thdPause;
   bool PackTrueHDPauseSilence();
+  void InitPauseSilence(bool formatMatched);
+  void TrackPausePacket(const uint8_t* data, unsigned int size);
   bool m_needIecPack{false};
   bool m_streamNoise;
 };
