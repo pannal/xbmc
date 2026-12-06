@@ -34,10 +34,13 @@ public:
    * \param size packet size in bytes
    * \param out receives the silent packet, which has the same size as the packet, or the
    *            size of its core frame for DTS-HD
+   * \param dtsHDExtension false to make a DTS-HD packet a silent copy of its core frame only,
+   *        even where a silent extension substream could be made
    * \return false with an empty out if the packet is not supported
    */
   static bool Generate(const CAEStreamInfo& info,
                        const uint8_t* data,
                        unsigned int size,
-                       std::vector<uint8_t>& out);
+                       std::vector<uint8_t>& out,
+                       bool dtsHDExtension = true);
 };
