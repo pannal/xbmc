@@ -170,6 +170,22 @@ void CAMLVideoBufferPool::Return(int id)
     std::unique_lock<CCriticalSection> lock(m_criticalSection);
     buffer = m_videoBuffers[id];
   }
+  bool deferred;
+  {
+    std::unique_lock<CCriticalSection> lock(m_criticalSection);
+    deferred = !m_pendingReturns.empty();
+    if (deferred)
+      m_pendingReturns.insert(id);
+  }
+  if (deferred)
+  {
+    // amlvideo publishes every older pending index on QBUF, so a drop must
+    // never overtake an older deferred return.
+    ProcessPendingReturns();
+    if (HasPendingReturns())
+      QueueReturns(std::static_pointer_cast<CAMLVideoBufferPool>(shared_from_this()));
+    return;
+  }
   const bool returned = buffer->Drop();
   {
     std::unique_lock<CCriticalSection> lock(m_criticalSection);
@@ -205,19 +221,30 @@ bool CAMLVideoBufferPool::HasPendingReturns()
 
 void CAMLVideoBufferPool::ProcessPendingReturns()
 {
+  // A second concurrent drain could interleave its QBUFs with this one. Leave
+  // its IDs queued instead; callers re-queue the pool for the return pump.
+  std::unique_lock<std::mutex> drain(m_drainMutex, std::try_to_lock);
+  if (!drain.owns_lock())
+    return;
   std::vector<std::pair<int, CAMLVideoBuffer*>> pending;
   {
     std::unique_lock<CCriticalSection> lock(m_criticalSection);
     for (int id : m_pendingReturns)
       pending.emplace_back(id, m_videoBuffers[id]);
   }
+  // Pool slot IDs are recycled and unrelated to decode order. A drop QBUF of a
+  // newer V4L index would publish older held frames for display.
+  std::sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) {
+    return static_cast<int32_t>(a.second->m_bufferIndex - b.second->m_bufferIndex) < 0;
+  });
   for (const auto& [id, buffer] : pending)
   {
     // Capacity cannot be republished until QBUF or actual epoch invalidation.
-    if (buffer->Drop())
+    if (!buffer->Drop())
+      break;
+    std::unique_lock<CCriticalSection> lock(m_criticalSection);
+    if (m_pendingReturns.erase(id))
     {
-      std::unique_lock<CCriticalSection> lock(m_criticalSection);
-      m_pendingReturns.erase(id);
       m_freeBuffers.push_back(id);
       --s_outstandingBuffers;
     }

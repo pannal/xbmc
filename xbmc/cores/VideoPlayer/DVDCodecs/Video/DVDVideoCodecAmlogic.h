@@ -86,6 +86,7 @@ private:
   static bool s_processingReturns;
   static std::vector<std::shared_ptr<CAMLVideoBufferPool>> s_returnPools;
   std::set<int> m_pendingReturns;
+  std::mutex m_drainMutex;
   CCriticalSection m_criticalSection;;
   std::vector<CAMLVideoBuffer*> m_videoBuffers;
   std::vector<int> m_freeBuffers;
