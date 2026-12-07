@@ -33,7 +33,29 @@
 #include "utils/FileUtils.h"
 #include "utils/URIUtils.h"
 
+#include <algorithm>
+#include <array>
 #include <memory>
+#include <string_view>
+
+namespace
+{
+/*
+ * The player's mime lookup is a HEAD that follows redirects, so a container
+ * type here describes the final resource. CCurlFile follows redirects on its
+ * own open and keeps the effective URL for later range requests, so the
+ * extra GET that only resolves redirects costs one server round trip for
+ * nothing. Playlists, manifests, shoutcast and unknown types keep it.
+ */
+bool IsDirectContainerMime(const std::string& mime)
+{
+  static constexpr std::array<std::string_view, 11> types = {
+      "video/x-matroska", "video/x-matroska-3d", "video/webm",      "video/mp4",
+      "video/quicktime",  "video/x-msvideo",     "video/avi",       "video/mp2t",
+      "video/mpeg",       "video/x-m4v",         "video/vnd.dlna.mpeg-tts"};
+  return std::find(types.begin(), types.end(), mime) != types.end();
+}
+} // namespace
 
 std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVideoPlayer* pPlayer, const CFileItem &fileitem, bool scanforextaudio)
 {
@@ -138,7 +160,7 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVide
 
   if (finalFileitem.IsInternetStream())
   {
-    if (finalFileitem.ContentLookup())
+    if (finalFileitem.ContentLookup() && !IsDirectContainerMime(finalFileitem.GetMimeType()))
     {
       CURL origUrl(finalFileitem.GetDynURL());
       XFILE::CCurlFile curlFile;
