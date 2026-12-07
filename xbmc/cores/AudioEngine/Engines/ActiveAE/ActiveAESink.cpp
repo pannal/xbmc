@@ -622,6 +622,168 @@ bool CActiveAESink::PackTrueHDPauseSilence()
   return m_packer->GetSize() > 0;
 }
 
+bool CActiveAESink::StartBridge()
+{
+  using namespace std::chrono;
+  if (m_bridgeActive)
+    return true;
+  const auto age = steady_clock::now() - m_bridgeSaved;
+  const bool frameUsable = !m_bridgeFrame.empty() &&
+                           m_requestedFormat.m_streamInfo.m_type == m_bridgeFrameType &&
+                           steady_clock::now() - m_bridgeFrameSaved < 10s;
+  const bool silenceUsable = !m_bridgeSilence.empty() &&
+                             m_requestedFormat.m_streamInfo.m_type == m_bridgeType && age <= 5s;
+  if ((!silenceUsable && !frameUsable) || m_sink || m_state != S_TOP_UNCONFIGURED ||
+      m_requestedFormat.m_dataFormat != AE_FMT_RAW)
+  {
+    CLog::Log(LOGINFO, "ActiveAESink - display-switch bridge unavailable (silence={} state={})",
+              m_bridgeSilence.size(), m_state);
+    m_bridgeSilence.clear();
+    return false;
+  }
+  m_extError = false;
+  OpenSink();
+  if (m_extError || !m_sink)
+  {
+    CLog::Log(LOGWARNING, "ActiveAESink - display-switch bridge could not open the sink");
+    m_bridgeSilence.clear();
+    m_state = S_TOP_UNCONFIGURED;
+    return false;
+  }
+  std::string source = "prime";
+  if (!silenceUsable)
+  {
+    m_bridgeSilence = MakeBridgeSilence(source);
+    m_bridgeType = m_bridgeFrameType;
+    if (m_bridgeSilence.empty())
+    {
+      CLog::Log(LOGINFO, "ActiveAESink - display-switch bridge unavailable (source={})", source);
+      m_sink->Deinitialize();
+      m_sink.reset();
+      m_state = S_TOP_UNCONFIGURED;
+      return false;
+    }
+  }
+  m_bridgeActive = true;
+  m_bridgeIndex = 0;
+  m_bridgeFrames = 0;
+  m_bridgeStart = steady_clock::now();
+  m_state = S_TOP_CONFIGURED_IDLE;
+  m_extTimeout = 0ms;
+  CLog::Log(LOGINFO,
+            "ActiveAESink - display-switch bridge started type={} frames={} source={} saved_ago_ms={}",
+            static_cast<int>(m_bridgeType), m_bridgeSilence.size(), source,
+            duration_cast<milliseconds>(silenceUsable ? age : steady_clock::now() - m_bridgeFrameSaved)
+                .count());
+  return true;
+}
+
+std::vector<std::vector<uint8_t>> CActiveAESink::MakeBridgeSilence(std::string& source)
+{
+  std::vector<std::vector<uint8_t>> silence;
+  constexpr unsigned int ms = 1000;
+  const unsigned int rate = m_sinkFormat.m_streamInfo.m_sampleRate;
+  uint8_t* frame = m_bridgeFrame.data();
+  const unsigned int bytes = static_cast<unsigned int>(m_bridgeFrame.size());
+  if (AEStartupPrime::IsDtsType(m_bridgeFrameType))
+  {
+    std::vector<uint8_t> f;
+    if (AEStartupPrime::MakeDtsSilence(frame, bytes, m_bridgeFrameLE, f))
+    {
+      silence.assign(AEStartupPrime::DtsPrimeFrames(rate, ms), f);
+      source = "frame-dts";
+    }
+    else
+      source = "frame-dts-unsupported";
+  }
+  else if (m_bridgeFrameType == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+  {
+    if (rate == 48000)
+      silence = LoadTrueHDSilence(source, frame, bytes, ms);
+    else
+      source = "frame-truehd-rate";
+  }
+  else if (m_bridgeFrameType == CAEStreamInfo::STREAM_TYPE_EAC3 &&
+           m_sinkFormat.m_streamInfo.m_repeat > 1)
+  {
+    source = "frame-eac3-repeat";
+  }
+  else
+  {
+    SilenceParams params;
+    if (ParseSilenceParams(frame, bytes, rate, params))
+    {
+      silence = EncodeSilence(params, rate, (ms + 31) / 32);
+      source = "frame-encoder";
+    }
+    else
+      source = "frame-unparsed";
+  }
+  return silence;
+}
+
+bool CActiveAESink::WriteBridgeBurst()
+{
+  using namespace std::chrono;
+  if (!m_sink || m_bridgeSilence.empty() || steady_clock::now() - m_bridgeStart > 8s)
+  {
+    StopBridge("timeout");
+    return false;
+  }
+  const auto& frame = m_bridgeSilence[m_bridgeIndex++ % m_bridgeSilence.size()];
+  m_packer->Reset();
+  m_packer->Pack(m_sinkFormat.m_streamInfo, const_cast<uint8_t*>(frame.data()),
+                 static_cast<unsigned int>(frame.size()));
+  const unsigned int bytes = m_packer->GetSize();
+  if (bytes == 0)
+    return true; // E-AC-3 accumulates frames into one burst
+  uint8_t* packed = m_packer->GetBuffer();
+  if (m_swapState == CHECK_SWAP)
+    SwapInit(&m_sampleOfSilence);
+  if (m_swapState == NEED_BYTESWAP)
+    Endian_Swap16_buf(reinterpret_cast<uint16_t*>(packed), reinterpret_cast<uint16_t*>(packed),
+                      bytes / 2);
+  const unsigned int total = bytes / m_sinkFormat.m_frameSize;
+  unsigned int offset = 0;
+  int retry = 0;
+  while (offset < total)
+  {
+    const unsigned int n = std::min(total - offset, m_sinkFormat.m_frames);
+    const unsigned int w = m_sink->AddPackets(&packed, n, offset);
+    if (w > n || (w == 0 && ++retry > 4))
+    {
+      CLog::Log(LOGERROR, "ActiveAESink - display-switch bridge write failed");
+      StopBridge("write-failed");
+      m_packer->Reset();
+      m_sink->Deinitialize();
+      m_sink.reset();
+      return false;
+    }
+    if (w == 0)
+    {
+      CThread::Sleep(milliseconds(500 * m_sinkFormat.m_frames / m_sinkFormat.m_sampleRate));
+      continue;
+    }
+    offset += w;
+  }
+  m_packer->Reset();
+  m_bridgeFrames += total;
+  return true;
+}
+
+void CActiveAESink::StopBridge(const char* reason)
+{
+  if (!m_bridgeActive)
+    return;
+  m_bridgeActive = false;
+  CLog::Log(LOGINFO, "ActiveAESink - display-switch bridge stopped ({}) after {} ms, wrote {} ms",
+            reason,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - m_bridgeStart)
+                .count(),
+            m_bridgeFrames * 1000 / std::max(1u, m_sinkFormat.m_sampleRate));
+}
+
 void CActiveAESink::FailStartupHandoff()
 {
   g_startupPrimePending = false;
@@ -652,6 +814,37 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           FailStartupHandoff();
           SinkConfig *data;
           data = reinterpret_cast<SinkConfig*>(msg->data);
+          if (m_bridgeActive && m_sink && data &&
+              data->format.m_dataFormat == AE_FMT_RAW &&
+              data->format.m_streamInfo.m_type == m_requestedFormat.m_streamInfo.m_type &&
+              data->format.m_streamInfo.m_sampleRate ==
+                  m_requestedFormat.m_streamInfo.m_sampleRate &&
+              data->format.m_streamInfo.m_channels == m_requestedFormat.m_streamInfo.m_channels &&
+              *(data->device) == m_device)
+          {
+            // The display reset reconfigures the format the bridge already carries.
+            m_stats = data->stats;
+            m_extError = false;
+            m_extSilenceTimer.Set(0ms);
+            m_extStreaming = false;
+            SetPaused(false);
+            ReturnBuffers();
+            SinkReply reply;
+            reply.format = m_sinkFormat;
+            reply.format.m_frames = MAX_IEC61937_PACKET;
+            reply.cacheTotal = m_sink->GetCacheTotal();
+            reply.latency = m_sink->GetLatency();
+            reply.hasVolume = m_sink->HasVolume();
+            m_state = S_TOP_CONFIGURED_IDLE;
+            m_extTimeout = 0ms;
+            m_sinkLatency = (int64_t)(reply.latency * 1000);
+            CLog::Log(LOGINFO, "ActiveAESink - display reset keeps the bridged sink");
+            msg->Reply(CSinkControlProtocol::ACC, &reply, sizeof(SinkReply));
+            return;
+          }
+          if (m_bridgeActive)
+            StopBridge("reconfigure");
+          m_bridgeSilence.clear();
           if (data)
           {
             m_requestedFormat = data->format;
@@ -693,17 +886,28 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::UNCONFIGURE:
+        {
           FailStartupHandoff();
           SetPaused(false);
           ReturnBuffers();
+          const bool bridging = m_bridgeActive;
+          if (bridging)
+            StopBridge("unconfigure");
           if (m_sink)
           {
-            m_sink->Drain();
+            // A bridge only queued silence.
+            if (!bridging)
+              m_sink->Drain();
             m_sink->Deinitialize();
             m_sink.reset();
           }
           m_state = S_TOP_UNCONFIGURED;
           msg->Reply(CSinkControlProtocol::ACC);
+          return;
+        }
+
+        case CSinkControlProtocol::BRIDGE:
+          StartBridge();
           return;
 
         case CSinkControlProtocol::FLUSH:
@@ -823,6 +1027,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkControlProtocol::STARTUPDELAY:
         {
+          // The display reset broke the HDMI link, so the receiver relocks on the new mode:
+          // the full startup prime still runs after the bridge.
+          StopBridge("startup");
           AEDelayStatus status;
           if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND &&
               m_requestedFormat.m_dataFormat == AE_FMT_RAW)
@@ -1052,6 +1259,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkDataProtocol::SAMPLE:
+          if (m_bridgeActive)
+            StopBridge("sample");
           OutputSamples(&m_sampleOfSilence);
           m_state = S_TOP_CONFIGURED_PLAY;
           m_extTimeout = 0ms;
@@ -1066,6 +1275,22 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkControlProtocol::TIMEOUT:
+          if (m_bridgeActive)
+          {
+            if (WriteBridgeBurst())
+            {
+              m_extTimeout = 0ms;
+              return;
+            }
+            if (!m_sink)
+            {
+              m_state = S_TOP_UNCONFIGURED;
+              m_extTimeout = 1s;
+              return;
+            }
+            m_extTimeout = 10s;
+            return;
+          }
           m_sink->Deinitialize();
           m_sink.reset();
           m_state = S_TOP_CONFIGURED_SUSPEND;
@@ -1598,6 +1823,11 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       codecMs = AEStartupPrime::ClampPrimeMs(
           settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS)
                    : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS));
+      // A display switch that closes the sink later in this start can bridge from it.
+      m_bridgeFrame.assign(buffer[0], buffer[0] + frames);
+      m_bridgeFrameType = m_sinkFormat.m_streamInfo.m_type;
+      m_bridgeFrameLE = m_sinkFormat.m_streamInfo.m_dataIsLE;
+      m_bridgeFrameSaved = std::chrono::steady_clock::now();
     }
     const unsigned int contentRate = m_sinkFormat.m_streamInfo.m_sampleRate;
     std::vector<std::vector<uint8_t>> silence;
@@ -1696,6 +1926,12 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       for (size_t i = 0; i < result.codecFrames; ++i)
         bytes += silence[i].size();
       m_packer->Reset();
+      if (result.stop == AEStartupPrime::PrimeStop::Cancelled && g_startupPrimeAbort.load())
+      {
+        m_bridgeSilence = silence;
+        m_bridgeType = m_sinkFormat.m_streamInfo.m_type;
+        m_bridgeSaved = std::chrono::steady_clock::now();
+      }
       if (result.stop != AEStartupPrime::PrimeStop::Complete)
         // Release the hold now; a modeset, a pending sink command or the content's own
         // write takes over.

@@ -77,6 +77,7 @@ public:
     SETNOISETYPE,
     STARTUPDELAY,
     CANCELSTARTUP,
+    BRIDGE,
     PAUSE,
     PAUSED,
   };
@@ -188,6 +189,27 @@ protected:
   bool PackTrueHDPauseSilence();
   bool m_needIecPack{false};
   bool m_streamNoise;
+
+  // Codec silence that carries the passthrough sink, reopened after the display mode was
+  // set, across the delayed display reset so the receiver sees a bitstream during the wait.
+  // It comes from a startup prime cut short by the display loss, or from the first native
+  // frame. The full startup prime still runs after the reset.
+  bool StartBridge();
+  bool WriteBridgeBurst();
+  void StopBridge(const char* reason);
+  std::vector<std::vector<uint8_t>> m_bridgeSilence;
+  CAEStreamInfo::DataType m_bridgeType{CAEStreamInfo::STREAM_TYPE_NULL};
+  std::chrono::steady_clock::time_point m_bridgeSaved;
+  std::chrono::steady_clock::time_point m_bridgeStart;
+  bool m_bridgeActive{false};
+  size_t m_bridgeIndex{0};
+  uint64_t m_bridgeFrames{0};
+  // First native frame of the last primed start.
+  std::vector<uint8_t> m_bridgeFrame;
+  CAEStreamInfo::DataType m_bridgeFrameType{CAEStreamInfo::STREAM_TYPE_NULL};
+  bool m_bridgeFrameLE{false};
+  std::chrono::steady_clock::time_point m_bridgeFrameSaved;
+  std::vector<std::vector<uint8_t>> MakeBridgeSilence(std::string& source);
 };
 
 }
