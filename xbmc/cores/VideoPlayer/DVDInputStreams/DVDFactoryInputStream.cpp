@@ -33,6 +33,8 @@
 #include "utils/FileUtils.h"
 #include "utils/URIUtils.h"
 
+#include "HttpStreamClassify.h"
+
 #include <memory>
 
 std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVideoPlayer* pPlayer, const CFileItem &fileitem, bool scanforextaudio)
@@ -138,7 +140,13 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVide
 
   if (finalFileitem.IsInternetStream())
   {
-    if (finalFileitem.ContentLookup())
+    // The mime lookup is a HEAD that follows redirects, so a container type
+    // describes the final resource and CCurlFile's own open follows the same
+    // redirects (keeping the effective URL for range requests). Skip the
+    // extra GET that only resolves redirects; if that GET would have landed
+    // on HLS after all, ReopenIfRedirectedToHls corrects it after the open.
+    if (finalFileitem.ContentLookup() &&
+        !HTTP_STREAM_CLASSIFY::IsDirectContainerMime(finalFileitem.GetMimeType()))
     {
       CURL origUrl(finalFileitem.GetDynURL());
       XFILE::CCurlFile curlFile;
@@ -185,4 +193,17 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVide
 std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVideoPlayer* pPlayer, const CFileItem &fileitem, const std::vector<std::string>& filenames)
 {
   return std::make_shared<CInputStreamMultiSource>(pPlayer, fileitem, filenames);
+}
+
+std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::ReopenIfRedirectedToHls(
+    const std::shared_ptr<CDVDInputStream>& stream)
+{
+  // Stacks share DVDSTREAM_TYPE_FILE, so check the concrete type.
+  const auto file = std::dynamic_pointer_cast<CDVDInputStreamFile>(stream);
+  if (!file || !file->LandedOnHls())
+    return nullptr;
+
+  const CFileItem hlsItem = file->GetHlsItem();
+  file->Close();
+  return std::make_shared<CDVDInputStreamFFmpeg>(hlsItem);
 }
