@@ -29,6 +29,17 @@ using namespace Actor;
 
 class CEngineStats;
 
+// Passthrough format and codec silence to start the startup prime before the media opens.
+struct EarlyPrimeData
+{
+  AEAudioFormat format;
+  std::string device;
+  std::vector<std::vector<uint8_t>> silence;
+  std::string source;
+};
+bool LoadEarlyPrime(const std::string& key, const std::string& defName, EarlyPrimeData& data);
+void SetEarlyPrimeKey(const std::string& key, const std::string& defName);
+
 struct SinkConfig
 {
   AEAudioFormat format;
@@ -77,6 +88,7 @@ public:
     SETNOISETYPE,
     STARTUPDELAY,
     CANCELSTARTUP,
+    EARLYPRIME,
     PAUSE,
     PAUSED,
   };
@@ -188,6 +200,23 @@ protected:
   bool PackTrueHDPauseSilence();
   bool m_needIecPack{false};
   bool m_streamNoise;
+
+  // Early prime: codec silence saved by an earlier start carries the passthrough sink from
+  // play press until the player configures the stream. A matching stream keeps the sink
+  // and is credited against the startup prime; any other format reopens it.
+  bool StartEarlyPrime();
+  bool WriteEarlyBurst();
+  void StopEarlyPrime(const char* reason);
+  void SaveEarlyCache(const std::vector<std::vector<uint8_t>>& silence);
+  std::vector<std::vector<uint8_t>> m_earlySilence;
+  std::chrono::steady_clock::time_point m_earlyStart;
+  bool m_earlyActive{false};
+  // Set until a CONFIGURE confirms that the stream matches.
+  bool m_earlyUnconfirmed{false};
+  size_t m_earlyIndex{0};
+  uint64_t m_earlyFrames{0};
+  unsigned int m_earlyCreditMs{0};
+  AEAudioFormat m_lastConfigFormat;
 };
 
 }

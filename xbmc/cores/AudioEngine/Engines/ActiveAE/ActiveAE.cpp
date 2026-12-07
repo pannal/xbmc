@@ -23,8 +23,11 @@
 #include "cores/DataCacheCore.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/StringUtils.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
+
+#include <algorithm>
 
 #if defined(HAS_LIBAMCODEC)
 #include "utils/AMLUtils.h"
@@ -410,6 +413,10 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           return;
         case CActiveAEControlProtocol::DISPLAYRESET:
           return;
+        case CActiveAEControlProtocol::EARLYPRIME:
+          delete *reinterpret_cast<EarlyPrimeData**>(msg->data);
+          CLog::Log(LOGINFO, "CActiveAE - early prime skipped (state={})", m_state);
+          return;
         case CActiveAEControlProtocol::APPFOCUSED:
           m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::APPFOCUSED, msg->data, sizeof(bool));
           return;
@@ -631,6 +638,25 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         bool streaming;
         switch (signal)
         {
+        case CActiveAEControlProtocol::EARLYPRIME:
+        {
+          EarlyPrimeData* d = *reinterpret_cast<EarlyPrimeData**>(msg->data);
+          if (m_streams.empty() && !m_extSuspended && m_state != AE_TOP_CONFIGURED_SUSPEND &&
+              m_settings.passthrough && !m_settings.passthroughdevice.empty())
+          {
+            d->device = m_settings.passthroughdevice;
+            UnconfigureSink();
+            m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::EARLYPRIME, &d,
+                                                sizeof(EarlyPrimeData*));
+          }
+          else
+          {
+            CLog::Log(LOGINFO, "CActiveAE - early prime skipped (streams={} state={})",
+                      m_streams.size(), m_state);
+            delete d;
+          }
+          return;
+        }
         case CActiveAEControlProtocol::RECONFIGURE:
         {
           if (m_streams.empty())
@@ -3720,6 +3746,32 @@ void CActiveAE::OnResetDisplay()
 {
   g_startupPrimeAbort = false;
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DISPLAYRESET);
+}
+
+void CActiveAE::EarlyPrime(const std::string& key, const std::string& codec, int channels)
+{
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const bool on = settings && settings->GetBool(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME) &&
+                  !key.empty();
+  // Cache misses fall back to the first silence saved for the library's codec/channels.
+  const bool plainCodec =
+      !codec.empty() && codec.size() < 32 &&
+      std::all_of(codec.begin(), codec.end(), [](char c) { return StringUtils::isasciialphanum(c) || c == '_'; });
+  const std::string def =
+      plainCodec ? StringUtils::Format("def-{}-{}", codec, channels) : std::string();
+  SetEarlyPrimeKey(on ? key : std::string(), on ? def : std::string());
+  if (!on)
+    return;
+  auto* d = new EarlyPrimeData;
+  if (!LoadEarlyPrime(key, def, *d))
+  {
+    CLog::Log(LOGINFO, "CActiveAE - early prime: no cache or default ({})", def);
+    delete d;
+    return;
+  }
+  CLog::Log(LOGINFO, "CActiveAE - early prime requested source={} frames={}", d->source,
+            d->silence.size());
+  m_controlPort.SendOutMessage(CActiveAEControlProtocol::EARLYPRIME, &d, sizeof(EarlyPrimeData*));
 }
 
 void CActiveAE::OnAppFocusChange(bool focus)

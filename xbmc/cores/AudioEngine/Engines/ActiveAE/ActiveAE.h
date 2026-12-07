@@ -99,6 +99,7 @@ public:
     GETSTATE,
     DISPLAYLOST,
     DISPLAYRESET,
+    EARLYPRIME,
     APPFOCUSED,
     KEEPCONFIG,
     TIMEOUT,
@@ -283,6 +284,7 @@ public:
 
   void OnLostDisplay() override;
   void OnResetDisplay() override;
+  void EarlyPrime(const std::string& key, const std::string& codec, int channels) override;
   void OnAppFocusChange(bool focus) override;
 
 private:

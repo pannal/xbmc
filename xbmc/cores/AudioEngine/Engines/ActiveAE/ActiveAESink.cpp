@@ -13,6 +13,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "ActiveAE.h"
@@ -24,6 +28,7 @@
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "cores/AudioEngine/Utils/PackerMAT.h"
 #include "ServiceBroker.h"
+#include "filesystem/SpecialProtocol.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/EndianSwap.h"
@@ -622,6 +627,279 @@ bool CActiveAESink::PackTrueHDPauseSilence()
   return m_packer->GetSize() > 0;
 }
 
+namespace
+{
+std::mutex g_earlyMutex;
+std::mutex g_earlyFileMutex;
+std::string g_earlyKey;
+std::string g_earlyDefault;
+// Per-item files; a TrueHD entry holds a few MB of MAT silence.
+constexpr size_t EARLY_CACHE_ITEMS = 8;
+
+std::string EarlyDir()
+{
+  return CSpecialProtocol::TranslatePath("special://temp/startupprime");
+}
+std::string EarlyFile(const std::string& name)
+{
+  return EarlyDir() + "/" + name + ".bin";
+}
+std::string EarlyKeyName(const std::string& key)
+{
+  return fmt::format("item-{:016x}", static_cast<uint64_t>(std::hash<std::string>{}(key)));
+}
+void PutU32(std::string& o, uint32_t v) { o.append(reinterpret_cast<const char*>(&v), 4); }
+bool GetU32(FILE* f, uint32_t& v) { return fread(&v, 4, 1, f) == 1; }
+
+bool WriteEarly(const std::string& path, const AEAudioFormat& fmt_,
+                const std::vector<std::vector<uint8_t>>& silence)
+{
+  std::string o = "EPC1";
+  const CAEStreamInfo& si = fmt_.m_streamInfo;
+  for (uint32_t v : {static_cast<uint32_t>(fmt_.m_dataFormat), fmt_.m_sampleRate, fmt_.m_frames,
+                     fmt_.m_frameSize, static_cast<uint32_t>(si.m_type), si.m_sampleRate,
+                     si.m_bitDepth, si.m_channels, static_cast<uint32_t>(si.m_dataIsLE),
+                     si.m_dtsPeriod, si.m_repeat, si.m_ac3FrameSize, si.m_dtsSamplesPerFrame,
+                     static_cast<uint32_t>(si.m_hasAtmos), si.m_atmosChannels,
+                     fmt_.m_channelLayout.Count()})
+    PutU32(o, v);
+  for (unsigned int i = 0; i < fmt_.m_channelLayout.Count(); ++i)
+    PutU32(o, static_cast<uint32_t>(fmt_.m_channelLayout[i]));
+  PutU32(o, static_cast<uint32_t>(silence.size()));
+  for (const auto& f : silence)
+  {
+    PutU32(o, static_cast<uint32_t>(f.size()));
+    o.append(reinterpret_cast<const char*>(f.data()), f.size());
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(EarlyDir(), ec);
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f)
+    return false;
+  const bool ok = fwrite(o.data(), 1, o.size(), f) == o.size();
+  fclose(f);
+  if (ok)
+    std::filesystem::rename(tmp, path, ec);
+  else
+    std::filesystem::remove(tmp, ec);
+  return ok && !ec;
+}
+
+void PruneEarly()
+{
+  std::error_code ec;
+  std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> items;
+  for (const auto& entry : std::filesystem::directory_iterator(EarlyDir(), ec))
+  {
+    if (entry.path().filename().string().rfind("item-", 0) == 0)
+      items.emplace_back(entry.last_write_time(ec), entry.path());
+  }
+  if (items.size() <= EARLY_CACHE_ITEMS)
+    return;
+  std::sort(items.begin(), items.end());
+  for (size_t i = 0; i < items.size() - EARLY_CACHE_ITEMS; ++i)
+    std::filesystem::remove(items[i].second, ec);
+}
+
+bool ReadEarly(const std::string& path, EarlyPrimeData& d)
+{
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f)
+    return false;
+  char magic[4];
+  uint32_t v[16];
+  bool ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, "EPC1", 4) == 0;
+  for (int i = 0; ok && i < 16; ++i)
+    ok = GetU32(f, v[i]);
+  if (ok)
+  {
+    d.format.m_dataFormat = static_cast<AEDataFormat>(v[0]);
+    d.format.m_sampleRate = v[1];
+    d.format.m_frames = v[2];
+    d.format.m_frameSize = v[3];
+    CAEStreamInfo& si = d.format.m_streamInfo;
+    si.m_type = static_cast<CAEStreamInfo::DataType>(v[4]);
+    si.m_sampleRate = v[5];
+    si.m_bitDepth = v[6];
+    si.m_channels = v[7];
+    si.m_dataIsLE = v[8] != 0;
+    si.m_dtsPeriod = v[9];
+    si.m_repeat = v[10];
+    si.m_ac3FrameSize = v[11];
+    si.m_dtsSamplesPerFrame = v[12];
+    si.m_hasAtmos = v[13] != 0;
+    si.m_atmosChannels = v[14];
+    d.format.m_channelLayout.Reset();
+    ok = v[15] <= 32;
+    for (uint32_t i = 0; ok && i < v[15]; ++i)
+    {
+      uint32_t c;
+      ok = GetU32(f, c) && c < AE_CH_MAX;
+      if (ok)
+        d.format.m_channelLayout += static_cast<AEChannel>(c);
+    }
+  }
+  uint32_t n = 0;
+  ok = ok && GetU32(f, n) && n > 0 && n < 20000;
+  for (uint32_t i = 0; ok && i < n; ++i)
+  {
+    uint32_t len;
+    ok = GetU32(f, len) && len > 0 && len < 65536;
+    if (ok)
+    {
+      std::vector<uint8_t> fr(len);
+      ok = fread(fr.data(), 1, len, f) == len;
+      d.silence.push_back(std::move(fr));
+    }
+  }
+  fclose(f);
+  return ok && d.format.m_dataFormat == AE_FMT_RAW &&
+         AEStartupPrime::IsPrimeType(d.format.m_streamInfo.m_type);
+}
+} // namespace
+
+void ActiveAE::SetEarlyPrimeKey(const std::string& key, const std::string& defName)
+{
+  std::lock_guard<std::mutex> lock(g_earlyMutex);
+  g_earlyKey = key;
+  g_earlyDefault = defName;
+}
+
+bool ActiveAE::LoadEarlyPrime(const std::string& key, const std::string& defName, EarlyPrimeData& data)
+{
+  data = EarlyPrimeData{};
+  if (ReadEarly(EarlyFile(EarlyKeyName(key)), data))
+  {
+    data.source = "cache";
+    return true;
+  }
+  data = EarlyPrimeData{};
+  if (!defName.empty() && ReadEarly(EarlyFile(defName), data))
+  {
+    data.source = "default:" + defName;
+    return true;
+  }
+  return false;
+}
+
+void CActiveAESink::SaveEarlyCache(const std::vector<std::vector<uint8_t>>& silence)
+{
+  std::string key, def;
+  {
+    std::lock_guard<std::mutex> lock(g_earlyMutex);
+    key.swap(g_earlyKey);
+    def.swap(g_earlyDefault);
+  }
+  if (key.empty() || silence.empty() || m_lastConfigFormat.m_dataFormat != AE_FMT_RAW)
+    return;
+  const AEAudioFormat format = m_lastConfigFormat;
+  std::thread([key, def, format, silence]
+  {
+    std::lock_guard<std::mutex> lock(g_earlyFileMutex);
+    const bool ok = WriteEarly(EarlyFile(EarlyKeyName(key)), format, silence);
+    bool wroteDef = false;
+    std::error_code ec;
+    if (!def.empty() && !std::filesystem::exists(EarlyFile(def), ec))
+      wroteDef = WriteEarly(EarlyFile(def), format, silence);
+    PruneEarly();
+    CLog::Log(LOGDEBUG, "ActiveAESink - early prime cache saved={} {} frames={} default={}{}", ok,
+              EarlyKeyName(key), silence.size(), def, wroteDef ? " (new)" : "");
+  }).detach();
+}
+
+bool CActiveAESink::StartEarlyPrime()
+{
+  if (m_earlySilence.empty() || m_sink || m_state != S_TOP_UNCONFIGURED ||
+      m_requestedFormat.m_dataFormat != AE_FMT_RAW)
+    return false;
+  m_extError = false;
+  OpenSink();
+  if (m_extError || !m_sink)
+  {
+    CLog::Log(LOGWARNING, "ActiveAESink - early prime could not open the sink");
+    m_state = S_TOP_UNCONFIGURED;
+    return false;
+  }
+  m_earlyActive = true;
+  m_earlyUnconfirmed = true;
+  m_earlyIndex = 0;
+  m_earlyFrames = 0;
+  m_earlyStart = std::chrono::steady_clock::now();
+  m_state = S_TOP_CONFIGURED_IDLE;
+  m_extTimeout = 0ms;
+  return true;
+}
+
+bool CActiveAESink::WriteEarlyBurst()
+{
+  using namespace std::chrono;
+  if (!m_sink || m_earlySilence.empty() || steady_clock::now() - m_earlyStart > 8s)
+  {
+    // Nothing configured the stream in time: release the device it was holding.
+    const bool unconfirmed = m_earlyUnconfirmed;
+    StopEarlyPrime("timeout");
+    if (unconfirmed && m_sink)
+    {
+      m_sink->Deinitialize();
+      m_sink.reset();
+    }
+    return false;
+  }
+  const auto& frame = m_earlySilence[m_earlyIndex++ % m_earlySilence.size()];
+  m_packer->Reset();
+  m_packer->Pack(m_sinkFormat.m_streamInfo, const_cast<uint8_t*>(frame.data()),
+                 static_cast<unsigned int>(frame.size()));
+  const unsigned int bytes = m_packer->GetSize();
+  if (bytes == 0)
+    return true; // E-AC-3 accumulates frames into one burst
+  uint8_t* packed = m_packer->GetBuffer();
+  if (m_swapState == CHECK_SWAP)
+    SwapInit(&m_sampleOfSilence);
+  if (m_swapState == NEED_BYTESWAP)
+    Endian_Swap16_buf(reinterpret_cast<uint16_t*>(packed), reinterpret_cast<uint16_t*>(packed),
+                      bytes / 2);
+  const unsigned int total = bytes / m_sinkFormat.m_frameSize;
+  unsigned int offset = 0;
+  int retry = 0;
+  while (offset < total)
+  {
+    const unsigned int n = std::min(total - offset, m_sinkFormat.m_frames);
+    const unsigned int w = m_sink->AddPackets(&packed, n, offset);
+    if (w > n || (w == 0 && ++retry > 4))
+    {
+      CLog::Log(LOGERROR, "ActiveAESink - early prime write failed");
+      StopEarlyPrime("write-failed");
+      m_packer->Reset();
+      m_sink->Deinitialize();
+      m_sink.reset();
+      return false;
+    }
+    if (w == 0)
+    {
+      CThread::Sleep(milliseconds(500 * m_sinkFormat.m_frames / m_sinkFormat.m_sampleRate));
+      continue;
+    }
+    offset += w;
+  }
+  m_packer->Reset();
+  m_earlyFrames += total;
+  return true;
+}
+
+void CActiveAESink::StopEarlyPrime(const char* reason)
+{
+  if (!m_earlyActive)
+    return;
+  m_earlyActive = false;
+  m_earlyUnconfirmed = false;
+  m_earlySilence.clear();
+  CLog::Log(LOGINFO, "ActiveAESink - early prime stopped ({}) after {} ms, wrote {} ms", reason,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - m_earlyStart)
+                .count(),
+            m_earlyFrames * 1000 / std::max(1u, m_sinkFormat.m_sampleRate));
+}
 void CActiveAESink::FailStartupHandoff()
 {
   g_startupPrimePending = false;
@@ -652,8 +930,66 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           FailStartupHandoff();
           SinkConfig *data;
           data = reinterpret_cast<SinkConfig*>(msg->data);
+          bool earlyMatch;
+          // The prime's format came from an earlier start; the receiver only needs the same
+          // codec, output rate and channel count to stay locked.
+          earlyMatch =
+              m_earlyUnconfirmed && m_earlyActive && m_sink && data &&
+              data->format.m_dataFormat == AE_FMT_RAW &&
+              data->format.m_streamInfo.m_type == m_requestedFormat.m_streamInfo.m_type &&
+              CAEBitstreamPacker::GetOutputRate(data->format.m_streamInfo) ==
+                  CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo) &&
+              CAEBitstreamPacker::GetOutputChannelMap(data->format.m_streamInfo).Count() ==
+                  CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo).Count() &&
+              *(data->device) == m_device;
+          if (m_earlyUnconfirmed && data && !earlyMatch)
+            CLog::Log(LOGINFO,
+                      "ActiveAESink - early prime mismatch, reopening (early type={} rate={} ch={} "
+                      "-> type={} rate={} ch={})",
+                      static_cast<int>(m_requestedFormat.m_streamInfo.m_type),
+                      m_requestedFormat.m_streamInfo.m_sampleRate,
+                      m_requestedFormat.m_streamInfo.m_channels,
+                      static_cast<int>(data->format.m_streamInfo.m_type),
+                      data->format.m_streamInfo.m_sampleRate, data->format.m_streamInfo.m_channels);
+          if (earlyMatch)
+          {
+            CLog::Log(LOGINFO,
+                      "ActiveAESink - early prime match, keeping sink (type={} rate={} ch={} "
+                      "atmos={} -> rate={} ch={} atmos={})",
+                      static_cast<int>(m_requestedFormat.m_streamInfo.m_type),
+                      m_requestedFormat.m_streamInfo.m_sampleRate,
+                      m_requestedFormat.m_streamInfo.m_channels,
+                      m_requestedFormat.m_streamInfo.m_hasAtmos,
+                      data->format.m_streamInfo.m_sampleRate, data->format.m_streamInfo.m_channels,
+                      data->format.m_streamInfo.m_hasAtmos);
+            m_requestedFormat.m_streamInfo = data->format.m_streamInfo;
+            m_sinkFormat.m_streamInfo = data->format.m_streamInfo;
+            m_earlyUnconfirmed = false;
+            m_lastConfigFormat = data->format;
+            m_stats = data->stats;
+            m_extError = false;
+            m_extSilenceTimer.Set(0ms);
+            m_extStreaming = false;
+            SetPaused(false);
+            ReturnBuffers();
+            SinkReply reply;
+            reply.format = m_sinkFormat;
+            reply.format.m_frames = MAX_IEC61937_PACKET;
+            reply.cacheTotal = m_sink->GetCacheTotal();
+            reply.latency = m_sink->GetLatency();
+            reply.hasVolume = m_sink->HasVolume();
+            m_state = S_TOP_CONFIGURED_IDLE;
+            m_extTimeout = 0ms;
+            m_sinkLatency = (int64_t)(reply.latency * 1000);
+            msg->Reply(CSinkControlProtocol::ACC, &reply, sizeof(SinkReply));
+            return;
+          }
+          if (m_earlyActive)
+            StopEarlyPrime("reconfigure");
+          m_earlyCreditMs = 0;
           if (data)
           {
+            m_lastConfigFormat = data->format;
             m_requestedFormat = data->format;
             m_stats = data->stats;
             m_device = *(data->device);
@@ -693,18 +1029,64 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::UNCONFIGURE:
+        {
           FailStartupHandoff();
           SetPaused(false);
           ReturnBuffers();
+          m_earlyCreditMs = 0;
+          const bool early = m_earlyActive;
+          if (early)
+            StopEarlyPrime("unconfigure");
           if (m_sink)
           {
-            m_sink->Drain();
+            // An early prime only queued silence.
+            if (!early)
+              m_sink->Drain();
             m_sink->Deinitialize();
             m_sink.reset();
           }
           m_state = S_TOP_UNCONFIGURED;
           msg->Reply(CSinkControlProtocol::ACC);
           return;
+        }
+
+        case CSinkControlProtocol::EARLYPRIME:
+        {
+          std::unique_ptr<EarlyPrimeData> d(*reinterpret_cast<EarlyPrimeData**>(msg->data));
+          FailStartupHandoff();
+          if (m_earlyActive)
+            StopEarlyPrime("early");
+          SetPaused(false);
+          ReturnBuffers();
+          if (m_sink)
+          {
+            m_sink->Deinitialize();
+            m_sink.reset();
+          }
+          m_state = S_TOP_UNCONFIGURED;
+          m_earlyCreditMs = 0;
+          m_requestedFormat = d->format;
+          m_lastConfigFormat = d->format;
+          m_device = d->device;
+          m_earlySilence = std::move(d->silence);
+          m_extSilenceTimer.Set(0ms);
+          m_extStreaming = false;
+          const size_t frames = m_earlySilence.size();
+          const bool ok = StartEarlyPrime();
+          CLog::Log(LOGINFO,
+                    "ActiveAESink - early prime {} source={} type={} rate={} ch={} atmos={} frames={}",
+                    ok ? "started" : "unavailable", d->source,
+                    static_cast<int>(m_requestedFormat.m_streamInfo.m_type),
+                    m_requestedFormat.m_streamInfo.m_sampleRate,
+                    m_requestedFormat.m_streamInfo.m_channels,
+                    m_requestedFormat.m_streamInfo.m_hasAtmos, frames);
+          if (!ok)
+          {
+            m_earlySilence.clear();
+            m_state = S_TOP_UNCONFIGURED;
+          }
+          return;
+        }
 
         case CSinkControlProtocol::FLUSH:
           FailStartupHandoff();
@@ -823,6 +1205,12 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkControlProtocol::STARTUPDELAY:
         {
+          if (m_earlyActive)
+          {
+            m_earlyCreditMs = static_cast<unsigned int>(
+                m_earlyFrames * 1000 / std::max(1u, m_sinkFormat.m_sampleRate));
+            StopEarlyPrime("startup");
+          }
           AEDelayStatus status;
           if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND &&
               m_requestedFormat.m_dataFormat == AE_FMT_RAW)
@@ -910,7 +1298,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           if (m_extStreaming)
             m_extPaused = false;
           SetSilenceTimer();
-          if (!m_extSilenceTimer.IsTimePast())
+          // An active early prime keeps writing codec silence from IDLE until startup.
+          if (!m_extSilenceTimer.IsTimePast() &&
+              !(m_earlyActive && m_state == S_TOP_CONFIGURED_IDLE))
           {
             m_state = S_TOP_CONFIGURED_SILENCE;
           }
@@ -921,7 +1311,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           if (m_extPaused)
             FailStartupHandoff();
           SetSilenceTimer();
-          if (!m_extSilenceTimer.IsTimePast())
+          if (!m_extSilenceTimer.IsTimePast() &&
+              !(m_earlyActive && m_state == S_TOP_CONFIGURED_IDLE))
             m_state = S_TOP_CONFIGURED_SILENCE;
           m_extTimeout = 0ms;
           return;
@@ -1052,6 +1443,15 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkDataProtocol::SAMPLE:
+          if (m_earlyUnconfirmed && m_earlyActive)
+          {
+            CSampleBuffer* gui = *reinterpret_cast<CSampleBuffer**>(msg->data);
+            CLog::Log(LOGINFO, "ActiveAESink - early prime dropped a GUI sample");
+            msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &gui, sizeof(CSampleBuffer*));
+            return;
+          }
+          if (m_earlyActive)
+            StopEarlyPrime("sample");
           OutputSamples(&m_sampleOfSilence);
           m_state = S_TOP_CONFIGURED_PLAY;
           m_extTimeout = 0ms;
@@ -1066,6 +1466,22 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkControlProtocol::TIMEOUT:
+          if (m_earlyActive)
+          {
+            if (WriteEarlyBurst())
+            {
+              m_extTimeout = 0ms;
+              return;
+            }
+            if (!m_sink)
+            {
+              m_state = S_TOP_UNCONFIGURED;
+              m_extTimeout = 1s;
+              return;
+            }
+            m_extTimeout = 10s;
+            return;
+          }
           m_sink->Deinitialize();
           m_sink.reset();
           m_state = S_TOP_CONFIGURED_SUSPEND;
@@ -1599,6 +2015,21 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
           settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS)
                    : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS));
     }
+    if (m_earlyCreditMs > 0)
+    {
+      // The early prime has already carried the receiver for this long.
+      codecMs = codecMs > m_earlyCreditMs ? codecMs - m_earlyCreditMs : 0;
+      CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms early prime", codecMs,
+                m_earlyCreditMs);
+      m_earlyCreditMs = 0;
+    }
+    // The early prime cache is refreshed even when the credit covers the whole prime.
+    unsigned int genMs = codecMs;
+    {
+      std::lock_guard<std::mutex> lock(g_earlyMutex);
+      if (genMs == 0 && !g_earlyKey.empty())
+        genMs = 1000;
+    }
     const unsigned int contentRate = m_sinkFormat.m_streamInfo.m_sampleRate;
     std::vector<std::vector<uint8_t>> silence;
     std::string source;
@@ -1607,17 +2038,17 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     auto primeCancelled = [cancelSeq]
     { return g_startupPrimeAbort.load() || g_startupPrimeCancel.load() != cancelSeq; };
     const auto codecStart = std::chrono::steady_clock::now();
-    if (codecMs > 0 && g_startupPrimeAbort.load())
+    if (genMs > 0 && g_startupPrimeAbort.load())
     {
       source = "display-lost";
     }
-    else if (codecMs > 0 && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3 &&
+    else if (genMs > 0 && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3 &&
              m_sinkFormat.m_streamInfo.m_repeat > 1)
     {
       // The packer gathers several E-AC-3 frames into one burst; the per-frame prime cannot.
       source = fmt::format("eac3-repeat-{}", m_sinkFormat.m_streamInfo.m_repeat);
     }
-    else if (codecMs > 0 && AEStartupPrime::IsDtsType(m_sinkFormat.m_streamInfo.m_type))
+    else if (genMs > 0 && AEStartupPrime::IsDtsType(m_sinkFormat.m_streamInfo.m_type))
     {
       std::vector<uint8_t> frame;
       if (AEStartupPrime::MakeDtsSilence(buffer[0], frames, m_sinkFormat.m_streamInfo.m_dataIsLE,
@@ -1625,25 +2056,25 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       {
         source = fmt::format("dts-silence type={} frame_bytes={}",
                              static_cast<int>(m_sinkFormat.m_streamInfo.m_type), frame.size());
-        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate, codecMs), frame);
+        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate, genMs), frame);
       }
       else
         source = "dts-frame-unsupported";
     }
-    else if (codecMs > 0 && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+    else if (genMs > 0 && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
     {
       // The silence and its retiming are 48 kHz only.
       if (contentRate == 48000)
-        silence = LoadTrueHDSilence(source, buffer[0], frames, codecMs);
+        silence = LoadTrueHDSilence(source, buffer[0], frames, genMs);
       else
         source = fmt::format("truehd-rate-{}", contentRate);
     }
-    else if (codecMs > 0)
+    else if (genMs > 0)
     {
       SilenceParams params;
       if (ParseSilenceParams(buffer[0], frames, contentRate, params))
       {
-        silence = EncodeSilence(params, contentRate, (codecMs + 31) / 32);
+        silence = EncodeSilence(params, contentRate, (genMs + 31) / 32);
         source = fmt::format("encoder codec={} layout=0x{:x} bitrate={}",
                              avcodec_get_name(params.codec), params.layout, params.bitrate);
       }
@@ -1656,7 +2087,8 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     if (codecMs > 0 && silence.empty())
       CLog::Log(LOGWARNING, "ActiveAESink - startup codec silence epoch={} unavailable source={}",
                 m_startupRequest.epoch, source);
-    if (!silence.empty())
+    SaveEarlyCache(silence);
+    if (!silence.empty() && codecMs > 0)
     {
       auto prepareBurst = [this, &silence](size_t i) -> unsigned int
       {

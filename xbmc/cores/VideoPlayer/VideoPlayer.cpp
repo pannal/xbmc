@@ -27,6 +27,7 @@
 #include "GUIUserMessages.h"
 #include "LangInfo.h"
 #include "ServiceBroker.h"
+#include "cores/AudioEngine/Interfaces/AE.h"
 #include "URL.h"
 #include "utils/AMLUtils.h"
 #include "Util.h"
@@ -1032,6 +1033,21 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
             PLAYBACK_DIAGNOSTICS::NextId(), IsRunning(), static_cast<int>(m_closeStage));
   m_closeStage = CloseStage::NONE;
   m_vs10Action.Invalidate();
+  // Network opens spend several hundred ms before the audio stream is known; start the
+  // passthrough prime now so the receiver can lock during that time. Local opens are fast
+  // enough that the regular prime is not delayed; an empty key only clears the last one.
+  if (IAE* ae = CServiceBroker::GetActiveAE())
+  {
+    std::string codec;
+    int channels = 0;
+    if (file.HasVideoInfoTag())
+    {
+      codec = file.GetVideoInfoTag()->m_streamDetails.GetAudioCodec();
+      channels = file.GetVideoInfoTag()->m_streamDetails.GetAudioChannels();
+    }
+    ae->EarlyPrime(URIUtils::IsRemote(file.GetDynPath()) ? file.GetDynPath() : std::string(),
+                   codec, channels);
+  }
 
   if (IsRunning())
   {

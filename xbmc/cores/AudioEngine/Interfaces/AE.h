@@ -266,6 +266,16 @@ public:
    */
   virtual bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) { return false; }
 
+  /*!
+   * \brief Start the passthrough startup prime before the media is opened
+   *
+   * Uses the silence saved by an earlier play of the same item (key), or the first one saved
+   * for the library's audio codec and channel count. The prime continues when the opened
+   * stream matches it and is replaced otherwise. Does nothing unless the startup prime
+   * setting is on.
+   */
+  virtual void EarlyPrime(const std::string& key, const std::string& codec, int channels) {}
+
 private:
   friend class IAEStreamDeleter;
   friend class IAESoundDeleter;
