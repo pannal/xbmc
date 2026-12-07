@@ -47,6 +47,8 @@ public:
                      const CRect& destination);
   bool Poll(const CAMLSession::Permit& permit) const;
   bool Drop();
+  // False for reserved-but-unused or already consumed slots, whose Drop() is a no-op.
+  bool HoldsDriverIndex() const { return m_codec && m_consumption != Consumption::CONSUMED; }
   std::shared_ptr<CAMLCodec> Codec() const { return m_codec; }
   uint64_t OperationEpoch() const { return m_operationEpoch; }
 

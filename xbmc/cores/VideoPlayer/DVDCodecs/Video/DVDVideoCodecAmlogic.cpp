@@ -173,7 +173,7 @@ void CAMLVideoBufferPool::Return(int id)
   bool deferred;
   {
     std::unique_lock<CCriticalSection> lock(m_criticalSection);
-    deferred = !m_pendingReturns.empty();
+    deferred = !m_pendingReturns.empty() && buffer->HoldsDriverIndex();
     if (deferred)
       m_pendingReturns.insert(id);
   }
@@ -226,22 +226,38 @@ void CAMLVideoBufferPool::ProcessPendingReturns()
   std::unique_lock<std::mutex> drain(m_drainMutex, std::try_to_lock);
   if (!drain.owns_lock())
     return;
-  std::vector<std::pair<int, CAMLVideoBuffer*>> pending;
+  while (true)
   {
-    std::unique_lock<CCriticalSection> lock(m_criticalSection);
-    for (int id : m_pendingReturns)
-      pending.emplace_back(id, m_videoBuffers[id]);
-  }
-  // Pool slot IDs are recycled and unrelated to decode order. A drop QBUF of a
-  // newer V4L index would publish older held frames for display.
-  std::sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) {
-    return static_cast<int32_t>(a.second->m_bufferIndex - b.second->m_bufferIndex) < 0;
-  });
-  for (const auto& [id, buffer] : pending)
-  {
+    // Pool slot IDs are recycled and unrelated to decode order. A drop QBUF of
+    // a newer V4L index would publish older held frames for display, so pick
+    // the oldest index afresh each time; returns may arrive during the drain.
+    // Slots without a driver index settle first, independent of order.
+    int id = -1;
+    CAMLVideoBuffer* buffer = nullptr;
+    {
+      std::unique_lock<CCriticalSection> lock(m_criticalSection);
+      for (int candidate : m_pendingReturns)
+      {
+        CAMLVideoBuffer* entry = m_videoBuffers[candidate];
+        if (!entry->HoldsDriverIndex())
+        {
+          id = candidate;
+          buffer = entry;
+          break;
+        }
+        if (!buffer ||
+            static_cast<int32_t>(entry->m_bufferIndex - buffer->m_bufferIndex) < 0)
+        {
+          id = candidate;
+          buffer = entry;
+        }
+      }
+    }
+    if (!buffer)
+      return;
     // Capacity cannot be republished until QBUF or actual epoch invalidation.
     if (!buffer->Drop())
-      break;
+      return;
     std::unique_lock<CCriticalSection> lock(m_criticalSection);
     if (m_pendingReturns.erase(id))
     {
