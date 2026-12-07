@@ -11,6 +11,7 @@
 #include "DVDInputStream.h"
 
 #include <atomic>
+#include <string>
 
 class CDVDInputStreamFile : public CDVDInputStream
 {
@@ -30,9 +31,17 @@ public:
   bool GetCacheStatus(XFILE::SCacheStatus *status) override;
   void Abort() override;
 
+  /*!
+   * Set when Open() skipped the factory's redirect resolve and the real open
+   * landed on an HLS playlist; the item then points at the effective URL.
+   */
+  bool LandedOnHls() const { return !m_hlsDynPath.empty(); }
+  CFileItem GetHlsItem() const;
+
 protected:
   XFILE::CFile* m_pFile = nullptr;
   bool m_eof = false;
   unsigned int m_flags = 0;
   std::atomic<bool> m_aborted{false};
+  std::string m_hlsDynPath;
 };

@@ -112,6 +112,10 @@ bool CFileCache::Open(const CURL& url)
     return false;
   }
 
+  m_openContentType = m_source.GetProperty(FILE_PROPERTY_CONTENT_TYPE);
+  m_openMimeType = m_source.GetProperty(FILE_PROPERTY_MIME_TYPE);
+  m_openEffectiveUrl = m_source.GetProperty(FILE_PROPERTY_EFFECTIVE_URL);
+
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   if (!settings)
     return false;
@@ -657,6 +661,9 @@ void CFileCache::Close()
     m_pCache->Close();
 
   m_source.Close();
+  m_openContentType.clear();
+  m_openMimeType.clear();
+  m_openEffectiveUrl.clear();
 }
 
 int64_t CFileCache::GetPosition()
@@ -679,6 +686,18 @@ void CFileCache::StopThread(bool bWait /*= true*/)
 
 const std::string CFileCache::GetProperty(XFILE::FileProperty type, const std::string &name) const
 {
+  switch (type)
+  {
+    case FILE_PROPERTY_CONTENT_TYPE:
+      return m_openContentType;
+    case FILE_PROPERTY_MIME_TYPE:
+      return m_openMimeType;
+    case FILE_PROPERTY_EFFECTIVE_URL:
+      return m_openEffectiveUrl;
+    default:
+      break;
+  }
+
   if (!m_source.GetImplementation())
     return IFile::GetProperty(type, name);
 
