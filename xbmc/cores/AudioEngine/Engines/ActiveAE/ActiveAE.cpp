@@ -414,8 +414,11 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         case CActiveAEControlProtocol::DISPLAYRESET:
           return;
         case CActiveAEControlProtocol::EARLYPRIME:
-          delete *reinterpret_cast<EarlyPrimeData**>(msg->data);
-          CLog::Log(LOGINFO, "CActiveAE - early prime skipped (state={})", m_state);
+          if (EarlyPrimeData* d = *reinterpret_cast<EarlyPrimeData**>(msg->data))
+          {
+            delete d;
+            CLog::Log(LOGINFO, "CActiveAE - early prime skipped (state={})", m_state);
+          }
           return;
         case CActiveAEControlProtocol::APPFOCUSED:
           m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::APPFOCUSED, msg->data, sizeof(bool));
@@ -641,13 +644,35 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         case CActiveAEControlProtocol::EARLYPRIME:
         {
           EarlyPrimeData* d = *reinterpret_cast<EarlyPrimeData**>(msg->data);
+          if (!d)
+          {
+            // Cancel: no stream took the early prime over, so restore the normal sink.
+            if (m_earlyForwarded && m_streams.empty())
+            {
+              CLog::Log(LOGINFO, "CActiveAE - early prime cancelled");
+              Configure();
+              m_state = m_extError ? AE_TOP_ERROR : AE_TOP_CONFIGURED_PLAY;
+              m_extTimeout = m_extError ? 500ms : 0ms;
+            }
+            m_earlyForwarded = false;
+            return;
+          }
           if (m_streams.empty() && !m_extSuspended && m_state != AE_TOP_CONFIGURED_SUSPEND &&
               m_settings.passthrough && !m_settings.passthroughdevice.empty())
           {
             d->device = m_settings.passthroughdevice;
-            UnconfigureSink();
+            // No stream is active, so the old sink holds at most a GUI sound. The sink closes
+            // it without the drain UnconfigureSink() does, which cost ~200 ms here.
+            ++g_startupPrimeCancel;
+            m_currDevice = "";
             m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::EARLYPRIME, &d,
                                                 sizeof(EarlyPrimeData*));
+            m_earlyForwarded = true;
+            // Backstop if no stream and no cancel arrive: reconfigure after the sink's own
+            // early prime timeout has released the device.
+            m_extDrain = true;
+            m_extDrainTimer.Set(10s);
+            m_extTimeout = 0ms;
           }
           else
           {
@@ -1557,6 +1582,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
 
   ClearDiscardedBuffers();
   m_extDrain = false;
+  m_earlyForwarded = false;
 }
 
 void CActiveAE::InitVizBuffers()
@@ -3769,8 +3795,21 @@ void CActiveAE::EarlyPrime(const std::string& key, const std::string& codec, int
     delete d;
     return;
   }
+  // The cached format may have been allowed when it was saved but not any more.
+  if (!SupportsRaw(d->format))
+  {
+    CLog::Log(LOGINFO, "CActiveAE - early prime: passthrough of {} is off", d->source);
+    delete d;
+    return;
+  }
   CLog::Log(LOGINFO, "CActiveAE - early prime requested source={} frames={}", d->source,
             d->silence.size());
+  m_controlPort.SendOutMessage(CActiveAEControlProtocol::EARLYPRIME, &d, sizeof(EarlyPrimeData*));
+}
+
+void CActiveAE::CancelEarlyPrime()
+{
+  EarlyPrimeData* d = nullptr;
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::EARLYPRIME, &d, sizeof(EarlyPrimeData*));
 }
 

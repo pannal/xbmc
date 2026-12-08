@@ -276,6 +276,11 @@ public:
    */
   virtual void EarlyPrime(const std::string& key, const std::string& codec, int channels) {}
 
+  /*!
+   * \brief End an early prime that no stream took over (failed open, stop, no audio)
+   */
+  virtual void CancelEarlyPrime() {}
+
 private:
   friend class IAEStreamDeleter;
   friend class IAESoundDeleter;

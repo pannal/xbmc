@@ -1391,6 +1391,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   {
     CloseStream(m_CurrentAudio, true);
     m_processInfo->ResetAudioCodecInfo();
+    if (IAE* ae = CServiceBroker::GetActiveAE())
+      ae->CancelEarlyPrime();
   }
 
   // enable  or disable subtitles
@@ -4058,6 +4060,10 @@ void CVideoPlayer::OnExit()
 #endif
   // set event to inform openfile something went wrong in case openfile is still waiting for this event
   SetCaching(CACHESTATE_DONE);
+
+  // A failed or stopped open leaves an early prime without a stream.
+  if (IAE* ae = CServiceBroker::GetActiveAE())
+    ae->CancelEarlyPrime();
 
   FinishActiveAreaProgress();
 

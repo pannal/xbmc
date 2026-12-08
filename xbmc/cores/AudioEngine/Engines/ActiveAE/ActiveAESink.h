@@ -17,7 +17,9 @@
 #include "threads/Thread.h"
 #include "utils/ActorProtocol.h"
 
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <utility>
 
 class CAEBitstreamPacker;
@@ -36,6 +38,7 @@ struct EarlyPrimeData
   std::string device;
   std::vector<std::vector<uint8_t>> silence;
   std::string source;
+  std::string file; //!< cache file it came from, dropped if the stream does not match
 };
 bool LoadEarlyPrime(const std::string& key, const std::string& defName, EarlyPrimeData& data);
 void SetEarlyPrimeKey(const std::string& key, const std::string& defName);
@@ -208,6 +211,7 @@ protected:
   bool WriteEarlyBurst();
   void StopEarlyPrime(const char* reason);
   void SaveEarlyCache(const std::vector<std::vector<uint8_t>>& silence);
+  void DropEarlyFile();
   std::vector<std::vector<uint8_t>> m_earlySilence;
   std::chrono::steady_clock::time_point m_earlyStart;
   bool m_earlyActive{false};
@@ -216,6 +220,13 @@ protected:
   size_t m_earlyIndex{0};
   uint64_t m_earlyFrames{0};
   unsigned int m_earlyCreditMs{0};
+  // The early prime's own stream info: its cached bursts are packed with it even after a
+  // matching stream replaced m_sinkFormat's.
+  CAEStreamInfo m_earlyInfo;
+  std::string m_earlyFile;
+  // Cache writes run off the sink thread; Dispose joins the last one.
+  std::thread m_earlySaver;
+  std::atomic<bool> m_earlySaving{false};
   AEAudioFormat m_lastConfigFormat;
 };
 

@@ -940,3 +940,44 @@ TEST(TestAEStartupPrime, TrueHDPrimeUnitsMatchTheWrittenMatBursts)
               AEStartupPrime::TrueHDPrimeUnits(ms))
         << ms;
 }
+
+TEST(TestAEStartupPrime, LibraryDefaultsOnlyTakeSilenceOfTheirCodec)
+{
+  using T = CAEStreamInfo;
+  EXPECT_TRUE(AEStartupPrime::LibraryCodecMatches("ac3", T::STREAM_TYPE_AC3));
+  EXPECT_FALSE(AEStartupPrime::LibraryCodecMatches("ac3", T::STREAM_TYPE_EAC3));
+  EXPECT_TRUE(AEStartupPrime::LibraryCodecMatches("eac3_ddp_atmos", T::STREAM_TYPE_EAC3));
+  EXPECT_TRUE(AEStartupPrime::LibraryCodecMatches("truehd_atmos", T::STREAM_TYPE_TRUEHD));
+  EXPECT_TRUE(AEStartupPrime::LibraryCodecMatches("dtshd_ma_x", T::STREAM_TYPE_DTSHD_MA));
+  EXPECT_FALSE(AEStartupPrime::LibraryCodecMatches("dtshd_ma", T::STREAM_TYPE_DTSHD_CORE));
+  EXPECT_TRUE(AEStartupPrime::LibraryCodecMatches("dtshd_hra", T::STREAM_TYPE_DTSHD));
+  EXPECT_TRUE(AEStartupPrime::LibraryCodecMatches("dca", T::STREAM_TYPE_DTS_512));
+  // A DTS-HD file whose core is passed through is still a core default.
+  EXPECT_TRUE(AEStartupPrime::LibraryCodecMatches("dts_es", T::STREAM_TYPE_DTSHD_CORE));
+  EXPECT_FALSE(AEStartupPrime::LibraryCodecMatches("dca", T::STREAM_TYPE_DTSHD_MA));
+  EXPECT_FALSE(AEStartupPrime::LibraryCodecMatches("", T::STREAM_TYPE_AC3));
+  EXPECT_FALSE(AEStartupPrime::LibraryCodecMatches("aac", T::STREAM_TYPE_AC3));
+}
+
+TEST(TestAEStartupPrime, EarlyCacheDropsOldestItemsThenDefaultsForTheByteBudget)
+{
+  using E = AEStartupPrime::EarlyCacheEntry;
+  auto sorted = [](std::vector<size_t> v) {
+    std::sort(v.begin(), v.end());
+    return v;
+  };
+  // Within both limits nothing goes.
+  EXPECT_TRUE(AEStartupPrime::EarlyCacheVictims({{1, 10, true}, {2, 10, false}}, 2, 100).empty());
+  // Item count: the oldest item goes, defaults stay.
+  EXPECT_EQ((std::vector<size_t>{1}),
+            sorted(AEStartupPrime::EarlyCacheVictims(
+                {{1, 10, true}, {5, 10, true}, {9, 10, false}, {3, 10, true}}, 2, 100)));
+  // Byte budget: items go oldest first before any default.
+  EXPECT_EQ((std::vector<size_t>{0, 2}),
+            sorted(AEStartupPrime::EarlyCacheVictims(
+                {{4, 40, true}, {9, 40, false}, {3, 40, true}, {1, 10, true}}, 10, 60)));
+  // A default goes only when items alone cannot meet the budget.
+  EXPECT_EQ((std::vector<size_t>{0, 1}),
+            sorted(AEStartupPrime::EarlyCacheVictims({{1, 50, true}, {9, 50, false}, {2, 20, false}},
+                                                     10, 30)));
+}

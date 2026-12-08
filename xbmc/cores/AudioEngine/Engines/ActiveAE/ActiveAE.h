@@ -285,6 +285,7 @@ public:
   void OnLostDisplay() override;
   void OnResetDisplay() override;
   void EarlyPrime(const std::string& key, const std::string& codec, int channels) override;
+  void CancelEarlyPrime() override;
   void OnAppFocusChange(bool focus) override;
 
 private:
@@ -374,6 +375,7 @@ protected:
   std::unique_ptr<CActiveAEBufferPool> m_resumePadBuffers;
   XbmcThreads::EndTime<> m_resumeEpochTimer;
   bool m_extDrain;
+  bool m_earlyForwarded{false};
   XbmcThreads::EndTime<> m_extDrainTimer;
   std::chrono::milliseconds m_extKeepConfig;
   bool m_extDeferData;
