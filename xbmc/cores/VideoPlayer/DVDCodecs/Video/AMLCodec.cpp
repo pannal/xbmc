@@ -40,6 +40,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <limits>
 #include <queue>
@@ -1297,6 +1298,102 @@ static int wmv3_write_header(am_private_t *para, am_packet_t *pkt)
     return write_av_packet(para, pkt);
 }
 
+// Position just past the first VC-1 start code 00 00 01 <suffix> within the
+// first `limit` bytes of buf, or SIZE_MAX if there is none.
+static size_t vc1_find_ebdu(const uint8_t* buf, size_t size, uint8_t suffix, size_t limit)
+{
+  const size_t end = std::min(size, limit);
+  for (size_t i = 0; i + 4 <= end; i++)
+  {
+    if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 && buf[i + 3] == suffix)
+      return i + 4;
+  }
+  return SIZE_MAX;
+}
+
+// INTERLACE from an Advanced Profile sequence header (EBDU 0x0F) in buf:
+// -1 when there is none, or it is not Advanced Profile, 0 or 1 otherwise.
+static int vc1_sequence_interlace(const uint8_t* buf, size_t size, size_t limit)
+{
+  if (!buf)
+    return -1;
+  const size_t pos = vc1_find_ebdu(buf, size, 0x0F, limit);
+  if (pos == SIZE_MAX || size - pos < 6)
+    return -1;
+  const uint8_t* p = buf + pos;
+  // An emulation prevention byte this early would shift the fields below;
+  // decline rather than misread.
+  for (size_t i = 0; i + 2 < 6; i++)
+  {
+    if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 3)
+      return -1;
+  }
+  // PROFILE(2) LEVEL(3) COLORDIFF_FORMAT(2) FRMRTQ_POSTPROC(3)
+  // BITRTQ_POSTPROC(5) POSTPROCFLAG(1) MAX_CODED_WIDTH(12)
+  // MAX_CODED_HEIGHT(12) PULLDOWN(1), then INTERLACE as bit 41.
+  if ((p[0] >> 6) != 3)
+    return -1;
+  return (p[5] >> 6) & 1;
+}
+
+enum class Vc1Picture
+{
+  UNKNOWN, // not parsed (no frame start code found, or no sequence header yet)
+  I,
+  P,
+  B,
+  BI,
+  SKIPPED, // PTYPE 1111: a repeat of the previous picture, nothing decoded
+  FIELD, // field-interlaced frame: per-field types, not classified here
+};
+
+// Picture type of one Advanced Profile frame from its picture header: FCM
+// (only when the sequence is INTERLACE) and then the PTYPE VLC - 0 P, 10 B,
+// 110 I, 1110 BI, 1111 skipped. A skipped frame carries nothing after its
+// type but stuffing (00 00 01 0D F2 on Blu-ray) and amvdec_vc1 outputs no
+// picture for it; a coded picture is never that short, so a 1111 on anything
+// longer is left UNKNOWN rather than counted.
+static Vc1Picture vc1_picture_type(const uint8_t* data, size_t size, int interlace)
+{
+  if (!data || interlace < 0 || size == 0)
+    return Vc1Picture::UNKNOWN;
+  size_t pos = 0;
+  if (size >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
+  {
+    // Start-code framed; sequence and entry-point headers may come first.
+    pos = vc1_find_ebdu(data, size, 0x0D, 64);
+    if (pos == SIZE_MAX)
+      return Vc1Picture::UNKNOWN;
+  }
+  const size_t payload = size - pos;
+  if (payload == 0)
+    return Vc1Picture::UNKNOWN;
+  unsigned bits = static_cast<unsigned>(data[pos]) << 8;
+  if (payload > 1)
+    bits |= data[pos + 1];
+  int used = 0;
+  if (interlace)
+  {
+    // FCM: 0 progressive, 10 frame interlace, 11 field interlace.
+    if ((bits & 0x8000) == 0)
+      used = 1;
+    else if ((bits & 0x4000) == 0)
+      used = 2;
+    else
+      return Vc1Picture::FIELD;
+  }
+  const unsigned ptype = (bits << used) & 0xF000;
+  if ((ptype & 0x8000) == 0)
+    return Vc1Picture::P;
+  if ((ptype & 0x4000) == 0)
+    return Vc1Picture::B;
+  if ((ptype & 0x2000) == 0)
+    return Vc1Picture::I;
+  if ((ptype & 0x1000) == 0)
+    return Vc1Picture::BI;
+  return payload <= 2 ? Vc1Picture::SKIPPED : Vc1Picture::UNKNOWN;
+}
+
 static int wvc1_write_header(am_private_t *para, am_packet_t *pkt)
 {
     CLog::Log(LOGDEBUG, "wvc1_write_header");
@@ -2361,6 +2458,21 @@ bool CAMLCodec::OpenDecoderInternal()
                         ? "interlaced on the frame branch, timeline rebuilt at the nominal rate"
                         : "timeline rebuilt at the nominal rate");
 
+  // Skipped frames are recognised from the picture header, which needs the
+  // sequence header's INTERLACE flag. WMV3 (Simple/Main) has no such header
+  // and is left as before; an in-band sequence header can still supply it,
+  // see AddData.
+  m_vc1Interlace = m_repairTimestamps
+                       ? vc1_sequence_interlace(hints.extradata.GetData(),
+                                                hints.extradata.GetSize(),
+                                                hints.extradata.GetSize())
+                       : -1;
+  ClearVc1SkipSlots();
+  if (m_repairTimestamps)
+    CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder - VC-1 skipped frames: {}",
+              m_vc1Interlace < 0 ? "no Advanced Profile sequence header yet, not tracked"
+                                 : "tracked, their gaps are kept in the timeline");
+
   CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder hints.fpsrate({:d}), hints.fpsscale({:d}), video_rate({:d})",
     hints.fpsrate, hints.fpsscale, am_private->video_rate.load(std::memory_order_relaxed));
   CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder hints.aspect({:f}), video_ratio.num({:d}), video_ratio.den({:d})",
@@ -2899,6 +3011,7 @@ void CAMLCodec::ResetInternal()
   m_felInputDts = DVD_NOPTS_VALUE;
   m_reorderQueue.clear();
   m_repairExcursionRun = 0;
+  ClearVc1SkipSlots();
   m_outPtsRingPos = 0;
   m_outPtsRingCount = 0;
   m_state = 0;
@@ -2947,6 +3060,14 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
   // The driver accounts for up to 127 bytes of alignment and padding in an int.
   if (iSize > INT_MAX - 127)
     return true;
+  // Classify before the extradata prepend below changes pData/iSize. Counted
+  // only once the packet is fully written, so a rejected or resumed packet is
+  // never counted twice.
+  if (m_repairTimestamps && m_vc1Interlace < 0)
+    m_vc1Interlace = vc1_sequence_interlace(pData, iSize, 64);
+  const Vc1Picture vc1Picture = m_repairTimestamps
+                                    ? vc1_picture_type(pData, iSize, m_vc1Interlace)
+                                    : Vc1Picture::UNKNOWN;
   int data_len, free_len;
   int chunk_size = calc_chunk_size(iSize);
   float new_buffer_level = GetBufferLevel(chunk_size, data_len, free_len);
@@ -3189,6 +3310,8 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
   }
   m_inputPending = false;
   m_wrFailActive = false;
+  if (m_repairTimestamps && m_vc1Interlace >= 0)
+    NoteVc1Input(static_cast<int>(vc1Picture), dts, pts);
   if (timedFEL && !continuousFEL)
     m_felInputStartDts = dts;
   m_felInputDts = timedFEL ? dts : DVD_NOPTS_VALUE;
@@ -3369,6 +3492,54 @@ int CAMLCodec::DequeueBuffer()
   }
 
   return ret;
+}
+
+void CAMLCodec::ClearVc1SkipSlots()
+{
+  std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
+  m_vc1SkipSlots.clear();
+  m_vc1InputIndex = 0;
+  m_vc1LastReorderIndex = UINT64_MAX;
+}
+
+// Called once per VC-1 packet the decoder accepted, in decode order.
+void CAMLCodec::NoteVc1Input(int picture, double dts, double pts)
+{
+  constexpr size_t MAX_SKIP_SLOTS = 256;
+  const auto type = static_cast<Vc1Picture>(picture);
+  std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
+  const uint64_t index = m_vc1InputIndex++;
+  if (type == Vc1Picture::FIELD)
+    m_vc1LastReorderIndex = index;
+  if (type != Vc1Picture::SKIPPED)
+    return;
+
+  // The slot is the skipped frame's own time: its PTS when the container
+  // gives one, else its DTS. Blu-ray remuxes interleave skips with B pictures
+  // (B, skip, B, skip for 12 fps motion) and carry DTS only, but every
+  // timestamp the decoder hands back - the ones the chain is rebuilt over -
+  // comes from the same sequence, so the slot is where the chain expects the
+  // gap. Checked against the decoder's untouched output: skips land exactly
+  // between the B pictures either side. Only interlaced streams are kept off
+  // the exact path; their field pictures carry timing this does not model.
+  const double slot = (pts != DVD_NOPTS_VALUE && std::isfinite(pts)) ? pts : dts;
+  if (slot == DVD_NOPTS_VALUE || !std::isfinite(slot) || slot < 0.0)
+    return;
+  const uint64_t slotPts = static_cast<uint64_t>(slot);
+  const uint64_t halfFrame = static_cast<uint64_t>(
+      static_cast<double>(am_private->video_rate.load(std::memory_order_relaxed)) *
+      DVD_TIME_BASE / UNIT_FREQ / 2.0);
+  // A pause flush or resumed packet can feed the same skip again; keep one.
+  for (const auto& s : m_vc1SkipSlots)
+  {
+    const uint64_t d = s.pts > slotPts ? s.pts - slotPts : slotPts - s.pts;
+    if (d < halfFrame)
+      return;
+  }
+  const bool reordered = m_vc1Interlace != 0 || m_vc1LastReorderIndex != UINT64_MAX;
+  if (m_vc1SkipSlots.size() >= MAX_SKIP_SLOTS)
+    m_vc1SkipSlots.pop_front();
+  m_vc1SkipSlots.push_back({slotPts, index, reordered});
 }
 
 // A one-picture HEVC menu clip can finish before the decoder releases its
@@ -3638,12 +3809,118 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       constexpr double TRUE_REORDER_FRAMES = 4.0;
       constexpr double REANCHOR_FRAMES = 32.0;
       constexpr size_t EXCURSION_RUN_LIMIT = 8;
-      if (step_frames > -TRUE_REORDER_FRAMES && step_frames < TRUE_REORDER_FRAMES)
+
+      // Skipped frames (PTYPE 1111) repeat the previous picture and
+      // amvdec_vc1 outputs nothing for them, so the decoder's step over one is
+      // a whole extra frame per skip - and that step is real. Flattening it
+      // ran the content around every skip at the wrong speed (Blu-ray VC-1
+      // often interleaves skips for 12 fps motion, which then played at
+      // double speed) until the lag grew past the band above and the chain
+      // re-anchored, a visible freeze of up to half a second.
+      //
+      // AddData records each skip's slot. Where nothing around a skip
+      // reorders, its slot is its display time, and the chain steps over it
+      // exactly when the next nominal slot lands on it - the decoder's own
+      // step is not consulted, because it carries the usual one-frame noise
+      // and following it put the gap a frame early or late. A slot flagged
+      // `reordered` (interlaced streams, see NoteVc1Input) may not be its
+      // display time, so it is only honoured where a
+      // forward step of whole frames confirms it and the slot lies within
+      // that step; the same confirmed path also catches any slot the chain
+      // went past without landing on. Nothing else is honoured: the decoder's
+      // ordinary reorder debris is full of +3/-1 frame steps, and letting
+      // those spend skips shifted the picture for seconds.
+      constexpr double SKIP_STEP_TOLERANCE_FRAMES = 0.25;
+      uint32_t skipsKept = 0;
+      if (repair_speed && step_frames > -REANCHOR_FRAMES && step_frames < REANCHOR_FRAMES)
+      {
+        std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
+        if (!m_vc1SkipSlots.empty())
+        {
+          const uint64_t raw_pts = m_cur_pts;
+          // Slots more than a second behind both timelines are behind us.
+          const uint64_t horizon = std::min(m_last_pts, raw_pts);
+          constexpr uint64_t SKIP_SLOT_HORIZON = static_cast<uint64_t>(DVD_TIME_BASE);
+          const uint64_t stale = horizon > SKIP_SLOT_HORIZON ? horizon - SKIP_SLOT_HORIZON : 0;
+          m_vc1SkipSlots.erase(std::remove_if(m_vc1SkipSlots.begin(), m_vc1SkipSlots.end(),
+                                              [stale](const Vc1SkipSlot& s)
+                                              { return s.pts < stale; }),
+                               m_vc1SkipSlots.end());
+
+          const double half = 0.5 * rate_duration;
+          const double next = static_cast<double>(m_last_pts) + rate_duration;
+
+          // A slot belongs to the first chain slot at or after it: the window
+          // runs from a quarter frame before to three quarters after, one
+          // frame wide, so every slot maps to exactly one chain slot. It is
+          // lopsided on purpose. The chain can sit later than the input
+          // timestamps but not earlier: it anchors on the decoder's value of
+          // the first picture, and Kodi shifts a stream back by its start
+          // time and clamps the first packet up to zero. A stream starting
+          // half a frame in (start_time 0.021 at 23.976) leaves the whole
+          // chain half a frame after its skip slots, where a symmetric match
+          // could not tell which chain slot a skip belongs to and placed some
+          // a frame early. Re-anchors take the decoder's own, input-based
+          // value, so they never put the chain earlier.
+          const auto inWindow = [rate_duration](double want, uint64_t pts)
+          {
+            const double lead = want - static_cast<double>(pts);
+            return lead >= -0.25 * rate_duration && lead < 0.75 * rate_duration;
+          };
+
+          // Exact: the next slot, and any run of skips straight after it.
+          for (double want = next; skipsKept + 1 < REANCHOR_FRAMES; want += rate_duration)
+          {
+            auto it = std::find_if(m_vc1SkipSlots.begin(), m_vc1SkipSlots.end(),
+                                   [want, &inWindow](const Vc1SkipSlot& s)
+                                   { return !s.reordered && inWindow(want, s.pts); });
+            if (it == m_vc1SkipSlots.end())
+              break;
+            m_vc1SkipSlots.erase(it);
+            skipsKept++;
+          }
+
+          // Confirmed: reordered or passed-over slots inside a whole-frame step.
+          const double whole = std::round(step_frames);
+          if (skipsKept == 0 && whole >= 2.0 &&
+              std::abs(step_frames - whole) < SKIP_STEP_TOLERANCE_FRAMES)
+          {
+            const double lo = static_cast<double>(m_last_pts) - 3.0 * half;
+            const double hi = static_cast<double>(raw_pts) - half;
+            const uint32_t room = static_cast<uint32_t>(whole) - 1;
+            for (auto it = m_vc1SkipSlots.begin();
+                 it != m_vc1SkipSlots.end() && skipsKept < room;)
+            {
+              const double slot = static_cast<double>(it->pts);
+              // passed over: its window closed before the next chain slot
+              const bool eligible = it->reordered || next - slot >= 0.75 * rate_duration;
+              if (eligible && slot > lo && slot < hi)
+              {
+                it = m_vc1SkipSlots.erase(it);
+                skipsKept++;
+              }
+              else
+                ++it;
+            }
+          }
+        }
+      }
+
+      if (skipsKept > 0 ||
+          (step_frames > -TRUE_REORDER_FRAMES && step_frames < TRUE_REORDER_FRAMES))
         m_repairExcursionRun = 0;
       else
         m_repairExcursionRun++;
 
-      if (repair_speed &&
+      if (skipsKept > 0)
+      {
+        m_cur_pts = m_last_pts + rate_duration * (1 + skipsKept);
+        CLog::Log(LOGDEBUG, LOGVIDEO,
+                  "CAMLCodec::GetPicture: VC-1 kept a {}-frame gap for skipped frame(s) at "
+                  "pts {:.3f}",
+                  skipsKept, static_cast<double>(m_cur_pts) / DVD_TIME_BASE);
+      }
+      else if (repair_speed &&
           (step_frames > -REANCHOR_FRAMES) && (step_frames < REANCHOR_FRAMES) &&
           m_repairExcursionRun <= EXCURSION_RUN_LIMIT)
       {
@@ -3737,6 +4014,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
     {
       m_reorderQueue.clear();
       m_repairExcursionRun = 0;
+      ClearVc1SkipSlots();
       return CDVDVideoCodec::VC_EOF;
     }
 
