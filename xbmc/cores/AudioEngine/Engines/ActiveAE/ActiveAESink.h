@@ -197,6 +197,12 @@ protected:
   bool StartBridge();
   bool WriteBridgeBurst();
   void StopBridge(const char* reason);
+  void ClearBridgeSource()
+  {
+    m_bridgeSilence.clear();
+    m_bridgeFrame.clear();
+  }
+  bool m_bridgeKept{false};
   std::vector<std::vector<uint8_t>> m_bridgeSilence;
   CAEStreamInfo::DataType m_bridgeType{CAEStreamInfo::STREAM_TYPE_NULL};
   std::chrono::steady_clock::time_point m_bridgeSaved;

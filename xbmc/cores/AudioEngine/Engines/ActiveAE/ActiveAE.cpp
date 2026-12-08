@@ -938,9 +938,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CActiveAEControlProtocol::DISPLAYMODESET:
-          // Only a passthrough sink closed by the display loss bridges; the sink decides
-          // whether a startup prime was cut short by it.
-          if (!m_extSuspended && m_mode == MODE_RAW)
+          // Only a passthrough sink closed by the display loss while a stream is playing
+          // bridges; the sink decides whether a startup prime was cut short by it.
+          if (!m_extSuspended && m_mode == MODE_RAW && !m_streams.empty())
             m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::BRIDGE);
           return;
         case CActiveAEControlProtocol::DISPLAYRESET:

@@ -627,6 +627,12 @@ bool CActiveAESink::StartBridge()
   using namespace std::chrono;
   if (m_bridgeActive)
     return true;
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  if (!settings || !settings->GetBool(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME))
+  {
+    ClearBridgeSource();
+    return false;
+  }
   const auto age = steady_clock::now() - m_bridgeSaved;
   const bool frameUsable = !m_bridgeFrame.empty() &&
                            m_requestedFormat.m_streamInfo.m_type == m_bridgeFrameType &&
@@ -665,6 +671,7 @@ bool CActiveAESink::StartBridge()
     }
   }
   m_bridgeActive = true;
+  m_bridgeKept = false;
   m_bridgeIndex = 0;
   m_bridgeFrames = 0;
   m_bridgeStart = steady_clock::now();
@@ -727,7 +734,14 @@ bool CActiveAESink::WriteBridgeBurst()
   using namespace std::chrono;
   if (!m_sink || m_bridgeSilence.empty() || steady_clock::now() - m_bridgeStart > 8s)
   {
+    const bool kept = m_bridgeKept;
     StopBridge("timeout");
+    if (!kept && m_sink)
+    {
+      // No display reset took the sink over: release the device the bridge was holding.
+      m_sink->Deinitialize();
+      m_sink.reset();
+    }
     return false;
   }
   const auto& frame = m_bridgeSilence[m_bridgeIndex++ % m_bridgeSilence.size()];
@@ -776,6 +790,8 @@ void CActiveAESink::StopBridge(const char* reason)
   if (!m_bridgeActive)
     return;
   m_bridgeActive = false;
+  m_bridgeKept = false;
+  ClearBridgeSource();
   CLog::Log(LOGINFO, "ActiveAESink - display-switch bridge stopped ({}) after {} ms, wrote {} ms",
             reason,
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -823,6 +839,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
               *(data->device) == m_device)
           {
             // The display reset reconfigures the format the bridge already carries.
+            m_bridgeKept = true;
             m_stats = data->stats;
             m_extError = false;
             m_extSilenceTimer.Set(0ms);
@@ -844,7 +861,17 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           }
           if (m_bridgeActive)
             StopBridge("reconfigure");
-          m_bridgeSilence.clear();
+          // Saved silence and frames belong to the stream being replaced. A reconfigure of
+          // the same passthrough format (as between the two lost-display events of a switch)
+          // keeps them for the bridge.
+          if (!data || data->format.m_dataFormat != AE_FMT_RAW ||
+              m_requestedFormat.m_dataFormat != AE_FMT_RAW ||
+              data->format.m_streamInfo.m_type != m_requestedFormat.m_streamInfo.m_type ||
+              CAEBitstreamPacker::GetOutputRate(data->format.m_streamInfo) !=
+                  CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo) ||
+              CAEBitstreamPacker::GetOutputChannelMap(data->format.m_streamInfo).Count() !=
+                  CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo).Count())
+            ClearBridgeSource();
           if (data)
           {
             m_requestedFormat = data->format;
@@ -1119,6 +1146,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           SetSilenceTimer();
           if (!m_extSilenceTimer.IsTimePast())
           {
+            StopBridge("streaming");
             m_state = S_TOP_CONFIGURED_SILENCE;
           }
           m_extTimeout = 0ms;
@@ -1164,6 +1192,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         case CSinkDataProtocol::SAMPLE:
           CSampleBuffer *samples;
           unsigned int delay;
+          StopBridge("sample");
           samples = *((CSampleBuffer**)msg->data);
           delay = OutputSamples(samples);
           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
