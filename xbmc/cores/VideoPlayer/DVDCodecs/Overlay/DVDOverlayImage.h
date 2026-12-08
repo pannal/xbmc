@@ -133,4 +133,24 @@ protected:
   {
     return std::make_shared<CDVDOverlayImage>(*this);
   }
+
+  std::shared_ptr<CDVDOverlay> TakeRenderContent() override
+  {
+    // Copy all but the pixels, then move them: never two copies at once. A
+    // failed copy leaves the builder as it was.
+    std::vector<uint8_t> payload;
+    payload.swap(pixels);
+    std::shared_ptr<CDVDOverlayImage> content;
+    try
+    {
+      content = std::make_shared<CDVDOverlayImage>(*this);
+    }
+    catch (...)
+    {
+      pixels.swap(payload);
+      throw;
+    }
+    content->pixels = std::move(payload);
+    return content;
+  }
 };
