@@ -286,6 +286,13 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
   if (!found)
     CLog::Log(LOGDEBUG, "[WHITELIST] No match for a closest resolution with an exact refresh rate");
 
+  // As for an exact resolution above, and as with a user whitelist: only the
+  // double refresh rate setting lets double the rate replace an exact one. An
+  // empty whitelist falls back to double the rate when the exact one is missing.
+  if (found && !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+                   SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE))
+    return;
+
   if (noWhiteList || CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
           SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE))
   {
@@ -317,8 +324,6 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
 
     CLog::Log(LOGDEBUG, "[WHITELIST] No match for a closest resolution with double refresh rate");
   }
-  else if (found)
-    return;
 
   CLog::Log(LOGDEBUG, "[WHITELIST] Searching for a desktop resolution with an exact refresh rate");
 
