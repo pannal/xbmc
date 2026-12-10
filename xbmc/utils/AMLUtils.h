@@ -143,7 +143,8 @@ std::string aml_dv_type_to_string(enum DV_TYPE type);
 void aml_dv_set_vs10_mode(unsigned int mode, StreamHdrType hdrType, bool hardwareDecoder);
 void aml_dv_wait_video_off(int timeout);
 int aml_blackout_policy(int new_blackout);
-unsigned int aml_dv_on(unsigned int mode, bool force_hdmi = false);
+// colour_mode: the output mode to choose the HDMI colour for, when it is not mode.
+unsigned int aml_dv_on(unsigned int mode, bool force_hdmi = false, int colour_mode = -1);
 void aml_dv_off(bool skip_hdmi_update = false, bool restore_vs10_colour = false);
 // Push the L5-related sysfs flags from current Kodi settings. Called from
 // aml_dv_on() at playback start, and from CDolbyVisionAML::OnSettingChanged
@@ -435,5 +436,5 @@ void aml_reset_audio_from_player_pause();
 void aml_reset_audio_from_window_home();
 void aml_reset_audio_from_play_from_beginning();
 void aml_reset_audio_from_play_from_resume();
-void aml_kodi_set_cd_cs(int cd_cs_type);
+void aml_kodi_set_cd_cs(int cd_cs_type, unsigned int output_mode);
 void aml_kodi_reset_cd_cs();

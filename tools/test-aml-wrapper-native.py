@@ -29,11 +29,12 @@ void NativeEffect(const std::string& effect){
 }
 enum DV_MODE{DV_MODE_ON,DV_MODE_ON_DEMAND};
 enum class StreamHdrType{HDR_TYPE_HDR10,HDR_TYPE_SDR};
-constexpr int DOLBY_VISION_OUTPUT_MODE_IPT=1;
+constexpr int DOLBY_VISION_OUTPUT_MODE_IPT=1,DOLBY_VISION_OUTPUT_MODE_BYPASS=5;
 DV_MODE mode=DV_MODE_ON;
+int s_cd_cs_override=3; // what the settings below hold
 bool aml_linux_force_422=true,vs10_conversion_reset_hdr10=true;
 DV_MODE aml_dv_mode(){return mode;}
-void aml_dv_on(int output){assert(output==DOLBY_VISION_OUTPUT_MODE_IPT);NativeEffect("dv-on");}
+void aml_dv_on(int output,bool=false,int=-1){assert(output==DOLBY_VISION_OUTPUT_MODE_IPT);NativeEffect("dv-on");}
 struct CSysfsPath{CSysfsPath(const char*,bool value){assert(!value);NativeEffect("kernel422");}};
 struct Advanced {
   bool limit=true,force=true;int limitPrev=2,forcePrev=1;
@@ -50,6 +51,7 @@ struct Registry {
 struct CSettings {
   static constexpr int SETTING_COREELEC_AMLOGIC_LIMIT_CD=1,SETTING_COREELEC_AMLOGIC_FORCE_CS=2;
   int cd=3,cs=3;
+  int GetInt(int key){return key==1?cd:cs;}
   void SetInt(int key,int value){if(key==1)cd=value;else cs=value;NativeEffect(key==1?"cd":"cs");}
   auto* GetSettingsManager(){return &registry;}
 } settingsInstance;
@@ -66,7 +68,7 @@ struct CServiceBroker {
 '''
 TESTS=r'''
 void resetPolicy(DV_MODE value=DV_MODE_ON){
-  allowEffects=true;resetEffects=0;effectHook={};order.clear();advanced={};
+  allowEffects=true;resetEffects=0;effectHook={};order.clear();advanced={};settingsInstance.cd=settingsInstance.cs=3;
   mode=value;aml_linux_force_422=true;vs10_conversion_reset_hdr10=true;
 }
 void open(CAMLSession& session){auto r=session.Fence();assert(session.BeginMutation(r));assert(session.Complete(r,true));}
@@ -161,7 +163,7 @@ def source():
     code=full[:-len(fixture['TESTS'])].replace('void aml_kodi_reset_cd_cs() {}','void aml_kodi_reset_cd_cs();')
     aml=(ROOT/'xbmc/utils/AMLUtils.cpp').read_text()
     support=SUPPORT.replace('@RESET@','\n'.join(
-        function(aml, sig) for sig in ('static void aml_restore_cd_cs(', 'void aml_kodi_reset_cd_cs()')))
+        function(aml, sig) for sig in ('static void aml_override_cd_cs(', 'static void aml_restore_cd_cs(', 'void aml_kodi_reset_cd_cs()')))
     code=code.replace('class CDVDVideoCodecAmlogic {',support+'\nclass CDVDVideoCodecAmlogic: public ISettingCallback {')
     code=code.replace('  void Close(); void Reset();','  bool m_settingsCallbackRegistered=false;\n  void RetireAndClose();\n  void Close(); void Reset();')
     destructor=function((ROOT/'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp').read_text(),

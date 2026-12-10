@@ -397,7 +397,7 @@ void aml_dv_set_vs10_mode(unsigned int mode, StreamHdrType hdrType, bool hardwar
 
     if ((existing_mode != DOLBY_VISION_OUTPUT_MODE_HDR10) &&
         (mode == DOLBY_VISION_OUTPUT_MODE_SDR10) && (hdrType == StreamHdrType::HDR_TYPE_HDR10))
-      aml_dv_on(DOLBY_VISION_OUTPUT_MODE_HDR10);
+      aml_dv_on(DOLBY_VISION_OUTPUT_MODE_HDR10, /*force_hdmi=*/false, /*colour_mode=*/mode);
 
     aml_dv_on(mode);
   }
@@ -1106,7 +1106,7 @@ void aml_dv_apply_l5_sysfs()
             dv_l5_subs_signal_mode, dv_detect_active_area);
 }
 
-unsigned int aml_dv_on(unsigned int mode, bool force_hdmi)
+unsigned int aml_dv_on(unsigned int mode, bool force_hdmi, int colour_mode)
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   aml_dv_apply_graphics_stability();
@@ -1213,7 +1213,7 @@ unsigned int aml_dv_on(unsigned int mode, bool force_hdmi)
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_type", static_cast<unsigned int>(dv_type));
 
   // Force CD/CS for all DV modes
-  aml_kodi_set_cd_cs(1);
+  aml_kodi_set_cd_cs(1, colour_mode < 0 ? mode : colour_mode);
 
   // For VS10 non-IPT output (HDR10, SDR), the DV module is active but the
   // kernel HDMI TX may still have a stale DV EOTF from a previous IPT mode.
@@ -1757,16 +1757,49 @@ AMLHDMILinkSample aml_hdmi_link_probe(const char* ctx)
   return AMLHDMILinkSample::CHANGED;
 }
 
+// The FORCE_CS value that the playback override last wrote; its LIMIT_CD is always 3 (12bit).
+static int s_cd_cs_override = 0;
+
+// Save the user's colour settings and write the playback ones. While an override
+// is active, a setting it did not write is a change the user made during playback.
+static void aml_override_cd_cs(int force_cs)
+{
+  const auto advSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  const bool active = advSettings->GetLimitCD() || advSettings->GetForceCS();
+  const int user_cs = settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS);
+  const int user_cd = settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD);
+
+  if (!active || user_cs != s_cd_cs_override)
+    advSettings->SetForceCSPrevVal(user_cs);
+  if (!active || user_cd != 3)
+    advSettings->SetLimitCDPrevVal(user_cd);
+
+  s_cd_cs_override = force_cs;
+  settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, force_cs);
+  settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, 3); // 12bit
+}
+
 static void aml_restore_cd_cs(bool keep_hdr10plus_override)
 {
   const auto advSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
   if (keep_hdr10plus_override && advSettings->GetLimitCD())
+  {
+    // Only the player-led override ends; its colour gives way to the HDR10+ one.
+    if (advSettings->GetForceCS())
+    {
+      aml_override_cd_cs(3); // 422
+      advSettings->SetForceCS(false);
+    }
     return;
+  }
 
   if (advSettings->GetLimitCD() || advSettings->GetForceCS())
   {
-    settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, advSettings->GetLimitCDPrevVal());
-    settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, advSettings->GetForceCSPrevVal());
+    // Keep what the user changed during playback.
+    if (settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD) == 3)
+      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, advSettings->GetLimitCDPrevVal());
+    if (settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS) == s_cd_cs_override)
+      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, advSettings->GetForceCSPrevVal());
 
     advSettings->SetLimitCD(false);
     advSettings->SetForceCS(false);
@@ -8193,9 +8226,13 @@ void aml_reset_audio_from_play_from_resume()
 }
 
 // CD/CS (Color Depth/Color Space) management for DV/HDR10+ playback (avdvplus R6)
-// Type 1: DV processing setup - force YUV422 and adjust CS/CD limits
+// Type 1: DV processing setup - force the player-led output's CS/CD
 // Type 2: HDR10+ processing - limit color depth/space
-void aml_kodi_set_cd_cs(int cd_cs_type)
+// Both can be active in one playback. The first one saves the user's settings,
+// and the player-led colour applies while both are active.
+// output_mode: the DV output mode that type 1 chooses the colour for. BYPASS means
+// the GUI, for a start while playback still counts as active. Type 2 does not use it.
+void aml_kodi_set_cd_cs(int cd_cs_type, unsigned int output_mode)
 {
   auto advSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
 
@@ -8206,25 +8243,46 @@ void aml_kodi_set_cd_cs(int cd_cs_type)
       enum DV_TYPE dv_type = static_cast<DV_TYPE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE));
       unsigned int dv_vp(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR));
 
-      // For player-led modes or VP override, force YUV422 and set CS/CD limits
+      // Player-led outputs set their own colour format. DV-LL and HDR10 4:2:2
+      // send 4:2:2 12-bit. HDR10 4:4:4 sends 4:4:4 12-bit when the display
+      // lists it; the kernel sends 4:2:2 12-bit where 4:4:4 exceeds the HDMI
+      // bandwidth, such as 2160p50/60. That 4:4:4 is for the HDR signal, so a
+      // VS10 conversion to SDR keeps the user's settings there.
+      const bool sdr_output = output_mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ||
+                              output_mode == DOLBY_VISION_OUTPUT_MODE_SDR8;
+      const bool hdr10_444 = (dv_vp == 1) || ((dv_vp == 0) && (dv_type == DV_TYPE_PLAYER_LED_HDR));
+      int force_cs = 0; // keep the user's settings
       if ((dv_vp == 2) || (dv_vp == 3) ||
           ((dv_vp == 0) && (dv_type == DV_TYPE_PLAYER_LED_HDR2)) ||
           ((dv_vp == 0) && (dv_type == DV_TYPE_PLAYER_LED_LLDV)))
+        force_cs = 3; // 422
+      else if (hdr10_444 && !sdr_output && aml_display_support_12bit(4))
+        force_cs = 4; // 444
+
+      // Only for playback: nothing restores the user's settings after a DV start
+      // in the GUI, so Kodi would save the forced values as theirs. For the 4:2:2
+      // outputs, the kernel flag below still applies there.
+      const bool playback = output_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS && aml_dv_playback_active();
+      if (force_cs != 0 && playback)
       {
-        if (!advSettings->GetForceCS())
-        {
-          // Save current values before changing
-          advSettings->SetForceCS(true);
-          advSettings->SetForceCSPrevVal(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS));
-          advSettings->SetLimitCDPrevVal(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD));
-        }
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, 3); // 422
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, 3); // 16bit (no limit)
+        aml_override_cd_cs(force_cs);
+        advSettings->SetForceCS(true);
         const RESOLUTION_INFO res_info = CDisplaySettings::GetInstance().GetResolutionInfo(CDisplaySettings::GetInstance().GetCurrentResolution());
         write_resolution_ini(res_info);
+      }
+      else if (hdr10_444 && sdr_output && advSettings->GetForceCS())
+      {
+        // A live switch from HDR10 to SDR ends the player-led colour.
+        aml_restore_cd_cs(/*keep_hdr10plus_override=*/true);
+        const RESOLUTION_INFO res_info = CDisplaySettings::GetInstance().GetResolutionInfo(CDisplaySettings::GetInstance().GetCurrentResolution());
+        write_resolution_ini(res_info);
+      }
 
-        // Enable kernel-side 422 forcing for lower frame rates
-        if (CServiceBroker::GetDataCacheCore().GetVideoFps() < 41.0f)
+      if (force_cs == 3)
+      {
+        // Enable kernel-side 422 forcing for lower frame rates, and always for the
+        // GUI: the frame rate there is that of the last title.
+        if (!playback || CServiceBroker::GetDataCacheCore().GetVideoFps() < 41.0f)
           aml_linux_force_422 = true;
       }
       else
@@ -8243,14 +8301,16 @@ void aml_kodi_set_cd_cs(int cd_cs_type)
 
       if (hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS && !advSettings->GetLimitCD())
       {
-        // Save current values before changing
-        advSettings->SetLimitCD(true);
-        advSettings->SetLimitCDPrevVal(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD));
-        advSettings->SetForceCSPrevVal(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS));
+        if (advSettings->GetForceCS())
+        {
+          // The player-led override saved the values and owns the colour.
+          advSettings->SetLimitCD(true);
+          break;
+        }
 
         // Limit color depth and force color space for HDR10+ compatibility
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, 3); // 16bit
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, 3); // 422
+        aml_override_cd_cs(3); // 422
+        advSettings->SetLimitCD(true);
         const RESOLUTION_INFO res_info = CDisplaySettings::GetInstance().GetResolutionInfo(CDisplaySettings::GetInstance().GetCurrentResolution());
         write_resolution_ini(res_info);
       }
@@ -8283,7 +8343,9 @@ void aml_kodi_reset_cd_cs()
       vs10_conversion_reset_hdr10 &&
       aml_dv_mode() == DV_MODE_ON)
   {
-    aml_dv_on(DOLBY_VISION_OUTPUT_MODE_IPT);
+    // This is for the GUI, but playback still counts as active here.
+    aml_dv_on(DOLBY_VISION_OUTPUT_MODE_IPT, /*force_hdmi=*/false,
+              /*colour_mode=*/DOLBY_VISION_OUTPUT_MODE_BYPASS);
   }
   vs10_conversion_reset_hdr10 = false;
 }
