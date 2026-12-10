@@ -42,6 +42,7 @@ public:
   virtual ~CDataCacheCore();
   static CDataCacheCore& GetInstance();
   void Reset();
+  void ResetVideoHdrMetadata();
   void ResetAudioCache();
   bool HasAVInfoChanges();
   void SignalVideoInfoChange();

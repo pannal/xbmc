@@ -61,6 +61,20 @@ void CDataCacheCore::Reset()
   m_timeInfo = {};
 }
 
+void CDataCacheCore::ResetVideoHdrMetadata()
+{
+  std::unique_lock lock(m_videoPlayerSection);
+  m_playerVideoInfo.hdrType = StreamHdrType::HDR_TYPE_NONE;
+  m_playerVideoInfo.sourceHdrType = StreamHdrType::HDR_TYPE_NONE;
+  m_playerVideoInfo.sourceAdditionalHdrType = StreamHdrType::HDR_TYPE_NONE;
+  m_playerVideoInfo.doviFrameMetadataMap = {};
+  m_playerVideoInfo.doviStreamMetadata = {};
+  m_playerVideoInfo.doviStreamInfo = {};
+  m_playerVideoInfo.sourceDoViStreamInfo = {};
+  m_playerVideoInfo.doviCodecFourCC.clear();
+  m_playerVideoInfo.hdrStaticMetadataInfo = {};
+}
+
 void CDataCacheCore::ResetAudioCache()
 {
   {

@@ -4,8 +4,9 @@
 Extracts whole DVDMessageQueue Put/Get/Flush methods, the production decode-loop
 lifecycle selection, GENERAL_RESET/FLUSH and VC_FLUSHED/REOPEN/EOF handlers,
 Flush and receipt queries, CloseStream's cancellation fragment, and the parent's
-pending flush, startup handlers and clock/resync policy. Queue metadata, threading/event
-primitives, codec, renderer and unrelated message handlers are recording stubs.
+pending flush, file replacement, HDR cache reset, startup handlers and clock/resync policy.
+Queue metadata, threading/event primitives, demuxers, decoder metadata publication,
+renderer and unrelated message handlers are recording stubs.
 The single-step executor models decode scheduling, not actual player threads,
 full Process or hardware. Parent startup delivery, clock selection and actual
 GENERAL_RESYNC generation are exercised with recording clock/player stubs.
@@ -46,6 +47,7 @@ PREFIX = r'''
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <string>
 #include <vector>
@@ -246,7 +248,21 @@ struct Settings {
   Settings* GetSettings() {return this;} int algorithm=0;
 };
 struct CSettings { enum {SETTING_COREELEC_RESET_PTS_ON_SEEK,SETTING_COREELEC_AMLOGIC_DV_AUDIO_SEAMLESSBRANCH}; };
+struct AVDOVIDecoderConfigurationRecord { uint8_t dv_profile=0; };
+@HDR_TYPES@
+struct CDataCacheCore {
+  struct VideoActivePicture {};
+  enum AVColorSpace { AVCOL_SPC_UNSPECIFIED };
+  enum AVColorRange { AVCOL_RANGE_UNSPECIFIED };
+  enum AVColorPrimaries { AVCOL_PRI_UNSPECIFIED };
+  enum AVColorTransferCharacteristic { AVCOL_TRC_UNSPECIFIED };
+  CCriticalSection m_videoPlayerSection;
+  @VIDEO_INFO@ m_playerVideoInfo{};
+  void ResetVideoHdrMetadata();
+};
+@HDR_RESET@
 struct CServiceBroker {
+  static CDataCacheCore& GetDataCacheCore() {static CDataCacheCore cache; return cache;}
   static Settings* GetSettingsComponent() {static Settings settings; return &settings;}
   static CServiceBroker* GetAppMessenger() {static CServiceBroker messenger; return &messenger;}
   void PostMsg(int) {}
@@ -305,7 +321,23 @@ struct Parent {
   int m_playSpeed=DVD_PLAYSPEED_NORMAL, cacheChanges=0,m_demuxerSpeed=0,updates=0,replacements=0;
   void SetCaching(int value) {assert(value==CACHESTATE_FLUSH || value==CACHESTATE_DONE); ++cacheChanges;}
   void UpdatePlayState(int) {++updates;}
-  void CompleteFileReplacement() {++replacements;}
+  std::function<void()> onPrepare;
+  void Prepare() {++replacements; if(onPrepare) onPrepare();}
+  // Other suites extend the raw input and demux stand-ins above. Only the
+  // replacement path needs owning pointers for the old file's teardown.
+  struct Replacement {
+    explicit Replacement(Parent& owner) : parent(owner) {}
+    Parent& parent;
+    std::shared_ptr<int> m_pInputStream=std::make_shared<int>();
+    std::unique_ptr<int> m_pDemuxer, m_pSubtitleDemuxer, m_pCCDemuxer;
+    std::vector<int> m_subtitleDemuxerMap;
+    void ClearSubtitleSeekCache() {}
+    enum { STREAM_NONE, STREAM_SOURCE_NONE };
+    struct { void Clear(int,int) {} } m_SelectionStreams;
+    void Prepare() {parent.Prepare();}
+    void CompleteFileReplacement() { @REPLACE_FILE@ }
+  };
+  void CompleteFileReplacement() {Replacement(*this).CompleteFileReplacement();}
   @PENDING_FIELDS@
   struct { void Suspend() {} } m_vs10Action;
   void FlushBuffers(double pts, bool accurate, bool sync, std::function<void()> complete={},bool preserveSubtitleGeometry=false);
@@ -614,6 +646,62 @@ static void nested_and_renderer() {
   parent.m_rendererRetirement->status=CRenderLifecycle::Status::CANCELLED;
   assert(!parent.ContinueParentLifecycle() && parent.replacements==1 && parent.m_bAbortRequest);
 }
+static void replacement_hdr() {
+  using Hdr = StreamHdrType;
+  auto& v = CServiceBroker::GetDataCacheCore().m_playerVideoInfo;
+  for (auto next : {Hdr::HDR_TYPE_NONE, Hdr::HDR_TYPE_HDR10, Hdr::HDR_TYPE_DOLBYVISION}) {
+    CVideoPlayerVideo video;
+    Parent parent(video);
+    const bool fel = next != Hdr::HDR_TYPE_HDR10;
+    v.width = 3840;
+    v.hdrType = v.sourceHdrType = Hdr::HDR_TYPE_DOLBYVISION;
+    v.sourceAdditionalHdrType = Hdr::HDR_TYPE_HDR10PLUS;
+    v.doviStreamInfo.has_config = v.doviStreamInfo.has_header = true;
+    v.doviStreamInfo.dovi.dv_profile = fel ? 7 : 5;
+    v.doviStreamInfo.dovi_el_type = fel ? TYPE_FEL : TYPE_NONE;
+    v.sourceDoViStreamInfo = v.doviStreamInfo;
+    v.doviCodecFourCC = "dvhe";
+    v.doviStreamMetadata.has_level5_metadata = true;
+    v.doviFrameMetadataMap.insert(42, DOVIFrameMetadata{42});
+    v.hdrStaticMetadataInfo.has_cll_metadata = true;
+
+    // A seek and a pending renderer retirement still belong to the old file.
+    parent.FlushBuffers(42,true,true);
+    complete(video);
+    assert(parent.ContinueParentLifecycle() && v.doviStreamInfo.has_config);
+    parent.m_rendererRetirement = std::make_shared<CRenderLifecycle::Request>();
+    assert(!parent.ContinueParentLifecycle() && v.doviStreamInfo.has_config);
+    parent.onPrepare = [&] {
+      assert(v.width == 3840);
+      assert(v.sourceHdrType == Hdr::HDR_TYPE_NONE && v.hdrType == Hdr::HDR_TYPE_NONE);
+      assert(v.sourceAdditionalHdrType == Hdr::HDR_TYPE_NONE);
+      for (const auto& info : {v.doviStreamInfo, v.sourceDoViStreamInfo}) {
+        assert(!info.has_config && !info.has_header && !info.dovi.dv_profile);
+        assert(info.dovi_el_type == TYPE_NONE);
+      }
+      assert(v.doviCodecFourCC.empty() && !v.doviStreamMetadata.has_level5_metadata);
+      assert(v.doviFrameMetadataMap.find(42) == v.doviFrameMetadataMap.end());
+      assert(!v.hdrStaticMetadataInfo.has_cll_metadata);
+      // VC-1 publishes only the active HDR type. HEVC publishes the source too.
+      v.hdrType = next;
+      if (next != Hdr::HDR_TYPE_NONE)
+        v.sourceHdrType = next;
+      if (next == Hdr::HDR_TYPE_DOLBYVISION) {
+        v.doviStreamInfo.dovi.dv_profile = 8;
+        v.doviStreamInfo.has_config = true;
+      }
+    };
+    parent.m_rendererRetirement->status = CRenderLifecycle::Status::COMPLETED;
+    assert(parent.ContinueParentLifecycle() && parent.replacements == 1);
+    assert(v.hdrType == next && v.sourceHdrType == next);
+    const int profile = next == Hdr::HDR_TYPE_DOLBYVISION ? 8 : 0;
+    assert(v.doviStreamInfo.dovi.dv_profile == profile);
+    parent.m_rendererRetirement = std::make_shared<CRenderLifecycle::Request>();
+    parent.m_rendererRetirement->status = CRenderLifecycle::Status::CANCELLED;
+    assert(!parent.ContinueParentLifecycle() && parent.replacements == 1);
+    assert(v.hdrType == next && v.doviStreamInfo.dovi.dv_profile == profile);
+  }
+}
 static void stale_and_clock_policy() {
   for(int scenario=0;scenario<6;++scenario) {
     CVideoPlayerVideo video;Parent parent(video);
@@ -825,7 +913,7 @@ void paused_input() {
 int main() {
   paused_input(); startup_timeout_wait(); timeout_recovery(); subtitle_geometry_intent();
   audio_seek_eof(); queues(); continuation(); multiple_flushes(); failed_lifecycle();
-  cancelled_session(); parent_wait(); nested_and_renderer(); stale_and_clock_policy();
+  cancelled_session(); parent_wait(); nested_and_renderer(); replacement_hdr(); stale_and_clock_policy();
   audio_resync_after_startup_eof();
 }
 '''
@@ -835,6 +923,10 @@ def harness(root=ROOT):
     queue = (root / 'xbmc/cores/VideoPlayer/DVDMessageQueue.cpp').read_text()
     video = (root / 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
     parent = (root / 'xbmc/cores/VideoPlayer/VideoPlayer.cpp').read_text()
+    cache = (root / 'xbmc/cores/DataCacheCore.cpp').read_text()
+    cache_header = (root / 'xbmc/cores/DataCacheCore.h').read_text()
+    stream = (root / 'xbmc/cores/VideoPlayer/DVDStreamInfo.h').read_text()
+    stream_interface = (root / 'xbmc/cores/VideoPlayer/Interface/StreamInfo.h').read_text()
     messages = (root / 'xbmc/cores/VideoPlayer/DVDMessage.h').read_text()
     selection = video[video.index('    const auto lifecycleStart ='):]
     selection = selection[:selection.index('    onlyPrioMsgs = false;') + len('    onlyPrioMsgs = false;')]
@@ -852,6 +944,12 @@ def harness(root=ROOT):
     audio = (root / 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp').read_text()
     audio_header = (root / 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h').read_text()
     replacements = {
+        '@REPLACE_FILE@': body(parent, 'void CVideoPlayer::CompleteFileReplacement('),
+        '@HDR_TYPES@': ('#include "' + str(root / 'xbmc/utils/AgedMap.h') + '"\n' +
+                        block(stream_interface, 'enum class StreamHdrType') + ';\n' +
+                        stream[stream.index('enum DOVIELType'):stream.index('class CDVDStreamInfo')]),
+        '@VIDEO_INFO@': block(cache_header, 'struct SPlayerVideoInfo'),
+        '@HDR_RESET@': block(cache, 'void CDataCacheCore::ResetVideoHdrMetadata()'),
         '@AUDIO_FLUSH@': block(audio, 'void CVideoPlayerAudio::Flush(bool sync)'),
         '@AUDIO_FLUSH_MESSAGES@': block(audio_header, 'void FlushMessages()').replace(' override', ''),
         '@PUT@': block(queue, 'MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg,\n'),
@@ -922,6 +1020,7 @@ def main():
         run(source, directory, 'player-lifecycle')
         if args.negative_controls:
             mutants = {
+                'retain-hdr-on-replacement': ('CServiceBroker::GetDataCacheCore().ResetVideoHdrMetadata();', ''),
                 'feed-during-pause': ('if (!CanOutputPicture())\n      iPriority = 1;', 'if (false)\n      iPriority = 1;'),
                 'admit-priority-replay-during-pause': ('if (!CanOutputPicture())\n      {\n        SendMessageBack(pMsg);', 'if (false)\n      {\n        SendMessageBack(pMsg);'),
                 'reset-during-startup-wait': ('m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC)\n    {', 'false)\n    {'),
@@ -954,7 +1053,7 @@ def main():
                 if old not in source:
                     raise AssertionError('negative control marker missing: ' + label)
                 result = run(source.replace(old, new, 1), directory, label, expect_failure=True)
-                if label.startswith('subtitle-'):
+                if label.startswith('subtitle-') or label == 'retain-hdr-on-replacement':
                     assert result.returncode == -6 and 'Assertion' in result.stderr, result.stderr
                     assert 'AddressSanitizer' not in result.stderr and 'runtime error:' not in result.stderr, result.stderr
 

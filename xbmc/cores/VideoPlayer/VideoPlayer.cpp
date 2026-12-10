@@ -3997,6 +3997,9 @@ void CVideoPlayer::CompleteFileReplacement()
 
   m_SelectionStreams.Clear(STREAM_NONE, STREAM_SOURCE_NONE);
 
+  // A direct replacement skips CloseFile(). The next decoder may never publish
+  // source HDR or DV details, so retire them before Prepare opens the new file.
+  CServiceBroker::GetDataCacheCore().ResetVideoHdrMetadata();
   Prepare();
 }
 
