@@ -30,6 +30,7 @@
 #include "utils/StringUtils.h"
 #include "utils/TimeUtils.h"
 #include "utils/XBMCTinyXML.h"
+#include "utils/XMLUtils.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -78,6 +79,7 @@ CGUIBaseContainer::CGUIBaseContainer(const CGUIBaseContainer& other)
     m_focusedLayoutCondition(other.m_focusedLayoutCondition),
     m_scroller(other.m_scroller),
     m_listProvider(other.m_listProvider ? other.m_listProvider->Clone() : nullptr),
+    m_resetOnRefresh(other.m_resetOnRefresh),
     m_wasReset(other.m_wasReset),
     m_letterOffsets(other.m_letterOffsets),
     m_autoScrollCondition(other.m_autoScrollCondition),
@@ -1131,45 +1133,54 @@ void CGUIBaseContainer::UpdateListProvider(bool forceRefresh /* = false */)
       Reset();
       m_listProvider->Fetch(m_items);
       SetPageControlRange();
-      // update the newly selected item
-      bool found = false;
-
-      // first, try to re-identify selected item by comparing item pointers, though it is not guaranteed that item instances got not recreated on update.
-      for (int i = 0; i < (int)m_items.size(); i++)
+      if (m_resetOnRefresh && !HasFocus())
       {
-        if (m_items[i].get() == current)
+        // The skin wants new content shown from the first item while the container is not
+        // focused. After Reset() this selection jumps instead of scrolling.
+        SelectItem(0);
+      }
+      else
+      {
+        // update the newly selected item
+        bool found = false;
+
+        // first, try to re-identify selected item by comparing item pointers, though it is not guaranteed that item instances got not recreated on update.
+        for (int i = 0; i < (int)m_items.size(); i++)
         {
-          found = true;
-          if (i != currentItem)
+          if (m_items[i].get() == current)
           {
-            SelectItem(i);
-            break;
+            found = true;
+            if (i != currentItem)
+            {
+              SelectItem(i);
+              break;
+            }
           }
         }
-      }
-      if (!found && !prevSelectedPath.empty())
-      {
-        // as fallback, try to re-identify selected item by comparing item paths.
-        for (int i = 0; i < static_cast<int>(m_items.size()); i++)
+        if (!found && !prevSelectedPath.empty())
         {
-          const std::shared_ptr<CGUIListItem> c(m_items[i]);
-          if (c->IsFileItem())
+          // as fallback, try to re-identify selected item by comparing item paths.
+          for (int i = 0; i < static_cast<int>(m_items.size()); i++)
           {
-            const std::string &selectedPath = static_cast<CFileItem *>(c.get())->GetPath();
-            if (selectedPath == prevSelectedPath)
+            const std::shared_ptr<CGUIListItem> c(m_items[i]);
+            if (c->IsFileItem())
             {
-              found = true;
-              if (i != currentItem)
+              const std::string &selectedPath = static_cast<CFileItem *>(c.get())->GetPath();
+              if (selectedPath == prevSelectedPath)
               {
-                SelectItem(i);
-                break;
+                found = true;
+                if (i != currentItem)
+                {
+                  SelectItem(i);
+                  break;
+                }
               }
             }
           }
         }
+        if (!found && currentItem >= (int)m_items.size())
+          SelectItem(m_items.size()-1);
       }
-      if (!found && currentItem >= (int)m_items.size())
-        SelectItem(m_items.size()-1);
       SetInvalid();
     }
     // always update the scroll by letter, as the list provider may have altered labels
@@ -1396,6 +1407,8 @@ void CGUIBaseContainer::LoadLayout(TiXmlElement *layout)
 
 void CGUIBaseContainer::LoadListProvider(TiXmlElement *content, int defaultItem, bool defaultAlways)
 {
+  // content is the container's own element; the tag only matters for list provider content
+  XMLUtils::GetBoolean(content, "resetonrefresh", m_resetOnRefresh);
   m_listProvider = IListProvider::Create(content, GetParentID());
   if (m_listProvider)
     m_listProvider->SetDefaultItem(defaultItem, defaultAlways);
