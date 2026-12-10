@@ -231,6 +231,7 @@ struct CGUIComponent{
 }gui;
 struct CDisplaySettings{
   static CDisplaySettings& GetInstance(){static CDisplaySettings instance;return instance;}
+  auto GetWhitelist(){return settings.whitelist;}
   std::string GetStringFromRes(int res){return std::to_string(res);}
   int GetResFromString(const std::string& mode){return std::stoi(mode);}
   int GetCurrentResolution(){return 4;}

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 #include <stdexcept>
 #include <utility>
@@ -7075,95 +7076,92 @@ bool aml_set_native_resolution(const RESOLUTION_INFO &res, std::string framebuff
   return true;
 }
 
+bool aml_is_vesa_resolution(int width, int height)
+{
+  // hdmitx 4.9's dispmode_vic_tab maps these sizes to HDMIV_* even when
+  // vesa_cap is empty. 2560x1080p50/60 use HDMI VICs, as do SMPTE modes.
+  static constexpr std::pair<int, int> sizes[] = {
+      {640, 480},   {800, 480},   {800, 600},   {852, 480},   {854, 480},
+      {1024, 600},  {1024, 768},  {1152, 864},  {1280, 600},  {1280, 768},
+      {1280, 800},  {1280, 960},  {1280, 1024}, {1360, 768},  {1366, 768},
+      {1400, 1050}, {1440, 900},  {1440, 2560}, {1600, 900},  {1600, 1200},
+      {1680, 1050}, {1920, 1200}, {2048, 1080}, {2160, 1200}, {2560, 1440},
+      {2560, 1600}, {3440, 1440}, {2400, 1200}, {3840, 1080}};
+  return std::find(std::begin(sizes), std::end(sizes), std::make_pair(width, height)) !=
+         std::end(sizes);
+}
+
 bool aml_probe_resolutions(std::vector<RESOLUTION_INFO> &resolutions)
 {
-  std::string valstr, addstr;
-
-  CSysfsPath user_dcapfile{CSpecialProtocol::TranslatePath("special://home/userdata/disp_cap")};
-
-  if (!user_dcapfile.Exists())
-  {
-    CSysfsPath dcapfile{"/sys/class/amhdmitx/amhdmitx0/disp_cap"};
-    if (dcapfile.Exists())
-      valstr = dcapfile.Get<std::string>().value();
-    else
-      return false;
-
-    CSysfsPath vesa{"/flash/vesa.enable"};
-    if (vesa.Exists())
+  resolutions.clear();
+  std::set<std::string> seen;
+  const bool fractional = aml_has_frac_rate_policy();
+  auto append = [&](RESOLUTION_INFO res) {
+    // The parser strips whitespace and the native-mode '*'. Keep distinct
+    // mode IDs (including 3D variants) even when their dimensions coincide.
+    if (!seen.insert(res.strId).second)
+      return;
+    resolutions.push_back(res);
+    if (fractional && (res.fRefreshRate == 24 || res.fRefreshRate == 30 || res.fRefreshRate == 60))
     {
-      CSysfsPath vesa_cap{"/sys/class/amhdmitx/amhdmitx0/vesa_cap"};
-      if (vesa_cap.Exists())
-      {
-        addstr = vesa_cap.Get<std::string>().value();
-        valstr += "\n" + addstr;
-      }
+      res.fRefreshRate /= 1.001f;
+      res.strMode = StringUtils::Format("{:d}x{:d} @ {:.2f}{} - Full Screen", res.iScreenWidth,
+                                        res.iScreenHeight, res.fRefreshRate,
+                                        res.dwFlags & D3DPRESENTFLAG_INTERLACED ? "i" : "");
+      resolutions.push_back(res);
     }
+  };
 
-    CSysfsPath custom_mode{"/sys/class/amhdmitx/amhdmitx0/custom_mode"};
-    if (custom_mode.Exists())
+  std::vector<RESOLUTION_INFO> fallback;
+  auto readModes = [&](CSysfsPath path, bool filterVesa = false) {
+    if (!path.Exists())
+      return;
+    for (const auto& mode : StringUtils::Split(path.Get<std::string>().value_or(""), "\n"))
     {
-      addstr = custom_mode.Get<std::string>().value();
-      valstr += "\n" + addstr;
+      if (StringUtils::StartsWith(mode.c_str(), "4k2k") && aml_support_h264_4k2k() <= AML_NO_H264_4K2K)
+        continue;
+      RESOLUTION_INFO res;
+      if (!aml_mode_to_resolution(mode.c_str(), &res))
+        continue;
+      if (filterVesa && aml_is_vesa_resolution(res.iScreenWidth, res.iScreenHeight))
+        fallback.push_back(res);
+      else
+        append(res);
     }
+  };
 
-    CSysfsPath user_daddfile{CSpecialProtocol::TranslatePath("special://home/userdata/disp_add")};
-    if (user_daddfile.Exists())
-    {
-      addstr = user_daddfile.Get<std::string>().value();
-      valstr += "\n" + addstr;
-    }
-  }
+  CSysfsPath userCap{CSpecialProtocol::TranslatePath("special://home/userdata/disp_cap")};
+  if (userCap.Exists())
+    readModes(userCap);
   else
-    valstr = user_dcapfile.Get<std::string>().value();
+  {
+    // disp_cap already includes VESA timings on some hdmitx kernels.
+    const bool vesa = CSysfsPath{"/flash/vesa.enable"}.Exists();
+    readModes(CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/disp_cap"}, !vesa);
+    if (vesa || resolutions.empty())
+      readModes(CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/vesa_cap"}, !vesa);
+    readModes(CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/custom_mode"});
+    readModes(CSysfsPath{CSpecialProtocol::TranslatePath("special://home/userdata/disp_add")});
+
+    // A monitor with no usable HDMI timings still needs a desktop.
+    if (resolutions.empty())
+      for (const auto& res : fallback)
+        append(res);
+  }
 
   if (aml_display_support_3d())
   {
-    CSysfsPath user_dcapfile_3d{CSpecialProtocol::TranslatePath("special://home/userdata/disp_cap_3d")};
-    if (!user_dcapfile_3d.Exists())
+    CSysfsPath user3d{CSpecialProtocol::TranslatePath("special://home/userdata/disp_cap_3d")};
+    if (user3d.Exists())
     {
-      CSysfsPath dcapfile3d{"/sys/class/amhdmitx/amhdmitx0/disp_cap_3d"};
-      if (dcapfile3d.Exists())
-      {
-        addstr = dcapfile3d.Get<std::string>().value();
-        valstr += "\n" + addstr;
-      }
+      resolutions.clear();
+      seen.clear();
+      readModes(user3d);
     }
     else
-      valstr = user_dcapfile_3d.Get<std::string>().value();
+      readModes(CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/disp_cap_3d"});
   }
-
-
-  std::vector<std::string> probe_str = StringUtils::Split(valstr, "\n");
-
-  resolutions.clear();
-  RESOLUTION_INFO res;
-  for (std::vector<std::string>::const_iterator i = probe_str.begin(); i != probe_str.end(); ++i)
-  {
-    if (((StringUtils::StartsWith(i->c_str(), "4k2k")) && (aml_support_h264_4k2k() > AML_NO_H264_4K2K)) || !(StringUtils::StartsWith(i->c_str(), "4k2k")))
-    {
-      if (!aml_mode_to_resolution(i->c_str(), &res))
-        continue;
-      resolutions.push_back(res);
-
-      if (aml_has_frac_rate_policy())
-      {
-        // Add fractional frame rates: 23.976, 29.97 and 59.94 Hz
-        switch ((int)res.fRefreshRate)
-        {
-          case 24:
-          case 30:
-          case 60:
-            res.fRefreshRate /= 1.001f;
-            res.strMode       = StringUtils::Format("{:d}x{:d} @ {:.2f}{} - Full Screen", res.iScreenWidth, res.iScreenHeight, res.fRefreshRate,
-              res.dwFlags & D3DPRESENTFLAG_INTERLACED ? "i" : "");
-            resolutions.push_back(res);
-            break;
-        }
-      }
-    }
-  }
-  return resolutions.size() > 0;
+  return !resolutions.empty();
 }
 
 bool aml_display_mode_changing(const RESOLUTION_INFO &res)

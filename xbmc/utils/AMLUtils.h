@@ -396,6 +396,7 @@ void aml_set_3d_video_mode(unsigned int mode, bool framepacking_support, int vie
 bool aml_mode_to_resolution(const char *mode, RESOLUTION_INFO *res);
 bool aml_get_native_resolution(RESOLUTION_INFO *res);
 bool aml_set_native_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name, const int stereo_mode, bool force_mode_switch);
+bool aml_is_vesa_resolution(int width, int height);
 bool aml_probe_resolutions(std::vector<RESOLUTION_INFO> &resolutions);
 bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name, bool force_mode_switch);
 bool aml_display_mode_changing(const RESOLUTION_INFO &res);

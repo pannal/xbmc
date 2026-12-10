@@ -92,7 +92,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
   const auto stereo_mode = CServiceBroker::GetWinSystem()->GetGfxContext().GetRequestedStereoMode();
   uint32_t dwFlags = D3DPRESENTFLAG_PROGRESSIVE;
   const RESOLUTION_INFO desktop_info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(CDisplaySettings::GetInstance().GetCurrentResolution());
-  std::vector<CVariant> indexList = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST);
+  auto indexList = CDisplaySettings::GetInstance().GetWhitelist();
 
   bool noWhiteList = indexList.empty();
 
@@ -534,15 +534,13 @@ float CResolutionUtils::RefreshWeight(float refresh, float fps)
 
 bool CResolutionUtils::HasWhitelist()
 {
-  std::vector<CVariant> indexList = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST);
-  return !indexList.empty();
+  return !CDisplaySettings::GetInstance().GetWhitelist().empty();
 }
 
 void CResolutionUtils::PrintWhitelist()
 {
   std::string modeStr;
-  auto indexList = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(
-      CSettings::SETTING_VIDEOSCREEN_WHITELIST);
+  const auto indexList = CDisplaySettings::GetInstance().GetWhitelist();
   if (!indexList.empty())
   {
     for (const auto& mode : indexList)
@@ -563,8 +561,7 @@ void CResolutionUtils::GetMaxAllowedScreenResolution(unsigned int& width, unsign
 
   std::vector<RESOLUTION_INFO> resList;
 
-  auto indexList = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(
-      CSettings::SETTING_VIDEOSCREEN_WHITELIST);
+  const auto indexList = CDisplaySettings::GetInstance().GetWhitelist();
 
   unsigned int maxWidth{0};
   unsigned int maxHeight{0};

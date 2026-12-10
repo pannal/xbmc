@@ -157,6 +157,7 @@ struct CDisplaySettings
     static CDisplaySettings settings;
     return settings;
   }
+  auto GetWhitelist() { return CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST); }
   RESOLUTION GetCurrentResolution() { return W.desktop; }
   std::string GetStringFromRes(RESOLUTION res) { return std::to_string(res); }
   RESOLUTION GetResFromString(const std::string& mode) { return std::stoi(mode); }

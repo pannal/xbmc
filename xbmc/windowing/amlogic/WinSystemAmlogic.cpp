@@ -254,6 +254,7 @@ void CWinSystemAmlogic::UpdateResolutions()
   if (!aml_probe_resolutions(resolutions) || resolutions.empty())
   {
     CLog::Log(LOGWARNING, "{}: ProbeResolutions failed.",__FUNCTION__);
+    return;
   }
 
   /* ProbeResolutions includes already all resolutions.
@@ -294,21 +295,16 @@ void CWinSystemAmlogic::UpdateResolutions()
     }
   }
 
-  RESOLUTION ResDesktop = RES_INVALID;
-  RESOLUTION res_index  = RES_DESKTOP;
+  // The whitelist starts at RES_CUSTOM. Keep the complete probe there, even
+  // when the native desktop is not the first mode or is no longer available.
+  auto& display = CDisplaySettings::GetInstance();
+  display.ClearCustomResolutions();
+  RESOLUTION desktopIndex = RES_CUSTOM;
 
   for (size_t i = 0; i < resolutions.size(); i++)
   {
-    // if this is a new setting,
-    // create a new empty setting to fill in.
-    if ((int)CDisplaySettings::GetInstance().ResolutionInfoSize() <= res_index)
-    {
-      RESOLUTION_INFO res;
-      CDisplaySettings::GetInstance().AddResolutionInfo(res);
-    }
-
     CServiceBroker::GetWinSystem()->GetGfxContext().ResetOverscan(resolutions[i]);
-    CDisplaySettings::GetInstance().GetResolutionInfo(res_index) = resolutions[i];
+    display.AddResolutionInfo(resolutions[i]);
 
     CLog::Log(LOGINFO, "Found resolution {:d} x {:d} with {:d} x {:d}{} @ {:f} Hz",
       resolutions[i].iWidth,
@@ -325,23 +321,16 @@ void CWinSystemAmlogic::UpdateResolutions()
        (resDesktop.dwFlags & D3DPRESENTFLAG_MODEMASK) == (resolutions[i].dwFlags & D3DPRESENTFLAG_MODEMASK) &&
        fabs(resDesktop.fRefreshRate - resolutions[i].fRefreshRate) < FLT_EPSILON)
     {
-      ResDesktop = res_index;
+      desktopIndex = static_cast<RESOLUTION>(RES_CUSTOM + i);
     }
-
-    res_index = (RESOLUTION)((int)res_index + 1);
   }
 
-  // set RES_DESKTOP
-  if (ResDesktop != RES_INVALID)
-  {
-    CLog::Log(LOGINFO, "Found ({:d}x{:d}{}@{:f}) at {:d}, setting to RES_DESKTOP at {:d}",
-      resDesktop.iWidth, resDesktop.iHeight,
-      resDesktop.dwFlags & D3DPRESENTFLAG_INTERLACED ? "i" : "",
-      resDesktop.fRefreshRate,
-      (int)ResDesktop, (int)RES_DESKTOP);
-
-    CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP) = CDisplaySettings::GetInstance().GetResolutionInfo(ResDesktop);
-  }
+  const auto& desktop = display.GetResolutionInfo(desktopIndex);
+  CLog::Log(LOGINFO, "Found ({:d}x{:d}{}@{:f}) at {:d}, setting to RES_DESKTOP at {:d}",
+            desktop.iWidth, desktop.iHeight,
+            desktop.dwFlags & D3DPRESENTFLAG_INTERLACED ? "i" : "",
+            desktop.fRefreshRate, static_cast<int>(desktopIndex), static_cast<int>(RES_DESKTOP));
+  display.GetResolutionInfo(RES_DESKTOP) = desktop;
 }
 
 void CWinSystemAmlogic::RefreshHDRCapabilities()
