@@ -327,6 +327,7 @@ protected:
                              const AudioSettings& settings,
                              int* mode = NULL);
   void Configure(AEAudioFormat *desiredFmt = NULL);
+  void InitVizBuffers();
   AEAudioFormat GetInputFormat(AEAudioFormat *desiredFmt = NULL);
   CActiveAEStream* CreateStream(MsgStreamNew *streamMsg);
   void DiscardStream(CActiveAEStream *stream);

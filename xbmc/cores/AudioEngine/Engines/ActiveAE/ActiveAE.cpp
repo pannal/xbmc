@@ -1406,32 +1406,17 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
     // buffers for viz
     if (!(inputFormat.m_dataFormat == AE_FMT_RAW))
     {
-      if (initSink && m_vizBuffers)
+      std::unique_lock<CCriticalSection> lock(m_vizLock);
+      if (initSink && (m_vizBuffers || m_vizBuffersInput))
       {
-        m_discardBufferPools.push_back(std::move(m_vizBuffers));
-        m_discardBufferPools.push_back(std::move(m_vizBuffersInput));
-      }
-      if (!m_vizBuffers && !m_audioCallback.empty())
-      {
-        AEAudioFormat vizFormat = m_internalFormat;
-        vizFormat.m_channelLayout = AE_CH_LAYOUT_2_0;
-        vizFormat.m_dataFormat = AE_FMT_FLOAT;
-        vizFormat.m_sampleRate = 44100;
-        vizFormat.m_frames =
-            m_internalFormat.m_frames *
-            (static_cast<float>(vizFormat.m_sampleRate) / m_internalFormat.m_sampleRate);
-
-        // input buffers
-        m_vizBuffersInput = std::make_unique<CActiveAEBufferPool>(m_internalFormat);
-        m_vizBuffersInput->Create(2000 + m_stats.GetMaxDelay() * 1000);
-
-        // resample buffers
-        m_vizBuffers = std::make_unique<CActiveAEBufferPoolResample>(m_internalFormat, vizFormat,
-                                                                     m_settings.resampleQuality);
-        //! @todo use cache of sync + water level
-        m_vizBuffers->Create(2000 + m_stats.GetMaxDelay() * 1000, false, false);
+        if (m_vizBuffers)
+          m_discardBufferPools.push_back(std::move(m_vizBuffers));
+        if (m_vizBuffersInput)
+          m_discardBufferPools.push_back(std::move(m_vizBuffersInput));
         m_vizInitialized = false;
       }
+      if (!m_audioCallback.empty())
+        InitVizBuffers();
     }
 
     // buffers need to sync
@@ -1475,6 +1460,37 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
 
   ClearDiscardedBuffers();
   m_extDrain = false;
+}
+
+void CActiveAE::InitVizBuffers()
+{
+  if (m_internalFormat.m_dataFormat == AE_FMT_RAW || m_internalFormat.m_sampleRate == 0)
+    return;
+
+  if (!m_vizBuffers)
+  {
+    if (m_vizBuffersInput)
+      m_discardBufferPools.push_back(std::move(m_vizBuffersInput));
+
+    AEAudioFormat vizFormat = m_internalFormat;
+    vizFormat.m_channelLayout = AE_CH_LAYOUT_2_0;
+    vizFormat.m_dataFormat = AE_FMT_FLOAT;
+    vizFormat.m_sampleRate = 44100;
+    vizFormat.m_frames =
+        m_internalFormat.m_frames *
+        (static_cast<float>(vizFormat.m_sampleRate) / m_internalFormat.m_sampleRate);
+
+    // input buffers
+    m_vizBuffersInput = std::make_unique<CActiveAEBufferPool>(m_internalFormat);
+    m_vizBuffersInput->Create(2000 + m_stats.GetMaxDelay() * 1000);
+
+    // resample buffers
+    m_vizBuffers = std::make_unique<CActiveAEBufferPoolResample>(m_internalFormat, vizFormat,
+                                                                 m_settings.resampleQuality);
+    //! @todo use cache of sync + water level
+    m_vizBuffers->Create(2000 + m_stats.GetMaxDelay() * 1000, false, false);
+    m_vizInitialized = false;
+  }
 }
 
 CActiveAEStream* CActiveAE::CreateStream(MsgStreamNew *streamMsg)
@@ -2333,52 +2349,65 @@ bool CActiveAE::RunStages()
           std::unique_lock<CCriticalSection> lock(m_vizLock);
           if (!m_audioCallback.empty() && !m_streams.empty())
           {
-            if (!m_vizInitialized || !m_vizBuffers)
+            if (!m_vizBuffers)
+              InitVizBuffers();
+
+            if (!m_vizInitialized && m_vizBuffers)
             {
-              Configure();
               for (auto& it : m_audioCallback)
                 it->OnInitialize(2, m_vizBuffers->m_format.m_sampleRate, 32);
               m_vizInitialized = true;
             }
 
-            if (!m_vizBuffersInput->m_freeSamples.empty())
+            if (m_vizBuffers && m_vizBuffersInput)
             {
-              // copy the samples into the viz input buffer
-              CSampleBuffer *viz = m_vizBuffersInput->GetFreeBuffer();
-              int samples = out->pkt->nb_samples;
-              int bytes = samples * out->pkt->config.channels / out->pkt->planes * out->pkt->bytes_per_sample;
-              for(int i= 0; i < out->pkt->planes; i++)
+              if (!m_vizBuffersInput->m_freeSamples.empty())
               {
-                memcpy(viz->pkt->data[i], out->pkt->data[i], bytes);
+                // copy the samples into the viz input buffer
+                CSampleBuffer *viz = m_vizBuffersInput->GetFreeBuffer();
+                int samples = out->pkt->nb_samples;
+                int bytes = samples * out->pkt->config.channels / out->pkt->planes * out->pkt->bytes_per_sample;
+                for(int i= 0; i < out->pkt->planes; i++)
+                {
+                  memcpy(viz->pkt->data[i], out->pkt->data[i], bytes);
+                }
+                viz->pkt->nb_samples = samples;
+                m_vizBuffers->m_inputSamples.push_back(viz);
               }
-              viz->pkt->nb_samples = samples;
-              m_vizBuffers->m_inputSamples.push_back(viz);
-            }
-            else
-              CLog::Log(LOGWARNING, "ActiveAE::{} - viz ran out of free buffers", __FUNCTION__);
-            AEDelayStatus status;
-            m_stats.GetDelay(status);
-            int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
-            int64_t timestamp = now + status.GetDelay() * 1000;
-            busy |= m_vizBuffers->ResampleBuffers(timestamp);
-            while(!m_vizBuffers->m_outputSamples.empty())
-            {
-              CSampleBuffer *buf = m_vizBuffers->m_outputSamples.front();
-              if ((now - buf->timestamp) < 0)
-                break;
               else
+                CLog::Log(LOGWARNING, "ActiveAE::{} - viz ran out of free buffers", __FUNCTION__);
+              AEDelayStatus status;
+              m_stats.GetDelay(status);
+              int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+              int64_t timestamp = now + status.GetDelay() * 1000;
+              busy |= m_vizBuffers->ResampleBuffers(timestamp);
+              while(!m_vizBuffers->m_outputSamples.empty())
               {
-                unsigned int samples = static_cast<unsigned int>(buf->pkt->nb_samples) *
-                                       buf->pkt->config.channels / buf->pkt->planes;
-                for (auto& it : m_audioCallback)
-                  it->OnAudioData((float*)(buf->pkt->data[0]), samples);
-                buf->Return();
-                m_vizBuffers->m_outputSamples.pop_front();
+                CSampleBuffer *buf = m_vizBuffers->m_outputSamples.front();
+                if ((now - buf->timestamp) < 0)
+                  break;
+                else
+                {
+                  unsigned int samples = static_cast<unsigned int>(buf->pkt->nb_samples) *
+                                         buf->pkt->config.channels / buf->pkt->planes;
+                  for (auto& it : m_audioCallback)
+                    it->OnAudioData((float*)(buf->pkt->data[0]), samples);
+                  buf->Return();
+                  m_vizBuffers->m_outputSamples.pop_front();
+                }
               }
             }
           }
-          else if (m_vizBuffers)
-            m_vizBuffers->Flush();
+          else if (m_vizBuffers || m_vizBuffersInput)
+          {
+            // Discard unused visualization pools once so RunStages does not call
+            // Flush() (rebuilding SwrContext) on every audio packet.
+            if (m_vizBuffers)
+              m_discardBufferPools.push_back(std::move(m_vizBuffers));
+            if (m_vizBuffersInput)
+              m_discardBufferPools.push_back(std::move(m_vizBuffersInput));
+            m_vizInitialized = false;
+          }
         }
 
         // mix gui sounds
