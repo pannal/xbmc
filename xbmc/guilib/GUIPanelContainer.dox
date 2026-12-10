@@ -113,6 +113,7 @@ important, as `xml` tags are case-sensitive.
 | content       | Used to set the item content that this panel will contain. Allows the skinner to setup a panel anywhere they want with a static set of content, as a useful alternative to the grouplist control. [See here for more information](http://kodi.wiki/view/Static_List_Content)
 | preloaditems  | Used in association with the background image loader. [See here for more information](http://kodi.wiki/view/Background_Image_Loader)
 | autoscroll    | Used to make the container scroll automatically
+| resetonrefresh | @skinning_v21 **[New Tag]** When the content (from <b>`<content>`</b>) changes while the container does not have focus, select the first item instead of keeping the previously selected item. Default is false.
 
 
 --------------------------------------------------------------------------------

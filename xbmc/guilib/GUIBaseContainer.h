@@ -177,6 +177,10 @@ protected:
 
   std::unique_ptr<IListProvider> m_listProvider;
 
+  // <resetonrefresh>: when the content changes while the container has no focus, show it from
+  // the first item instead of following the previously selected one
+  bool m_resetOnRefresh{false};
+
   bool m_wasReset;  // true if we've received a Reset message until we've rendered once.  Allows
                     // us to make sure we don't tell the infomanager that we've been moving when
                     // the "movement" was simply due to the list being repopulated (thus cursor position
