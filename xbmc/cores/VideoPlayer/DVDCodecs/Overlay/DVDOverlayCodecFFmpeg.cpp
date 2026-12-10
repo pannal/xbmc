@@ -325,6 +325,8 @@ std::shared_ptr<CDVDOverlay> CDVDOverlayCodecFFmpeg::GetOverlay()
 
     overlay->m_isHdrPq = m_pgsIsPqAuthored;
     overlay->m_isHdrPqSource = m_pgsHdrSource;
+    // Never edited once queued: publish it without a second copy of the bitmap.
+    overlay->HandOverPayload();
 
     m_SubtitleIndex++;
 

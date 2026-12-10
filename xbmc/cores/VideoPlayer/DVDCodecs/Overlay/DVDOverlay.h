@@ -80,7 +80,32 @@ public:
     return m_renderContent;
   }
 
-  void PublishRenderContent() { CacheRenderContent(); }
+  void PublishRenderContent()
+  {
+    // A handed-over payload already lives in the content: nothing to republish.
+    if (m_payloadMoved)
+      return;
+    if (!m_payloadHandedOver)
+    {
+      CacheRenderContent();
+      return;
+    }
+    auto content = TakeRenderContent();
+    content->m_isRenderContent = true;
+    m_renderContent = std::move(content);
+    m_payloadMoved = true;
+  }
+
+  /*
+   * \brief Hand the payload over to publication.
+   *
+   * \details For producers that never edit an overlay after queuing it, such as
+   * subtitle decoders. Publication then moves the payload into the content
+   * instead of copying it, so a queued subtitle is held once, not twice. The
+   * builder keeps its timing and flags, and later publications keep that
+   * content. Copies of builders do not inherit this.
+   */
+  void HandOverPayload() { m_payloadHandedOver = true; }
 
   /*
    * \brief Enable the use of text alignment (left/center/right).
@@ -129,6 +154,10 @@ protected:
     return std::make_shared<CDVDOverlay>(*this);
   }
 
+  // Content for a handed-over payload, built by moving the payload out of this
+  // builder. Types with no payload to move copy, as CreateRenderContent does.
+  virtual std::shared_ptr<CDVDOverlay> TakeRenderContent() { return CreateRenderContent(); }
+
   DVDOverlayType m_type;
   bool m_enableTextAlign;
   bool m_overlayContainerFlushable;
@@ -144,6 +173,8 @@ private:
   }
 
   bool m_isRenderContent{false};
+  bool m_payloadHandedOver{false};
+  bool m_payloadMoved{false};
   mutable std::shared_ptr<const CDVDOverlay> m_renderContent;
 };
 
