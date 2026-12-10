@@ -57,6 +57,8 @@ struct CAEStreamInfo {
     STREAM_TYPE_DTSHD, STREAM_TYPE_DTS_1024, STREAM_TYPE_DTS_2048};
   DataType m_type = STREAM_TYPE_TRUEHD;
   int m_sampleRate = 48000, m_dtsSamplesPerFrame = 0;
+  unsigned int m_dtsPeriod = 0;
+  @DTSHD_CARRIER@
   double GetDuration() const;
 };
 @DURATION@
@@ -226,6 +228,11 @@ struct CLog {
     (directory / "PackerMAT.cpp").write_text(packer)
     harness = HARNESS.replace("@GET_DATA@", block(codec,
         "void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)"))
+    stream_info = source("xbmc/cores/AudioEngine/Utils/AEStreamInfo.h", ref)
+    carrier = next((line.strip() for line in stream_info.splitlines()
+                    if "static constexpr unsigned int DTSHD_MA_CARRIER_WORD_PAIRS_PER_SECOND"
+                    in line), "")
+    harness = harness.replace("@DTSHD_CARRIER@", carrier)
     harness = harness.replace("@DURATION@", block(source(
         "xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp", ref),
         "double CAEStreamInfo::GetDuration() const"))

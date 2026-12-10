@@ -63,8 +63,6 @@ CAEStreamParser::CAEStreamParser() : m_syncFunc(&CAEStreamParser::DetectType)
   av_crc_init(m_crcTrueHD, 0, 16, 0x2D, sizeof(m_crcTrueHD));
 }
 
-static constexpr unsigned int DTSHD_MA_CARRIER_WORD_PAIRS_PER_SECOND = 192000 * (8 / 2);
-
 double CAEStreamInfo::GetDuration() const
 {
   double duration = 0;
@@ -1938,7 +1936,8 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
       {
         m_info.m_channels += 2; // FIXME: this needs to be read out, not sure how to do that yet
         m_info.m_dtsPeriod =
-            DTSHD_MA_CARRIER_WORD_PAIRS_PER_SECOND * (m_dtsBlocks << 5) / m_info.m_sampleRate;
+            CAEStreamInfo::DTSHD_MA_CARRIER_WORD_PAIRS_PER_SECOND * (m_dtsBlocks << 5) /
+            m_info.m_sampleRate;
       }
       else if (dataType == CAEStreamInfo::STREAM_TYPE_DTSHD)
       {
