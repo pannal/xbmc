@@ -22,6 +22,8 @@ extern "C" {
 class CAEStreamInfo
 {
 public:
+  static constexpr unsigned int DTSHD_MA_CARRIER_WORD_PAIRS_PER_SECOND = 192000 * (8 / 2);
+
   double GetDuration() const;
   bool operator==(const CAEStreamInfo& info) const;
 
