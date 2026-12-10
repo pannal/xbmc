@@ -65,9 +65,13 @@ using namespace xbmcgui;
 %feature("director") WindowXMLDialog;
 
 // This is such a damn hack it makes me nauseous
+//
+// Py_EQ and Py_NE are both handled here. tp_richcompare replaces the type's
+// whole comparison slot, so returning Py_NotImplemented for Py_NE made Python
+// fall back to an identity test and "action != id" was always True.
 %feature("python:rcmp") XBMCAddon::xbmcgui::Action
   { XBMC_TRACE;
-    if (method == Py_EQ)
+    if (method == Py_EQ || method == Py_NE)
     {
       XBMCAddon::xbmcgui::Action* a1 = (Action*)retrieveApiInstance(obj1,&TyXBMCAddon_xbmcgui_Action_Type,"rcmp","XBMCAddon::xbmcgui::Action");
       if (PyObject_TypeCheck(obj2, &(TyXBMCAddon_xbmcgui_Action_Type.pythonType)))
@@ -75,12 +79,13 @@ using namespace xbmcgui;
         // both are Action objects
         XBMCAddon::xbmcgui::Action* a2 = (Action*)retrieveApiInstance(obj2,&TyXBMCAddon_xbmcgui_Action_Type,"rcmp","XBMCAddon::xbmcgui::Action");
 
-        if (a1->id == a2->id &&
-            a1->buttonCode == a2->buttonCode &&
-            a1->fAmount1 == a2->fAmount1 &&
-            a1->fAmount2 == a2->fAmount2 &&
-            a1->fRepeat == a2->fRepeat &&
-            a1->strAction == a2->strAction)
+        const bool equal = a1->id == a2->id &&
+                           a1->buttonCode == a2->buttonCode &&
+                           a1->fAmount1 == a2->fAmount1 &&
+                           a1->fAmount2 == a2->fAmount2 &&
+                           a1->fRepeat == a2->fRepeat &&
+                           a1->strAction == a2->strAction;
+        if (equal == (method == Py_EQ))
         {
           Py_RETURN_TRUE;
         }
@@ -93,7 +98,9 @@ using namespace xbmcgui;
       {
         // for backwards compatibility in python scripts
         PyObject* o1 = PyLong_FromLong(a1->id);
-        return PyObject_RichCompare(o1, obj2, method);
+        PyObject* r = PyObject_RichCompare(o1, obj2, method);
+        Py_DECREF(o1);
+        return r;
       }
     }
     Py_INCREF(Py_NotImplemented);
