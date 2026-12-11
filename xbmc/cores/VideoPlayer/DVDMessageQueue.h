@@ -103,6 +103,19 @@ public:
   unsigned GetPacketCount(CDVDMsg::Message type);
   // Counts queued messages of type, except the message identified by excluded.
   unsigned GetPacketCount(CDVDMsg::Message type, const void* excluded);
+  // Counts queued user time seeks (not trick-play steps), except the message identified by excluded.
+  unsigned GetUserTimeSeekCount(const void* excluded = nullptr) const
+  {
+    std::unique_lock<CCriticalSection> lock(m_section);
+    if (!m_bInitialized)
+      return 0;
+    const auto userSeek = [excluded](const auto& item) {
+      return item.message->IsType(CDVDMsg::PLAYER_SEEK) && item.message.get() != excluded &&
+             !std::static_pointer_cast<CDVDMsgPlayerSeek>(item.message)->GetTrickPlay();
+    };
+    return std::count_if(m_messages.begin(), m_messages.end(), userSeek) +
+           std::count_if(m_prioMessages.begin(), m_prioMessages.end(), userSeek);
+  }
   bool ReceivedAbortRequest() { return m_bAbortRequest; }
   void WaitUntilEmpty();
 
