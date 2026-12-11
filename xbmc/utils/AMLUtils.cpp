@@ -109,6 +109,14 @@ static bool s_dvPlaybackActive = false;
 // decoder closes of its segment swaps (aml_dv_set_disc_hold). Guarded by the
 // DV-core lock, like s_dvPlaybackActive.
 static bool s_dvDiscHold = false;
+// Amlogic video codecs opened but whose decoder has not yet run aml_dv_open().
+// A GUI restore in that gap would cycle DV under the starting stream. Guarded
+// by the DV-core lock.
+static int s_dvCodecsPending = 0;
+// DV_MODE_ON playback ended with the DV core disabled (SDR bypassed it): the
+// GUI stays SDR unless the user chose to return to Dolby Vision. Cleared by
+// the next DV start. Guarded by the DV-core lock.
+static bool s_dvGuiSdrHold = false;
 // The first DV engage of a disc session or blacked-out native-DV startup, deferred to the
 // mode set that follows (aml_dv_engage_deferred_disc). Guarded by the DV-core
 // lock.
@@ -2087,6 +2095,7 @@ void aml_dv_close()
   // in CDolbyVisionAML when playback truly ends.
   if (aml_dv_mode() == DV_MODE_ON)
   {
+    s_dvGuiSdrHold = !aml_is_dv_enable();
     aml_dv_dump_state("dv_close/post(dv_mode_on_skip)");
     return;
   }
@@ -2274,6 +2283,15 @@ bool aml_dv_playback_active()
   return s_dvPlaybackActive;
 }
 
+void aml_dv_codec_pending(bool pending)
+{
+  CDVCoreGuard dvlock(__FUNCTION__);
+  if (pending)
+    ++s_dvCodecsPending;
+  else if (s_dvCodecsPending > 0)
+    --s_dvCodecsPending;
+}
+
 void aml_dv_set_osd_max(int max)
 {
   // Set the OSD DV graphic max.
@@ -2445,6 +2463,7 @@ static std::mutex s_dvStartMutex;
 // s_dvCoreMutex (ordering: start -> core, never the reverse).
 static void _dv_start_locked()
 {
+  s_dvGuiSdrHold = false;
   if (aml_is_dv_enable())
   {
     unsigned int mode = aml_dv_dolby_vision_mode();
@@ -2495,6 +2514,13 @@ void aml_dv_start()
 
 bool aml_dv_restore_gui_ipt(const char* reason)
 {
+  // Read the user's choice before taking the DV locks.
+  const bool returnToDv = settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_AFTER_SDR) ==
+                          DV_GUI_AFTER_SDR_RETURN_TO_DV;
+  // Returning to DV needs a display that accepts it (or the user's EDID override).
+  const bool displayDv =
+      returnToDv && (aml_display_support_dv() ||
+                     settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID));
   std::lock_guard<std::mutex> lock(s_dvStartMutex);
   CDVCoreGuard dvlock(__FUNCTION__);
 
@@ -2508,22 +2534,36 @@ bool aml_dv_restore_gui_ipt(const char* reason)
   // instead of no-oping. Holding the lock across check+cycle makes the
   // decision and the action atomic: a restore that lost the race to a new
   // playback sees playback-active under the lock and skips.
-  if (aml_dv_mode() != DV_MODE_ON || !aml_is_dv_enable() || aml_dv_playback_active())
+  // DV disabled is not a reason to skip: playback that bypasses the DV core
+  // (e.g. VS10 SDR = bypass) leaves enable=N, and _dv_start_locked() re-enables
+  // IPT for DV_MODE_ON in that case.
+  // An opened codec whose decoder has not started yet is playback too: its
+  // aml_dv_open() sets the output mode for the stream.
+  if (aml_dv_mode() != DV_MODE_ON || aml_dv_playback_active() || s_dvCodecsPending > 0)
   {
     CLog::Log(LOGDEBUG,
               "AMLUtils::{} - [{}] skip: DV state changed while queued "
-              "(mode/enable/playback-active)",
+              "(mode/playback-active/codec-pending)",
               __FUNCTION__, reason);
     return false;
   }
 
+  const bool dv_enabled = aml_is_dv_enable();
+  if (s_dvGuiSdrHold && !dv_enabled && !displayDv)
+  {
+    CLog::Log(LOGINFO, "AMLUtils::{} - [{}] keeping SDR GUI after bypassed playback{}",
+              __FUNCTION__, reason, returnToDv ? " (display does not support Dolby Vision)" : "");
+    return false;
+  }
   unsigned int mode = aml_dv_dolby_vision_mode();
-  bool needs_mode_switch = mode != DOLBY_VISION_OUTPUT_MODE_IPT &&
-                            mode != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL;
+  bool needs_mode_switch = !dv_enabled ||
+                           (mode != DOLBY_VISION_OUTPUT_MODE_IPT &&
+                            mode != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL);
 
   if (needs_mode_switch)
-    CLog::Log(LOGINFO, "AMLUtils::{} - [{}] restoring GUI IPT (from mode {})",
-              __FUNCTION__, reason, aml_dv_output_mode_to_string(mode));
+    CLog::Log(LOGINFO, "AMLUtils::{} - [{}] restoring GUI IPT (from {}mode {})",
+              __FUNCTION__, reason, dv_enabled ? "" : "DV disabled, ",
+              aml_dv_output_mode_to_string(mode));
   else
     // Already in a GUI-suitable output mode — no mode switch needed, but
     // _dv_start_locked() still re-applies the OSD max luminance that
