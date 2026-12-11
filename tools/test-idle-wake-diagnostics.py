@@ -3,7 +3,7 @@
 
 Actual OnWake, display-state formatter, PresentRenderImpl, TrySwapBuffers,
 status observers and unchanged EndDisplayTrace execute. Clock, restoration,
-window/admission/target, logger, sysfs and EGL calls are fixtures. No device,
+window/admission/target, logger, sysfs, AFBC, VNC and EGL calls are fixtures. No device,
 real suspend, kernel handler, physical signal or cure is established.
 """
 import argparse
@@ -19,9 +19,11 @@ ROOT=Path(__file__).resolve().parents[1]
 SPEC=importlib.util.spec_from_file_location('wake_method_extract',ROOT/'tools/test-aml-texture-upload-context.py')
 EX=importlib.util.module_from_spec(SPEC);SPEC.loader.exec_module(EX)
 POWER='xbmc/powermanagement/PowerManager.cpp';AML='xbmc/utils/AMLUtils.cpp';WINDOW='xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp';EGL='xbmc/utils/EGLUtils.cpp';BASE='xbmc/windowing/WinSystem.h';TRACE='xbmc/utils/PlaybackEndDiagnostics.h';CLOCK='xbmc/utils/PlaybackDiagnostics.h'
-FILES=(POWER,AML,WINDOW,EGL,BASE,TRACE,CLOCK)
+WINDOW_HEADER='xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.h'
+FILES=(POWER,AML,WINDOW,WINDOW_HEADER,EGL,BASE,TRACE,CLOCK,'xbmc/utils/AMLVideoMute.h')
 PRELUDE=r'''
 #include "utils/PlaybackEndDiagnostics.h"
+#include "utils/AMLVideoMute.h"
 #include "rendering/RenderResource.h"
 #include <algorithm>
 #include <atomic>
@@ -79,7 +81,16 @@ struct IDispResource {virtual~IDispResource()=default;virtual void OnResetDispla
 struct CWinSystemBase {virtual~CWinSystemBase()=default;virtual uint64_t GetDisplayGeneration()const{return 0;}
 @BASE_STATE@
 };
-struct FakeGraphics {int GetHDRType()const{return 2;}};
+CAMLVideoMute& aml_video_mute_controller(){static CAMLVideoMute mute([](bool){});return mute;}
+struct FakeGraphics {
+ int GetHDRType()const{return 2;}
+ bool IsFullScreenVideo()const{return false;}
+ int GetVideoResolution()const{return 0;}
+};
+constexpr char VNC_GUI_READY='R';
+constexpr int MSG_NOSIGNAL=1;
+static bool aml_native_gui_needs_update(int){return false;}
+static int send(int,const char*,std::size_t,int){throw std::runtime_error("unexpected VNC notification");}
 struct Life {uint64_t serial=7;bool ready=false,pending=true;uint64_t Serial()const{return serial;}bool Ready()const{return ready;}bool Pending()const{return pending;}void Resume(){ready=true;pending=false;}};
 struct Timer {bool past=false;bool IsTimePast()const{return past;}auto GetStartTime()const{return PLAYBACK_DIAGNOSTICS::origin+std::chrono::microseconds(100);}auto GetInitialTimeoutValue()const{return std::chrono::microseconds(200);}};
 struct CWinSystemAmlogicGLESContext: CWinSystemBase {
@@ -90,6 +101,22 @@ struct CWinSystemAmlogicGLESContext: CWinSystemBase {
  RenderTargetToken CaptureRenderTarget()const{++targetCaptures;return {identity,m_displayLifecycle.serial};}
  bool IsRenderTargetCurrent(const RenderTargetToken&t)const{return bool(t.identity)&&targetValid&&t.identity==identity&&t.generation==m_displayLifecycle.serial;}
  bool CanRender()const{return admitted;}const FakeGraphics&GetGfxContext()const{return gfx;}
+ @READY_QUERY@
+ uint64_t m_videoMuteHandoff=0;
+ bool m_vncGuiFramePending=false,m_vncGuiWants1080p=false;
+ int m_vncGuiViewer=-1;
+ bool m_afbcFrame=false;
+ struct {
+  uint64_t nextFrame=0;
+  uint64_t Present(){return std::exchange(nextFrame,0);}
+  bool Shown()const{return false;}
+  void ReturnToLinear(){throw std::runtime_error("no AFBC frame on screen");}
+ } m_afbcPresenter;
+ @AFBC_PRESENTED@;
+ std::vector<AFBCPresented> m_afbcPresented;
+ void TakeAFBCOutcome(){} // No asynchronous scanout completions in this fixture.
+ void AbandonAFBCScanoutFrame(){m_afbcFrame=false;}
+ void MarkGuiDirty(){throw std::runtime_error("unexpected AFBC frame loss");}
  void RefreshHDRCapabilities(){}void GuiABPresented(bool){}void GuiABFinish(const char*){}bool GuiABDraw(){return false;}void ApplyPendingKernelSwitch(){++fixture::applySwitches;}
  uint64_t GetDisplayGeneration()const override{return m_displayLifecycle.Serial();}
  std::string GetDisplayDiagnosticState()const override;void ObserveEndDisplay(const char*,bool=false);void PresentRenderImpl(bool);
@@ -148,8 +175,15 @@ static void StateGetter(){Reset(true);CWinSystemAmlogicGLESContext aml;auto firs
 static void PresentOutcomes(){using namespace PLAYBACK_DIAGNOSTICS;Reset(true);CWinSystemAmlogicGLESContext aml;window=&aml;endDisplay.Generation(7);endDisplay.Begin(fixtureNow,"wake");aml_end_display_diagnostics_pump();
  aml.PresentRenderImpl(false);Check(aml.m_presentResult==PresentResult::SKIPPED&&fixture::swaps==0&&fixture::errorReads==0,"skipped present is distinct and never swaps");
  aml.PresentRenderImpl(true);Check(aml.m_presentResult==PresentResult::TARGET_INVALID&&fixture::swaps==0,"invalid render target never attempts EGL swap");
- aml.targetValid=true;fixture::swapAccepted=false;aml.PresentRenderImpl(true);Check(aml.m_presentResult==PresentResult::SWAP_FAILED&&fixture::swaps==1&&fixture::errorReads==1&&fixture::applySwitches==0,"failed swap records one owned EGL error and applies no pending switch");
+ aml.targetValid=true;aml.m_vncGuiFramePending=true;aml.m_vncGuiWants1080p=true;
+ fixture::swapAccepted=false;aml.PresentRenderImpl(true);Check(aml.m_presentResult==PresentResult::SWAP_FAILED&&fixture::swaps==1&&fixture::errorReads==1&&fixture::applySwitches==0,"failed swap records one owned EGL error and applies no pending switch");
  fixture::swapAccepted=true;aml.PresentRenderImpl(true);Check(aml.m_presentResult==PresentResult::SWAP_ACCEPTED&&fixture::swaps==2&&fixture::errorReads==1&&fixture::applySwitches==1,"accepted swap remains distinct from failed and skipped");
+ Check(aml.m_vncGuiFramePending,"an EGL swap before display readiness cannot release a 1080p viewer");
+ aml.m_vncGuiFramePending=false;aml.m_afbcFrame=true;aml.m_afbcPresenter.nextFrame=17;
+ aml.PresentRenderImpl(true);
+ Check(aml.m_presentResult==PresentResult::SWAP_ACCEPTED&&aml.m_afbcPresented.size()==1&&
+       aml.m_afbcPresented.front().frame==17&&fixture::swaps==2&&fixture::errorReads==1,
+       "queuing an AFBC frame does not attempt an EGL swap");
  endDisplay.Frame(++fixtureNow,7,static_cast<int>(RenderAttemptStatus::COMMANDS_COMPLETED),true,static_cast<int>(PresentResult::SWAP_ACCEPTED),10000,false,true,false,[]{return std::string("fixture draw");});aml_end_display_diagnostics_pump();
  aml.m_displayLifecycle.serial=8;fixtureNow=100+EndDisplayTrace::WINDOW_US;aml_end_display_diagnostics_pump();Check(CountLog(" output=")==3,"pump emits at most three generation-aware snapshots");Check(HasLog("swap_attempts=2")&&HasLog("swap_failures=1")&&HasLog("last_egl_error=12301"),"summary retains distinct swap attempt and failure evidence");
  Reset(false);fixture::swapAccepted=false;CEGLContextUtils gl;Check(!gl.TrySwapBuffers()&&fixture::errorReads==0,"default swap caller retains EGL error ownership");++cases;
@@ -166,7 +200,10 @@ def selected_methods(files):
     return '\n\n'.join(EX.function(files[p],sig) for p,sig in signatures)
 def source(files):
     base=EX.function(files[BASE],'  virtual std::string GetDisplayDiagnosticState() const')
-    return PRELUDE.replace('@BASE_STATE@',base).replace('@METHODS@',selected_methods(files))+TESTS
+    ready=EX.function(files[WINDOW_HEADER],'bool IsDisplayReadyForVideo() const').replace(' override','')
+    presented=EX.function(files[WINDOW_HEADER],'struct AFBCPresented')
+    return (PRELUDE.replace('@BASE_STATE@',base).replace('@READY_QUERY@',ready)
+            .replace('@AFBC_PRESENTED@',presented).replace('@METHODS@',selected_methods(files))+TESTS)
 
 def edited(files,path,signature,old,new):
     changed=dict(files);body=EX.function(files[path],signature);assert body.count(old)==1,(signature,old);changed[path]=files[path].replace(body,body.replace(old,new,1),1);return changed
