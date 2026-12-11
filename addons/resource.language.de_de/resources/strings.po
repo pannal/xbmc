@@ -18353,6 +18353,86 @@ msgctxt "#39379"
 msgid "{0} can no longer be used as an HRTF set. Choose one again in the settings."
 msgstr "{0} ist nicht mehr als HRTF-Satz verwendbar. In den Einstellungen erneut einen wählen."
 
+msgctxt "#39390"
+msgid "Custom scrolling when holding a key"
+msgstr "Angepasstes Scrollen bei gedrückter Taste"
+
+msgctxt "#39391"
+msgid "When you hold an arrow key, lists scroll equally fast and smoothly with every remote. Off: Kodi's normal scrolling, where the speed depends on the remote. Single presses are not affected."
+msgstr "Bei gedrückter Pfeiltaste scrollen Listen mit jeder Fernbedienung gleich schnell und flüssig. Aus: Kodis normales Scrollen, dessen Tempo von der Fernbedienung abhängt. Einzelne Tastendrücke bleiben gleich."
+
+msgctxt "#39392"
+msgid "Scrolling speed"
+msgstr "Scrollgeschwindigkeit"
+
+msgctxt "#39393"
+msgid "Speeds up: the longer you hold the key, the faster the list scrolls. Constant: the list scrolls at the top speed the whole time."
+msgstr "Wird schneller: Je länger die Taste gedrückt ist, desto schneller scrollt die Liste. Konstant: Die Liste scrollt die ganze Zeit mit der Höchstgeschwindigkeit."
+
+msgctxt "#39394"
+msgid "Speeds up"
+msgstr "Wird schneller"
+
+msgctxt "#39395"
+msgid "Constant"
+msgstr "Konstant"
+
+msgctxt "#39396"
+msgid "Top speed"
+msgstr "Höchstgeschwindigkeit"
+
+msgctxt "#39397"
+msgid "The fastest a list scrolls while you hold a key; long lists can go faster. Default and Skin use the nearest speed the screen can show evenly: 10, 12, 15, 20 or 30 at 60 Hz."
+msgstr "So schnell scrollt eine Liste bei gedrückter Taste höchstens, lange Listen eventuell schneller. Standard und Skin nehmen das nächstgelegene Tempo, das der Bildschirm gleichmäßig zeigen kann: 10, 12, 15, 20 oder 30 bei 60 Hz."
+
+msgctxt "#39398"
+msgid "{0:d} items/s"
+msgstr "{0:d} Einträge/s"
+
+msgctxt "#39399"
+msgid "Scrolling animation"
+msgstr "Scroll-Animation"
+
+msgctxt "#39400"
+msgid "Default: one item after another, like Kodi's normal fast scrolling. Glide: one even movement that slows down gently at the end. Skin: one item after another, with the skin's own scroll animation."
+msgstr "Standard: ein Eintrag nach dem anderen, wie Kodis normales schnelles Scrollen. Gleiten: eine gleichmäßige Bewegung, die am Ende sanft abbremst. Skin: ein Eintrag nach dem anderen mit der Scroll-Animation des Skins."
+
+msgctxt "#39401"
+msgid "Default"
+msgstr "Standard"
+
+msgctxt "#39402"
+msgid "Glide"
+msgstr "Gleiten"
+
+msgctxt "#39403"
+msgid "Skin"
+msgstr "Skin"
+
+msgctxt "#39404"
+msgid "Time to top speed"
+msgstr "Zeit bis zur Höchstgeschwindigkeit"
+
+msgctxt "#39405"
+msgid "How long you have to hold the key until the list scrolls at its top speed."
+msgstr "So lange muss die Taste gedrückt sein, bis die Liste mit der Höchstgeschwindigkeit scrollt."
+
+msgctxt "#39406"
+msgid "Starting speed"
+msgstr "Anfangsgeschwindigkeit"
+
+msgctxt "#39407"
+msgid "How fast the list scrolls when you start holding a key. A lower speed starts more gently."
+msgstr "So schnell scrollt die Liste am Anfang, wenn eine Taste gedrückt gehalten wird. Bei einem niedrigeren Wert beginnt das Scrollen sanfter."
+
+msgctxt "#39408"
+msgid "Faster in long lists (200+ items)"
+msgstr "Schneller in langen Listen (ab 200 Einträgen)"
+
+msgctxt "#39409"
+msgid "Lists with 200 or more items, including a single row of posters, scroll faster: at full speed, the whole list passes in about 7 seconds. Posters may stay empty meanwhile. In a wall view, each line counts as one item."
+msgstr "Listen ab 200 Einträgen, auch einzelne Posterreihen, scrollen schneller: Bei vollem Tempo läuft die ganze Liste in etwa 7 Sekunden durch. Poster bleiben dabei eventuell leer. In der Wandansicht zählt jede Zeile als ein Eintrag."
+
 msgctxt "#40000"
 msgid "Versions"
 msgstr "Versionen"

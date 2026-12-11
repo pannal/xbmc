@@ -357,6 +357,7 @@ bool CInputManager::OnEvent(XBMC_Event& newEvent)
       break;
     }
     case XBMC_KEYUP:
+      OnKeyReleaseReported();
       m_Keyboard.ProcessKeyUp();
       OnKeyUp(m_Keyboard.TranslateKey(newEvent.key.keysym));
       break;
@@ -734,9 +735,11 @@ bool CInputManager::ExecuteInputAction(const CAction& action)
   // where we execute after the action as held actions aren't fired every time.
   if (action.GetHoldTime())
   {
+    m_actionSoundHandled = false;
     bResult = g_application.OnAction(action);
-    if (bResult && gui)
+    if (bResult && gui && !m_actionSoundHandled)
       gui->GetAudioManager().PlayActionSound(action);
+    m_actionSoundHandled = false;
   }
   else
   {

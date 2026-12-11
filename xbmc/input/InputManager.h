@@ -178,6 +178,17 @@ public:
    */
   bool IsControllerEnabled() const;
 
+  /*! \brief The release of a key was reported (keyboard, a held CEC key; IR remotes report none)
+   *
+   * A list scrolling on a held key stops when GetKeyReleaseCount() changes, or when the next
+   * repeat is late.
+   */
+  void OnKeyReleaseReported() { m_keyReleaseCount++; }
+  unsigned int GetKeyReleaseCount() const { return m_keyReleaseCount; }
+
+  /*! \brief The control handling a held action plays its own move sounds */
+  void SetActionSoundHandled() { m_actionSoundHandled = true; }
+
   /*! \brief Returns whether or not we can handle a given built-in command.
    *
    */
@@ -309,6 +320,8 @@ private:
 
   // Input state
   bool m_enableController = true;
+  unsigned int m_keyReleaseCount = 0;
+  bool m_actionSoundHandled = false;
 
   // Settings
   static const std::string SETTING_INPUT_ENABLE_CONTROLLER;
