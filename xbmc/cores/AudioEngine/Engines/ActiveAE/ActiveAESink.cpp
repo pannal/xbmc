@@ -803,6 +803,7 @@ void CActiveAESink::StopBridge(const char* reason)
 void CActiveAESink::FailStartupHandoff()
 {
   g_startupPrimePending = false;
+  m_bridgeCreditMs = 0;
   if (!m_startupHold)
     return;
   m_controlPort.SendInMessage(CSinkControlProtocol::STARTUPFAILED,
@@ -840,6 +841,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           {
             // The display reset reconfigures the format the bridge already carries.
             m_bridgeKept = true;
+            m_bridgeKeptAt = std::chrono::steady_clock::now();
             m_stats = data->stats;
             m_extError = false;
             m_extSilenceTimer.Set(0ms);
@@ -859,6 +861,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             msg->Reply(CSinkControlProtocol::ACC, &reply, sizeof(SinkReply));
             return;
           }
+          m_bridgeCreditMs = 0;
           if (m_bridgeActive)
             StopBridge("reconfigure");
           // Saved silence and frames belong to the stream being replaced. A reconfigure of
@@ -917,6 +920,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           FailStartupHandoff();
           SetPaused(false);
           ReturnBuffers();
+          m_bridgeCreditMs = 0;
           const bool bridging = m_bridgeActive;
           if (bridging)
             StopBridge("unconfigure");
@@ -1054,8 +1058,20 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkControlProtocol::STARTUPDELAY:
         {
-          // The display reset broke the HDMI link, so the receiver relocks on the new mode:
-          // the full startup prime still runs after the bridge.
+          // A bridge the display reset kept has carried the receiver on the new mode since
+          // the reset: credit only that part against the prime. The receiver can re-acquire
+          // the stream when the video mode changes, so bridging before the reset doesn't
+          // count. A bridge that was not kept carried a link the reset broke again.
+          if (m_bridgeActive && m_bridgeKept)
+          {
+            const auto playedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - m_bridgeKeptAt)
+                                      .count();
+            const uint64_t writtenMs =
+                m_bridgeFrames * 1000ULL / std::max(1u, m_sinkFormat.m_sampleRate);
+            m_bridgeCreditMs = static_cast<unsigned int>(
+                std::min<uint64_t>(writtenMs, static_cast<uint64_t>(std::max<int64_t>(0, playedMs))));
+          }
           StopBridge("startup");
           AEDelayStatus status;
           if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND &&
@@ -1126,6 +1142,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           if (*reinterpret_cast<const uint64_t*>(msg->data) != m_startupRequest.epoch)
             return;
           g_startupPrimePending = false;
+          m_bridgeCreditMs = 0;
           // Only a live hold returns to PLAY: after a failed handoff the sink may already
           // be suspended without m_sink, or idle/silent, and must keep that state.
           if (m_startupHold && m_state == S_TOP_CONFIGURED_PRIMED)
@@ -1144,7 +1161,10 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           if (m_extStreaming)
             m_extPaused = false;
           SetSilenceTimer();
-          if (!m_extSilenceTimer.IsTimePast())
+          // A bridge the display reset kept carries the receiver until the restarted
+          // startup credits it.
+          if (!m_extSilenceTimer.IsTimePast() &&
+              !(m_bridgeActive && m_bridgeKept && m_state == S_TOP_CONFIGURED_IDLE))
           {
             StopBridge("streaming");
             m_state = S_TOP_CONFIGURED_SILENCE;
@@ -1156,7 +1176,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           if (m_extPaused)
             FailStartupHandoff();
           SetSilenceTimer();
-          if (!m_extSilenceTimer.IsTimePast())
+          if (!m_extSilenceTimer.IsTimePast() &&
+              !(m_bridgeActive && m_bridgeKept && m_state == S_TOP_CONFIGURED_IDLE))
             m_state = S_TOP_CONFIGURED_SILENCE;
           m_extTimeout = 0ms;
           return;
@@ -1192,8 +1213,15 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         case CSinkDataProtocol::SAMPLE:
           CSampleBuffer *samples;
           unsigned int delay;
-          StopBridge("sample");
           samples = *((CSampleBuffer**)msg->data);
+          // A kept bridge waits for the restarted stream's STARTUPDELAY. The muted,
+          // empty buffers the engine flushes out first carry no audio and must not end it.
+          if (m_bridgeActive && m_bridgeKept && samples->pkt->nb_samples == 0)
+          {
+            msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+            return;
+          }
+          StopBridge("sample");
           delay = OutputSamples(samples);
           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
           if (m_extError)
@@ -1288,6 +1316,14 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkDataProtocol::SAMPLE:
+          if (m_bridgeActive && m_bridgeKept &&
+              (*reinterpret_cast<CSampleBuffer**>(msg->data))->pkt->nb_samples == 0)
+          {
+            // See S_TOP_CONFIGURED: an empty buffer must not end a kept bridge.
+            CSampleBuffer* empty = *reinterpret_cast<CSampleBuffer**>(msg->data);
+            msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &empty, sizeof(CSampleBuffer*));
+            return;
+          }
           if (m_bridgeActive)
             StopBridge("sample");
           OutputSamples(&m_sampleOfSilence);
@@ -1857,6 +1893,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       m_bridgeFrameType = m_sinkFormat.m_streamInfo.m_type;
       m_bridgeFrameLE = m_sinkFormat.m_streamInfo.m_dataIsLE;
       m_bridgeFrameSaved = std::chrono::steady_clock::now();
+    }
+    if (m_bridgeCreditMs > 0)
+    {
+      // The kept display-switch bridge has carried the receiver on the new mode.
+      codecMs = codecMs > m_bridgeCreditMs ? codecMs - m_bridgeCreditMs : 0;
+      CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms display-switch bridge",
+                codecMs, m_bridgeCreditMs);
+      m_bridgeCreditMs = 0;
     }
     const unsigned int contentRate = m_sinkFormat.m_streamInfo.m_sampleRate;
     std::vector<std::vector<uint8_t>> silence;

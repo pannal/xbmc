@@ -203,6 +203,8 @@ protected:
     m_bridgeFrame.clear();
   }
   bool m_bridgeKept{false};
+  std::chrono::steady_clock::time_point m_bridgeKeptAt;
+  unsigned int m_bridgeCreditMs{0};
   std::vector<std::vector<uint8_t>> m_bridgeSilence;
   CAEStreamInfo::DataType m_bridgeType{CAEStreamInfo::STREAM_TYPE_NULL};
   std::chrono::steady_clock::time_point m_bridgeSaved;
