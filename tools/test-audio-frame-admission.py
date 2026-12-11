@@ -16,7 +16,9 @@ start = audio.index("    auto timeout =", process)
 reset = "    onlyPrioMsgs = false;"
 end = audio.index(reset, start) + len(reset)
 selection = audio[start:end]
+assert "if (!sinkPaused && ProcessDecoderOutput(audioframe))" in audio[end:]
 harness = r'''
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -53,9 +55,10 @@ struct Queue {
 };
 struct Clock { double GetClock() { return 0; } };
 struct ProcessInfo { bool allowed = true; bool IsTempoAllowed(float) { return allowed; } };
-struct Sink { double GetCacheTime() { return 0.1; } };
+struct Sink { double cache=0.1; double GetCacheTime() { return cache; } };
 struct Player {
   int m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+  bool canDrain=false;
   int m_speed = DVD_PLAYSPEED_NORMAL;
   bool m_paused = false, onlyPrioMsgs = true;
   double m_audioClock = 0;
@@ -67,6 +70,7 @@ struct Player {
   struct Frame { int nb_frames = 4, framesOut = 0; } audioframe;
   MsgQueueReturnCode next(std::shared_ptr<CDVDMsg>& pMsg) {
 @SELECTION@
+    canDrain = !sinkPaused;
     return ret;
   }
 };
@@ -109,6 +113,25 @@ void retainedFrameSurvivesControl(int alreadySubmitted,
 }
 
 int main() {
+  for(int state : {IDVDStreamPlayer::SYNC_STARTING, IDVDStreamPlayer::SYNC_WAITSYNC,
+                   IDVDStreamPlayer::SYNC_INSYNC}) {
+    Player paused;
+    paused.m_syncState=state;
+    paused.m_paused=true;
+    paused.m_audioSink.cache=0;
+    paused.m_messageQueue.put(CDVDMsg::DEMUXER_PACKET);
+    std::shared_ptr<CDVDMsg> msg;
+    for(int i=0;i<2;++i) {
+      assert(paused.next(msg)==MSGQ_TIMEOUT && !paused.canDrain);
+      assert(paused.m_messageQueue.requestedTimeout>0ms);
+    }
+    paused.m_paused=false;
+    assert(paused.next(msg)==MSGQ_TIMEOUT && paused.canDrain);
+    assert(paused.m_messageQueue.packets.size()==1);
+    paused.m_processInfo.allowed=false;
+    assert(paused.next(msg)==MSGQ_TIMEOUT);
+    assert(paused.canDrain==(state!=IDVDStreamPlayer::SYNC_INSYNC));
+  }
   // Both an aborted first submission and a partial write retain decoder bytes.
   retainedFrameSurvivesControl(0);
   retainedFrameSurvivesControl(2);

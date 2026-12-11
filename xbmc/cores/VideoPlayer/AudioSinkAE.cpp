@@ -99,8 +99,6 @@ void CAudioSinkAE::Destroy(bool finish)
 
 unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
 {
-  m_bAbort = false;
-
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
   if (!m_pAudioStream)
@@ -136,7 +134,8 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
   unsigned int total = audioframe.nb_frames - audioframe.framesOut;
   unsigned int frames = total;
   unsigned int offset = audioframe.framesOut;
-  do
+  // Consume each wake once, including one queued between frame submissions.
+  while (frames && !m_bAbort.exchange(false))
   {
     IAEStream::ExtData ext;
     if (offset == 0)
@@ -157,18 +156,24 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
 
     if (copied == 0 && std::chrono::steady_clock::now() >= deadline)
     {
-      CLog::Log(LOGERROR, "CDVDAudio::AddPacketsRenderer - timeout adding data to renderer");
+      if (!m_bAbort.exchange(false))
+        CLog::Log(LOGERROR, "CDVDAudio::AddPacketsRenderer - timeout adding data to renderer");
       break;
     }
 
     lock.unlock();
     usleep(m_addPacketUnlockTime);
     lock.lock();
-  } while (!m_bAbort);
+  }
 
-  m_playingPts = audioframe.pts + audioframe.duration - GetDelay();
-  m_playingFramePts = audioframe.pts + audioframe.duration;
-  m_timeOfPts = m_pClock->GetAbsoluteClock();
+  if (offset > audioframe.framesOut)
+  {
+    // A resumed write starts at framesOut. Only timestamp the accepted prefix.
+    const double fraction = static_cast<double>(offset) / audioframe.nb_frames;
+    m_playingFramePts = audioframe.pts + audioframe.duration * fraction;
+    m_playingPts = m_playingFramePts - GetDelay();
+    m_timeOfPts = m_pClock->GetAbsoluteClock();
+  }
 
   return total - frames;
 }

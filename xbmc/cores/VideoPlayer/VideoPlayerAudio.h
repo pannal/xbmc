@@ -68,7 +68,11 @@ public:
     // Before it is queued, so that HasData cannot read false in between.
     if (pMsg->IsType(CDVDMsg::GENERAL_EOF))
       m_eofPending = true;
-    m_messageQueue.Put(pMsg, priority);
+    // Queue first so a writer interrupted by display loss can immediately
+    // consume the pause, even if it was just about to enter AddPackets.
+    if (m_messageQueue.Put(pMsg, priority) == MSGQ_OK && pMsg->IsType(CDVDMsg::GENERAL_PAUSE) &&
+        std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value)
+      m_audioSink.AbortAddPackets();
   }
   void FlushMessages() override
   {

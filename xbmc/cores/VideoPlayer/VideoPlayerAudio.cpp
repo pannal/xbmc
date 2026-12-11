@@ -565,14 +565,23 @@ void CVideoPlayerAudio::Process()
       priority = 1;
 
     if (m_paused)
+    {
       priority = 1;
+      // An empty sink has zero cache time. Wait for the reset message
+      // instead of polling while the display is unavailable.
+      timeout = std::max(timeout, 10ms);
+    }
+
+    // Startup can prebuffer at a paused speed. Display loss suspends the
+    // sink in every sync state, including startup and resync.
+    const bool sinkPaused =
+        m_paused || (m_syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+                     !m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL));
 
     // Control messages clear onlyPrioMsgs, but a partially submitted frame still
     // borrows codec storage. Submit it before another AddData can overwrite it.
-    const bool pendingOutput = audioframe.nb_frames > audioframe.framesOut && !m_paused &&
-        (m_syncState != IDVDStreamPlayer::SYNC_INSYNC ||
-         m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL));
-    if (onlyPrioMsgs || pendingOutput)
+    const bool pendingOutput = audioframe.nb_frames > audioframe.framesOut && !sinkPaused;
+    if (!m_paused && (onlyPrioMsgs || pendingOutput))
     {
       priority = 1;
       timeout = 0ms;
@@ -591,17 +600,6 @@ void CVideoPlayerAudio::Process()
     }
     else if (ret == MSGQ_TIMEOUT)
     {
-      // Not into a sink paused for a speed it cannot play at - the same test
-      // the packet path uses to drop packets - or while the display is being
-      // reconfigured, see GENERAL_PAUSE. A decoder that holds a reserve
-      // would otherwise go on handing blocks over until the sink is full, and
-      // then park this thread in AddPackets until it times out. CloseStream
-      // does not abort that wait, so stopping from pause would hang for the
-      // length of it. What stays in the decoder is served on resume.
-      const bool sinkPaused =
-          (m_paused ||
-           !m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL)) &&
-          m_syncState == IDVDStreamPlayer::SYNC_INSYNC;
       if (!sinkPaused && ProcessDecoderOutput(audioframe))
       {
         onlyPrioMsgs = true;
@@ -1573,11 +1571,6 @@ void CVideoPlayerAudio::SetSpeed(int speed)
   // smallest corrected in a single pass, the worst took eight seconds of
   // splicing, which is what was heard as distortion. Seeking never had the
   // problem because Flush already wakes the thread.
-  //
-  // This narrows the window rather than closing it. AddPackets clears the abort
-  // flag on entry, so an abort landing between two calls is lost and that call
-  // waits its full deadline; closing it would mean the flag surviving into the
-  // next call, which is sink code shared with every other player.
   //
   // Aborting mid-frame costs nothing: AddPackets returns the frames it copied,
   // ProcessDecoderOutput keeps the rest in framesOut and offers it again on the

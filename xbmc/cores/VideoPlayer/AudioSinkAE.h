@@ -86,6 +86,6 @@ protected:
   CAEStreamInfo::DataType m_dataType;
   bool m_bPaused;
 
-  std::atomic_bool m_bAbort;
+  std::atomic_bool m_bAbort{false};
   CDVDClock *m_pClock;
 };
