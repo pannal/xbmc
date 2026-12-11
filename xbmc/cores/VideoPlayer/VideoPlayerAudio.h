@@ -98,6 +98,10 @@ public:
   bool IsStalled() const override { return m_stalled;  }
   double GetSinkDelay() override { return m_audioSink.GetDelay(); }
   bool IsPassthrough() const override;
+  bool ArmStartupSync() override { return m_audioSink.ArmStartupSync(); }
+  // Partial writes are kept in framesOut and offered again, as for a speed change.
+  void WakeForMessages() override { m_audioSink.AbortAddPackets(); }
+  double GetFirstSourcePts() const override { return m_audioSink.GetFirstSourcePts(); }
 
   // ISettingCallback - passthrough codec toggles changed (e.g. override.ini)
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;

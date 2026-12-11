@@ -14,6 +14,7 @@
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 #include "cores/AudioEngine/Utils/AEStreamData.h"
+#include "cores/AudioEngine/Utils/AEUtil.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/StreamUtils.h"
@@ -21,6 +22,7 @@
 #include "utils/log.h"
 
 #include <mutex>
+#include <cmath>
 
 extern "C"
 {
@@ -40,6 +42,7 @@ CAudioSinkAE::CAudioSinkAE(CDVDClock *clock) : m_pClock(clock)
   m_timeOfPts = 0.0; //silence coverity uninitialized warning, is set elsewhere
   m_syncError = 0.0;
   m_syncErrorTime = 0;
+  m_firstSourcePts = DVD_NOPTS_VALUE;
   m_addPacketUnlockTime = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_audioAddPacketUnlockTime;
 }
 
@@ -50,6 +53,8 @@ CAudioSinkAE::~CAudioSinkAE()
 
 bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool needresampler)
 {
+  CancelStartupSync();
+  m_firstSourcePts = DVD_NOPTS_VALUE;
   CLog::Log(LOGINFO, "Creating audio stream (codec id: {}, channels: {}, sample rate: {}, {})",
             codec, audioframe.format.m_channelLayout.Count(), audioframe.format.m_sampleRate,
             audioframe.passthrough ? "pass-through" : "no pass-through");
@@ -80,6 +85,8 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
 
 void CAudioSinkAE::Destroy(bool finish)
 {
+  CancelStartupSync();
+  m_firstSourcePts = DVD_NOPTS_VALUE;
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
   if (m_pAudioStream)
@@ -150,6 +157,11 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
       ext.surroundMixLevel = audioframe.surroundMixLevel;
     }
     unsigned int copied = m_pAudioStream->AddData(audioframe.data, offset, frames, &ext);
+    if (copied > 0 && audioframe.hasTimestamp)
+    {
+      double unset = DVD_NOPTS_VALUE;
+      m_firstSourcePts.compare_exchange_strong(unset, audioframe.pts);
+    }
     offset += copied;
     frames -= copied;
     if (frames <= 0)
@@ -157,8 +169,16 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
 
     if (copied == 0 && std::chrono::steady_clock::now() >= deadline)
     {
-      CLog::Log(LOGERROR, "CDVDAudio::AddPacketsRenderer - timeout adding data to renderer");
-      break;
+      // The sink takes no data while it sends its startup prime, which may run longer
+      // than the margin. The clock's startup hold bounds that wait instead.
+      lock.unlock();
+      const bool startupHeld = WantsStartupSync();
+      lock.lock();
+      if (!startupHeld)
+      {
+        CLog::Log(LOGERROR, "CDVDAudio::AddPacketsRenderer - timeout adding data to renderer");
+        break;
+      }
     }
 
     lock.unlock();
@@ -196,6 +216,7 @@ void CAudioSinkAE::SetDynamicRangeCompression(long drc)
 
 void CAudioSinkAE::Pause()
 {
+  CancelStartupSync();
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
     m_pAudioStream->Pause();
@@ -225,6 +246,8 @@ double CAudioSinkAE::GetDelay()
 
 void CAudioSinkAE::Flush()
 {
+  CancelStartupSync();
+  m_firstSourcePts = DVD_NOPTS_VALUE;
   m_bAbort = true;
 
   std::unique_lock<CCriticalSection> lock(m_critSection);
@@ -340,6 +363,86 @@ void CAudioSinkAE::SetResampleMode(int mode)
   {
     m_pAudioStream->SetResampleMode(mode);
   }
+}
+
+bool CAudioSinkAE::ArmStartupSync()
+{
+  std::lock_guard<std::mutex> lock(m_startupMutex);
+  // AE startup delay acknowledgement and the sink payload deadline are each
+  // bounded at 2s; the hold must outlast both so failure is reported first.
+  if (!m_pClock || !m_pClock->StartupHold(5.0, m_startupHoldGeneration))
+  {
+    m_startupSync = false;
+    m_startupResync = false;
+    return false;
+  }
+  m_startupSync = true;
+  m_startupResync = true;
+  return true;
+}
+
+bool CAudioSinkAE::IsStartupSyncPending() const
+{
+  // Called under m_startupMutex; never acquire it from a DVDClock callback.
+  if (!m_startupSync)
+    return false;
+  if (m_pClock && m_pClock->IsStartupHeld(m_startupHoldGeneration))
+    return true;
+  m_startupSync = false;
+  m_startupResync = false;
+  return false;
+}
+
+bool CAudioSinkAE::WantsStartupSync() const
+{
+  std::lock_guard<std::mutex> lock(m_startupMutex);
+  return IsStartupSyncPending();
+}
+
+bool CAudioSinkAE::ConsumeStartupResync()
+{
+  std::lock_guard<std::mutex> lock(m_startupMutex);
+  IsStartupSyncPending();
+  return m_startupResync.exchange(false);
+}
+
+void CAudioSinkAE::CancelStartupSync()
+{
+  std::lock_guard<std::mutex> lock(m_startupMutex);
+  const bool armed = m_startupSync.exchange(false);
+  m_startupResync = false;
+  if (armed && m_pClock)
+    m_pClock->CancelStartupHold(m_startupHoldGeneration);
+}
+
+bool CAudioSinkAE::SyncStartupClock(double pts, const AEDelayStatus& status)
+{
+  std::lock_guard<std::mutex> lock(m_startupMutex);
+  if (!IsStartupSyncPending())
+    return false;
+  m_startupSync = false;
+  const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - status.startTime).count();
+  const double remaining = status.delay - elapsed;
+  if (!std::isfinite(pts) || !std::isfinite(remaining))
+  {
+    CLog::Log(LOGERROR, "AudioSinkAE - invalid startup presentation anchor");
+    m_startupResync = false;
+    m_pClock->CancelStartupHold(m_startupHoldGeneration);
+    return false;
+  }
+  const double absolute = m_pClock->GetAbsoluteClock();
+  if (!m_pClock->StartupDiscontinuity(pts / 1000 * DVD_TIME_BASE,
+                                     absolute + remaining * DVD_TIME_BASE,
+                                     m_startupHoldGeneration))
+  {
+    m_startupResync = false;
+    CLog::Log(LOGDEBUG, "AudioSinkAE - startup clock hold no longer owned");
+    return false;
+  }
+  CLog::Log(LOGINFO, "AudioSinkAE - startup clock pts={:.3f} remaining_ms={:.3f}",
+            pts, remaining * 1000);
+  return true;
 }
 
 double CAudioSinkAE::GetClock()

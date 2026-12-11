@@ -64,10 +64,18 @@ public:
 
   double GetClock() override;
   double GetClockSpeed() override;
+  bool ArmStartupSync();
+  bool ConsumeStartupResync();
+  double GetFirstSourcePts() const { return m_firstSourcePts.load(); }
+  bool WantsStartupSync() const override;
+  bool SyncStartupClock(double pts, const AEDelayStatus& status) override;
+  void CancelStartupSync() override;
 
   CAEStreamInfo::DataType GetPassthroughStreamType(AVCodecID codecId, int samplerate, int profile);
 
 protected:
+  bool IsStartupSyncPending() const;
+
   IAE::StreamPtr m_pAudioStream;
   double m_playingPts;
   double m_playingFramePts;
@@ -87,5 +95,10 @@ protected:
   bool m_bPaused;
 
   std::atomic_bool m_bAbort;
+  mutable std::atomic_bool m_startupSync{false};
+  mutable std::mutex m_startupMutex;
+  mutable std::atomic_bool m_startupResync{false};
+  uint64_t m_startupHoldGeneration{0};
+  std::atomic<double> m_firstSourcePts;
   CDVDClock *m_pClock;
 };

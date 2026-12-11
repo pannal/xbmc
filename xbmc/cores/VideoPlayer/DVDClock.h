@@ -30,6 +30,12 @@ public:
 
   double ErrorAdjust(double error, const char* log);
   void Discontinuity(double clock, double absolute);
+  bool StartupDiscontinuity(double clock, double absolute, uint64_t generation);
+  // Freezes playback until StartupDiscontinuity commits the first audible audio,
+  // CancelStartupHold resumes it, a pause takes ownership, or the timeout expires.
+  bool StartupHold(double timeoutSeconds, uint64_t& generation);
+  void CancelStartupHold(uint64_t generation = 0);
+  bool IsStartupHeld(uint64_t generation = 0);
   void Discontinuity(double clock = 0LL)
   {
     Discontinuity(clock, GetAbsoluteClock());
@@ -62,6 +68,7 @@ protected:
   double SystemToAbsolute(int64_t system);
   int64_t AbsoluteToSystem(double absolute);
   double SystemToPlaying(int64_t system);
+  void ExpireStartupHold(int64_t system);
 
   PLAYBACK_DIAGNOSTICS::ClockHistory m_diagnosticHistory;
   CCriticalSection m_critSection;
@@ -72,6 +79,10 @@ protected:
   bool m_bReset;
   bool m_paused;
   int m_speedAfterPause;
+  bool m_startupHold{false};
+  uint64_t m_startupHoldGeneration{0};
+  int m_startupHoldSpeed;
+  int64_t m_startupHoldDeadline{0};
   std::unique_ptr<CVideoReferenceClock> m_videoRefClock;
 
   int64_t m_systemFrequency;
