@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DVDClock.h"
+#include "Interface/TimingConstants.h"
 #include "ServiceBroker.h"
 #include "cores/DataCacheCore.h"
 
@@ -152,6 +153,10 @@ public:
   bool IsStalled() const override = 0;
   virtual double GetSinkDelay() { return 0.0; }
   virtual bool IsPassthrough() const = 0;
+  virtual bool ArmStartupSync() { return false; }
+  // Wakes the audio thread from a blocking sink write so it reads queued messages now.
+  virtual void WakeForMessages() {}
+  virtual double GetFirstSourcePts() const { return DVD_NOPTS_VALUE; }
   virtual float GetDynamicRangeAmplification() const = 0;
   virtual bool IsEOS() { return false; }
 };

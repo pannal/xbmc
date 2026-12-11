@@ -8,14 +8,34 @@
 
 #include "ActiveAESink.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
 #include "ActiveAE.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
 #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
+#include "cores/AudioEngine/Utils/AEDtsLsbDetector.h"
+#include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
+#include "cores/AudioEngine/Utils/PackerMAT.h"
+#include "ServiceBroker.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 #include "utils/EndianSwap.h"
 #include "utils/MemUtils.h"
 #include "utils/log.h"
+
+extern "C"
+{
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/samplefmt.h>
+}
 
 #include <algorithm>
 #include <new> // for std::bad_alloc
@@ -37,6 +57,34 @@ CActiveAESink::CActiveAESink(CEvent* inMsgEvent)
   m_volume = 0.0;
   m_streamNoise = true;
 }
+
+// Silent TrueHD carried across a pause. The content's MAT frames are walked to follow the
+// input_timing of its last access unit, so the silence continues that timeline.
+struct CActiveAESink::TrueHDPause
+{
+  void Track(const uint8_t* frame, unsigned int size);
+  void Untrack()
+  {
+    synced = valid = false;
+    hdrHave = 0;
+    left = 0;
+  }
+
+  bool synced{false};
+  bool valid{false};
+  uint8_t hdr[4]{};
+  unsigned int hdrHave{0};
+  size_t left{0};
+  uint16_t last{0};
+  //! The content's layout, from its latest major sync, for silence with more than 5.1
+  AEStartupPrime::TrueHDLayout layout;
+  bool hasLayout{false};
+
+  bool active{false};
+  size_t next{0};
+  uint16_t timing{0};
+  CPackerMAT mat;
+};
 
 CActiveAESink::~CActiveAESink() = default;
 
@@ -228,6 +276,7 @@ enum SINK_STATES
   S_TOP_CONFIGURED_IDLE,          // 4
   S_TOP_CONFIGURED_PLAY,          // 5
   S_TOP_CONFIGURED_SILENCE,       // 6
+  S_TOP_CONFIGURED_PRIMED,
 };
 
 int SINK_parentStates[] = {
@@ -238,7 +287,564 @@ int SINK_parentStates[] = {
     2, //TOP_CONFIGURED_IDLE
     2, //TOP_CONFIGURED_PLAY
     2, //TOP_CONFIGURED_SILENCE
+    2, //TOP_CONFIGURED_PRIMED
 };
+
+namespace ActiveAE
+{
+// Set by CActiveAE::OnLostDisplay before the sink is unconfigured: a prime written
+// now would be discarded by the modeset and only delays it.
+std::atomic<bool> g_startupPrimeAbort{false};
+// Bumped by CActiveAE before a synchronous sink PAUSE/FLUSH/UNCONFIGURE so a running
+// prime yields within one burst instead of outlasting the sender's 2 s timeout.
+std::atomic<unsigned int> g_startupPrimeCancel{0};
+} // namespace ActiveAE
+
+namespace
+{
+bool g_startupPrimePending = false;
+
+struct SilenceParams
+{
+  AVCodecID codec = AV_CODEC_ID_NONE;
+  uint64_t layout = 0;
+  int64_t bitrate = 0;
+};
+
+uint64_t Ac3Layout(unsigned int acmod, bool lfe)
+{
+  static const uint64_t layouts[8] = {AV_CH_LAYOUT_STEREO,  AV_CH_LAYOUT_MONO,
+                                      AV_CH_LAYOUT_STEREO,  AV_CH_LAYOUT_SURROUND,
+                                      AV_CH_LAYOUT_2_1,     AV_CH_LAYOUT_4POINT0,
+                                      AV_CH_LAYOUT_2_2,     AV_CH_LAYOUT_5POINT0};
+  return layouts[acmod & 7] | (lfe ? AV_CH_LOW_FREQUENCY : 0);
+}
+
+// Silence parameters matching the first (independent) AC-3/E-AC-3 frame of the payload.
+bool ParseSilenceParams(const uint8_t* d, unsigned int size, unsigned int rate, SilenceParams& out)
+{
+  if (size < 8 || d[0] != 0x0B || d[1] != 0x77)
+    return false;
+  const unsigned int bsid = d[5] >> 3;
+  if (bsid <= 10)
+  {
+    static const int kbps[19] = {32,  40,  48,  56,  64,  80,  96,  112, 128, 160,
+                                 192, 224, 256, 320, 384, 448, 512, 576, 640};
+    const unsigned int frmsizecod = d[4] & 0x3F;
+    if (frmsizecod >= 38)
+      return false;
+    const unsigned int acmod = d[6] >> 5;
+    unsigned int bit = 3; // bits consumed in d[6]
+    if ((acmod & 1) && acmod != 1)
+      bit += 2;
+    if (acmod & 4)
+      bit += 2;
+    if (acmod == 2)
+      bit += 2;
+    const uint16_t w = (d[6] << 8) | d[7];
+    const bool lfe = (w >> (15 - bit)) & 1;
+    out = {AV_CODEC_ID_AC3, Ac3Layout(acmod, lfe), kbps[frmsizecod >> 1] * 1000LL};
+    return true;
+  }
+  if (bsid > 16)
+    return false;
+  const unsigned int frmsiz = ((d[2] & 0x07) << 8) | d[3];
+  const unsigned int fscod = d[4] >> 6;
+  const unsigned int numblkscod = (d[4] >> 4) & 3;
+  static const int blocks[4] = {1, 2, 3, 6};
+  const int nblk = fscod == 3 ? 6 : blocks[numblkscod];
+  const unsigned int acmod = (d[4] >> 1) & 7;
+  const bool lfe = d[4] & 1;
+  const int64_t bytes = (frmsiz + 1) * 2LL;
+  out = {AV_CODEC_ID_EAC3, Ac3Layout(acmod, lfe), bytes * 8 * rate / (256 * nblk)};
+  return true;
+}
+
+std::vector<std::vector<uint8_t>> EncodeSilence(const SilenceParams& p, unsigned int rate,
+                                                unsigned int count)
+{
+  std::vector<std::vector<uint8_t>> frames;
+  const AVCodec* codec = avcodec_find_encoder(p.codec);
+  AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
+  AVFrame* frame = av_frame_alloc();
+  AVPacket* pkt = av_packet_alloc();
+  if (ctx && frame && pkt)
+  {
+    ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    ctx->sample_rate = rate;
+    ctx->bit_rate = p.bitrate;
+    av_channel_layout_from_mask(&ctx->ch_layout, p.layout);
+    if (avcodec_open2(ctx, codec, nullptr) == 0)
+    {
+      frame->nb_samples = ctx->frame_size;
+      frame->format = ctx->sample_fmt;
+      frame->sample_rate = rate;
+      av_channel_layout_copy(&frame->ch_layout, &ctx->ch_layout);
+      if (av_frame_get_buffer(frame, 0) == 0)
+      {
+        av_samples_set_silence(frame->extended_data, 0, frame->nb_samples,
+                               ctx->ch_layout.nb_channels, ctx->sample_fmt);
+        for (int64_t i = 0; frames.size() < count && i < count + 8; ++i)
+        {
+          frame->pts = i * frame->nb_samples;
+          if (avcodec_send_frame(ctx, frame) < 0)
+            break;
+          while (frames.size() < count && avcodec_receive_packet(ctx, pkt) == 0)
+          {
+            frames.emplace_back(pkt->data, pkt->data + pkt->size);
+            av_packet_unref(pkt);
+          }
+        }
+      }
+    }
+    else
+      CLog::Log(LOGWARNING, "ActiveAESink - startup silence encoder open failed");
+  }
+  av_packet_free(&pkt);
+  av_frame_free(&frame);
+  avcodec_free_context(&ctx);
+  return frames;
+}
+// TrueHD has no on-device encoder, so its silence is built from silent 48 kHz 5.1 TrueHD
+// access units and assembled into MAT frames exactly as the passthrough codec does.
+
+constexpr uint8_t MAT_START_CODE[20] = {0x07, 0x9E, 0x00, 0x03, 0x84, 0x01, 0x01,
+                                        0x01, 0x80, 0x00, 0x56, 0xA5, 0x3B, 0xF4,
+                                        0x81, 0x83, 0x49, 0x80, 0x77, 0xE0};
+
+// Timeline used when the content's first access unit cannot be found.
+constexpr uint16_t TRUEHD_SILENCE_TIMING = 0xFFD8;
+// 2.2 s, the length of the silence the prime was first measured with.
+constexpr size_t TRUEHD_SILENCE_UNITS = 2640;
+
+// Reads input_timing of the first access unit in the content's first MAT frame, and the
+// offset of that unit. content starts with the IEC 61937 burst header the passthrough
+// codec reserves.
+bool FindTrueHDContentTiming(const uint8_t* content,
+                             unsigned int contentSize,
+                             uint16_t& first,
+                             unsigned int& unit)
+{
+  constexpr unsigned int mat = 8;
+  if (!content || contentSize < mat + 28 ||
+      memcmp(content + mat, MAT_START_CODE, sizeof(MAT_START_CODE)) != 0)
+    return false;
+  // A frame that is not the stream's first may begin with padding of the previous unit.
+  unsigned int au = mat + sizeof(MAT_START_CODE);
+  while (au + 8 <= contentSize && content[au] == 0 && content[au + 1] == 0)
+    au += 2;
+  if (au + 8 > contentSize || memcmp(content + au + 4, "\xF8\x72\x6F\xBA", 4) != 0)
+    return false;
+  first = static_cast<uint16_t>(content[au + 2] << 8 | content[au + 3]);
+  unit = au;
+  return true;
+}
+
+std::vector<std::vector<uint8_t>> LoadTrueHDSilence(std::string& source,
+                                                    const uint8_t* content,
+                                                    unsigned int contentSize,
+                                                    unsigned int codecMs)
+{
+  std::vector<std::vector<uint8_t>> out;
+  // TrueHD decoders restart (re-muting for most of a second) at the content's first restart
+  // header unless the silence ran on the same timeline, so the units sent end one unit
+  // before the content's first unit, with input and output timing both on that timeline.
+  // Each 20 ms MAT frame carries 24 units of 40 samples (48 kHz); only whole MAT bursts
+  // are written, and the packer needs the next frame's units to emit the last one.
+  const size_t sent = AEStartupPrime::TrueHDPrimeUnits(codecMs);
+  uint16_t first = 0;
+  unsigned int unit = 0;
+  const bool timed = FindTrueHDContentTiming(content, contentSize, first, unit);
+  const size_t units = timed ? sent : 0;
+  const size_t total = std::max(TRUEHD_SILENCE_UNITS, sent + 24);
+  const uint16_t start = timed ? static_cast<uint16_t>(first - 40 * sent) : TRUEHD_SILENCE_TIMING;
+  // The built-in units are 5.1. Content with more substreams (7.1, Atmos) gets silence in
+  // its own layout, or receivers relock when the content's own layout arrives.
+  AEStartupPrime::TrueHDLayout layout;
+  const bool own = timed &&
+                   AEStartupPrime::ParseTrueHDLayout(content + unit, contentSize - unit, layout) &&
+                   layout.substreams.size() > 2;
+  std::vector<uint8_t> data;
+  if (own)
+  {
+    for (size_t k = 0; k < total; ++k)
+      AEStartupPrime::AppendTrueHDSilenceUnit(data, layout, k,
+                                              static_cast<uint16_t>(start + 40 * k));
+  }
+  else
+    data = AEStartupPrime::MakeTrueHDSilence(total, start);
+  source = own ? fmt::format("generated layout substreams={}", layout.substreams.size())
+               : "generated";
+  CAEStreamParser parser;
+  parser.SetSyncFamily(CAEStreamParser::SyncFamily::TrueHD);
+  CPackerMAT mat;
+  uint8_t* buf = nullptr;
+  unsigned int cap = 0;
+  size_t off = 0;
+  while (off < data.size())
+  {
+    unsigned int size = cap;
+    // The parser emits at most one packet per call, so feed no more than the
+    // smallest unit per call or it buffers units it never returns.
+    const unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(16, data.size() - off));
+    const int used = parser.AddData(data.data() + off, chunk, &buf, &size);
+    cap = std::max(cap, size);
+    if (used <= 0 && size == 0)
+      break;
+    off += std::max(used, 0);
+    if (size > 0 && mat.PackTrueHD(buf, size))
+      out.push_back(mat.GetOutputFrame());
+  }
+  delete[] buf;
+  source += fmt::format(" bytes={} retimed_to={} units={}", data.size(),
+                        units ? std::to_string(first) : "none", units);
+  return out;
+}
+} // unnamed namespace
+
+void CActiveAESink::TrueHDPause::Track(const uint8_t* f, unsigned int size)
+{
+  // Payload regions of a MAT frame behind the IEC header: start code, middle code, end code.
+  constexpr unsigned int start = 8 + 20, middle = 30708 + 8, end = 61440 - 24;
+  if (size != 61440 || memcmp(f + 8, MAT_START_CODE, sizeof(MAT_START_CODE)) != 0)
+  {
+    Untrack();
+    return;
+  }
+  unsigned int from = start;
+  if (!synced)
+  {
+    // Resynchronise on a major sync unit.
+    unsigned int p = start;
+    for (; p + 8 <= end; p += 2)
+      if (!(p >= middle - 4 && p < middle + 12) && f[p + 4] == 0xF8 && f[p + 5] == 0x72 &&
+          f[p + 6] == 0x6F && f[p + 7] == 0xBA)
+        break;
+    if (p + 8 > end)
+      return;
+    synced = true;
+    hdrHave = 0;
+    left = 0;
+    from = p;
+  }
+  const unsigned int regions[2][2] = {{start, middle}, {middle + 12, end}};
+  for (const auto& r : regions)
+  {
+    unsigned int p = std::max(r[0], from);
+    while (p < r[1])
+    {
+      if (left > 0)
+      {
+        const size_t n = std::min<size_t>(left, r[1] - p);
+        p += static_cast<unsigned int>(n);
+        left -= n;
+        continue;
+      }
+      if (hdrHave == 0 && p + 1 < r[1] && f[p] == 0 && f[p + 1] == 0)
+      {
+        p += 2;
+        continue;
+      }
+      hdr[hdrHave++] = f[p++];
+      if (hdrHave < 4)
+        continue;
+      hdrHave = 0;
+      // The header check nibble also covers the substream directory, so units are validated
+      // by their length and by input_timing moving forward by a plausible step (~40 at 48 kHz).
+      const size_t len = static_cast<size_t>((hdr[0] << 8 | hdr[1]) & 0xfff) * 2;
+      const uint16_t timing = static_cast<uint16_t>(hdr[2] << 8 | hdr[3]);
+      const uint16_t step = static_cast<uint16_t>(timing - last);
+      if (len < 8 || (valid && (step == 0 || step > 255)))
+      {
+        Untrack();
+        return;
+      }
+      last = timing;
+      valid = true;
+      left = len - 4;
+      // A major sync unit wholly inside this region gives the layout pause silence uses.
+      if (p >= r[0] + 4 && p + 4 <= r[1] && f[p] == 0xF8 && f[p + 1] == 0x72 &&
+          f[p + 2] == 0x6F && f[p + 3] == 0xBA)
+      {
+        AEStartupPrime::TrueHDLayout l;
+        if (AEStartupPrime::ParseTrueHDLayout(f + p - 4, r[1] - (p - 4), l))
+        {
+          layout = std::move(l);
+          hasLayout = true;
+        }
+      }
+    }
+  }
+}
+
+bool CActiveAESink::PackTrueHDPauseSilence()
+{
+  // The built-in silence is 48 kHz 5.1, and content with more substreams (7.1, Atmos) gets
+  // silence in its own layout. Receivers relock when the layout changes (with 7.1 and Atmos
+  // that loses more audio on resume than the pause bursts do), so other content keeps those.
+  if (!m_thdPause || m_sinkFormat.m_streamInfo.m_sampleRate != 48000)
+    return false;
+  TrueHDPause& t = *m_thdPause;
+  const bool own = t.hasLayout && t.layout.substreams.size() > 2;
+  if (!own && m_sinkFormat.m_streamInfo.m_channels != 6)
+    return false;
+  if (!t.active && !t.valid)
+    return false;
+  if (!t.active)
+  {
+    t.active = true;
+    t.mat.Reset();
+    t.next = 0;
+    t.timing = t.last;
+    CLog::Log(LOGINFO,
+              "ActiveAESink - pause truehd silence from timing={} channels={} substreams={}",
+              t.timing, m_sinkFormat.m_streamInfo.m_channels,
+              own ? t.layout.substreams.size() : 2);
+  }
+  std::vector<uint8_t> frame = t.mat.GetOutputFrame();
+  for (int i = 0; frame.empty() && i < 256; ++i)
+  {
+    // Built per unit so restart output_timing follows the content's timeline too.
+    std::vector<uint8_t> unit;
+    t.timing += 40;
+    if (own)
+      AEStartupPrime::AppendTrueHDSilenceUnit(unit, t.layout, t.next, t.timing);
+    else
+      AEStartupPrime::AppendTrueHDSilenceUnit(unit, t.next, t.timing);
+    t.next = (t.next + 1) % 16;
+    if (t.mat.PackTrueHD(unit.data(), static_cast<int>(unit.size())))
+      frame = t.mat.GetOutputFrame();
+  }
+  if (frame.empty())
+    return false;
+  m_packer->Reset();
+  m_packer->Pack(m_sinkFormat.m_streamInfo, frame.data(), static_cast<int>(frame.size()));
+  return m_packer->GetSize() > 0;
+}
+
+bool CActiveAESink::StartBridge(unsigned int streamId)
+{
+  using namespace std::chrono;
+  if (m_bridgeActive)
+    return true;
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  if (!settings || !settings->GetBool(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME))
+  {
+    ClearBridgeSource();
+    return false;
+  }
+  const auto age = steady_clock::now() - m_bridgeSaved;
+  const bool sameStream = m_bridgeStreamId == streamId;
+  const bool frameUsable = sameStream && !m_bridgeFrame.empty() &&
+                           m_requestedFormat.m_streamInfo.m_type == m_bridgeFrameType &&
+                           steady_clock::now() - m_bridgeFrameSaved < 10s;
+  const bool silenceUsable = sameStream && !m_bridgeSilence.empty() &&
+                             m_requestedFormat.m_streamInfo.m_type == m_bridgeType && age <= 5s;
+  // The bridge packs IEC 61937 bursts; a sink that takes native RAW has no packer.
+  if ((!silenceUsable && !frameUsable) || m_sink || m_state != S_TOP_UNCONFIGURED ||
+      m_requestedFormat.m_dataFormat != AE_FMT_RAW || !NeedIECPacking())
+  {
+    CLog::Log(LOGINFO,
+              "ActiveAESink - display-switch bridge unavailable (silence={} state={} "
+              "same_stream={})",
+              m_bridgeSilence.size(), m_state, sameStream);
+    if (sameStream)
+      m_bridgeSilence.clear();
+    else
+      ClearBridgeSource();
+    return false;
+  }
+  m_extError = false;
+  OpenSink();
+  if (m_extError || !m_sink || !m_needIecPack || !m_packer)
+  {
+    CLog::Log(LOGWARNING, "ActiveAESink - display-switch bridge could not open the sink");
+    m_bridgeSilence.clear();
+    if (m_sink)
+    {
+      m_sink->Deinitialize();
+      m_sink.reset();
+    }
+    m_state = S_TOP_UNCONFIGURED;
+    return false;
+  }
+  std::string source = "prime";
+  if (!silenceUsable)
+  {
+    m_bridgeSilence = MakeBridgeSilence(source);
+    m_bridgeType = m_bridgeFrameType;
+    if (m_bridgeSilence.empty())
+    {
+      CLog::Log(LOGINFO, "ActiveAESink - display-switch bridge unavailable (source={})", source);
+      m_sink->Deinitialize();
+      m_sink.reset();
+      m_state = S_TOP_UNCONFIGURED;
+      return false;
+    }
+  }
+  m_bridgeActive = true;
+  m_bridgeKept = false;
+  m_bridgeIndex = 0;
+  m_bridgeFrames = 0;
+  m_bridgeStart = steady_clock::now();
+  m_state = S_TOP_CONFIGURED_IDLE;
+  m_extTimeout = 0ms;
+  CLog::Log(LOGINFO,
+            "ActiveAESink - display-switch bridge started type={} frames={} source={} saved_ago_ms={}",
+            static_cast<int>(m_bridgeType), m_bridgeSilence.size(), source,
+            duration_cast<milliseconds>(silenceUsable ? age : steady_clock::now() - m_bridgeFrameSaved)
+                .count());
+  return true;
+}
+
+std::vector<std::vector<uint8_t>> CActiveAESink::MakeBridgeSilence(std::string& source)
+{
+  std::vector<std::vector<uint8_t>> silence;
+  constexpr unsigned int ms = 1000;
+  const unsigned int rate = m_sinkFormat.m_streamInfo.m_sampleRate;
+  uint8_t* frame = m_bridgeFrame.data();
+  const unsigned int bytes = static_cast<unsigned int>(m_bridgeFrame.size());
+  if (AEStartupPrime::IsDtsType(m_bridgeFrameType))
+  {
+    std::vector<uint8_t> f;
+    if (AEStartupPrime::MakeDtsSilence(frame, bytes, m_bridgeFrameLE, f))
+    {
+      silence.assign(AEStartupPrime::DtsPrimeFrames(rate, ms), f);
+      source = "frame-dts";
+    }
+    else
+      source = "frame-dts-unsupported";
+  }
+  else if (m_bridgeFrameType == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+  {
+    if (rate == 48000)
+      silence = LoadTrueHDSilence(source, frame, bytes, ms);
+    else
+      source = "frame-truehd-rate";
+  }
+  else if (m_bridgeFrameType == CAEStreamInfo::STREAM_TYPE_EAC3 &&
+           m_sinkFormat.m_streamInfo.m_repeat > 1)
+  {
+    source = "frame-eac3-repeat";
+  }
+  else
+  {
+    SilenceParams params;
+    if (ParseSilenceParams(frame, bytes, rate, params))
+    {
+      silence = EncodeSilence(params, rate, (ms + 31) / 32);
+      source = "frame-encoder";
+    }
+    else
+      source = "frame-unparsed";
+  }
+  return silence;
+}
+
+bool CActiveAESink::WriteBridgeBurst()
+{
+  using namespace std::chrono;
+  if (!m_sink || m_bridgeSilence.empty() || steady_clock::now() - m_bridgeStart > 8s)
+  {
+    const bool kept = m_bridgeKept;
+    StopBridge("timeout");
+    if (!kept && m_sink)
+    {
+      // No display reset took the sink over: release the device the bridge was holding.
+      m_sink->Deinitialize();
+      m_sink.reset();
+    }
+    return false;
+  }
+  auto& frame = m_bridgeSilence[m_bridgeIndex++ % m_bridgeSilence.size()];
+  m_packer->Reset();
+  m_packer->Pack(m_sinkFormat.m_streamInfo, frame.data(), static_cast<int>(frame.size()));
+  const unsigned int bytes = m_packer->GetSize();
+  if (bytes == 0)
+    return true; // E-AC-3 accumulates frames into one burst
+  uint8_t* packed = m_packer->GetBuffer();
+  if (m_swapState == CHECK_SWAP)
+    SwapInit(&m_sampleOfSilence);
+  if (m_swapState == NEED_BYTESWAP)
+    Endian_Swap16_buf(reinterpret_cast<uint16_t*>(packed), reinterpret_cast<uint16_t*>(packed),
+                      bytes / 2);
+  const unsigned int total = bytes / m_sinkFormat.m_frameSize;
+  unsigned int offset = 0;
+  int retry = 0;
+  while (offset < total)
+  {
+    const unsigned int n = std::min(total - offset, m_sinkFormat.m_frames);
+    const unsigned int w = m_sink->AddPackets(&packed, n, offset);
+    if (w > n || (w == 0 && ++retry > 4))
+    {
+      CLog::Log(LOGERROR, "ActiveAESink - display-switch bridge write failed");
+      StopBridge("write-failed");
+      m_packer->Reset();
+      m_sink->Deinitialize();
+      m_sink.reset();
+      return false;
+    }
+    if (w == 0)
+    {
+      CThread::Sleep(milliseconds(500 * m_sinkFormat.m_frames / m_sinkFormat.m_sampleRate));
+      continue;
+    }
+    offset += w;
+  }
+  m_packer->Reset();
+  m_bridgeFrames += total;
+  return true;
+}
+
+void CActiveAESink::StopBridge(const char* reason)
+{
+  if (!m_bridgeActive)
+    return;
+  m_bridgeActive = false;
+  m_bridgeKept = false;
+  ClearBridgeSource();
+  CLog::Log(LOGINFO, "ActiveAESink - display-switch bridge stopped ({}) after {} ms, wrote {} ms",
+            reason,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - m_bridgeStart)
+                .count(),
+            m_bridgeFrames * 1000 / std::max(1u, m_sinkFormat.m_sampleRate));
+}
+
+SinkReply CActiveAESink::MakeConfigureReply()
+{
+  SinkReply reply;
+  reply.format = m_sinkFormat;
+  //! @todo
+  //! use max raw packet size, for now use max size of an IEC packed packet
+  //! maxIECPpacket > maxRawPacket
+  //! for raw packets frameSize is set to 1
+  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+  {
+    reply.format.m_frames = MAX_IEC61937_PACKET;
+  }
+  reply.cacheTotal = m_sink->GetCacheTotal();
+  reply.latency = m_sink->GetLatency();
+  reply.hasVolume = m_sink->HasVolume();
+  m_sinkLatency = (int64_t)(reply.latency * 1000);
+  return reply;
+}
+
+void CActiveAESink::FailStartupHandoff()
+{
+  g_startupPrimePending = false;
+  m_bridgeCreditMs = 0;
+  if (!m_startupHold)
+    return;
+  m_controlPort.SendInMessage(CSinkControlProtocol::STARTUPFAILED,
+                             &m_startupRequest, sizeof(m_startupRequest));
+  m_startupHold = false;
+  if (m_state == S_TOP_CONFIGURED_PRIMED)
+  {
+    m_state = S_TOP_CONFIGURED_PLAY;
+    m_extTimeout = 0ms;
+  }
+}
 
 void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
 {
@@ -252,8 +858,59 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkControlProtocol::CONFIGURE:
+          FailStartupHandoff();
           SinkConfig *data;
           data = reinterpret_cast<SinkConfig*>(msg->data);
+          if (m_bridgeActive && m_sink && data &&
+              data->format.m_dataFormat == AE_FMT_RAW &&
+              data->format.m_streamInfo.m_type == m_requestedFormat.m_streamInfo.m_type &&
+              data->format.m_streamInfo.m_sampleRate ==
+                  m_requestedFormat.m_streamInfo.m_sampleRate &&
+              data->format.m_streamInfo.m_channels == m_requestedFormat.m_streamInfo.m_channels &&
+              *(data->device) == m_device)
+          {
+            // The display reset reconfigures the format the bridge already carries.
+            m_bridgeKept = true;
+            m_bridgeKeptAt = std::chrono::steady_clock::now();
+            m_bridgeFramesAtKeep = m_bridgeFrames;
+            m_requestedFormat.m_streamInfo = data->format.m_streamInfo;
+            m_sinkFormat.m_streamInfo = data->format.m_streamInfo;
+            m_sampleOfSilence.pkt->pause_burst_ms = m_sinkFormat.m_streamInfo.GetDuration();
+            m_stats = data->stats;
+            m_extError = false;
+            m_extSilenceTimer.Set(0ms);
+            m_extStreaming = false;
+            SetPaused(false);
+            ReturnBuffers();
+            SinkReply reply = MakeConfigureReply();
+            m_state = S_TOP_CONFIGURED_IDLE;
+            m_extTimeout = 0ms;
+            CLog::Log(LOGINFO, "ActiveAESink - display reset keeps the bridged sink");
+            msg->Reply(CSinkControlProtocol::ACC, &reply, sizeof(SinkReply));
+            return;
+          }
+          m_bridgeCreditMs = 0;
+          if (m_bridgeActive)
+          {
+            StopBridge("reconfigure");
+            if (m_sink)
+            {
+              // The bridge only queued silence; OpenSink would drain it.
+              m_sink->Deinitialize();
+              m_sink.reset();
+            }
+          }
+          // Saved silence and frames belong to the stream being replaced. A reconfigure of
+          // the same passthrough format (as between the two lost-display events of a switch)
+          // keeps them for the bridge.
+          if (!data || data->format.m_dataFormat != AE_FMT_RAW ||
+              m_requestedFormat.m_dataFormat != AE_FMT_RAW ||
+              data->format.m_streamInfo.m_type != m_requestedFormat.m_streamInfo.m_type ||
+              CAEBitstreamPacker::GetOutputRate(data->format.m_streamInfo) !=
+                  CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo) ||
+              CAEBitstreamPacker::GetOutputChannelMap(data->format.m_streamInfo).Count() !=
+                  CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo).Count())
+            ClearBridgeSource();
           if (data)
           {
             m_requestedFormat = data->format;
@@ -263,27 +920,15 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           m_extError = false;
           m_extSilenceTimer.Set(0ms);
           m_extStreaming = false;
+          SetPaused(false);
           ReturnBuffers();
           OpenSink();
 
           if (!m_extError)
           {
-            SinkReply reply;
-            reply.format = m_sinkFormat;
-            //! @todo
-            //! use max raw packet size, for now use max size of an IEC packed packet
-            //! maxIECPpacket > maxRawPacket
-            //! for raw packets frameSize is set to 1
-            if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
-            {
-              reply.format.m_frames = MAX_IEC61937_PACKET;
-            }
-            reply.cacheTotal = m_sink->GetCacheTotal();
-            reply.latency = m_sink->GetLatency();
-            reply.hasVolume = m_sink->HasVolume();
+            SinkReply reply = MakeConfigureReply();
             m_state = S_TOP_CONFIGURED_IDLE;
             m_extTimeout = 10s;
-            m_sinkLatency = (int64_t)(reply.latency * 1000);
             msg->Reply(CSinkControlProtocol::ACC, &reply, sizeof(SinkReply));
           }
           else
@@ -294,19 +939,54 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::UNCONFIGURE:
+        {
+          FailStartupHandoff();
+          SetPaused(false);
           ReturnBuffers();
+          m_bridgeCreditMs = 0;
+          const bool bridging = m_bridgeActive;
+          if (bridging)
+            StopBridge("unconfigure");
           if (m_sink)
           {
-            m_sink->Drain();
+            // A bridge only queued silence.
+            if (!bridging)
+              m_sink->Drain();
             m_sink->Deinitialize();
             m_sink.reset();
           }
           m_state = S_TOP_UNCONFIGURED;
           msg->Reply(CSinkControlProtocol::ACC);
           return;
+        }
+
+        case CSinkControlProtocol::BRIDGE:
+          if (!msg->data)
+            return;
+          StartBridge(*reinterpret_cast<const unsigned int*>(msg->data));
+          return;
 
         case CSinkControlProtocol::FLUSH:
+          FailStartupHandoff();
+          if (m_state == S_TOP_CONFIGURED_PRIMED)
+          {
+            m_state = S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = 0ms;
+          }
           ReturnBuffers();
+          msg->Reply(CSinkControlProtocol::ACC);
+          return;
+
+        case CSinkControlProtocol::PAUSE:
+          FailStartupHandoff();
+          if (m_state == S_TOP_CONFIGURED_PRIMED)
+          {
+            m_state = S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = 0ms;
+          }
+          ReturnBuffers(true);
+          // Arm before STREAMING(false) and PAUSED(true) follow, so no gap precedes the bridge.
+          m_pauseBridge = true;
           msg->Reply(CSinkControlProtocol::ACC);
           return;
 
@@ -317,11 +997,24 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::STREAMING:
+          if (*(bool*)msg->data && !m_extPaused)
+            ResetStreamState();
           m_extStreaming = *(bool*)msg->data;
+          if (m_extStreaming)
+            m_extPaused = false;
+          return;
+
+        case CSinkControlProtocol::PAUSED:
+          SetPaused(*(bool*)msg->data);
           return;
 
         case CSinkControlProtocol::SETSILENCETIMEOUT:
           m_silenceTimeOut = std::chrono::minutes(*reinterpret_cast<int*>(msg->data));
+          if (m_extPaused)
+          {
+            SetSilenceTimer();
+            m_extTimeout = 0ms;
+          }
           return;
 
         case CSinkControlProtocol::SETNOISETYPE:
@@ -388,13 +1081,136 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
       {
         switch (signal)
         {
-        case CSinkControlProtocol::STREAMING:
-          m_extStreaming = *(bool*)msg->data;
-          SetSilenceTimer();
-          if (!m_extSilenceTimer.IsTimePast())
+        case CSinkControlProtocol::STARTUPDELAY:
+        {
+          // A bridge the display reset kept has carried the receiver on the new mode since
+          // the reset: credit only that part against the prime. The receiver can re-acquire
+          // the stream when the video mode changes, so bridging before the reset doesn't
+          // count. A bridge that was not kept carried a link the reset broke again. The
+          // credit is bounded by the silence written since the reset, and is dropped below
+          // when the transport is not running at the handoff.
+          if (m_bridgeActive && m_bridgeKept)
           {
+            const auto playedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - m_bridgeKeptAt)
+                                      .count();
+            const uint64_t writtenMs = (m_bridgeFrames - m_bridgeFramesAtKeep) * 1000ULL /
+                                       std::max(1u, m_sinkFormat.m_sampleRate);
+            m_bridgeCreditMs = static_cast<unsigned int>(
+                std::min<uint64_t>(writtenMs, static_cast<uint64_t>(std::max<int64_t>(0, playedMs))));
+          }
+          StopBridge("startup");
+          AEDelayStatus status;
+          if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND &&
+              m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+          {
+            // A sink suspended after idling is reopened here, as the first sample would
+            // reopen it; the transport is then started below.
+            CLog::Log(LOGINFO, "ActiveAESink - reopening suspended sink for startup");
+            m_extError = false;
+            OpenSink();
+            if (m_extError)
+            {
+              m_bridgeCreditMs = 0;
+              m_state = S_TOP_UNCONFIGURED;
+              CLog::Log(LOGWARNING, "ActiveAESink - startup handoff unavailable");
+              msg->Reply(CSinkControlProtocol::ERR);
+              return;
+            }
+            m_state = S_TOP_CONFIGURED_IDLE;
+            m_extTimeout = 0ms;
+          }
+          const bool native =
+              m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_sink;
+          bool ready = native && m_sink->GetStartupDelay(status);
+          if (!ready)
+            // The bridge's link was lost, or its position is unknown.
+            m_bridgeCreditMs = 0;
+          if (native && !ready)
+          {
+            // A sink configured again during startup - after a display reset - may not have
+            // started its transport yet, or let it run dry. One burst of silence restarts it,
+            // as when the first sample reaches an idle sink.
+            CLog::Log(LOGINFO, "ActiveAESink - restarting transport for startup, state {}",
+                      m_state);
+            OutputSamples(&m_sampleOfSilence);
+            if (m_extError)
+            {
+              m_sink->Deinitialize();
+              m_sink.reset();
+              m_state = S_TOP_CONFIGURED_SUSPEND;
+              m_extTimeout = 0ms;
+            }
+            else
+            {
+              if (m_state == S_TOP_CONFIGURED_IDLE || m_state == S_TOP_CONFIGURED_SILENCE)
+              {
+                m_state = S_TOP_CONFIGURED_PLAY;
+                m_extTimeout = 0ms;
+              }
+              ready = m_sink->GetStartupDelay(status);
+            }
+          }
+          if (ready)
+          {
+            // Keep this native queue position stable until the first real burst is submitted.
+            m_startupHold = true;
+            g_startupPrimePending = true;
+            m_startupRequest = *reinterpret_cast<const StartupRequest*>(msg->data);
+            m_startupDeadline.Set(2s);
+            m_state = S_TOP_CONFIGURED_PRIMED;
+            m_extTimeout = m_startupDeadline.GetTimeLeft();
+            msg->Reply(CSinkControlProtocol::ACC);
+          }
+          else
+          {
+            m_bridgeCreditMs = 0;
+            CLog::Log(LOGWARNING, "ActiveAESink - startup handoff unavailable");
+            msg->Reply(CSinkControlProtocol::ERR);
+          }
+          return;
+        }
+        case CSinkControlProtocol::CANCELSTARTUP:
+          if (*reinterpret_cast<const uint64_t*>(msg->data) != m_startupRequest.epoch)
+            return;
+          g_startupPrimePending = false;
+          m_bridgeCreditMs = 0;
+          // Only a live hold returns to PLAY: after a failed handoff the sink may already
+          // be suspended without m_sink, or idle/silent, and must keep that state.
+          if (m_startupHold && m_state == S_TOP_CONFIGURED_PRIMED)
+          {
+            m_state = S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = 0ms;
+          }
+          m_startupHold = false;
+          return;
+        case CSinkControlProtocol::STREAMING:
+          if (*(bool*)msg->data && !m_extPaused)
+            ResetStreamState();
+          m_extStreaming = *(bool*)msg->data;
+          if (!m_extStreaming)
+            FailStartupHandoff();
+          if (m_extStreaming)
+            m_extPaused = false;
+          SetSilenceTimer();
+          // A bridge the display reset kept carries the receiver until the restarted
+          // startup credits it.
+          if (!m_extSilenceTimer.IsTimePast() &&
+              !(m_bridgeActive && m_bridgeKept && m_state == S_TOP_CONFIGURED_IDLE))
+          {
+            StopBridge("streaming");
             m_state = S_TOP_CONFIGURED_SILENCE;
           }
+          m_extTimeout = 0ms;
+          return;
+        case CSinkControlProtocol::PAUSED:
+          SetPaused(*(bool*)msg->data);
+          if (m_extPaused)
+            FailStartupHandoff();
+          SetSilenceTimer();
+          if (!m_extSilenceTimer.IsTimePast() &&
+              !(m_bridgeActive && m_bridgeKept && m_state == S_TOP_CONFIGURED_IDLE))
+            m_state = S_TOP_CONFIGURED_SILENCE;
           m_extTimeout = 0ms;
           return;
         case CSinkControlProtocol::VOLUME:
@@ -430,6 +1246,14 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           CSampleBuffer *samples;
           unsigned int delay;
           samples = *((CSampleBuffer**)msg->data);
+          // A kept bridge waits for the restarted stream's STARTUPDELAY. The muted,
+          // empty buffers the engine flushes out first carry no audio and must not end it.
+          if (m_bridgeActive && m_bridgeKept && samples->pkt->nb_samples == 0)
+          {
+            msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+            return;
+          }
+          StopBridge("sample");
           delay = OutputSamples(samples);
           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
           if (m_extError)
@@ -441,8 +1265,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           }
           else
           {
-            m_state = S_TOP_CONFIGURED_PLAY;
-            m_extTimeout = std::chrono::milliseconds(delay / 2);
+            m_state = m_startupHold ? S_TOP_CONFIGURED_PRIMED : S_TOP_CONFIGURED_PLAY;
+            m_extTimeout = m_startupHold ? m_startupDeadline.GetTimeLeft()
+                                        : std::chrono::milliseconds(delay / 2);
             m_extSilenceTimer.Set(m_extSilenceTimeout);
           }
           return;
@@ -458,7 +1283,16 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkControlProtocol::STREAMING:
+          if (*(bool*)msg->data && !m_extPaused)
+            ResetStreamState();
           m_extStreaming = *(bool*)msg->data;
+          if (m_extStreaming)
+            m_extPaused = false;
+          SetSilenceTimer();
+          m_extTimeout = 0ms;
+          return;
+        case CSinkControlProtocol::PAUSED:
+          SetPaused(*(bool*)msg->data);
           SetSilenceTimer();
           m_extTimeout = 0ms;
           return;
@@ -514,6 +1348,16 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkDataProtocol::SAMPLE:
+          if (m_bridgeActive && m_bridgeKept &&
+              (*reinterpret_cast<CSampleBuffer**>(msg->data))->pkt->nb_samples == 0)
+          {
+            // See S_TOP_CONFIGURED: an empty buffer must not end a kept bridge.
+            CSampleBuffer* empty = *reinterpret_cast<CSampleBuffer**>(msg->data);
+            msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &empty, sizeof(CSampleBuffer*));
+            return;
+          }
+          if (m_bridgeActive)
+            StopBridge("sample");
           OutputSamples(&m_sampleOfSilence);
           m_state = S_TOP_CONFIGURED_PLAY;
           m_extTimeout = 0ms;
@@ -528,6 +1372,33 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CSinkControlProtocol::TIMEOUT:
+          if (m_bridgeActive)
+          {
+            const bool kept = m_bridgeKept;
+            if (WriteBridgeBurst())
+            {
+              m_extTimeout = 0ms;
+              return;
+            }
+            if (!m_sink)
+            {
+              // A kept bridge's sink is configured for the stream: reopen it as after idling,
+              // so samples and the startup handoff are still handled.
+              m_state = kept ? S_TOP_CONFIGURED_SUSPEND : S_TOP_UNCONFIGURED;
+              m_extTimeout = kept ? 0ms : 1s;
+              return;
+            }
+            // A pause during the kept bridge keeps its transport, as a pause does.
+            SetSilenceTimer();
+            if (!m_extSilenceTimer.IsTimePast())
+            {
+              m_state = S_TOP_CONFIGURED_SILENCE;
+              m_extTimeout = 0ms;
+              return;
+            }
+            m_extTimeout = 10s;
+            return;
+          }
           m_sink->Deinitialize();
           m_sink.reset();
           m_state = S_TOP_CONFIGURED_SUSPEND;
@@ -563,6 +1434,22 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         default:
           break;
         }
+      }
+      break;
+
+    case S_TOP_CONFIGURED_PRIMED:
+      if (port == nullptr && signal == CSinkControlProtocol::TIMEOUT)
+      {
+        if (!m_startupDeadline.IsTimePast())
+        {
+          m_extTimeout = m_startupDeadline.GetTimeLeft();
+          return;
+        }
+        CLog::Log(LOGERROR, "ActiveAESink - startup payload handoff timed out");
+        FailStartupHandoff();
+        m_state = S_TOP_CONFIGURED_SILENCE;
+        m_extTimeout = 0ms;
+        return;
       }
       break;
 
@@ -912,6 +1799,8 @@ void CActiveAESink::OpenSink()
     if (m_needIecPack)
     {
       m_packer = std::make_unique<CAEBitstreamPacker>();
+      m_thdPause = std::make_unique<TrueHDPause>();
+      m_lsbDetector = std::make_unique<CAEDtsLsbDetector>();
       m_requestedFormat.m_sampleRate = CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo);
       m_requestedFormat.m_channelLayout = CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo);
     }
@@ -1002,7 +1891,7 @@ void CActiveAESink::OpenSink()
   m_swapState = CHECK_SWAP;
 }
 
-void CActiveAESink::ReturnBuffers()
+void CActiveAESink::ReturnBuffers(bool preserve)
 {
   Message *msg = nullptr;
   CSampleBuffer *samples;
@@ -1011,7 +1900,8 @@ void CActiveAESink::ReturnBuffers()
     if (msg->signal == CSinkDataProtocol::SAMPLE)
     {
       samples = *((CSampleBuffer**)msg->data);
-      msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+      msg->Reply(preserve ? CSinkDataProtocol::PAUSEDSAMPLE : CSinkDataProtocol::RETURNSAMPLE,
+                 &samples, sizeof(CSampleBuffer*));
     }
     msg->Release();
   }
@@ -1028,6 +1918,171 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
   unsigned int written = 0;
   AEDelayStatus status;
 
+  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_startupHold &&
+      g_startupPrimePending && frames > 0)
+  {
+    g_startupPrimePending = false;
+    // The player only arms the hold for AC-3/E-AC-3/DTS/TrueHD when the opt-in setting is on;
+    // the sink re-checks the type so no other format is ever primed.
+    unsigned int codecMs = 0;
+    if (AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type))
+    {
+      const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+      codecMs = AEStartupPrime::ClampPrimeMs(
+          settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS)
+                   : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS));
+      // A display switch that closes the sink later in this start can bridge from it.
+      m_bridgeFrame.assign(buffer[0], buffer[0] + frames);
+      m_bridgeFrameType = m_sinkFormat.m_streamInfo.m_type;
+      m_bridgeFrameLE = m_sinkFormat.m_streamInfo.m_dataIsLE;
+      m_bridgeFrameSaved = std::chrono::steady_clock::now();
+      if (m_bridgeStreamId != m_startupRequest.streamId)
+        m_bridgeSilence.clear();
+      m_bridgeStreamId = m_startupRequest.streamId;
+    }
+    if (m_bridgeCreditMs > 0)
+    {
+      // The kept display-switch bridge has carried the receiver on the new mode.
+      codecMs = codecMs > m_bridgeCreditMs ? codecMs - m_bridgeCreditMs : 0;
+      CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms display-switch bridge",
+                codecMs, m_bridgeCreditMs);
+      m_bridgeCreditMs = 0;
+    }
+    const unsigned int contentRate = m_sinkFormat.m_streamInfo.m_sampleRate;
+    std::vector<std::vector<uint8_t>> silence;
+    std::string source;
+    // Captured before preparation: a command issued while encoding must still cancel.
+    const unsigned int cancelSeq = g_startupPrimeCancel.load();
+    auto primeCancelled = [cancelSeq]
+    { return g_startupPrimeAbort.load() || g_startupPrimeCancel.load() != cancelSeq; };
+    const auto codecStart = std::chrono::steady_clock::now();
+    if (codecMs > 0 && g_startupPrimeAbort.load())
+    {
+      source = "display-lost";
+    }
+    else if (codecMs > 0 && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3 &&
+             m_sinkFormat.m_streamInfo.m_repeat > 1)
+    {
+      // The packer gathers several E-AC-3 frames into one burst; the per-frame prime cannot.
+      source = fmt::format("eac3-repeat-{}", m_sinkFormat.m_streamInfo.m_repeat);
+    }
+    else if (codecMs > 0 && AEStartupPrime::IsDtsType(m_sinkFormat.m_streamInfo.m_type))
+    {
+      std::vector<uint8_t> frame;
+      if (AEStartupPrime::MakeDtsSilence(buffer[0], frames, m_sinkFormat.m_streamInfo.m_dataIsLE,
+                                         frame))
+      {
+        source = fmt::format("dts-silence type={} frame_bytes={}",
+                             static_cast<int>(m_sinkFormat.m_streamInfo.m_type), frame.size());
+        silence.assign(AEStartupPrime::DtsPrimeFrames(contentRate, codecMs), frame);
+      }
+      else
+        source = "dts-frame-unsupported";
+    }
+    else if (codecMs > 0 && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+    {
+      // The silence and its retiming are 48 kHz only.
+      if (contentRate == 48000)
+        silence = LoadTrueHDSilence(source, buffer[0], frames, codecMs);
+      else
+        source = fmt::format("truehd-rate-{}", contentRate);
+    }
+    else if (codecMs > 0)
+    {
+      SilenceParams params;
+      if (ParseSilenceParams(buffer[0], frames, contentRate, params))
+      {
+        silence = EncodeSilence(params, contentRate, (codecMs + 31) / 32);
+        source = fmt::format("encoder codec={} layout=0x{:x} bitrate={}",
+                             avcodec_get_name(params.codec), params.layout, params.bitrate);
+      }
+      else
+        source = "not-ac3-eac3-frame";
+    }
+    const double encodeMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - codecStart)
+            .count();
+    if (codecMs > 0 && silence.empty())
+      CLog::Log(LOGWARNING, "ActiveAESink - startup codec silence epoch={} unavailable source={}",
+                m_startupRequest.epoch, source);
+    if (!silence.empty())
+    {
+      auto prepareBurst = [this, &silence](size_t i) -> unsigned int
+      {
+        m_packer->Reset();
+        m_packer->Pack(m_sinkFormat.m_streamInfo, silence[i].data(),
+                       static_cast<unsigned int>(silence[i].size()));
+        const unsigned int bytes = m_packer->GetSize();
+        if (bytes == 0)
+          return 0; // E-AC-3 accumulates frames into one burst
+        uint8_t* packed = m_packer->GetBuffer();
+        if (m_swapState == CHECK_SWAP)
+          SwapInit(&m_sampleOfSilence);
+        if (m_swapState == NEED_BYTESWAP)
+          Endian_Swap16_buf(reinterpret_cast<uint16_t*>(packed), reinterpret_cast<uint16_t*>(packed),
+                            bytes / 2);
+        return bytes / m_sinkFormat.m_frameSize;
+      };
+      auto writeBurst = [this](unsigned int offset, unsigned int remaining) -> unsigned int
+      {
+        uint8_t* packed = m_packer->GetBuffer();
+        const unsigned int n = std::min(remaining, m_sinkFormat.m_frames);
+        for (int retry = 0;; ++retry)
+        {
+          const unsigned int w = m_sink->AddPackets(&packed, n, offset);
+          if (w > n)
+            return 0;
+          if (w > 0 || retry >= 4)
+            return w;
+          CThread::Sleep(
+              std::chrono::milliseconds(500 * m_sinkFormat.m_frames / m_sinkFormat.m_sampleRate));
+        }
+      };
+      const auto result = AEStartupPrime::WritePrimeBursts(
+          silence.size(), AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, codecMs), primeCancelled,
+          prepareBurst, writeBurst);
+      size_t bytes = 0;
+      for (size_t i = 0; i < result.codecFrames; ++i)
+        bytes += silence[i].size();
+      m_packer->Reset();
+      if (result.stop == AEStartupPrime::PrimeStop::Cancelled && g_startupPrimeAbort.load())
+      {
+        m_bridgeSilence = silence;
+        m_bridgeType = m_sinkFormat.m_streamInfo.m_type;
+        m_bridgeSaved = std::chrono::steady_clock::now();
+        m_bridgeStreamId = m_startupRequest.streamId;
+      }
+      if (result.stop != AEStartupPrime::PrimeStop::Complete)
+        // Release the hold now; a modeset, a pending sink command or the content's own
+        // write takes over.
+        FailStartupHandoff();
+      if (result.stop == AEStartupPrime::PrimeStop::Truncated)
+      {
+        // Content after a partial IEC burst would be misframed; recover the sink.
+        m_extError = true;
+        CLog::Log(LOGERROR,
+                  "ActiveAESink - startup codec silence write failed mid-burst epoch={} "
+                  "bursts={}",
+                  m_startupRequest.epoch, result.bursts);
+        return 0;
+      }
+      // A refused first write releases the hold and continues with the content; a sink
+      // that is really broken fails that write through the normal error path.
+      CLog::Log(LOGINFO,
+                "ActiveAESink - startup codec silence epoch={} source={} bursts={} frames={}/{} "
+                "bytes={} written_ms={:.1f} encode_ms={:.1f} elapsed_ms={:.1f} "
+                "content_channels={} content_atmos={}{}",
+                m_startupRequest.epoch, source, result.bursts, result.codecFrames, silence.size(),
+                bytes, result.sinkFrames * 1000.0 / m_sinkFormat.m_sampleRate, encodeMs,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - codecStart)
+                    .count(),
+                m_sinkFormat.m_streamInfo.m_channels, m_sinkFormat.m_streamInfo.m_hasAtmos,
+                result.stop == AEStartupPrime::PrimeStop::Cancelled     ? " aborted=cancelled"
+                : result.stop == AEStartupPrime::PrimeStop::WriteFailed ? " aborted=write-failed"
+                                                                        : "");
+    }
+  }
+
   if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
   {
     bool skipSwap = false;
@@ -1037,13 +2092,51 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       {
         m_packer->Reset();
         m_packer->Pack(m_sinkFormat.m_streamInfo, buffer[0], frames);
+        if (m_thdPause && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+        {
+          m_thdPause->active = false;
+          m_thdPause->Track(buffer[0], frames);
+        }
+        // A receiver that found a data layer in the low bits of the audio loses it during
+        // silent DTS-HD MA packets, so those streams pause with core-only silence.
+        if (m_lsbDetector &&
+            m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA &&
+            !m_sinkFormat.m_streamInfo.m_dataIsLE &&
+            m_lsbDetector->GetResult() == CAEDtsLsbDetector::Result::UNKNOWN)
+        {
+          const auto result = m_lsbDetector->Feed(buffer[0], frames);
+          if (result != CAEDtsLsbDetector::Result::UNKNOWN)
+          {
+            CLog::Log(LOGINFO, "CActiveAESink::OutputSamples - DTS-HD MA low-bit data layer {} (score {:.3f})",
+                      result == CAEDtsLsbDetector::Result::PRESENT ? "found, pause silence keeps core only"
+                                                                   : "not found",
+                      m_lsbDetector->GetScore());
+            m_packer->SetDTSHDExtensionSilence(result != CAEDtsLsbDetector::Result::PRESENT);
+          }
+        }
+        // Resume padding is queued ahead of the first packet that plays after a pause.
+        if (!m_extPaused)
+          m_pauseBridge = false;
       }
       else if (samples->pkt->pause_burst_ms > 0)
       {
-        // construct a pause burst if we have already output valid audio
-        bool burst = m_extStreaming && (m_packer->GetBuffer()[0] != 0);
-        if (!m_packer->PackPause(m_sinkFormat.m_streamInfo, samples->pkt->pause_burst_ms, burst))
-          skipSwap = true;
+        // Across a pause, whole-packet gaps carry silent packets of the same format, because
+        // some receivers discard the audio they still hold when the bitstream stops.
+        // TrueHD carries silent access units in MAT frames that continue the content's timing.
+        const bool silence =
+            m_pauseBridge &&
+            samples->pkt->pause_burst_ms ==
+                static_cast<int>(m_sinkFormat.m_streamInfo.GetDuration()) &&
+            (m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD
+                 ? PackTrueHDPauseSilence()
+                 : m_packer->PackSilence(m_sinkFormat.m_streamInfo));
+        if (!silence)
+        {
+          // construct a pause burst if we have already output valid audio
+          bool burst = m_extStreaming && (m_packer->GetBuffer()[0] != 0);
+          if (!m_packer->PackPause(m_sinkFormat.m_streamInfo, samples->pkt->pause_burst_ms, burst))
+            skipSwap = true;
+        }
       }
       else
         m_packer->Reset();
@@ -1084,6 +2177,8 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
   }
 
   int framesOrPackets;
+  StartupCommit startupCommit{};
+  bool haveStartupCommit = false;
 
   while (frames > 0)
   {
@@ -1096,6 +2191,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       retry++;
       if (retry > 4)
       {
+        FailStartupHandoff();
         m_extError = true;
         CLog::Log(LOGERROR, "CActiveAESink::OutputSamples - failed");
         status.SetDelay(0);
@@ -1110,6 +2206,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     }
     else if (written > maxFrames)
     {
+      FailStartupHandoff();
       m_extError = true;
       CLog::Log(LOGERROR, "CActiveAESink::OutputSamples - sink returned error");
       status.SetDelay(0);
@@ -1121,10 +2218,36 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     }
     frames -= written;
 
+    if (m_startupHold && !haveStartupCommit && samples->pkt->nb_samples > 0)
+    {
+      if (!m_sink->GetStartupDelay(status))
+      {
+        FailStartupHandoff();
+        m_extError = true;
+        CLog::Log(LOGERROR, "ActiveAESink - first payload native delay could not be verified");
+        return 0;
+      }
+      // Remove the newly accepted segment to locate its first carrier sample, not its tail.
+      status.delay -= static_cast<double>(written) / m_sinkFormat.m_sampleRate;
+      startupCommit = {m_startupRequest, status};
+      haveStartupCommit = true;
+    }
+
     m_sink->GetDelay(status);
 
     if (m_requestedFormat.m_dataFormat != AE_FMT_RAW)
       m_stats->UpdateSinkDelay(status, samples->pool ? written : 0);
+  }
+
+  if (haveStartupCommit)
+  {
+    m_controlPort.SendInMessage(CSinkControlProtocol::STARTUPCOMMIT,
+                               &startupCommit, sizeof(startupCommit));
+    CLog::Log(LOGINFO,
+              "ActiveAESink - startup native write epoch={} pts={:.3f} frames={} head_ms={:.3f}",
+              m_startupRequest.epoch, m_startupRequest.pts, totalFrames,
+              startupCommit.status.delay * 1000);
+    m_startupHold = false;
   }
 
   if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
@@ -1206,18 +2329,48 @@ void CActiveAESink::GenerateNoise()
   KODI::MEMORY::AlignedFree(noise);
 }
 
+void CActiveAESink::ResetStreamState()
+{
+  // Streaming that starts other than by resuming a pause is a new stream: per-stream
+  // findings must not carry over from the previous title in the same format.
+  if (m_lsbDetector)
+    m_lsbDetector->Reset();
+  if (m_packer)
+    m_packer->SetDTSHDExtensionSilence(true);
+  if (m_thdPause)
+    m_thdPause->hasLayout = false;
+}
+
+void CActiveAESink::SetPaused(bool paused)
+{
+  m_extPaused = paused;
+  m_pauseBridge = paused;
+  if (!paused && m_packer)
+    m_packer->ResetSilence();
+}
+
 void CActiveAESink::SetSilenceTimer()
 {
   if (m_extStreaming)
     m_extSilenceTimeout = XbmcThreads::EndTime<decltype(m_extSilenceTimeout)>::Max();
   else if (m_extAppFocused) // handles no playback/GUI and playback in pause and seek
   {
+    // A paused stream still owns the transport, unlike GUI idle. Keep it for the whole
+    // pause so resuming does not reopen the device and make the receiver lock on again.
+    // AudioTrack RAW passthrough (no IEC packing) keeps its own pause policy.
+    const bool keepPausedTransport =
+        m_extPaused && m_silenceTimeOut > std::chrono::minutes::zero() &&
+        (m_requestedFormat.m_dataFormat != AE_FMT_RAW || m_needIecPack);
+
     // only true with AudioTrack RAW + passthrough + TrueHD
     const bool noSilenceOnPause =
         !m_needIecPack && m_requestedFormat.m_dataFormat == AE_FMT_RAW &&
         m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
 
-    m_extSilenceTimeout = (noSilenceOnPause) ? 0ms : m_silenceTimeOut;
+    if (keepPausedTransport)
+      m_extSilenceTimeout = XbmcThreads::EndTime<decltype(m_extSilenceTimeout)>::Max();
+    else
+      m_extSilenceTimeout = (noSilenceOnPause) ? 0ms : m_silenceTimeOut;
   }
   else
   {
