@@ -16,6 +16,7 @@ extern "C" {
 }
 
 class IAudioCallback;
+struct AEDelayStatus;
 
 /**
  * Callback interface for VideoPlayer clock needed by AE for sync
@@ -26,6 +27,9 @@ public:
   virtual ~IAEClockCallback() = default;
   virtual double GetClock() = 0;
   virtual double GetClockSpeed() { return 1.0; }
+  virtual bool WantsStartupSync() const { return false; }
+  virtual bool SyncStartupClock(double pts, const AEDelayStatus& status) { return false; }
+  virtual void CancelStartupSync() {}
 };
 
 class CAESyncInfo
@@ -41,7 +45,8 @@ public:
     SYNC_INSYNC,
     SYNC_START,
     SYNC_MUTE,
-    SYNC_ADJUST
+    SYNC_ADJUST,
+    SYNC_STARTUP
   };
   AESyncState state;
 };

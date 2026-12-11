@@ -191,6 +191,7 @@ protected:
 
   CActiveAE *m_activeAE;
   unsigned int m_id;
+  uint64_t m_earlyGen{0}; //!< early prime key generation when the stream was created
   AEAudioFormat m_format;
   float m_streamVolume;
   float m_streamRgain;
