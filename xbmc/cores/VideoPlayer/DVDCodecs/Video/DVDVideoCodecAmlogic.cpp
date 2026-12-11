@@ -158,31 +158,73 @@ bool CAMLVideoBuffer::Drop()
   return false;
 }
 
+bool CAMLVideoBuffer::DropInOrder()
+{
+  if (const auto pool = std::static_pointer_cast<CAMLVideoBufferPool>(m_pool))
+    return pool->DropInOrder(this);
+  return Drop();
+}
+
+bool CAMLVideoBuffer::IsInvalidated() const
+{
+  return m_codec && m_codec->IsOperationInvalidated(m_operationEpoch);
+}
+
 std::atomic<size_t> CAMLVideoBufferPool::s_outstandingBuffers{0};
 std::mutex CAMLVideoBufferPool::s_returnMutex;
 bool CAMLVideoBufferPool::s_processingReturns{false};
 std::vector<std::shared_ptr<CAMLVideoBufferPool>> CAMLVideoBufferPool::s_returnPools;
 
+/*
+ * amlvideo publishes every older pending V4L index of the decoder when a newer
+ * one is queued, so dropping out of order shows those frames. Every drop QBUF
+ * of this pool (Return, the return pump, renderer release and presenter
+ * retirement) runs under m_drainMutex and picks the oldest pending index of
+ * its decoder operation. Indices still held by the renderer or presenter are
+ * not pending here, and presentation QBUFs are not ordered against drops.
+ */
 void CAMLVideoBufferPool::Return(int id)
 {
-  CAMLVideoBuffer* buffer;
   {
     std::unique_lock<CCriticalSection> lock(m_criticalSection);
-    buffer = m_videoBuffers[id];
+    m_pendingReturns.insert(id);
   }
-  const bool returned = buffer->Drop();
-  {
-    std::unique_lock<CCriticalSection> lock(m_criticalSection);
-    if (returned)
-    {
-      m_freeBuffers.push_back(id);
-      --s_outstandingBuffers;
-    }
-    else
-      m_pendingReturns.insert(id);
-  }
-  if (!returned)
+  ++m_returnSerial;
+  ProcessPendingReturns();
+  if (HasPendingReturns())
     QueueReturns(std::static_pointer_cast<CAMLVideoBufferPool>(shared_from_this()));
+}
+
+bool CAMLVideoBufferPool::DropInOrder(CAMLVideoBuffer* buffer)
+{
+  // Wait for a concurrent drain rather than refusing: a refusal would let the
+  // presenter drop a newer frame first. A drainer only waits for the codec
+  // session and presentation locks inside Drop(); the callers (renderer
+  // release, presenter retirement) never hold those while dropping.
+  bool dropped;
+  uint64_t serial;
+  {
+    std::unique_lock<std::mutex> drain(m_drainMutex);
+    serial = m_returnSerial;
+    const bool ordered = buffer->HoldsDriverIndex() && !buffer->IsInvalidated();
+    const AML_RETURN_ORDER::Candidate direct{AML_RETURN_ORDER::DIRECT_DROP,
+                                             {buffer->Codec().get(), buffer->OperationEpoch()},
+                                             buffer->m_bufferIndex,
+                                             false};
+    // Settle older pending returns now instead of waiting for the app-loop
+    // pump; newer ones of this operation wait for this drop. Only a fenced or
+    // blocked older return still holds this one back.
+    DrainPendingLocked(ordered ? &direct : nullptr);
+    if (ordered &&
+        AML_RETURN_ORDER::HasOlderPending(PendingCandidates(), direct.group, direct.bufferIndex))
+      dropped = false;
+    else
+      dropped = buffer->Drop();
+  }
+  // Newer returns held back for this drop may go now.
+  if (dropped || m_returnSerial != serial)
+    ProcessPendingReturns();
+  return dropped;
 }
 
 void CAMLVideoBufferPool::QueueReturns(const std::shared_ptr<CAMLVideoBufferPool>& pool)
@@ -203,22 +245,84 @@ bool CAMLVideoBufferPool::HasPendingReturns()
   return !m_pendingReturns.empty();
 }
 
-void CAMLVideoBufferPool::ProcessPendingReturns()
+std::vector<AML_RETURN_ORDER::Candidate> CAMLVideoBufferPool::PendingCandidates()
 {
+  // Caller holds m_drainMutex: only a drainer erases pending IDs, so the
+  // buffers stay acquired and their fields immutable outside the pool lock.
   std::vector<std::pair<int, CAMLVideoBuffer*>> pending;
   {
     std::unique_lock<CCriticalSection> lock(m_criticalSection);
+    pending.reserve(m_pendingReturns.size());
     for (int id : m_pendingReturns)
       pending.emplace_back(id, m_videoBuffers[id]);
   }
+  std::vector<AML_RETURN_ORDER::Candidate> candidates;
+  candidates.reserve(pending.size());
   for (const auto& [id, buffer] : pending)
   {
-    // Capacity cannot be republished until QBUF or actual epoch invalidation.
-    if (buffer->Drop())
+    const bool settled = !buffer->HoldsDriverIndex() || buffer->IsInvalidated();
+    candidates.push_back({id,
+                          {buffer->Codec().get(), buffer->OperationEpoch()},
+                          buffer->m_bufferIndex,
+                          settled});
+  }
+  return candidates;
+}
+
+void CAMLVideoBufferPool::ProcessPendingReturns()
+{
+  // Return() can run on any thread, so don't wait for a concurrent drain. The
+  // holder retries after unlocking if an ID arrived meanwhile; only IDs held
+  // back by a fence are left for the app-loop pump.
+  while (true)
+  {
+    const uint64_t serial = m_returnSerial;
+    {
+      std::unique_lock<std::mutex> drain(m_drainMutex, std::try_to_lock);
+      if (!drain.owns_lock())
+        return;
+      DrainPendingLocked();
+    }
+    if (m_returnSerial == serial)
+      return;
+  }
+}
+
+void CAMLVideoBufferPool::DrainPendingLocked(const AML_RETURN_ORDER::Candidate* direct)
+{
+  // Caller holds m_drainMutex. Pool slot IDs are recycled and unrelated to decode order. Select afresh
+  // each time, since returns may arrive during the drain.
+  std::vector<AML_RETURN_ORDER::Group> blocked;
+  while (true)
+  {
+    auto candidates = PendingCandidates();
+    if (direct)
+      candidates.push_back(*direct);
+    const int next = AML_RETURN_ORDER::SelectNext(candidates, blocked);
+    if (next < 0)
+      return;
+    const AML_RETURN_ORDER::Candidate& candidate = candidates[next];
+    if (candidate.id == AML_RETURN_ORDER::DIRECT_DROP)
+    {
+      blocked.push_back(candidate.group);
+      continue;
+    }
+    CAMLVideoBuffer* buffer;
     {
       std::unique_lock<CCriticalSection> lock(m_criticalSection);
-      m_pendingReturns.erase(id);
-      m_freeBuffers.push_back(id);
+      buffer = m_videoBuffers[candidate.id];
+    }
+    // Capacity cannot be republished until QBUF or actual epoch invalidation.
+    // Newer indices of the same operation wait; other operations continue.
+    if (!buffer->Drop())
+    {
+      blocked.push_back(candidate.group);
+      continue;
+    }
+    std::unique_lock<CCriticalSection> lock(m_criticalSection);
+    if (m_pendingReturns.erase(candidate.id))
+    {
+      m_freeBuffers.push_back(candidate.id);
       --s_outstandingBuffers;
     }
   }
