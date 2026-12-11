@@ -46,7 +46,7 @@ public:
   int GetViewModeByID(int id) const;
 
   int GetCurrentControl() const;
-  /*! \brief First item and number of items on the current page, in file-list coordinates. */
+  /*! \brief First item and number of items the current view draws, in file-list coordinates. */
   std::pair<int, int> GetVisibleItems() const;
 
   void Clear();

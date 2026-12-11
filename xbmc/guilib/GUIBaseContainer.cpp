@@ -768,20 +768,15 @@ std::pair<int, int> CGUIBaseContainer::GetVisibleItemRange() const
   if (!m_layout || !m_focusedLayout || !GetDrawRange(row, pos, end))
     return {0, 0};
 
-  // Use the same positions as Process(), excluding the preloaded rows outside the viewport.
-  const float size = m_layout->Size(m_orientation);
-  const float target = GetOffset() * size;
-  const float start = (m_orientation == VERTICAL ? m_posY : m_posX) +
-                      std::min(0.0f, target - m_scroller.GetValue());
-  end -= (GetCacheCount() / 2) * size;
+  // The items Process() lays out, preloaded ones included. All of them are rendered, clipped
+  // only to the container, and an item layout can draw outside its slot, so a preloaded
+  // neighbour may be partly on screen.
   const int focus = GetOffset() + GetCursor();
-  int first = row;
+  const int first = row;
   while (pos < end)
   {
-    pos += row == focus ? m_focusedLayout->Size(m_orientation) : size;
+    pos += row == focus ? m_focusedLayout->Size(m_orientation) : m_layout->Size(m_orientation);
     ++row;
-    if (pos <= start)
-      first = row;
   }
   return {CorrectOffset(first, 0), row - first};
 }
