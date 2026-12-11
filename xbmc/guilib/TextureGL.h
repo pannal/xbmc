@@ -26,10 +26,15 @@ public:
   void LoadToGPU() override;
   void SyncGPU() override;
   void BindToUnit(unsigned int unit) override;
+  uint64_t GetMemoryUsage() const override
+  {
+    return m_externalBytes ? m_externalBytes : CTexture::GetMemoryUsage();
+  }
 
 protected:
   GLuint m_texture = 0;
   std::shared_ptr<void> m_externalBacking;
+  uint64_t m_externalBytes = 0; // the size of m_externalBacking
   bool m_isOglVersion3orNewer = false;
 };
 

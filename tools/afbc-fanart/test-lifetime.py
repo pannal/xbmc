@@ -26,6 +26,7 @@ entry = function(header, '  struct HardwareTexture') + ';'
 source = r'''
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -51,7 +52,7 @@ struct CServiceBroker {
   static Window*GetWinSystem(){static Window w;return &w;}
   static GUI*GetGUI(){static GUI g;return &g;}
 };
-class CGLTexture {public:unsigned m_texture{0};std::shared_ptr<void>m_externalBacking;void DestroyTextureObject();};
+class CGLTexture {public:unsigned m_texture{0};std::shared_ptr<void>m_externalBacking;std::uint64_t m_externalBytes{0};void DestroyTextureObject();};
 '''.replace('ENTRY', entry)
 source += '\n' + function(manager, 'void CGUITextureManager::FreeUnusedTextures(')
 source += '\n' + function(manager, 'void CGUITextureManager::ReleaseHwTexture(')
@@ -65,10 +66,10 @@ int main(){
    ~Backing(){assert(std::this_thread::get_id()==owner);assert(deleted.size()==1&&deleted[0]==7);released=true;}
  };
  CGLTexture texture;texture.m_texture=7;
- texture.m_externalBacking=std::make_shared<Backing>(owner,released);
+ texture.m_externalBacking=std::make_shared<Backing>(owner,released);texture.m_externalBytes=1470464;
  std::weak_ptr<void>alive=texture.m_externalBacking;
  std::thread worker([&]{texture.DestroyTextureObject();texture.DestroyTextureObject();});worker.join();
- assert(texture.m_texture==0&&!texture.m_externalBacking);
+ assert(texture.m_texture==0&&!texture.m_externalBacking&&texture.m_externalBytes==0);
  assert(!alive.expired()&&!released&&deleted.empty()&&manager.m_unusedHwTextures.size()==1);
  manager.FreeUnusedTextures();assert(released&&alive.expired()&&deleted.size()==1);
  manager.ReleaseHwTexture(9);manager.FreeUnusedTextures();assert(deleted.size()==2&&deleted[1]==9);
@@ -82,4 +83,4 @@ subprocess.run(['g++', '-std=c++17', '-O1', '-g', '-pthread', '-Wall', '-Wextra'
                 '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie', '-no-pie',
                 str(cpp), '-o', str(binary)], check=True)
 subprocess.run([str(binary)], check=True, env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
-print('PASS worker retirement retains storage through GUI deletion; duplicate release and ordinary texture controls')
+print('PASS worker retirement retains storage through GUI deletion and clears its size; duplicate release and ordinary texture controls')

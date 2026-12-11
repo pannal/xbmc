@@ -177,11 +177,13 @@ public:
 
    Loaded textures are reference counted, and upon reaching reference count 0 through ReleaseImage()
    they are flagged as unused with the current time.  After a delay they may be unloaded, hence
-   CleanupUnusedImages() should be called periodically to ensure this occurs.
+   CleanupUnusedImages() should be called periodically to ensure this occurs.  Over the memory
+   budget, it also unloads the unused images released longest ago.
 
    \param immediately set to true to cleanup images regardless of whether the delay has passed
+   \param shortDelay set to true to keep unused images for TIME_TO_DELETE instead of KEEP_UNUSED
    */
-  void CleanupUnusedImages(bool immediately = false);
+  void CleanupUnusedImages(bool immediately = false, bool shortDelay = false);
 
 private:
   class CLargeTexture
@@ -192,7 +194,7 @@ private:
 
     void AddRef();
     bool DecrRef(bool deleteImmediately);
-    bool DeleteIfRequired(bool deleteImmediately = false);
+    bool DeleteIfRequired(bool deleteImmediately, unsigned int keep);
     void SetTexture(std::shared_ptr<CTexture> texture);
 
     const std::string& GetPath() const { return m_path; }
@@ -201,12 +203,20 @@ private:
 
   private:
     friend class CGUILargeTextureManager;
+    // How long an unused image stays loaded: KEEP_UNUSED, or TIME_TO_DELETE with the short delay.
     static const unsigned int TIME_TO_DELETE = 2000;
+    static const unsigned int KEEP_UNUSED = 10000;
+
+    uint64_t GetMemoryUsage() const { return m_memoryUsage; }
 
     unsigned int m_refCount;
     std::string m_path;
     CTextureArray m_texture;
-    unsigned int m_timeToDelete;
+    // When its reference count last reached 0, in frame time.
+    unsigned int m_releasedAt{0};
+    // Bytes of its decoded or uploaded texture, taken when this receives it: an upload job
+    // may still be running on m_pendingTexture.
+    uint64_t m_memoryUsage{0};
     std::shared_ptr<std::atomic_bool> m_cancelled{std::make_shared<std::atomic_bool>(false)};
     // Decodes nothing draws yet run on the slow cluster; see CDecodePlacement.
     std::shared_ptr<PERFORMANCE_CORES::CDecodePlacement> m_decodePlacement{
@@ -259,6 +269,11 @@ private:
   void StartNextUpload(); // m_listSection held; at most one job owns the upload context
   void RemoveUpload(CLargeTexture* image);
   void StartNextDownload(); // m_listSection held
+  // m_listSection held, from CleanupUnusedImages() only: freeing a texture takes the graphics
+  // lock, and a list item can release its images from any thread. Over the budget, unloads the
+  // unused images released longest ago.
+  void LimitUnusedImages();
+  static uint64_t UnusedImagesBudget();
 
   // Downloads run in their own jobs, at most MAX_DOWNLOADS at once and at low
   // priority, so that a slow server never holds every worker that decodes
