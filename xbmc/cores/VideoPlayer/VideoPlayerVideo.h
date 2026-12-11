@@ -239,7 +239,14 @@ protected:
   CRenderManager& m_renderManager;
   VideoPicture m_picture;
 
-  EOutputState m_outputSate;
+  // Keep the original decoder timing across renderer and buffer retries.
+  struct OutputTiming
+  {
+    double pts;
+    bool hasTimestamp;
+  };
+  std::optional<OutputTiming> m_retryOutput;
+  bool OutputFrame(double& frametime, OutputTiming timing);
 
   XbmcThreads::EndTime<> m_playerInfoTimer;
 };

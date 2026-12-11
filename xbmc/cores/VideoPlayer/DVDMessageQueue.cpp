@@ -201,6 +201,8 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
       // Search both queues so an unrelated priority request cannot strand a
       // normal-priority startup/abort message needed by the pending operation.
       const auto allowed = [lifecyclePending](const auto& item) {
+        if (lifecyclePending == PRIORITY_CONTROLS)
+          return item.priority > 0 && !item.message->IsType(CDVDMsg::DEMUXER_PACKET);
         if (lifecyclePending == 2)
           return item.message->IsType(CDVDMsg::PLAYER_STARTED) ||
                  item.message->IsType(CDVDMsg::PLAYER_ABORT);
@@ -209,7 +211,7 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
       };
       msgs = &m_prioMessages;
       selected = std::find_if(msgs->rbegin(), msgs->rend(), allowed);
-      if (selected == msgs->rend())
+      if (selected == msgs->rend() && lifecyclePending != PRIORITY_CONTROLS)
       {
         msgs = &m_messages;
         selected = std::find_if(msgs->rbegin(), msgs->rend(), allowed);

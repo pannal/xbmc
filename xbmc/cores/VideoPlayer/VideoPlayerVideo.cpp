@@ -432,7 +432,7 @@ void CVideoPlayerVideo::Process()
   m_droppingStats.Reset();
   m_iDroppedFrames = 0;
   m_rewindStalled = false;
-  m_outputSate = OUTPUT_NORMAL;
+  m_retryOutput.reset();
 
   while (!m_bStop)
   {
@@ -502,8 +502,10 @@ void CVideoPlayerVideo::Process()
       const bool drainStep =
           !lifecyclePending && m_drain.kind != DrainKind::NONE && CanOutputPicture();
       const auto inputStart = diagnostics ? PLAYBACK_DIAGNOSTICS::NowUs() : 0;
-      ret = m_messageQueue.Get(pMsg, lifecyclePending ? 10ms : drainStep ? 0ms : timeout,
-                               iPriority, lifecyclePending);
+      // Even priority replay packets must not replace a retained picture.
+      const int filter =
+          lifecyclePending ? 1 : (m_retryOutput ? CDVDMessageQueue::PRIORITY_CONTROLS : 0);
+      ret = m_messageQueue.Get(pMsg, filter ? 10ms : drainStep ? 0ms : timeout, iPriority, filter);
       if (diagnostics)
         m_diagnostics.input.Add(PLAYBACK_DIAGNOSTICS::NowUs() - inputStart);
       if (diagnostics && ret == MSGQ_TIMEOUT)
@@ -527,20 +529,17 @@ void CVideoPlayerVideo::Process()
     {
       if (lifecyclePending)
         continue;
-      if (m_outputSate == OUTPUT_AGAIN &&
-          m_picture.videoBuffer)
+      if (m_retryOutput)
       {
-        m_outputSate = OutputPicture(&m_picture);
-        if (m_processInfo.IsVideoHwDecoder())
+        if (!CanOutputPicture())
+          continue;
+        onlyPrioMsgs = OutputFrame(frametime, *m_retryOutput);
+        if (!m_retryOutput && m_processInfo.IsVideoHwDecoder())
         {
           vfmtCheckCount = 16;
           CLog::Log(LOGDEBUG, "CVideoPlayerVideo - OUTPUT_AGAIN - vfmt, interlace should be checked.");
         }
-        if (m_outputSate == OUTPUT_AGAIN)
-        {
-          onlyPrioMsgs = true;
-          continue;
-        }
+        continue;
       }
       else if (m_drain.kind != DrainKind::NONE)
       {
@@ -577,7 +576,7 @@ void CVideoPlayerVideo::Process()
       if (m_picture.videoBuffer)
       {
         m_picture.pts = pts;
-        m_outputSate = OutputPicture(&m_picture);
+        OutputFrame(frametime, {pts, false});
         pts += frametime;
       }
 
@@ -618,6 +617,7 @@ void CVideoPlayerVideo::Process()
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_RESET))
     {
+      m_retryOutput.reset();
       AbortDrain();
       m_decoderFlushRecovery.OnStreamFlush();
       m_pendingNoOutputRecovery.reset();
@@ -654,6 +654,7 @@ void CVideoPlayerVideo::Process()
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH)) // private message sent by (CVideoPlayerVideo::Flush())
     {
+      m_retryOutput.reset();
       AbortDrain();
       m_decoderFlushRecovery.OnStreamFlush();
       m_pendingNoOutputRecovery.reset();
@@ -1015,7 +1016,7 @@ void CVideoPlayerVideo::EndDrain(double& frametime, double& pts)
     if (m_picture.videoBuffer)
     {
       m_picture.pts = pts;
-      m_outputSate = OutputPicture(&m_picture);
+      OutputFrame(frametime, {pts, false});
       pts += frametime;
     }
   }
@@ -1353,82 +1354,90 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     if (m_speed != 0)
       pts += m_picture.iDuration * m_speed / abs(m_speed);
 
-    m_outputSate = OutputPicture(&m_picture);
-
-    if (m_outputSate == OUTPUT_AGAIN)
-    {
-      return true;
-    }
-    else if (m_outputSate == OUTPUT_ABORT)
-    {
-      return false;
-    }
-    else if ((m_outputSate == OUTPUT_DROPPED) && !(m_picture.iFlags & DVP_FLAG_DROPPED))
-    {
-      m_iDroppedFrames++;
-      m_ptsTracker.Flush();
-    }
-
-    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&
-        m_outputSate != OUTPUT_DROPPED &&
-        !(m_picture.iFlags & DVP_FLAG_DROPPED))
-    {
-      m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
-      SStartMsg msg;
-      msg.epoch = m_syncEpoch;
-      msg.player = VideoPlayer_VIDEO;
-      msg.subtitleProbeSource = m_hints.subtitleProbeSource;
-      msg.cachetime = DVD_MSEC_TO_TIME(50); //! @todo implement
-      msg.cachetotal = DVD_MSEC_TO_TIME(100); //! @todo implement
-
-      // Amlogic hardware deinterlace pipeline latency compensation.
-      // When interlaced content is decoded by AML hardware, the VFM pipeline
-      // includes a deinterlace module (di0) that buffers multiple fields before
-      // producing output (buffer_keep_count=3, start_frame_drop=2, plus post-
-      // processing). Kodi captures PTS via V4L2 DQBUF *before* the DI stage,
-      // so the frame appears on screen ~240ms later than Kodi's sync expects.
-      // Shift the video start timestamp forward to delay audio accordingly.
-      //
-      // For VC-1 the demuxer flag is required as well, because di0/frame_format
-      // is not a reliable interlace oracle there. It prints "interlace" whenever
-      // the DI's cur_prog_flag is clear, and that flag is reset to 0 and only
-      // refreshed on a source change, so a progressive stream that misses the
-      // refresh reads back as interlaced for the rest of the playback. Observed
-      // on progressive VC-1: the decoder emits VIDTYPE_PROGRESSIVE while the
-      // node still says "interlace", and the resulting half-second shift put
-      // audio that far ahead of the picture. Restricted to VC-1 on purpose -
-      // that is where the mismatch is evidenced, and for every other codec a
-      // runtime-detected interlace verdict still compensates as before.
-      const bool isVc1 =
-          (m_hints.codec == AV_CODEC_ID_VC1 || m_hints.codec == AV_CODEC_ID_WMV3);
-
-      double diCompensation = 0;
-      if (m_processInfo.GetVideoInterlaced() && m_processInfo.IsVideoHwDecoder() &&
-          CSysfsPath{"/sys/class/deinterlace/di0/frame_format"}.Exists())
-      {
-        if (!isVc1 || (m_hints.codecOptions & CODEC_INTERLACED))
-        {
-          constexpr int DI_PIPELINE_FIELDS = 12;
-          diCompensation = DI_PIPELINE_FIELDS * DVD_TIME_BASE / m_fFrameRate;
-          CLog::Log(LOGDEBUG, "CVideoPlayerVideo - DI pipeline latency compensation: "
-                    "{:.0f}ms ({} fields at {:.1f}Hz)",
-                    diCompensation / (DVD_TIME_BASE / 1000), DI_PIPELINE_FIELDS, m_fFrameRate);
-        }
-        else
-        {
-          CLog::Log(LOGDEBUG, "CVideoPlayerVideo - DI pipeline latency compensation skipped: "
-                    "VC-1 interlace came from vfmt only, demuxer says progressive");
-        }
-      }
-
-      msg.timestamp = hasTimestamp ? (pts + m_renderManager.GetDelay() * 1000 + diCompensation) : DVD_NOPTS_VALUE;
-      LogSyncTransition("waitsync", msg.timestamp);
-      m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
-    }
-
-    frametime = (double)DVD_TIME_BASE / m_fFrameRate;
+    return OutputFrame(frametime, {pts, hasTimestamp});
   }
 
+  return true;
+}
+
+bool CVideoPlayerVideo::OutputFrame(double& frametime, OutputTiming timing)
+{
+  const auto output = OutputPicture(&m_picture);
+  if (output == OUTPUT_AGAIN)
+  {
+    m_retryOutput = timing;
+    return true;
+  }
+  m_retryOutput.reset();
+  if (output == OUTPUT_ABORT)
+    return false;
+
+  if (output == OUTPUT_DROPPED && !(m_picture.iFlags & DVP_FLAG_DROPPED))
+  {
+    m_iDroppedFrames++;
+    m_ptsTracker.Flush();
+  }
+
+  if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&
+      output == OUTPUT_NORMAL &&
+      !(m_picture.iFlags & DVP_FLAG_DROPPED))
+  {
+    m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
+    SStartMsg msg;
+    msg.epoch = m_syncEpoch;
+    msg.player = VideoPlayer_VIDEO;
+    msg.subtitleProbeSource = m_hints.subtitleProbeSource;
+    msg.cachetime = DVD_MSEC_TO_TIME(50); //! @todo implement
+    msg.cachetotal = DVD_MSEC_TO_TIME(100); //! @todo implement
+
+    // Amlogic hardware deinterlace pipeline latency compensation.
+    // When interlaced content is decoded by AML hardware, the VFM pipeline
+    // includes a deinterlace module (di0) that buffers multiple fields before
+    // producing output (buffer_keep_count=3, start_frame_drop=2, plus post-
+    // processing). Kodi captures PTS via V4L2 DQBUF *before* the DI stage,
+    // so the frame appears on screen ~240ms later than Kodi's sync expects.
+    // Shift the video start timestamp forward to delay audio accordingly.
+    //
+    // For VC-1 the demuxer flag is required as well, because di0/frame_format
+    // is not a reliable interlace oracle there. It prints "interlace" whenever
+    // the DI's cur_prog_flag is clear, and that flag is reset to 0 and only
+    // refreshed on a source change, so a progressive stream that misses the
+    // refresh reads back as interlaced for the rest of the playback. Observed
+    // on progressive VC-1: the decoder emits VIDTYPE_PROGRESSIVE while the
+    // node still says "interlace", and the resulting half-second shift put
+    // audio that far ahead of the picture. Restricted to VC-1 on purpose -
+    // that is where the mismatch is evidenced, and for every other codec a
+    // runtime-detected interlace verdict still compensates as before.
+    const bool isVc1 =
+        (m_hints.codec == AV_CODEC_ID_VC1 || m_hints.codec == AV_CODEC_ID_WMV3);
+
+    double diCompensation = 0;
+    if (m_processInfo.GetVideoInterlaced() && m_processInfo.IsVideoHwDecoder() &&
+        CSysfsPath{"/sys/class/deinterlace/di0/frame_format"}.Exists())
+    {
+      if (!isVc1 || (m_hints.codecOptions & CODEC_INTERLACED))
+      {
+        constexpr int DI_PIPELINE_FIELDS = 12;
+        diCompensation = DI_PIPELINE_FIELDS * DVD_TIME_BASE / m_fFrameRate;
+        CLog::Log(LOGDEBUG, "CVideoPlayerVideo - DI pipeline latency compensation: "
+                  "{:.0f}ms ({} fields at {:.1f}Hz)",
+                  diCompensation / (DVD_TIME_BASE / 1000), DI_PIPELINE_FIELDS, m_fFrameRate);
+      }
+      else
+      {
+        CLog::Log(LOGDEBUG, "CVideoPlayerVideo - DI pipeline latency compensation skipped: "
+                  "VC-1 interlace came from vfmt only, demuxer says progressive");
+      }
+    }
+
+    msg.timestamp = timing.hasTimestamp
+                        ? timing.pts + m_renderManager.GetDelay() * 1000 + diCompensation
+                        : DVD_NOPTS_VALUE;
+    LogSyncTransition("waitsync", msg.timestamp);
+    m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
+  }
+
+  frametime = DVD_TIME_BASE / m_fFrameRate;
   return true;
 }
 
@@ -1644,11 +1653,15 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   int orientation = sorient != 0 ? (sorient + m_hints.orientation) % 360
                                  : m_hints.orientation;
 
-  if (!m_renderManager.Configure(*pPicture,
-                                static_cast<float>(config_framerate),
-                                orientation,
-                                m_hints.hdrType,
-                                m_pVideoCodec->GetAllowedReferences()))
+  const auto configuration = m_renderManager.Configure(
+      *pPicture, static_cast<float>(config_framerate), orientation, m_hints.hdrType,
+      m_pVideoCodec->GetAllowedReferences());
+  if (m_bAbortOutput || m_bStop || m_syncEpoch != m_syncRequest.load() ||
+      configuration == CRenderLifecycle::Status::CANCELLED)
+    return OUTPUT_ABORT;
+  if (configuration == CRenderLifecycle::Status::PENDING)
+    return OUTPUT_AGAIN;
+  if (configuration != CRenderLifecycle::Status::COMPLETED)
   {
     CLog::Log(LOGERROR, "{} - failed to configure renderer", __FUNCTION__);
 #if defined(HAS_LIBAMCODEC)
@@ -1703,6 +1716,8 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
         __FUNCTION__, timeToDisplay.count(), pPicture->pts/DVD_TIME_BASE, static_cast<double>(iPlayingClock/DVD_TIME_BASE), buffer);
   if (buffer < 0)
   {
+    if (m_bAbortOutput || m_bStop || m_syncEpoch != m_syncRequest.load())
+      return OUTPUT_ABORT;
     if (m_speed != DVD_PLAYSPEED_PAUSE)
       CLog::Log(LOGWARNING, "{} - timeout waiting for buffer", __FUNCTION__);
     return OUTPUT_AGAIN;

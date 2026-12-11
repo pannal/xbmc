@@ -109,6 +109,7 @@ struct DVDMessageListItem {
 enum MsgQueueReturnCode { MSGQ_OK=1, MSGQ_TIMEOUT=0, MSGQ_ABORT=-1,
   MSGQ_NOT_INITIALIZED=-2, MSGQ_INVALID_MSG=-3 };
 struct CDVDMessageQueue {
+  static constexpr int PRIORITY_CONTROLS = 3;
   MsgQueueReturnCode Put(const std::shared_ptr<CDVDMsg>& msg, int priority=0) { return Put(msg,priority,true); }
   MsgQueueReturnCode PutBack(const std::shared_ptr<CDVDMsg>& msg, int priority=0) { return Put(msg,priority,false); }
   MsgQueueReturnCode Put(const std::shared_ptr<CDVDMsg>&, int, bool);
@@ -234,6 +235,7 @@ struct CVideoPlayerVideo {
   bool CanOutputPicture() const {@CAN_OUTPUT@}
   bool m_pendingRecoveryDiscard=false,m_isEOS=false,m_inputEnded=false,m_rewindStalled=true,m_stalled=false,m_bAbortOutput=false;
   bool aborted=false; IDVDStreamPlayer::ESyncState m_syncState=IDVDStreamPlayer::SYNC_INSYNC;
+  std::optional<double> m_retryOutput;
   struct { VideoBuffer* videoBuffer=nullptr; } m_picture;
   std::list<DVDMessageListItem> m_packets; Stats m_droppingStats,m_ptsTracker;
   std::shared_ptr<CVideoFlushRequest> m_flushRequest;
@@ -438,12 +440,17 @@ static void audio_seek_eof() {
 static void continuation() {
   CVideoPlayerVideo video; VideoBuffer buffer;
   video.m_picture.videoBuffer=&buffer;
+  video.m_retryOutput=41708;
+  video.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(6),10);
+  video.SendMessage(message(CDVDMsg::PLAYER_REQUEST_STATE),1);
+  video.Step(); video.Step();
+  assert(video.m_retryOutput && video.delivered.empty());
   video.m_packets.emplace_back(std::make_shared<CDVDMsgDemuxerPacket>(1),0);
   video.m_packets.emplace_back(std::make_shared<CDVDMsgDemuxerPacket>(2),0);
   video.Flush(true);
   assert(video.IsFlushPending() && video.m_pVideoCodec->aborts==1);
   video.Step();
-  assert(video.m_pendingResetMessage && video.m_pVideoCodec->resets==1);
+  assert(!video.m_retryOutput && video.m_pendingResetMessage && video.m_pVideoCodec->resets==1);
   assert(video.IsFlushPending() && buffer.releases==0 && video.m_packets.size()==2);
   assert(video.m_renderManager.discards==0 && video.frameRateResets==0);
   video.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(7),10);

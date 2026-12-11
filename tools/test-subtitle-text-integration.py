@@ -249,6 +249,13 @@ constexpr int NativeClearWrites=4;
 bool aml_dv_auto_letterbox_active(){return phantom;}
 bool aml_dv_auto_letterbox_additive(){return !phantom;}
 struct DetectSource;
+// This fixture drives the file scanner. Live hardware must never be selected.
+bool aml_dv_active_area_detection_requested(){return dvDetection;}
+bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>&){return false;}
+bool detect_can_use_vdin(const DetectSource&){return false;}
+bool detect_from_live_decoder(const std::shared_ptr<DetectSource>&, const CAMLNativeWorker::Run&){std::abort();}
+void detect_from_vdin(const std::shared_ptr<DetectSource>&, const CAMLNativeWorker::Run&){std::abort();}
+constexpr int AV_CODEC_ID_H264=27;
 void DetectActiveAreaFromFile(const std::shared_ptr<DetectSource>&,const CAMLNativeWorker::Run&);
 class CDVDSubtitlesLibass {
 public:

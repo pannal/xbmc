@@ -44,7 +44,7 @@ def main():
     # The behavioral fixture exercises invalidation directly and through Flush/
     # DiscardBuffer. Check the real configure/init wiring too, without pretending
     # to emulate platform renderer creation or a display mode change.
-    for name in ['bool CRenderManager::Configure(const VideoPicture&',
+    for name in ['CRenderLifecycle::Status CRenderManager::Configure(const VideoPicture&',
                  'bool CRenderManager::Configure()', 'void CRenderManager::PreInitOnMain()',
                  'void CRenderManager::UnInitOnMain()']:
         method = function(rm, name)

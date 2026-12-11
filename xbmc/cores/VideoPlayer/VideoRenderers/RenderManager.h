@@ -140,7 +140,11 @@ public:
 
   int GetSkippedFrames()  { return m_QueueSkip; }
 
-  bool Configure(const VideoPicture& picture, float fps, unsigned int orientation, StreamHdrType hdrType, int buffers = 0);
+  CRenderLifecycle::Status Configure(const VideoPicture& picture,
+                                     float fps,
+                                     unsigned int orientation,
+                                     StreamHdrType hdrType,
+                                     int buffers = 0);
   bool AddVideoPicture(BufferReservation& reservation,
                        const VideoPicture& picture,
                        OVERLAY::CRenderer::OverlayBatch overlays,
@@ -192,6 +196,7 @@ protected:
   bool m_deferredDVResolutionAttempted{false}; // reset before each FrameMove resolution attempt
   std::shared_ptr<const void> m_deferredDVSession;
   std::unique_ptr<CAMLNativeTransaction> m_deferredDVNative; // original main owner only
+  void AdvanceSessionOnMain();
   void PreInitOnMain();
   void UnInitOnMain();
   bool FlushOnMain(bool saveBuffers);

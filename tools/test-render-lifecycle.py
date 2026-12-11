@@ -500,10 +500,10 @@ def caller_harness():
     function = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
     source = (ROOT / 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp').read_text()
     methods = '\n'.join(function(source, signature) for signature in [
-        'void CRenderManager::ProcessLifecycleRequests()',
+        'void CRenderManager::ProcessLifecycleRequests()', 'void CRenderManager::AdvanceSessionOnMain()',
         'bool CRenderManager::PreInit()', 'bool CRenderManager::UnInit()',
         'std::shared_ptr<CRenderLifecycle::Request> CRenderManager::RequestUnInit()',
-        'bool CRenderManager::Configure(const VideoPicture&',
+        'CRenderLifecycle::Status CRenderManager::Configure(const VideoPicture&',
         'bool CRenderManager::Flush(bool wait, bool saveBuffers)',
         'std::shared_ptr<CRenderLifecycle::Request> CRenderManager::RequestFlush('])
     player = (ROOT / 'xbmc/cores/VideoPlayer/VideoPlayer.cpp').read_text()
@@ -658,14 +658,19 @@ struct CRenderManager
   bool m_forceNext{false}, m_bRenderGUI{true}, m_bTriggerUpdateResolution{false};
   CAMLSession* nativeSession{nullptr};
   bool m_configuredFramePending{false}, configureResult{true}, createResult{true}, throwConfigure{false};
-  void UpdateResolution() { CAMLNativeTransaction check; assert(check.TryBegin()); }
+  std::function<void()> duringResolution;
+  void UpdateResolution() {
+    CAMLNativeTransaction check;
+    assert(check.TryBegin());
+    if (duringResolution) duringResolution();
+  }
   RenderBackend backend;
   RenderBackend* m_pRenderer{nullptr};
   int configurations{0}, invalidations{0};
   VideoPicture observed;
   void InvalidateReservations() { ++invalidations; }
   void CancelDeferredDV() {}
-  bool Configure(const VideoPicture&,float,unsigned,StreamHdrType,int);
+  CRenderLifecycle::Status Configure(const VideoPicture&,float,unsigned,StreamHdrType,int);
   bool Configure()
   {
     assert(std::this_thread::get_id() == mainThread);
@@ -694,6 +699,7 @@ struct CRenderManager
   bool Flush(bool wait, bool saveBuffers);
   std::shared_ptr<CRenderLifecycle::Request> RequestFlush(bool saveBuffers, bool newSession = false);
   void ProcessLifecycleRequests();
+  void AdvanceSessionOnMain();
   void PreInitOnMain()
   {
     assert(std::this_thread::get_id() == mainThread);
@@ -909,6 +915,7 @@ static VideoPicture picture(int width)
   return result;
 }
 
+using ConfigStatus = CRenderLifecycle::Status;
 static void production_native_admission()
 {
   auto display = CAMLSession::FenceDisplay();
@@ -920,7 +927,7 @@ static void production_native_admission()
   {
     CRenderManager manager; manager.nativeSession = &session;
     auto permit = std::make_unique<CAMLSession::Permit>(session.AcquireDecoder());
-    assert(!manager.Configure(input, 24.0f, 0, StreamHdrType::NONE, 3));
+    assert(manager.Configure(input, 24.0f, 0, StreamHdrType::NONE, 3) == ConfigStatus::PENDING);
     auto configure = manager.m_configRequest;
     assert(configure && configure->status == CRenderLifecycle::Status::PENDING);
     assert(configure->execute && manager.configurations == 0 && !manager.m_pRenderer);
@@ -941,7 +948,7 @@ static void production_native_admission()
   {
     CRenderManager manager; manager.nativeSession = &session;
     auto permit = std::make_unique<CAMLSession::Permit>(session.AcquireDecoder());
-    assert(!manager.Configure(input, 24.0f, 0, StreamHdrType::NONE, 3));
+    assert(manager.Configure(input, 24.0f, 0, StreamHdrType::NONE, 3) == ConfigStatus::PENDING);
     auto abandoned = manager.m_configRequest;
     auto close = manager.RequestUnInit(); manager.ProcessLifecycleRequests();
     assert(abandoned->status == CRenderLifecycle::Status::FAILED && !abandoned->execute);
@@ -953,7 +960,7 @@ static void production_native_admission()
   {
     CRenderManager manager; manager.nativeSession = &session;
     auto permit = std::make_unique<CAMLSession::Permit>(session.AcquireDecoder());
-    assert(!manager.Configure(input,24.0f,0,StreamHdrType::NONE,3));
+    assert(manager.Configure(input,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::PENDING);
     auto cancelled=manager.m_configRequest; manager.m_closing=true;
     manager.ProcessLifecycleRequests();
     assert(cancelled->status==CRenderLifecycle::Status::FAILED && manager.configurations==0);
@@ -965,16 +972,18 @@ static void production_native_admission()
     nativeOpens=nativeCloses=0;throwNativeOpen=failure==2;
     CRenderManager manager; manager.nativeSession = &session;
     manager.configureResult = false; manager.throwConfigure = failure==1;
-    try { assert(!manager.Configure(input,24.0f,0,StreamHdrType::NONE,3)); assert(!throws); }
+    try { assert(manager.Configure(input,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::FAILED); assert(!throws); }
     catch (int) { assert(throws); }
-    assert(manager.m_configRequest->status == CRenderLifecycle::Status::FAILED);
+    if (throws)
+      assert(manager.Configure(input,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::FAILED);
+    assert(!manager.m_configRequest);
     assert(manager.unInitCalls == 1 && !manager.m_pRenderer && !manager.m_pConfigPicture);
     assert(nativeOpens==1 && nativeCloses==1 && !manager.backend.m_dvOpened);
     assert(manager.m_renderState == CRenderManager::STATE_UNCONFIGURED && !manager.m_bRenderGUI);
     manager.configureResult = true;
     manager.throwConfigure = false;
     throwNativeOpen = false;
-    assert(manager.Configure(input,24.0f,0,StreamHdrType::NONE,3));
+    assert(manager.Configure(input,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::COMPLETED);
     assert(manager.configurations == 2 && manager.m_pRenderer && manager.m_bRenderGUI);
     assert(manager.m_renderState == CRenderManager::STATE_CONFIGURED);
     assert(session.AcquireDecoder() && manager.m_lifecycle->Close());
@@ -987,87 +996,122 @@ static void production_configure_request()
   CRenderManager manager;
   auto input = picture(1920);
   auto original = input;
-  bool returned = true;
+  ConfigStatus returned = ConfigStatus::FAILED;
   std::thread caller([&] { returned = manager.Configure(input, 24.0f, 90, StreamHdrType::NONE, 3); });
   caller.join();
-  assert(!returned && manager.configurations == 0);
+  assert(returned == ConfigStatus::PENDING && manager.configurations == 0);
   auto request = manager.m_configRequest;
   assert(request && request->status == CRenderLifecycle::Status::PENDING);
   assert(manager.m_renderState == CRenderManager::STATE_CONFIGURING);
   input = picture(720); // Original stack/value reuse cannot rewrite delayed work.
-  assert(!manager.Configure(input, 60.0f, 180, StreamHdrType::NONE, 2));
+  assert(manager.Configure(input, 60.0f, 180, StreamHdrType::NONE, 2) == ConfigStatus::PENDING);
   assert(manager.m_configRequest == request && manager.configurations == 0);
+  // Renderer creation alone is insufficient. The same request owns the modeset.
+  manager.duringResolution = [&] {
+    assert(request->status == ConfigStatus::EXECUTING);
+    std::thread retry([&] {
+      assert(manager.Configure(original,24.0f,90,StreamHdrType::NONE,3) == ConfigStatus::PENDING);
+    });
+    retry.join();
+    assert(manager.m_configRequest == request && manager.configurations == 1);
+  };
   manager.ProcessLifecycleRequests();
   assert(request->Wait(0ms) && manager.configurations == 1);
   assert(manager.observed.iWidth == original.iWidth && manager.observed.pixels == original.pixels);
   assert(manager.m_fps == 24.0f && manager.m_orientation == 90 && manager.m_NumberBuffers == 3);
   assert(manager.m_configuredFramePending);
-  assert(manager.Configure(original, 24.0f, 90, StreamHdrType::NONE, 3));
+  assert(manager.Configure(original, 24.0f, 90, StreamHdrType::NONE, 3) == ConfigStatus::COMPLETED);
   assert(manager.configurations == 1 && !manager.m_configRequest);
   assert(manager.m_lifecycle->Close());
 
+  CRenderManager delayedFailure;
+  delayedFailure.configureResult = false;
+  std::thread submit([&] {
+    assert(delayedFailure.Configure(original,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::PENDING);
+  });
+  submit.join();
+  delayedFailure.ProcessLifecycleRequests();
+  assert(delayedFailure.Configure(original,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::FAILED);
+  assert(delayedFailure.configurations == 1 && !delayedFailure.m_configRequest);
+  assert(delayedFailure.m_lifecycle->Close());
+
   CRenderManager full;
   for (int i=0;i<4;++i) assert(full.m_lifecycle->Submit([] { return true; }));
-  assert(!full.Configure(original, 24.0f, 0, StreamHdrType::NONE, 3));
+  assert(full.Configure(original, 24.0f, 0, StreamHdrType::NONE, 3) == ConfigStatus::FAILED);
   assert(full.configurations == 0 && !full.m_configRequest && full.invalidations == 0);
   assert(full.m_lifecycle->Close());
 
-  for (bool closing : {false, true})
+  enum class Transition { PREINIT, CLOSE, REPLACE };
+  for (auto transition : {Transition::PREINIT, Transition::CLOSE, Transition::REPLACE})
   {
+    const bool closing = transition == Transition::CLOSE;
     CRenderManager stale;
-    std::thread delayed([&] { assert(!stale.Configure(original, 24.0f, 0, StreamHdrType::NONE, 3)); });
+    std::thread delayed([&] { assert(stale.Configure(original, 24.0f, 0, StreamHdrType::NONE, 3) == ConfigStatus::PENDING); });
     delayed.join();
     auto old = stale.m_configRequest;
     // Exercise both later generation and later close using production wrappers.
-    if (closing) assert(stale.UnInit());
-    else assert(stale.PreInit());
+    if (closing)
+      assert(stale.UnInit());
+    else if (transition == Transition::REPLACE) {
+      auto replacement = stale.RequestFlush(false,true);
+      stale.ProcessLifecycleRequests();
+      assert(replacement->Wait(0ms));
+    }
+    else
+      assert(stale.PreInit());
     assert(old->status == CRenderLifecycle::Status::FAILED);
     assert(stale.configurations == 0 && !stale.m_configuredFramePending);
     assert(stale.m_closing == closing);
-    assert(stale.m_lifecycle->Close());
+    if (closing)
+      assert(stale.Configure(original,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::CANCELLED);
+    assert(stale.configurations == 0);
+    if (closing) assert(stale.PreInit());
+    assert(!stale.m_configRequest && stale.m_presentstep == CRenderManager::PRESENT_IDLE);
+    assert(stale.Configure(original,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::COMPLETED);
+    assert(stale.configurations == 1 && stale.m_lifecycle->Close());
   }
 
   CRenderManager failed;
   failed.configureResult = false;
-  assert(!failed.Configure(original, 24.0f, 0, StreamHdrType::NONE, 3));
-  assert(failed.m_configRequest->status == CRenderLifecycle::Status::FAILED);
+  assert(failed.Configure(original, 24.0f, 0, StreamHdrType::NONE, 3) == ConfigStatus::FAILED);
+  assert(!failed.m_configRequest);
   assert(failed.configurations == 1 && !failed.m_configuredFramePending);
   assert(failed.m_renderState == CRenderManager::STATE_UNCONFIGURED && !failed.m_bRenderGUI);
   assert(!failed.m_pRenderer && failed.m_picture.iWidth == 0);
   assert(failed.m_presentstep == CRenderManager::PRESENT_IDLE && failed.m_presentevent.notifications == 3);
   // A matching retry cannot convert an explicitly failed main completion into success.
-  assert(!failed.Configure(original, 24.0f, 0, StreamHdrType::NONE, 3));
+  assert(failed.Configure(original, 24.0f, 0, StreamHdrType::NONE, 3) == ConfigStatus::FAILED);
   assert(!failed.m_configuredFramePending);
-  assert(!failed.Configure(original, 25.0f, 0, StreamHdrType::NONE, 3));
+  assert(failed.Configure(original, 25.0f, 0, StreamHdrType::NONE, 3) == ConfigStatus::FAILED);
   assert(!failed.m_configuredFramePending && failed.configurations == 3);
   failed.configureResult = true;
-  assert(failed.Configure(original, 25.0f, 0, StreamHdrType::NONE, 3));
+  assert(failed.Configure(original, 25.0f, 0, StreamHdrType::NONE, 3) == ConfigStatus::COMPLETED);
   assert(failed.configurations == 4 && failed.m_configuredFramePending);
   assert(failed.m_bRenderGUI && failed.m_pRenderer);
-  assert(failed.m_configRequest->Wait(0ms));
+  assert(!failed.m_configRequest);
   assert(failed.m_lifecycle->Close());
 
   CRenderManager creation;
   creation.createResult = false;
-  assert(!creation.Configure(original,24.0f,0,StreamHdrType::NONE,3));
+  assert(creation.Configure(original,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::FAILED);
   assert(!creation.m_pConfigPicture && !creation.m_pRenderer);
   assert(creation.m_renderState == CRenderManager::STATE_UNCONFIGURED);
   assert(creation.m_presentstep == CRenderManager::PRESENT_IDLE && creation.m_presentevent.notifications == 3);
   creation.createResult = true;
-  assert(creation.Configure(original,24.0f,0,StreamHdrType::NONE,3));
-  assert(creation.configurations == 2 && creation.m_configRequest->Wait(0ms));
+  assert(creation.Configure(original,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::COMPLETED);
+  assert(creation.configurations == 2 && !creation.m_configRequest);
   assert(creation.m_lifecycle->Close());
 
   // A configured renderer may still defer changes while the GUI is inactive.
   // Keep that background-playback behavior; only failed/unconfigured setup retries.
   CRenderManager inactive;
-  assert(inactive.Configure(original,24.0f,0,StreamHdrType::NONE,3));
+  assert(inactive.Configure(original,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::COMPLETED);
   inactive.m_bRenderGUI = false;
-  assert(inactive.Configure(picture(720),25.0f,0,StreamHdrType::NONE,3));
+  assert(inactive.Configure(picture(720),25.0f,0,StreamHdrType::NONE,3) == ConfigStatus::COMPLETED);
   assert(inactive.configurations == 1 && !inactive.m_bRenderGUI);
   assert(inactive.m_picture.IsSameParams(original));
   inactive.m_bRenderGUI = true; // FrameMove resumes GUI rendering.
-  assert(inactive.Configure(picture(720),25.0f,0,StreamHdrType::NONE,3));
+  assert(inactive.Configure(picture(720),25.0f,0,StreamHdrType::NONE,3) == ConfigStatus::COMPLETED);
   assert(inactive.configurations == 2 && inactive.m_picture.iWidth == 720);
   assert(inactive.m_lifecycle->Close());
 }
@@ -1090,7 +1134,7 @@ static void graphics_release_while_waiting()
       if (operation == 0) result = manager.PreInit();
       if (operation == 1) result = manager.UnInit();
       if (operation == 2) result = manager.Flush(true, false);
-      if (operation == 3) result = manager.Configure(input,24.0f,0,StreamHdrType::NONE,3);
+      if (operation == 3) result = manager.Configure(input,24.0f,0,StreamHdrType::NONE,3) == ConfigStatus::COMPLETED;
       assert(gfx.depth == 2); // The complete recursive depth is restored.
       gfx.unlock(); gfx.unlock();
       finished.set_value(result);

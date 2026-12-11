@@ -49,6 +49,8 @@ enum MsgQueueReturnCode
 class CDVDMessageQueue
 {
 public:
+  static constexpr int PRIORITY_CONTROLS = 3;
+
   explicit CDVDMessageQueue(const std::string &owner);
   virtual ~CDVDMessageQueue();
 
@@ -69,7 +71,8 @@ public:
    * msg,       message type from DVDMessage.h
    * timeout,   total wait budget in msec, including ineligible-message wakeups
    * priority,  minimum priority to get, outputs returned packets priority
-   * lifecyclePending, 0: normal, 1: decode resync/pause only, 2: parent started/abort only
+   * lifecyclePending, 0: normal, 1: decode resync/pause only, 2: parent started/abort only,
+   *                   3: priority controls while a video picture awaits output
    */
   MsgQueueReturnCode Get(std::shared_ptr<CDVDMsg>& pMsg,
                          std::chrono::milliseconds timeout,

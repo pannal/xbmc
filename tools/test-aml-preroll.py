@@ -37,6 +37,7 @@ PREFIX = r'''
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include "cores/VideoPlayer/VideoRenderers/RenderLifecycle.h"
 #include <cerrno>
 #include <chrono>
 #include <cassert>
@@ -56,11 +57,12 @@ constexpr int AV_CODEC_ID_HEVC = 1, AV_CODEC_ID_VC1 = 2, AV_CODEC_ID_WMV3 = 3;
 constexpr int DVP_FLAG_DROPPED = 1, DVP_FLAG_INTERLACED = 2, DVP_FLAG_STREAM_CORRUPTION = 4;
 constexpr int MIN_DECODER_VIDEO_RATE = 1, MAX_DECODER_VIDEO_RATE = 96000;
 constexpr int LOGERROR = 1, LOGWARNING = 2, LOGDEBUG = 3, LOGVIDEO = 4;
-struct CLog { template<typename... T> static void Log(T&&...) {} };
+int errors=0;
+struct CLog { template<typename... T> static void Log(int level,T&&...) {if(level==LOGERROR) ++errors;} };
 enum class MPEG2OutputMode { UNKNOWN, INTERLACED_FIELD, PROGRESSIVE };
 struct VideoPicture
 {
-  int iFlags = 0;
+  int iFlags = 0, amlFrameL5 = 0;
   MPEG2OutputMode mpeg2OutputMode = MPEG2OutputMode::UNKNOWN;
   double iDuration = 0, dts = DVD_NOPTS_VALUE, pts = DVD_NOPTS_VALUE;
   std::shared_ptr<const void> amlDVSession;
@@ -102,7 +104,7 @@ struct Session { bool AcquireDecoder() { return true; } };
 class CAMLCodec
 {
 public:
-  struct Frame { uint64_t pts; uint32_t index; bool interlaced; };
+  struct Frame { uint64_t pts; uint32_t index; bool interlaced; int liveL5=0; };
   std::deque<Frame> incoming, m_reorderQueue;
   Private storage;
   Private* am_private = &storage;
@@ -178,9 +180,10 @@ struct CSysfsPath {explicit CSysfsPath(const char*){}bool Exists(){return false;
 struct IDVDStreamPlayer {enum ESyncState {SYNC_STARTING,SYNC_WAITSYNC,SYNC_INSYNC};};
 struct CRenderManager {
   struct BufferReservation {};
-  int published=0,waits=0;bool configureOK=true;
-  bool Configure(const VideoPicture&,float,int,int,unsigned){return configureOK;}
-  int WaitForBuffer(BufferReservation&,bool&,std::chrono::milliseconds){++waits;return 1;}
+  int published=0,waits=0,capacity=1;
+  CRenderLifecycle::Status status=CRenderLifecycle::Status::COMPLETED;
+  auto Configure(const VideoPicture&,float,int,int,unsigned){return status;}
+  int WaitForBuffer(BufferReservation&,bool&,std::chrono::milliseconds){++waits;return capacity;}
   bool AddVideoPicture(BufferReservation&,const VideoPicture&,int,bool&,EINTERLACEMETHOD,bool){++published;return true;}
   double GetDelay(){return 0;}
 };
@@ -189,7 +192,13 @@ struct CVideoPlayerVideo:IDVDStreamPlayer {
   bool m_bAbortOutput=false,m_bFpsInvalid=false,m_stalled=false;
   double m_fFrameRate=24000./1001.;int m_speed=1000;
   uint64_t m_syncEpoch=7;ESyncState m_syncState=SYNC_STARTING;
-  EOutputState m_outputSate=OUTPUT_NORMAL;VideoPicture m_picture;
+  VideoPicture m_picture;
+  bool m_bStop=false;
+  std::atomic<uint64_t> m_syncRequest{7};
+  int m_iDroppedFrames=0;
+  struct OutputTiming {double pts;bool hasTimestamp;};
+  std::optional<OutputTiming> m_retryOutput;
+  bool OutputFrame(double&,OutputTiming);
   struct Info {
     std::string stereo;
     struct Settings {int m_Orientation=0;EINTERLACEMETHOD m_InterlaceMethod=EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE;} settings;
@@ -203,23 +212,23 @@ struct CVideoPlayerVideo:IDVDStreamPlayer {
           std::shared_ptr<const void> subtitleProbeSource;}m_hints;
   struct Codec {unsigned GetAllowedReferences(){return 0;}}codec;
   Codec* m_pVideoCodec=&codec;
-  struct {void Add(double){}}m_ptsTracker;
+  struct {void Add(double){}void Flush(){}}m_ptsTracker;
   struct {void AddOutputDropGain(double,int){}}m_droppingStats;
   struct Clock {void UpdateFramerate(double){}double GetClock(double& t,bool){t=0;return 3633254000.;}}clock;
   Clock* m_pClock=&clock;
   struct {struct Counter{void Add(int64_t){}}capacity,publish;int capacityRejected=0;}m_diagnostics;
-  struct Parent {int starts=0;void Put(std::shared_ptr<CDVDMsg> msg){if(auto p=std::dynamic_pointer_cast<CDVDMsgType<SStartMsg>>(msg)){++starts;assert(p->value.epoch==7);}}}m_messageParent;
+  struct Parent {double timestamp=0;int starts=0;void Put(std::shared_ptr<CDVDMsg> msg){if(auto p=std::dynamic_pointer_cast<CDVDMsgType<SStartMsg>>(msg)){++starts;timestamp=p->value.timestamp;assert(p->value.epoch==7);}}}m_messageParent;
   CRenderManager m_renderManager;
   void CalcFrameRate(){}int ProcessOverlays(const VideoPicture*,double){return 0;}
   void UpdateSubtitleProbe(const VideoPicture&){}
   void LogSyncTransition(const char*,double){}
   EOutputState OutputPicture(const VideoPicture*);
   void Accept(const VideoPicture& p) {
-    m_picture=p;double pts=p.pts+41708;bool hasTimestamp=true;
-    m_outputSate=OutputPicture(&m_picture);
-    @START@
+    m_picture=p;double frametime=0;
+    OutputFrame(frametime,{p.pts+41708,true});
   }
 };
+@START@
 @OUTPUT@
 '''
 
@@ -322,9 +331,45 @@ int main(int argc, char**)
     waiting.incoming={{77,1,false}};
     require(waiting.GetPicture(p)==CDVDVideoCodec::VC_PICTURE,"startup_wait_allows_first_decode");
     activeAreaPending=false;activeAreaHeld=false;
-    CVideoPlayerVideo failedRenderer;failedRenderer.m_renderManager.configureOK=false;
+    using Status=CRenderLifecycle::Status;
+    const auto previousErrors=errors;
+    for (bool timestamp : {true,false}) {
+      CVideoPlayerVideo delayed;
+      auto& renderer=delayed.m_renderManager;
+      delayed.m_picture.pts=0;
+      renderer.status=Status::PENDING;
+      double frametime=0;
+      assert(delayed.OutputFrame(frametime,{41708,timestamp}));
+      for(int i=0;i<114;++i)
+        assert(delayed.OutputFrame(frametime,delayed.m_retryOutput.value()));
+      assert(!renderer.waits && !renderer.published && !delayed.m_messageParent.starts);
+      renderer.status=Status::COMPLETED;
+      renderer.capacity=-1;
+      assert(delayed.OutputFrame(frametime,delayed.m_retryOutput.value()));
+      assert(!renderer.published && !delayed.m_messageParent.starts);
+      renderer.capacity=1;
+      assert(delayed.OutputFrame(frametime,delayed.m_retryOutput.value()));
+      assert(!delayed.m_retryOutput && renderer.published==1);
+      assert(delayed.m_messageParent.starts==1 && delayed.m_syncState==IDVDStreamPlayer::SYNC_WAITSYNC);
+      assert(delayed.m_messageParent.timestamp==(timestamp ? 41708 : DVD_NOPTS_VALUE));
+    }
+    for(int reason : {0,1,2}) {
+      CVideoPlayerVideo closing;
+      closing.m_renderManager.status=Status::PENDING;
+      closing.Accept(p);
+      assert(closing.m_retryOutput);
+      closing.m_renderManager.status=reason==0 ? Status::CANCELLED : Status::COMPLETED;
+      if(reason==1) ++closing.m_syncRequest;
+      if(reason==2) closing.m_bStop=true;
+      double frametime=0;
+      assert(!closing.OutputFrame(frametime,closing.m_retryOutput.value()));
+      assert(!closing.m_retryOutput && !closing.m_messageParent.starts && !closing.m_renderManager.waits);
+    }
+    assert(errors==previousErrors);
+    CVideoPlayerVideo failedRenderer;failedRenderer.m_renderManager.status=Status::FAILED;
     activeAreaPending=true;
     require(failedRenderer.OutputPicture(&p)==CVideoPlayerVideo::OUTPUT_ABORT,"failed_config_aborts_output");
+    assert(errors==previousErrors+1);
     require(!activeAreaPending,"failed_config_resolves_probe_admission");
     waiting.m_tp_last_frame=std::chrono::system_clock::now()-std::chrono::seconds(10);
     require(waiting.GetPicture(p)==CDVDVideoCodec::VC_FLUSHED_TIMEOUT,"watchdog_returns_after_wait");
@@ -380,7 +425,7 @@ def main():
     extract = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
     setter = extract(header, 'void SetPrerollTarget(').replace('void SetPrerollTarget(', 'void CAMLCodec::SetPrerollTarget(')
     owner=(ROOT / 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
-    start=extract(owner, 'if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&')
+    start=extract(owner, 'bool CVideoPlayerVideo::OutputFrame(')
     output=extract(owner, 'CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(')
     admission=ADMISSION.replace('@START@',start).replace('@OUTPUT@',output.replace('#if defined(HAS_LIBAMCODEC)', '#if 1'))
     run(actual, setter, admission, observe=args.observe_original, reject=bool(args.baseline) and not args.observe_original)

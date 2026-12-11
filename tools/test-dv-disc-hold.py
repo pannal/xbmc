@@ -93,7 +93,7 @@ def main():
     assert '*this = pic;' in function(picture, "VideoPicture& VideoPicture::SetParams(")
     assert 'std::atomic_store(&s_dvPlaybackSession, std::move(session));' in function(aml, 'void aml_dv_open(')
     assert 'std::atomic_store(&s_dvPlaybackSession, std::shared_ptr<const void>{});' in function(aml, 'void aml_dv_close()')
-    for signature in ['bool CRenderManager::Configure(const VideoPicture&', 'std::shared_ptr<CRenderLifecycle::Request> CRenderManager::RequestUnInit()', 'std::shared_ptr<CRenderLifecycle::Request> CRenderManager::RequestFlush(']:
+    for signature in ['CRenderLifecycle::Status CRenderManager::Configure(const VideoPicture&', 'std::shared_ptr<CRenderLifecycle::Request> CRenderManager::RequestUnInit()', 'std::shared_ptr<CRenderLifecycle::Request> CRenderManager::RequestFlush(']:
         assert 'CancelDeferredDV();' in function(render, signature)
     frame = function(render, "void CRenderManager::FrameMove()")
     frame = frame[frame.index("  m_deferredDVResolutionAttempted = false;"):frame.index("\n  {", frame.index("  m_deferredDVResolutionAttempted = false;"))]

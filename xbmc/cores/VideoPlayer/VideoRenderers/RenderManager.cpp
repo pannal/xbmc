@@ -139,36 +139,46 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
   }
 }
 
-bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned int orientation,
-  StreamHdrType hdrType, int buffers)
+CRenderLifecycle::Status CRenderManager::Configure(const VideoPicture& picture,
+                                                  float fps,
+                                                  unsigned int orientation,
+                                                  StreamHdrType hdrType,
+                                                  int buffers)
 {
+  using Status = CRenderLifecycle::Status;
   CSingleExit graphics(CServiceBroker::GetWinSystem()->GetGfxContext());
   if (m_closing)
-    return false;
+    return Status::CANCELLED;
 
-  // check if something has changed
+  uint64_t generation;
   {
     std::unique_lock<CCriticalSection> lock(m_statelock);
+    if (m_closing)
+      return Status::CANCELLED;
+    generation = m_lifecycleGeneration;
 
     if (m_configRequest)
     {
       const auto status = m_configRequest->status.load();
-      if (status == CRenderLifecycle::Status::PENDING ||
-          status == CRenderLifecycle::Status::EXECUTING)
-        return false;
+      if (status == Status::PENDING || status == Status::EXECUTING)
+        return Status::PENDING;
       m_configRequest.reset();
+      if (status != Status::COMPLETED)
+        return status;
+      // A seek may have replaced the picture while the old request ran.
+      // Recheck the new parameters even after successful completion.
     }
     // Inactive GUI rendering may defer changes to a working renderer, but
     // failed setup also clears m_bRenderGUI while retiring that renderer.
     // Such a retry must configure again instead of reporting false success.
     if (!m_bRenderGUI && m_renderState == STATE_CONFIGURED && m_pRenderer != nullptr)
-      return true;
+      return Status::COMPLETED;
 
     if (m_renderState == STATE_CONFIGURED && m_picture.IsSameParams(picture) && m_fps == fps && m_orientation == orientation &&
         m_NumberBuffers == buffers && m_pRenderer != nullptr &&
         !m_pRenderer->ConfigChanged(picture))
     {
-      return true;
+      return Status::COMPLETED;
     }
 
     // If only fps changed, update it without full reconfigure to avoid
@@ -219,7 +229,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
           m_clockSync.Reset();
           m_dvdClock.SetVsyncAdjust(0);
         }
-        return true;
+        return Status::COMPLETED;
       }
       CLog::Log(LOGDEBUG,
                 "CRenderManager::Configure - fps change ({:4.2f} -> {:4.2f}) moves display to a "
@@ -240,7 +250,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     presenter = m_amlPresenter;
   }
   if (presenter && !presenter->queue->WaitIdle(5000ms))
-    return false;
+    return m_closing ? Status::CANCELLED : Status::FAILED;
 #endif
   // make sure any queued frame was fully presented
   {
@@ -249,11 +259,16 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     m_forceNext = true;
     while (m_presentstep != PRESENT_IDLE)
     {
-      if(endtime.IsTimePast())
+      if (m_closing)
+      {
+        m_forceNext = false;
+        return Status::CANCELLED;
+      }
+      if (endtime.IsTimePast())
       {
         CLog::Log(LOGWARNING, "CRenderManager::Configure - timeout waiting for state");
         m_forceNext = false;
-        return false;
+        return Status::FAILED;
       }
       m_presentevent.wait(lock, endtime.GetTimeLeft());
     }
@@ -265,7 +280,8 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
   std::shared_ptr<CRenderLifecycle::Request> request;
   {
     std::unique_lock<CCriticalSection> lock(m_statelock);
-    const auto generation = m_lifecycleGeneration;
+    if (m_closing || generation != m_lifecycleGeneration)
+      return Status::CANCELLED;
     request = m_lifecycle->Submit([this, payload, fps, orientation, buffers, generation,
                                    native = std::shared_ptr<CAMLNativeTransaction>{}]() mutable
                                     -> std::optional<bool> {
@@ -311,7 +327,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
       return result;
     });
     if (!request)
-      return false;
+      return Status::FAILED;
     m_configRequest = request;
     m_renderState = STATE_CONFIGURING;
     m_dataCacheCore.SetVideoActivePicture({});
@@ -321,9 +337,17 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     m_presentevent.notifyAll();
   }
   ProcessLifecycleRequests();
-  // An expired wait leaves the exact request/picture retained and admission
-  // fenced. A retry may observe it, but cannot replace its payload or executor.
-  return request->Wait(1000ms);
+  // Give an ordinary main-loop dispatch a chance to finish. A slow modeset
+  // returns control to the video message pump with the same picture pinned.
+  request->Wait(20ms);
+  std::unique_lock<CCriticalSection> lock(m_statelock);
+  if (m_closing || generation != m_lifecycleGeneration || m_configRequest != request)
+    return Status::CANCELLED;
+  const auto status = request->status.load();
+  if (status == Status::PENDING || status == Status::EXECUTING)
+    return Status::PENDING;
+  m_configRequest.reset();
+  return status;
 }
 
 bool CRenderManager::Configure()
@@ -785,6 +809,23 @@ void CRenderManager::ProcessLifecycleRequests()
     m_lifecycle->Process();
 }
 
+// Called with m_statelock held, after the previous session's executor has left.
+void CRenderManager::AdvanceSessionOnMain()
+{
+  m_lifecycle->AdvanceSession();
+  m_configRequest.reset();
+  if (m_renderState == STATE_CONFIGURING)
+  {
+    // A superseded request never ran Configure() to clear PRESENT_READY.
+    // No frame can complete that wait for the next file.
+    std::unique_lock<CCriticalSection> present(m_presentlock);
+    m_renderState = STATE_UNCONFIGURED;
+    m_presentstep = PRESENT_IDLE;
+    m_presentevent.notifyAll();
+  }
+  m_closing = false;
+}
+
 bool CRenderManager::PreInit()
 {
   CSingleExit graphics(CServiceBroker::GetWinSystem()->GetGfxContext());
@@ -796,8 +837,7 @@ bool CRenderManager::PreInit()
       std::unique_lock<CCriticalSection> state(m_statelock);
       if (generation != m_lifecycleGeneration)
         return false;
-      m_lifecycle->AdvanceSession();
-      m_closing = false;
+      AdvanceSessionOnMain();
       state.unlock();
       PreInitOnMain();
       return true;
@@ -871,8 +911,7 @@ std::shared_ptr<CRenderLifecycle::Request> CRenderManager::RequestFlush(bool sav
       if (generation != m_lifecycleGeneration)
         return false;
       ++m_lifecycleGeneration;
-      m_lifecycle->AdvanceSession();
-      m_closing = false;
+      AdvanceSessionOnMain();
       m_renderDebug = false;
       m_debugRenderer.Dispose();
       state.unlock();

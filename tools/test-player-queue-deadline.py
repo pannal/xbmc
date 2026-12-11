@@ -149,6 +149,16 @@ static void allowed_and_abort() {
 int main() {
   deadline(1,0); deadline(2,0); deadline(0,1);
   startup_recheck(); allowed_and_abort();
+  CDVDMessageQueue q;
+  q.Put(std::make_shared<CDVDMsgDemuxerPacket>(1),10);
+  q.Put(std::make_shared<CDVDMsgDemuxerPacket>(2));
+  q.Put(message(CDVDMsg::GENERAL_PAUSE),1);
+  q.Put(message(CDVDMsg::GENERAL_FLUSH),1);
+  assert(receive(q,3)==100+CDVDMsg::GENERAL_PAUSE);
+  assert(receive(q,3)==100+CDVDMsg::GENERAL_FLUSH);
+  assert(receive(q,3)==MSGQ_TIMEOUT);
+  assert(receive(q)==100+CDVDMsg::DEMUXER_PACKET);
+  assert(receive(q)==100+CDVDMsg::DEMUXER_PACKET);
   std::puts("PASS: bounded filtered reads, startup recheck, retained FIFO, allowed controls and abort");
 }
 '''

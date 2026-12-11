@@ -112,9 +112,9 @@ def main():
     for name in ['resync','reset-complete','flush-complete','waitsync']:
         assert video.count('LogSyncTransition("'+name+'"')==1
     waiting=extract(video, 'if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&\n'
-                          '        m_outputSate != OUTPUT_DROPPED')
+                          '      output == OUTPUT_NORMAL')
     assert (waiting.index('m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;')
-            < waiting.index('msg.timestamp = hasTimestamp')
+            < waiting.index('msg.timestamp = timing.hasTimestamp')
             < waiting.index('LogSyncTransition("waitsync"')
             < waiting.index('m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>'))
     helper=extract(video,'void CVideoPlayerVideo::LogSyncTransition(')
