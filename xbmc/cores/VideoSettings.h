@@ -198,10 +198,12 @@ struct SubtitleIdentity
   bool external;
   std::string language;
   std::string filename; // Basename of a discovered sidecar, when available.
+  std::optional<bool> forced{}; // Embedded tracks only. Older choices have no recorded flag.
 
   bool operator==(const SubtitleIdentity& other) const
   {
-    return external == other.external && language == other.language && filename == other.filename;
+    return external == other.external && language == other.language && filename == other.filename &&
+           forced == other.forced;
   }
 };
 

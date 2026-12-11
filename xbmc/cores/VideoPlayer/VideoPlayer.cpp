@@ -547,6 +547,9 @@ SubtitleIdentity SelectionStream::GetSubtitleIdentity() const
   if (external && !isFileSidecar)
     return identity;
 
+  if (!external)
+    identity.forced = (flags & StreamFlags::FLAG_FORCED) != 0;
+
   // Stream registration already converts subtitle languages to ISO 639-2/B.
   if (!StringUtils::EqualsNoCase(language, "und"))
     identity.language = language;
@@ -568,6 +571,7 @@ int CSelectionStreams::ResolveSubtitle(const SubtitleIdentity& identity) const
       continue;
     const auto candidate = stream.GetSubtitleIdentity();
     if (candidate.external != identity.external ||
+        (identity.forced.has_value() && candidate.forced != identity.forced) ||
         !StringUtils::EqualsNoCase(candidate.language, identity.language))
       continue;
 

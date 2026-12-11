@@ -701,6 +701,54 @@ void checkSubtitleIdentity() {
          "an explicit reset clears the saved identity and index");
 }
 
+void checkEmbeddedForcedReplay() {
+  const auto forced = sub(0, "eng", FLAG_FORCED);
+  const auto full = sub(1, "eng");
+  for (const auto& preference : {"original", "forced_only", "eng"}) {
+    configure(preference, "eng", false);
+    for (int chosen : {0, 1}) {
+      Player playing;
+      playing.m_SelectionStreams.audio.language = "eng";
+      playing.m_SelectionStreams.streams = {forced, full};
+      playing.Start();
+      playing.UpdateContent();
+      playing.Select(chosen);
+      const auto identity = playing.m_processInfo->settings.m_subtitleIdentity;
+      expect(identity && playing.GetSubtitle() == chosen, "manual English selection took effect");
+      for (bool reversed : {false, true}) {
+        Player replay;
+        replay.m_SelectionStreams.audio.language = "eng";
+        auto& streams = replay.m_SelectionStreams.streams;
+        streams = {forced, full};
+        if (reversed) {
+          std::reverse(streams.begin(), streams.end());
+          replay.m_SelectionStreams.ReindexSubtitles();
+        }
+        // The database stores -1 instead of the previous playback's stream index.
+        replay.m_processInfo->settings = {true, -1, identity};
+        replay.Start();
+        expect(replay.visible && replay.GetSubtitle() == (reversed ? 1 - chosen : chosen),
+               std::string("restore ") + (chosen ? "full" : "forced") + " English under " +
+                   preference + (reversed ? " after reordering" : ""));
+      }
+    }
+  }
+
+  SelectionStreams catalog;
+  catalog.streams = {forced, full};
+  expect(!(forced.GetSubtitleIdentity() == full.GetSubtitleIdentity()),
+         "forced and full embedded tracks have distinct identities");
+  expect(catalog.ResolveSubtitle({false, "eng", {}}) == -1,
+         "a legacy choice cannot distinguish forced from full English");
+  catalog.streams.push_back(sub(2, "eng", FLAG_HEARING_IMPAIRED));
+  expect(catalog.ResolveSubtitle(full.GetSubtitleIdentity()) == -1 &&
+         catalog.ResolveSubtitle(forced.GetSubtitleIdentity()) == 0,
+         "two non-forced tracks remain ambiguous while the forced track is unique");
+  catalog.streams = {forced};
+  expect(catalog.ResolveSubtitle(full.GetSubtitleIdentity()) == -1,
+         "a missing full track must not mark the forced track as the saved choice");
+}
+
 void checkTwoDownloads() {
   const std::string dutch = "episode.nl.srt";
   const std::string german = "episode.de.srt";
@@ -818,6 +866,7 @@ int main() {
   checkParadiseAutoplay();
   checkNativeDownloadReplay();
   checkSubtitleIdentity();
+  checkEmbeddedForcedReplay();
   checkTwoDownloads();
   std::cout << checks << " subtitle checks, " << failures << " failures\n";
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
