@@ -17,7 +17,9 @@
 #include "threads/Thread.h"
 #include "utils/ActorProtocol.h"
 
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <utility>
 
 class CAEBitstreamPacker;
@@ -28,6 +30,22 @@ namespace ActiveAE
 using namespace Actor;
 
 class CEngineStats;
+
+// Passthrough format and codec silence to start the startup prime before the media opens.
+struct EarlyPrimeData
+{
+  AEAudioFormat format;
+  std::string device;
+  std::vector<std::vector<uint8_t>> silence;
+  std::string source;
+  std::string file; //!< cache file it came from, dropped if the stream does not match
+  uint64_t generation{0}; //!< playback that requested it, see SetEarlyPrimeKey
+};
+bool LoadEarlyPrime(const std::string& key, const std::string& defName, EarlyPrimeData& data);
+//! Publish the cache key of the playback being opened; returns its generation. Only streams
+//! created after this call may save under the key.
+uint64_t SetEarlyPrimeKey(const std::string& key, const std::string& defName);
+uint64_t EarlyPrimeKeyGeneration();
 
 struct SinkConfig
 {
@@ -49,6 +67,7 @@ struct StartupRequest
   uint64_t epoch;
   unsigned int streamId;
   double pts;
+  uint64_t earlyGen; //!< early prime key generation when the stream was created
 };
 
 struct StartupCommit
@@ -77,6 +96,7 @@ public:
     SETNOISETYPE,
     STARTUPDELAY,
     CANCELSTARTUP,
+    EARLYPRIME,
     PAUSE,
     PAUSED,
   };
@@ -188,6 +208,40 @@ protected:
   bool PackTrueHDPauseSilence();
   bool m_needIecPack{false};
   bool m_streamNoise;
+
+  // Early prime: codec silence saved by an earlier start carries the passthrough sink from
+  // play press until the player configures the stream. A matching stream keeps the sink
+  // and is credited against the startup prime; any other format reopens it.
+  bool StartEarlyPrime();
+  bool WriteEarlyBurst();
+  void StopEarlyPrime(const char* reason);
+  void SaveEarlyCache(const std::vector<std::vector<uint8_t>>& silence);
+  enum class EarlyCache
+  {
+    NONE, //!< no key for this stream's playback
+    SAVE, //!< save this start's silence under the key
+    FRESH, //!< the early prime played the key's own file; keep it
+  };
+  EarlyCache GetEarlyCacheState() const;
+  void DropEarlyFile();
+  std::vector<std::vector<uint8_t>> m_earlySilence;
+  std::chrono::steady_clock::time_point m_earlyStart;
+  bool m_earlyActive{false};
+  // Set until a CONFIGURE confirms that the stream matches.
+  bool m_earlyUnconfirmed{false};
+  size_t m_earlyIndex{0};
+  uint64_t m_earlyFrames{0};
+  unsigned int m_earlyCreditMs{0};
+  // The early prime's own stream info: its cached bursts are packed with it even after a
+  // matching stream replaced m_sinkFormat's.
+  CAEStreamInfo m_earlyInfo;
+  std::string m_earlyFile;
+  // Item file a matching early prime played, until this start's cache save.
+  std::string m_earlyMatchedFile;
+  // Cache writes run off the sink thread; Dispose joins the last one.
+  std::thread m_earlySaver;
+  std::atomic<bool> m_earlySaving{false};
+  AEAudioFormat m_lastConfigFormat;
 };
 
 }

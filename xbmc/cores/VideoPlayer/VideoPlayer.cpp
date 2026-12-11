@@ -27,6 +27,7 @@
 #include "GUIUserMessages.h"
 #include "LangInfo.h"
 #include "ServiceBroker.h"
+#include "cores/AudioEngine/Interfaces/AE.h"
 #include "URL.h"
 #include "utils/AMLUtils.h"
 #include "Util.h"
@@ -1032,6 +1033,22 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
             PLAYBACK_DIAGNOSTICS::NextId(), IsRunning(), static_cast<int>(m_closeStage));
   m_closeStage = CloseStage::NONE;
   m_vs10Action.Invalidate();
+  // Network opens spend several hundred ms before the audio stream is known; start the
+  // passthrough prime now so the receiver can lock during that time. Local opens are fast
+  // enough that the regular prime is not delayed; an empty key only clears the last one.
+  if (IAE* ae = CServiceBroker::GetActiveAE())
+  {
+    std::string codec;
+    int channels = 0;
+    if (file.HasVideoInfoTag())
+    {
+      codec = file.GetVideoInfoTag()->m_streamDetails.GetAudioCodec();
+      channels = file.GetVideoInfoTag()->m_streamDetails.GetAudioChannels();
+    }
+    m_earlyPrimeGen = ae->EarlyPrime(
+        URIUtils::IsRemote(file.GetDynPath()) ? file.GetDynPath() : std::string(), codec,
+        channels);
+  }
 
   if (IsRunning())
   {
@@ -1375,6 +1392,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   {
     CloseStream(m_CurrentAudio, true);
     m_processInfo->ResetAudioCodecInfo();
+    if (IAE* ae = CServiceBroker::GetActiveAE())
+      ae->CancelEarlyPrime(m_earlyPrimeGen);
   }
 
   // enable  or disable subtitles
@@ -4042,6 +4061,10 @@ void CVideoPlayer::OnExit()
 #endif
   // set event to inform openfile something went wrong in case openfile is still waiting for this event
   SetCaching(CACHESTATE_DONE);
+
+  // A failed or stopped open leaves an early prime without a stream.
+  if (IAE* ae = CServiceBroker::GetActiveAE())
+    ae->CancelEarlyPrime(m_earlyPrimeGen);
 
   FinishActiveAreaProgress();
 
