@@ -1544,6 +1544,14 @@ void aml_dv_send_profile(int dvprofile)
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_profile", static_cast<unsigned int>(dvprofile));
 }
 
+// The hardware decoders do not report the stream's chroma_sample_loc_type,
+// which the video layer needs to place the chroma samples; -1 = unknown, the
+// video layer then keeps its default (between the lines, on the even pixels).
+void aml_set_chroma_loc_type(int type)
+{
+  CSysfsPath("/sys/module/amvideo/parameters/xbmc_chroma_loc_type", type);
+}
+
 // aml_linux_force_422 moved before aml_dv_on()
 
 static int s_lastSubtitles = -1;

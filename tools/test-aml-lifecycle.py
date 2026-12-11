@@ -220,6 +220,12 @@ void aml_subtitle_active_area_invalidate(bool = false,bool = false){++subtitleIn
 // Cache semantics are exercised with production bodies in test-dv-backend-info.py.
 void aml_dv_backend_invalidate(const std::shared_ptr<const void>&) {}
 void aml_dv_backend_pause(const std::shared_ptr<const void>&,bool) {}
+// The in-band SPS probe of AddData: no SPS in these packets, nothing written.
+struct CBitstreamConverter {
+  static constexpr int CHROMA_LOC_NO_SPS=-2;
+  static int GetChromaSampleLocType(int,const uint8_t*,size_t,bool* signalled) {*signalled=false; return CHROMA_LOC_NO_SPS;}
+};
+void aml_set_chroma_loc_type(int) {}
 @DV_CANCEL@
 class CAMLCodec {
 public:
@@ -302,6 +308,7 @@ public:
   float m_decoder_stream_buffer{0.0f},m_decoder_buffer{0.0f};
   float m_minimum_buffer_level{},m_decoder_minimum_stream_buffer{},m_decoder_minimum_buffer{};
   bool m_no_data_since_reset{true},m_abort{false},m_resetHoldsVideo{true};
+  std::atomic<int> m_chromaLocPackets{0};
   struct {
     bool ptsinvalid{false};
     int codec{AV_CODEC_ID_H264};

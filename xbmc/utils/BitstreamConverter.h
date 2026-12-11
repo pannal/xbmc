@@ -198,6 +198,15 @@ public:
 
   static bool       mpeg2_sequence_header(const uint8_t *data, const uint32_t size, mpeg2_sequence *sequence);
   static bool       h264_sequence_header(const uint8_t *data, const uint32_t size, h264_sequence *sequence);
+  // chroma_sample_loc_type (0..5) of the first SPS in H.264 or HEVC extradata (avcC, hvcC)
+  // or Annex B data, *signalled then true. When that SPS does not signal it, the usual
+  // position for its colour description: 2 (top left) for BT.2020 with PQ or HLG, except the
+  // IPT-PQ-C2 matrix of Dolby Vision profile 5, else -1.
+  // -1 also when the SPS cannot be read or the codec has no such field; CHROMA_LOC_NO_SPS
+  // when the data holds no SPS.
+  static constexpr int CHROMA_LOC_NO_SPS = -2;
+  static int        GetChromaSampleLocType(AVCodecID codec, const uint8_t* data, size_t size,
+                                           bool* signalled = nullptr);
 
 protected:
   void InvalidateDoViCache() {
