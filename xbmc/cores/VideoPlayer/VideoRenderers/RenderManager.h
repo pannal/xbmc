@@ -287,6 +287,7 @@ protected:
     AML_FRAME_L5::Bounds liveL5;
 #if defined(HAS_LIBAMCODEC)
     bool timedText{false};
+    int64_t advanceCount{0};
 #endif
   } m_Queue[NUM_BUFFERS]{};
 
