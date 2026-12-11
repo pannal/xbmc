@@ -142,7 +142,9 @@ void CRendererAML::ReleaseBuffer(int idx)
     CAMLVideoBuffer *amli(dynamic_cast<CAMLVideoBuffer*>(buf.videoBuffer));
     if (amli)
     {
-      amli->Drop();
+      // If an older return of the same operation is pending, Release() hands
+      // this one to the pool's ordered drain instead.
+      amli->DropInOrder();
       amli->Release();
     }
     buf.videoBuffer = nullptr;
