@@ -77,6 +77,7 @@ public:
     SETNOISETYPE,
     STARTUPDELAY,
     CANCELSTARTUP,
+    BRIDGE,
     PAUSE,
     PAUSED,
   };
@@ -188,6 +189,40 @@ protected:
   bool PackTrueHDPauseSilence();
   bool m_needIecPack{false};
   bool m_streamNoise;
+
+  // Codec silence that carries the passthrough sink, reopened after the display mode was
+  // set, across the delayed display reset so the receiver sees a bitstream during the wait.
+  // It comes from a startup prime cut short by the display loss, or from the first native
+  // frame. A bridge the reset keeps is credited against the prime of the restarted startup,
+  // up to the silence it wrote and the time it ran after the reset; other bridges are not.
+  bool StartBridge(unsigned int streamId);
+  bool WriteBridgeBurst();
+  void StopBridge(const char* reason);
+  void ClearBridgeSource()
+  {
+    m_bridgeSilence.clear();
+    m_bridgeFrame.clear();
+  }
+  SinkReply MakeConfigureReply();
+  bool m_bridgeKept{false};
+  std::chrono::steady_clock::time_point m_bridgeKeptAt;
+  uint64_t m_bridgeFramesAtKeep{0};
+  unsigned int m_bridgeCreditMs{0};
+  // Engine stream whose startup the saved silence and frame came from.
+  unsigned int m_bridgeStreamId{0};
+  std::vector<std::vector<uint8_t>> m_bridgeSilence;
+  CAEStreamInfo::DataType m_bridgeType{CAEStreamInfo::STREAM_TYPE_NULL};
+  std::chrono::steady_clock::time_point m_bridgeSaved;
+  std::chrono::steady_clock::time_point m_bridgeStart;
+  bool m_bridgeActive{false};
+  size_t m_bridgeIndex{0};
+  uint64_t m_bridgeFrames{0};
+  // First native frame of the last primed start.
+  std::vector<uint8_t> m_bridgeFrame;
+  CAEStreamInfo::DataType m_bridgeFrameType{CAEStreamInfo::STREAM_TYPE_NULL};
+  bool m_bridgeFrameLE{false};
+  std::chrono::steady_clock::time_point m_bridgeFrameSaved;
+  std::vector<std::vector<uint8_t>> MakeBridgeSilence(std::string& source);
 };
 
 }
