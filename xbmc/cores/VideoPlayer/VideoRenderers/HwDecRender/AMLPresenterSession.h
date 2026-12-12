@@ -76,7 +76,7 @@ public:
       return true;
     }
     bool PollPaces() const override { return m_nativePaced; }
-    bool Retire() override { return buffer->Drop(); }
+    bool Retire() override { return buffer->DropInOrder(); }
 
   private:
     bool m_nativePaced{false};
