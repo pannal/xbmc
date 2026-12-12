@@ -33,6 +33,8 @@ PREFIX = r'''
 #include <inttypes.h>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 using namespace std::chrono_literals;
@@ -203,6 +205,8 @@ struct CVideoPlayer{
  bool WaitForActiveAreaDetection(){return false;}
  void SetCaching(ECacheState);void FinishSeek(bool);void Handle(Msg msg);
  void ClearRejectedLargeSkip(const Msg*) {}
+ // Optional per-branch player state; harmless when the scraped seek path omits it.
+ std::optional<bool> m_rewindResync;int rewindResyncs=0;void QueueRewindResync(bool){++rewindResyncs;}
  void RecallSubtitlesAfterSeek(double,double){++recalls;}
  void SetPlaySpeed(int s){++speedChanges;m_playSpeed=s;}
  // Downstream flush is a recording deferred adapter; its full lifecycle has its own suite.
@@ -212,7 +216,8 @@ struct CVideoPlayer{
 };
 @SET_CACHING@
 @FINISH_SEEK@
-void CVideoPlayer::Handle(Msg msg){auto pMsg=std::make_shared<Msg>(msg);do{@PLAYER_SEEK@}while(false);}
+const void* g_startupRestartFlush=nullptr;
+void CVideoPlayer::Handle(Msg msg){auto pMsg=std::make_shared<Msg>(msg);@STARTUP_RESTART@do{@PLAYER_SEEK@}while(false);}
 '''
 
 TESTS = r'''
@@ -400,6 +405,10 @@ def harness(root, ffmpeg):
     branch = f.body(player, marker)
     branch = branch[branch.index('      if (!m_State.canseek)'):]
     source = source.replace('@PLAYER_SEEK@', branch)
+    # The startup-restart decision is made before the sliced region; this harness
+    # covers ordinary seeks only.
+    source = source.replace('@STARTUP_RESTART@', 'const bool startupRestartSeek=false;'
+                            if 'startupRestartSeek' in branch else '')
     source = source.replace('@RECOVERY_HEADER@', RECOVERY_HEADER)
     return source + TESTS
 
