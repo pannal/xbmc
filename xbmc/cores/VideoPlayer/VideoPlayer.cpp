@@ -6187,7 +6187,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, std::funct
     m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_STARTING;
   }
 
-  m_VideoPlayerAudio->Flush(sync);
+  m_VideoPlayerAudio->Flush(sync, synchronize && pts != DVD_NOPTS_VALUE);
   m_VideoPlayerVideo->SetRecoveryGeneration(m_videoRecoveryGeneration);
   m_VideoPlayerVideo->Flush(sync);
   m_pendingFlush->video = m_VideoPlayerVideo->GetFlushRequest();

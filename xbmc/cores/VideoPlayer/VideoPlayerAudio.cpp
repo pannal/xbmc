@@ -390,6 +390,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
 
   m_audioClock = 0;
   m_hasAudioTimestamp = false;
+  m_seekResyncPending = false;
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
   m_avrStartResyncDone = false;
   m_anchorTrimFromReset = false;
@@ -652,7 +653,13 @@ void CVideoPlayerAudio::Process()
                 pts / DVD_TIME_BASE, m_messageQueue.GetLevel(), m_audioSink.GetDelay() / DVD_TIME_BASE);
 
       double delay = m_audioSink.GetDelay();
-      if (pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE)
+      const bool flushSink = pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE;
+      const bool bufferedSeek = m_seekResyncPending && !flushSink && m_hasAudioTimestamp &&
+                                m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
+                                m_streaminfo.codec == AV_CODEC_ID_TRUEHD &&
+                                m_audioSink.GetCacheTime() > 0;
+      m_seekResyncPending = false;
+      if (flushSink)
       {
         m_audioSink.Flush();
       }
@@ -667,13 +674,16 @@ void CVideoPlayerAudio::Process()
       // replacing the buffered audio. Relabelling its next frame with pts+delay
       // can leave a permanent offset below the 100ms jitter threshold. A codec
       // reset clears the clock for the next source PTS.
-      // Other LAV formats retain their coordinated reset, clearing jitter first.
+      // On the first resync after a seek, timestamped TrueHD MAT bursts are
+      // already queued. Keep the next burst on that timeline too. The player
+      // clock and sink still follow the coordinated resync above.
       if (m_pAudioCodec && m_pAudioCodec->NeedPassthrough())
       {
         CDVDAudioCodecPassthrough* passthroughCodec =
             dynamic_cast<CDVDAudioCodecPassthrough*>(m_pAudioCodec.get());
         if (passthroughCodec && m_streaminfo.codec != AV_CODEC_ID_DTS &&
-            passthroughCodec->IsLavStyleSyncEnabled())
+            passthroughCodec->IsLavStyleSyncEnabled() &&
+            !(bufferedSeek && passthroughCodec->HasTrueHDMatClock()))
         {
           passthroughCodec->ResetLavSyncState();  // Clear jitter tracker FIRST
           passthroughCodec->SyncToResyncPts(pts + delay);
@@ -702,6 +712,7 @@ void CVideoPlayerAudio::Process()
       m_stalled = true;
       m_audioClock = 0;
       m_hasAudioTimestamp = false;
+      m_seekResyncPending = false;
       audioframe.nb_frames = 0;
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
 
@@ -716,8 +727,10 @@ void CVideoPlayerAudio::Process()
     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))
     {
       m_dataCacheCore.SetAudioDialNorm();
-      m_syncEpoch = std::static_pointer_cast<CDVDMsgStreamFlush>(pMsg)->epoch;
-      bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
+      const auto flush = std::static_pointer_cast<CDVDMsgStreamFlush>(pMsg);
+      m_syncEpoch = flush->epoch;
+      const bool sync = flush->m_value;
+      m_seekResyncPending = sync && flush->isSeek;
       m_audioSink.Flush();
       m_stalled = true;
       m_audioClock = 0;
@@ -1579,7 +1592,7 @@ void CVideoPlayerAudio::SetSpeed(int speed)
   m_audioSink.AbortAddPackets();
 }
 
-void CVideoPlayerAudio::Flush(bool sync)
+void CVideoPlayerAudio::Flush(bool sync, bool isSeek)
 {
   // A queued GENERAL_EOF goes with the rest, and what one already asked the
   // codec for goes in the reset GENERAL_FLUSH makes - see HasData. Flush()
@@ -1590,7 +1603,7 @@ void CVideoPlayerAudio::Flush(bool sync)
   m_eofPending = false;
   m_messageQueue.Flush();
   m_messageQueue.Flush(CDVDMsg::GENERAL_EOF);
-  m_messageQueue.Put(std::make_shared<CDVDMsgStreamFlush>(sync, ++m_syncRequest), 1);
+  m_messageQueue.Put(std::make_shared<CDVDMsgStreamFlush>(sync, ++m_syncRequest, isSeek), 1);
 
   m_audioSink.AbortAddPackets();
 }
@@ -1745,6 +1758,7 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   // Use the new codec (passthrough state changed)
   m_pAudioCodec = std::move(codec);
   m_hasAudioTimestamp = false;
+  m_seekResyncPending = false;
   m_dataCacheCore.SetAudioDialNorm();
 
   // LAV: Set up sync on the new codec if it's passthrough

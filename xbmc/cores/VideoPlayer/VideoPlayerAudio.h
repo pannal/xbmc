@@ -47,7 +47,7 @@ public:
   void CloseStream(bool bWaitForBuffers) override;
 
   void SetSpeed(int speed) override;
-  void Flush(bool sync) override;
+  void Flush(bool sync, bool isSeek) override;
 
   // waits until all available data has been rendered
   bool AcceptsData() const override;
@@ -137,6 +137,7 @@ protected:
 
   double m_audioClock;
   bool m_hasAudioTimestamp{false};
+  bool m_seekResyncPending{false};
 
   CAudioSinkAE m_audioSink; // audio output device
   CDVDClock* m_pClock; // dvd master clock

@@ -135,7 +135,7 @@ struct CVideoPlayerAudio {
   bool m_eofPending=true;
   uint64_t m_syncRequest=40;
   struct Sink { int aborts=0; void AbortAddPackets() { ++aborts; } } m_audioSink;
-  void Flush(bool sync);
+  void Flush(bool sync, bool isSeek);
   @AUDIO_FLUSH_MESSAGES@
 };
 @AUDIO_FLUSH@
@@ -288,7 +288,9 @@ struct Parent {
     uint64_t epoch=0; bool accepts=true; int level=20;
     std::vector<std::shared_ptr<CDVDMsg>> sent;
     void SendMessage(const std::shared_ptr<CDVDMsg>& msg,int) {sent.push_back(msg);}
-    void Flush(bool) {++epoch;} uint64_t GetSyncEpoch() const {return epoch;}
+    bool seek=false;
+    void Flush(bool sync, bool isSeek) {++epoch; seek=sync && isSeek;}
+    uint64_t GetSyncEpoch() const {return epoch;}
     bool AcceptsData() const {return accepts;} int GetLevel() const {return level;}
   } audio;
   struct Other {int flushes=0; void Flush() {++flushes;} } otherPlayer;
@@ -414,17 +416,17 @@ static void queues() {
   assert(receive(parent,0)==100+CDVDMsg::PLAYER_SEEK);
 }
 static void audio_seek_eof() {
-  for (bool sync : {false, true}) {
+  for (bool sync : {false, true}) for (bool seek : {false, true}) {
     CVideoPlayerAudio audio;
     auto& q=audio.m_messageQueue;
     q.Put(std::make_shared<CDVDMsgDemuxerPacket>(1));
     q.Put(message(CDVDMsg::GENERAL_EOF));
-    audio.Flush(sync);
+    audio.Flush(sync,seek);
     assert(!audio.m_eofPending && audio.m_audioSink.aborts==1);
     std::shared_ptr<CDVDMsg> msg; int priority=0;
     assert(q.Get(msg,0ms,priority)==MSGQ_OK);
     auto flush=std::dynamic_pointer_cast<CDVDMsgStreamFlush>(msg);
-    assert(flush && flush->epoch==41 && flush->m_value==sync);
+    assert(flush && flush->epoch==41 && flush->m_value==sync && flush->isSeek==seek);
     assert(receive(q,0)==MSGQ_TIMEOUT);
     q.Put(std::make_shared<CDVDMsgDemuxerPacket>(2));
     q.Put(message(CDVDMsg::GENERAL_EOF));
@@ -576,6 +578,7 @@ static void parent_wait() {
     int callbacks=0;
     parent.FlushBuffers(123,true,true,[&]{++callbacks;});
     const bool standard=speed==1000 || speed==0 || speed==1250;
+    assert(parent.audio.seek==standard);
     assert(bool(parent.m_pendingFlush->streams)==standard);
     auto original=parent.m_pendingFlush->video;
     parent.queue.Put(message(CDVDMsg::PLAYER_SEEK),1);
@@ -631,15 +634,18 @@ static void parent_wait() {
 static void nested_and_renderer() {
   CVideoPlayerVideo video;Parent parent(video);std::vector<int> order;
   parent.FlushBuffers(1,false,false,[&]{order.push_back(1);});
+  assert(!parent.audio.seek);
   auto first=parent.m_pendingFlush->video;
   parent.FlushBuffers(2,true,true,[&]{order.push_back(2);});
   assert(parent.m_pendingFlush->video==first && parent.m_SpeedState.resets==1);
   complete(video);assert(!parent.ContinueParentLifecycle());
   assert(order==std::vector<int>{1} && parent.m_SpeedState.resets==2);
+  assert(parent.audio.seek);
   assert(parent.m_pendingFlush->video!=first);
   complete(video);assert(parent.ContinueParentLifecycle());
   assert((order==std::vector<int>{1,2}));
-  parent.FlushBuffers(3,true,true,[&]{parent.m_rendererRetirement=std::make_shared<CRenderLifecycle::Request>();});
+  parent.FlushBuffers(DVD_NOPTS_VALUE,true,true,[&]{parent.m_rendererRetirement=std::make_shared<CRenderLifecycle::Request>();});
+  assert(!parent.audio.seek);
   complete(video);assert(!parent.ContinueParentLifecycle());
   auto retirement=parent.m_rendererRetirement;
   for(auto status:{CRenderLifecycle::Status::PENDING,CRenderLifecycle::Status::EXECUTING}) {
@@ -1008,7 +1014,7 @@ def harness(root=ROOT):
                         stream[stream.index('enum DOVIELType'):stream.index('class CDVDStreamInfo')]),
         '@VIDEO_INFO@': block(cache_header, 'struct SPlayerVideoInfo'),
         '@HDR_RESET@': block(cache, 'void CDataCacheCore::ResetVideoHdrMetadata()'),
-        '@AUDIO_FLUSH@': block(audio, 'void CVideoPlayerAudio::Flush(bool sync)'),
+        '@AUDIO_FLUSH@': block(audio, 'void CVideoPlayerAudio::Flush(bool sync, bool isSeek)'),
         '@AUDIO_FLUSH_MESSAGES@': block(audio_header, 'void FlushMessages()').replace(' override', ''),
         '@PUT@': block(queue, 'MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg,\n'),
         '@PACKET_COUNT@': block(queue, 'unsigned CDVDMessageQueue::GetPacketCount('),
@@ -1093,7 +1099,7 @@ def main():
                 'reset-keeps-old-generation': ('      m_recoveryGeneration.AdvanceTo(m_nextRecoveryGeneration.load());\n', ''),
                 'publish-into-drain': ('m_messageQueue.GetPacketCount(CDVDMsg::GENERAL_STREAMCHANGE) > 0 ||\n      m_messageQueue.GetPacketCount(CDVDMsg::VIDEO_DRAIN) > 0)', 'm_messageQueue.GetPacketCount(CDVDMsg::GENERAL_STREAMCHANGE) > 0)'),
                 'audio-stale-eof': ('  m_messageQueue.Flush(CDVDMsg::GENERAL_EOF);', ''),
-                'audio-loses-epoch': ('std::make_shared<CDVDMsgStreamFlush>(sync, ++m_syncRequest)', 'std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync)'),
+                'audio-loses-epoch': ('std::make_shared<CDVDMsgStreamFlush>(sync, ++m_syncRequest, isSeek)', 'std::make_shared<CDVDMsgStreamFlush>(sync, m_syncRequest, isSeek)'),
                 'admit-replay-while-pending': ('if (lifecyclePending)', 'if (false && lifecyclePending)'),
                 'repeat-reset-on-continuation': ('m_pVideoCodec && !continuingReset', 'm_pVideoCodec && (continuingReset || !continuingReset)'),
                 'receipt-false-completion': ('return request && request->state == CVideoFlushRequest::State::PENDING;', 'return request && false;'),

@@ -165,9 +165,10 @@ struct CVideoFlushRequest
 class CDVDMsgStreamFlush : public CDVDMsgBool
 {
 public:
-  CDVDMsgStreamFlush(bool sync, uint64_t generation)
-    : CDVDMsgBool(GENERAL_FLUSH, sync), epoch(generation) {}
+  CDVDMsgStreamFlush(bool sync, uint64_t generation, bool seek = false)
+    : CDVDMsgBool(GENERAL_FLUSH, sync), epoch(generation), isSeek(seek) {}
   const uint64_t epoch;
+  const bool isSeek;
 };
 
 class CDVDMsgVideoFlush : public CDVDMsgStreamFlush

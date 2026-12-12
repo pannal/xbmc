@@ -134,7 +134,7 @@ public:
   bool OpenStream(CDVDStreamInfo hints) override = 0;
   void CloseStream(bool bWaitForBuffers) override = 0;
   virtual void SetSpeed(int speed) = 0;
-  virtual void Flush(bool sync) = 0;
+  virtual void Flush(bool sync, bool isSeek) = 0;
   bool AcceptsData() const override = 0;
   virtual bool HasData() const = 0;
   virtual void SetMaxTimeSize(double seconds, bool timeBound = false) {}
