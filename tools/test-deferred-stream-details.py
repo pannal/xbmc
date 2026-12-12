@@ -32,6 +32,10 @@ def fixture():
         'guilib/guiinfo/VideoGUIInfo.h')
     assert 'CDVDFileInfo::GetFileStreamDetails(pItem)' in read('video/VideoInfoScanner.cpp')
     assert 'return LoadItemLookup(pItem, nullptr);' in loader
+    started = between(read('application/Application.cpp'), '  case GUI_MSG_PLAYBACK_STARTED:',
+                      '      CServiceBroker::GetGUI()->GetInfoManager().SetCurrentItem(*m_itemCurrentFile);')
+    before_load = started.split('m_itemCurrentFile = std::make_shared<CFileItem>(*item);', 1)[1]
+    before_load = before_load.split('}', 1)[1].strip()
 
     manager = read('utils/JobManager.h') + '\n' + read('utils/JobManager.cpp')
     manager = '\n'.join(line for line in manager.splitlines()
@@ -45,7 +49,8 @@ def fixture():
                   '      // stack handling')
     frame = between(dvd, '  if (!picture.strDVELType.empty()', '  picture.Reset();')
     return (PRELUDE + manager + DATABASE + FRAME.replace('@FRAME@', frame).replace('@HDR@', hdr)
-            + job + LOADER.replace('@FLAGS@', flags) + playback + TESTS)
+            + job + LOADER.replace('@FLAGS@', flags) + playback
+            + TESTS.replace('@BEFORE_LOAD@', before_load))
 
 
 PRELUDE = r"""
@@ -131,6 +136,7 @@ struct CFileItem {
   bool eligible = true;
   explicit CFileItem(std::string path, bool = false) : path(path) {}
   const std::string& GetPath() const { return path; }
+  bool IsVideo() const { return true; }
   bool HasVideoInfoTag() const { return true; }
   const CVideoInfoTag* GetVideoInfoTag() const { return &info; }
   CVideoInfoTag* GetVideoInfoTag() { return &info; }
@@ -222,10 +228,13 @@ int main() {
   };
 
   // Repeated GUI requests, then replacement. Both items and loaders go away.
-  manager->PauseJobs();
+  manager->PauseJobs();   // OnPlayBackStarted posts a GUI message.
+  manager->UnPauseJobs(); // ProcessSlow still sees the previous idle item.
   {
     CFileItem first("first"), second("second");
-    play(first);
+    auto* m_itemCurrentFile = &first;
+    @BEFORE_LOAD@
+    play(*m_itemCurrentFile);
     play(first);
     assert(!queue.AddJob(new CStreamDetailsJob(first)));
     first.path = "changed";

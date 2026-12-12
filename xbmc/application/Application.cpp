@@ -3411,6 +3411,12 @@ bool CApplication::OnMessage(CGUIMessage& message)
         CServiceBroker::GetPlaylistPlayer().SetCurrentItemIdx(m_nextPlaylistItem);
         m_itemCurrentFile = std::make_shared<CFileItem>(*item);
       }
+
+      // ProcessSlow can resume jobs while this message is pending and the
+      // current item is still empty. Pause again before loading video flags.
+      if (m_itemCurrentFile->IsVideo())
+        CServiceBroker::GetJobManager()->PauseJobs();
+
       CServiceBroker::GetGUI()->GetInfoManager().SetCurrentItem(*m_itemCurrentFile);
       g_partyModeManager.OnSongChange(true);
 
