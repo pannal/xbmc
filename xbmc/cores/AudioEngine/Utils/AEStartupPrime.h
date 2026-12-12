@@ -10,8 +10,10 @@
 
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 extern "C"
@@ -234,5 +236,71 @@ PrimeResult WritePrimeBursts(
     result.codecFrames = i + 1;
   }
   return result;
+}
+
+//! Whether silence of the played type may serve as the default for a library codec name
+//! (StreamUtils::GetCodecName), so a different track never fills that codec's default.
+inline bool LibraryCodecMatches(std::string_view codec, CAEStreamInfo::DataType type)
+{
+  const auto starts = [codec](std::string_view p) { return codec.substr(0, p.size()) == p; };
+  if (codec == "ac3")
+    return type == CAEStreamInfo::STREAM_TYPE_AC3;
+  if (starts("eac3"))
+    return type == CAEStreamInfo::STREAM_TYPE_EAC3;
+  if (starts("truehd"))
+    return type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
+  if (starts("dtshd_ma"))
+    return type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
+  if (starts("dtshd_hra"))
+    return type == CAEStreamInfo::STREAM_TYPE_DTSHD;
+  if (codec == "dca" || starts("dts_"))
+    return type == CAEStreamInfo::STREAM_TYPE_DTS_512 ||
+           type == CAEStreamInfo::STREAM_TYPE_DTS_1024 ||
+           type == CAEStreamInfo::STREAM_TYPE_DTS_2048 ||
+           type == CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
+  return false;
+}
+
+struct EarlyCacheEntry
+{
+  int64_t age; //!< larger is older
+  uint64_t bytes;
+  bool item; //!< per-item entry; defaults are kept unless the byte budget needs them
+};
+
+//! Entries to delete so at most maxItems item entries remain and all entries fit maxBytes.
+//! Oldest items go first; defaults only when items alone cannot meet the budget.
+inline std::vector<size_t> EarlyCacheVictims(const std::vector<EarlyCacheEntry>& entries,
+                                             size_t maxItems,
+                                             uint64_t maxBytes)
+{
+  std::vector<size_t> order(entries.size());
+  for (size_t i = 0; i < order.size(); ++i)
+    order[i] = i;
+  // Items before defaults, oldest first.
+  std::sort(order.begin(), order.end(), [&entries](size_t a, size_t b) {
+    if (entries[a].item != entries[b].item)
+      return entries[a].item;
+    return entries[a].age > entries[b].age;
+  });
+  size_t items = 0;
+  uint64_t total = 0;
+  for (const auto& e : entries)
+  {
+    items += e.item ? 1 : 0;
+    total += e.bytes;
+  }
+  std::vector<size_t> victims;
+  for (size_t i : order)
+  {
+    if (items <= maxItems && total <= maxBytes)
+      break;
+    if (!entries[i].item && total <= maxBytes)
+      break;
+    victims.push_back(i);
+    items -= entries[i].item ? 1 : 0;
+    total -= entries[i].bytes;
+  }
+  return victims;
 }
 } // namespace AEStartupPrime

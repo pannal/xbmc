@@ -100,6 +100,8 @@ public:
     GETSTATE,
     DISPLAYLOST,
     DISPLAYRESET,
+    EARLYPRIME,
+    CANCELEARLYPRIME,
     APPFOCUSED,
     KEEPCONFIG,
     TIMEOUT,
@@ -291,6 +293,8 @@ public:
 
   void OnLostDisplay() override;
   void OnResetDisplay() override;
+  uint64_t EarlyPrime(const std::string& key, const std::string& codec, int channels) override;
+  void CancelEarlyPrime(uint64_t generation) override;
   void OnAppFocusChange(bool focus) override;
 
 private:
@@ -385,6 +389,8 @@ protected:
   AEAudioFormat m_resumePadFormat;
   XbmcThreads::EndTime<> m_resumeEpochTimer;
   bool m_extDrain;
+  //! Generation of the early prime forwarded to the sink and not yet taken over or cancelled.
+  uint64_t m_earlyForwardedGen{0};
   XbmcThreads::EndTime<> m_extDrainTimer;
   std::chrono::milliseconds m_extKeepConfig;
   bool m_extDeferData;
