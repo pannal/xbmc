@@ -8,6 +8,8 @@
 
 #include "DVDInputStreamFile.h"
 
+#include "HttpStreamClassify.h"
+#include "URL.h"
 #include "filesystem/File.h"
 #include "filesystem/IFile.h"
 #include "utils/URIUtils.h"
@@ -74,8 +76,42 @@ bool CDVDInputStreamFile::Open()
   if (m_pFile->GetImplementation() && (content.empty() || content == "application/octet-stream"))
     m_content = m_pFile->GetImplementation()->GetProperty(XFILE::FILE_PROPERTY_CONTENT_TYPE);
 
+  // The factory skips the redirect-resolve open when the HEAD lookup reported
+  // a container type. If this GET was nonetheless redirected to HLS, report
+  // it so the caller can reopen through the FFmpeg input, as the resolve
+  // would have routed it.
+  m_hlsDynPath.clear();
+  if (m_item.IsInternetStream() && m_item.ContentLookup() &&
+      HTTP_STREAM_CLASSIFY::IsDirectContainerMime(content))
+  {
+    const std::string effectiveUrl = m_pFile->GetProperty(XFILE::FILE_PROPERTY_EFFECTIVE_URL);
+    if (!effectiveUrl.empty() &&
+        HTTP_STREAM_CLASSIFY::IsHlsResource(
+            effectiveUrl, m_pFile->GetProperty(XFILE::FILE_PROPERTY_MIME_TYPE)))
+    {
+      const CURL origUrl(m_item.GetDynURL());
+      CURL finalUrl(effectiveUrl);
+      finalUrl.SetProtocolOptions(origUrl.GetProtocolOptions());
+      finalUrl.SetUserName(origUrl.GetUserName());
+      finalUrl.SetPassword(origUrl.GetPassWord());
+      m_hlsDynPath = finalUrl.Get();
+      CLog::Log(LOGINFO, "CDVDInputStreamFile::Open - <{}> was redirected to an HLS playlist",
+                CURL::GetRedacted(m_item.GetDynPath()));
+    }
+  }
+
   m_eof = false;
   return true;
+}
+
+CFileItem CDVDInputStreamFile::GetHlsItem() const
+{
+  CFileItem item(m_item);
+  item.SetDynPath(m_hlsDynPath);
+  // The HEAD reported a container type; a stale hint such as video/mp2t would
+  // make the demuxer force that format on the playlist.
+  item.SetMimeType("application/vnd.apple.mpegurl");
+  return item;
 }
 
 // close file and reset everything

@@ -1,0 +1,3 @@
+set(SOURCES TestHttpStreamClassify.cpp)
+
+core_add_test_library(videoplayer_inputstreams_test)

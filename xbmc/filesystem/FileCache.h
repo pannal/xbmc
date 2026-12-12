@@ -63,6 +63,11 @@ namespace XFILE
     int m_seekPossible = 0;
     CFile m_source;
     std::string m_sourcePath;
+    // Response properties captured before the cache thread starts reading;
+    // the source must not be queried concurrently with that thread.
+    std::string m_openContentType;
+    std::string m_openMimeType;
+    std::string m_openEffectiveUrl;
     CEvent m_seekEvent;
     CEvent m_seekEnded;
     int64_t m_nSeekResult = 0;

@@ -1092,6 +1092,17 @@ bool CVideoPlayer::OpenInputStream()
     return false;
   }
 
+  if (auto hlsInput = CDVDFactoryInputStream::ReopenIfRedirectedToHls(m_pInputStream))
+  {
+    m_pInputStream = hlsInput;
+    if (m_bAbortRequest || !m_pInputStream->Open())
+    {
+      CLog::Log(LOGERROR, "CVideoPlayer::OpenInputStream - error opening HLS input for [{}]",
+                CURL::GetRedacted(m_item.GetPath()));
+      return false;
+    }
+  }
+
   // Disc navigation advances with the demux position, not with what is on
   // screen. With data-only fullness a low-bitrate disc title queues minutes
   // ahead, so the disc VM reaches end-of-playlist and jumps on (TNG S1D1: a
@@ -2746,6 +2757,12 @@ void CVideoPlayer::FetchActiveSubtitleFromFile(double seekTimeMs, double targetP
     auto input = CDVDFactoryInputStream::CreateInputStream(nullptr, m_item);
     if (!input || !input->Open())
       return;
+    if (auto hlsInput = CDVDFactoryInputStream::ReopenIfRedirectedToHls(input))
+    {
+      input = hlsInput;
+      if (!input->Open())
+        return;
+    }
     auto demux = std::make_shared<CDVDDemuxFFmpeg>();
     if (!demux->Open(input, false))
       return;
