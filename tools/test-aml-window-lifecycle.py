@@ -249,8 +249,11 @@ struct CDisplaySettings{
 };
 class CWinSystemAmlogicGLESContext;
 CWinSystemAmlogicGLESContext* window=nullptr;
+// The AE's refresh-switch bridge hook (#197); counted, not logged, so event traces are unchanged.
+struct IAE{int displayModeSets=0;void OnDisplayModeSet(){++displayModeSets;}} activeAE;
 struct CServiceBroker{
   static CWinSystemAmlogicGLESContext* GetWinSystem(){return window;}
+  static IAE* GetActiveAE(){return &activeAE;}
   static Settings* GetSettingsComponent(){return &settings;}
   static Messenger* GetAppMessenger(){return &messenger;}
   static Input& GetInputManager(){return input;}
