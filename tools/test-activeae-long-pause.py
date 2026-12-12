@@ -74,8 +74,12 @@ struct CLog {template<class... T> static void Log(int,T...) {}};
 struct CThread {static void Sleep(std::chrono::milliseconds) {}};
 // Startup prime is off: the sink never holds a startup handoff, so it never reports one.
 struct Protocol {std::string portName="test";void SendInMessage(int,void*,size_t){assert(false);}};
+// Early prime payloads travel in a CPayloadWrap; no test sends EARLYPRIME, so payloadObj stays empty.
+struct CPayloadWrapBase {virtual ~CPayloadWrapBase()=default;};
+template<class T> struct CPayloadWrap : CPayloadWrapBase {T* GetPlayload(){return nullptr;}};
 struct Message {
   void* data=nullptr;
+  std::unique_ptr<CPayloadWrapBase> payloadObj;
   int reply=-1, returns=0;
   void Reply(int value) {reply=value;}
   void Reply(int value, void*, size_t) {reply=value;++returns;}
@@ -83,9 +87,13 @@ struct Message {
 struct CAEStreamInfo {
   enum {STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
   int m_type=STREAM_TYPE_TRUEHD;
+  unsigned int m_sampleRate=48000, m_channels=8;
+  bool m_hasAtmos=false;
+  unsigned int GetDuration() const {return 20;}
 };
 struct Format {
-  int m_dataFormat=AE_FMT_RAW, m_frames=61440, m_sampleRate=192000;
+  int m_dataFormat=AE_FMT_RAW, m_frames=61440;
+  unsigned int m_sampleRate=192000;
   CAEStreamInfo m_streamInfo;
 };
 struct Stats {};
@@ -94,8 +102,12 @@ struct AEDelayStatus {double delay=0;};
 static bool g_startupPrimePending=false;
 struct SinkConfig {Format format;Stats* stats;std::string* device;};
 struct SinkReply {Format format;double cacheTotal,latency;bool hasVolume;};
+struct EarlyPrimeData {
+  Format format;std::string device,file,source;std::vector<std::vector<uint8_t>> silence;
+};
 struct Packet {
   int nb_samples=0;
+  unsigned int pause_burst_ms=0;
   struct {int sample_rate=192000;} config;
 };
 struct CSampleBuffer {std::unique_ptr<Packet> pkt=std::make_unique<Packet>();};
@@ -120,6 +132,21 @@ struct CActiveAESink {
   StartupRequest m_startupRequest{};
   XbmcThreads::EndTime<> m_startupDeadline;
   void FailStartupHandoff();
+  // Startup prime is off, so no early prime starts: it is never active or awaiting a match.
+  bool m_earlyActive=false,m_earlyUnconfirmed=false;
+  unsigned int m_earlyCreditMs=0;
+  uint64_t m_earlyFrames=0;
+  std::chrono::steady_clock::time_point m_earlyStart{};
+  std::string m_earlyFile,m_earlyMatchedFile;
+  std::vector<std::vector<uint8_t>> m_earlySilence;
+  Format m_lastConfigFormat;
+  // Production returns at once when no early prime is active.
+  void StopEarlyPrime(const char*){assert(!m_earlyActive);}
+  static bool SameEarlyInfo(const CAEStreamInfo&,const CAEStreamInfo&){assert(false);return false;}
+  void DropEarlyFile(){assert(false);}
+  bool StartEarlyPrime(){assert(false);return false;}
+  bool WriteEarlyBurst(){assert(false);return false;}
+  bool NeedIECPacking(){assert(false);return true;}
   // Without startup prime no DTS-HD detector or TrueHD pause tracker exists to reset.
   void ResetStreamState(){}
   bool m_streamNoise=false,m_needIecPack=true,m_bStateMachineSelfTrigger=false;

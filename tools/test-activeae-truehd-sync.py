@@ -128,6 +128,7 @@ struct CActiveAE;
 struct CActiveAEStream {
   CActiveAE* m_activeAE = nullptr;
   unsigned int m_id = 1;
+  uint64_t m_earlyGen = 0; // no early prime key with the prime off
   bool m_paused = false, m_trueHDSeek = false, m_started = false;
   void Resume(bool);
   Clock clock;
