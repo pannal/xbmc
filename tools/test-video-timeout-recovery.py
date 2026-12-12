@@ -30,9 +30,9 @@ constexpr int CACHESTATE_FULL=6,DVDSTATE_NORMAL=0;
 namespace StreamFlags {constexpr unsigned FLAG_STILL_IMAGES=1;}
 struct CDVDInputStream {struct IMenus {virtual ~IMenus()=default;virtual bool IsTimeSearchAllowed() const=0;};};
 struct CCurrentStream {''')
-source = source.replace('struct {std::shared_ptr<const void> subtitleProbeSource;} hint;',
-                        'struct {std::shared_ptr<const void> subtitleProbeSource;unsigned flags=0;} hint;')
-source = source.replace('struct ProcessInfo { double', 'struct ProcessInfo {float speed=1; float GetNewSpeed() const {return speed;} double')
+source = source.replace('struct {std::shared_ptr<const void> subtitleProbeSource; int codec=0;} hint;',
+                        'struct {std::shared_ptr<const void> subtitleProbeSource; int codec=0;unsigned flags=0;} hint;')
+source = source.replace('struct ProcessInfo { double', 'struct ProcessInfo {float speed=1; float GetNewSpeed() const {return speed;} void SetStateSeeking(bool) {} double')
 source = source.replace('struct Input {bool realtime=false,bluray=false; bool IsRealtime() const {return realtime;} bool IsStreamType(int) const {return bluray;} } input;\n  Input* m_pInputStream=&input;', '''
 struct Input: CDVDInputStream::IMenus {
   bool realtime=false, timeSearch=true, posTime=false;
@@ -70,6 +70,9 @@ source = source.replace('  CDVDMessageQueue queue;\n  bool m_bAbortRequest', '''
   void EnterEndOfStream();
   void DrainControls();
   bool m_bAbortRequest''')
+# This fixture models menus itself; drop the lifecycle fixture's menu-less default.
+source = source.replace('  bool IsInMenuInternal() const {return false;}\n', '', 1)
+source += f.seek_queue_state_locked(parent)
 source += '\n'.join(f.block(parent, marker).replace('CVideoPlayer::', 'Parent::') for marker in (
     'std::optional<double> CVideoPlayer::GetVideoRecoveryStartupPosition() const',
     'std::chrono::milliseconds CVideoPlayer::GetVideoRecoveryPosition() const',
@@ -88,6 +91,8 @@ source += 'void Parent::EnterEndOfStream() {\n' + eof + '}\n'
 
 request = f.body(parent, 'else if (pMsg->IsType(CDVDMsg::PLAYER_VIDEO_RECOVERY))')
 seek = f.body(parent, 'else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||')
+# The startup restart clock guard names the production player type.
+seek = seek.replace('        CVideoPlayer* player;', '        Parent* player;')
 admission = seek[:seek.index('      if (!m_State.canseek)')]
 execute = seek[seek.index('      if (msg.IsVideoRecovery())\n        m_videoRecoveryGate.OnExecute('):seek.index('      const ECacheState cacheStateBeforeSeek')]
 # The rewind resync owed by an executing seek is used outside these slices.

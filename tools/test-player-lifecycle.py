@@ -78,6 +78,11 @@ constexpr double DVD_TIME_TO_MSEC(double pts) {return pts/1000;}
 constexpr double DVD_SEC_TO_TIME(double value) { return value*DVD_TIME_BASE; }
 constexpr double DVD_MSEC_TO_TIME(double value) { return value*1000; }
 struct CLog { template<class... T> static void Log(T&&...) {} };
+@STARTUP_HELPERS@
+namespace AEStartupPrime { constexpr bool IsPrimeCodec(int) { return false; } } // Setting off.
+// The fixture's inputs have no menus (see the IMenus substitution in harness()).
+struct FixtureNoMenus { bool IsTimeSearchAllowed() const { return true; } };
+FixtureNoMenus* fixtureMenus=nullptr;
 namespace PLAYBACK_DIAGNOSTICS { inline int64_t NowUs() { return 0; } }
 struct Event { void Set() {} void Reset() {} bool Wait(std::chrono::milliseconds) { return false; } };
 struct CDVDMsg {
@@ -129,6 +134,7 @@ struct CDVDMessageQueue {
   void UpdateTimeFront() { ++updates; }
   bool IsInited() const { return m_bInitialized; }
   unsigned GetPacketCount(CDVDMsg::Message);
+  unsigned GetPacketCount(CDVDMsg::Message, const void*);
   @USER_TIME_SEEK_COUNT@
   int GetDataSize() const { return m_iDataSize; }
   bool IsFull() const { return full; } bool full=true;
@@ -268,7 +274,7 @@ struct Settings {
   bool GetBool(int) const {return false;} int GetInt(int) const {return algorithm;}
   Settings* GetSettings() {return this;} int algorithm=0;
 };
-struct CSettings { enum {SETTING_COREELEC_RESET_PTS_ON_SEEK,SETTING_COREELEC_AMLOGIC_DV_AUDIO_SEAMLESSBRANCH}; };
+struct CSettings { enum {SETTING_COREELEC_RESET_PTS_ON_SEEK,SETTING_COREELEC_AMLOGIC_DV_AUDIO_SEAMLESSBRANCH,SETTING_COREELEC_AUDIO_STARTUP_PRIME}; };
 struct AVDOVIDecoderConfigurationRecord { uint8_t dv_profile=0; };
 @HDR_TYPES@
 struct CDataCacheCore {
@@ -296,7 +302,7 @@ struct CCurrentStream {
   enum {AV_SYNC_NONE,AV_SYNC_CONT,AV_SYNC_FORCE};
   int id=0,syncState=IDVDStreamPlayer::SYNC_STARTING,avsync=AV_SYNC_FORCE;
   bool inited=false; unsigned packets=0;
-  struct {std::shared_ptr<const void> subtitleProbeSource;} hint;
+  struct {std::shared_ptr<const void> subtitleProbeSource; int codec=0;} hint;
   double dts=0,startpts=0,lastdts=0,starttime=DVD_NOPTS_VALUE,cachetime=0,cachetotal=0;
 };
 struct IPlayerCallback { int starts=0; void OnAVStarted(int) {++starts;} };
@@ -312,6 +318,9 @@ struct Parent {
     void Flush(bool sync, bool isSeek) {++epoch; seek=sync && isSeek;}
     uint64_t GetSyncEpoch() const {return epoch;}
     bool AcceptsData() const {return accepts;} int GetLevel() const {return level;}
+    int startupArms=0;
+    double GetFirstSourcePts() const {return DVD_NOPTS_VALUE;}
+    bool ArmStartupSync() {++startupArms; return false;}
   } audio;
   struct Other {int flushes=0; void Flush() {++flushes;} } otherPlayer;
   Other *m_VideoPlayerSubtitle=&otherPlayer,*m_VideoPlayerTeletext=&otherPlayer,
@@ -326,9 +335,11 @@ struct Parent {
   Demux* m_pDemuxer=&demux; bool m_pSubtitleDemuxer=false;
   struct Speed {int resets=0; void Reset(double) {++resets;} } m_SpeedState;
   struct Clock {
-    double value=0; int anchors=0;
+    double value=0; int anchors=0,startupHoldCancels=0; bool paused=false;
     double GetClock() const {return value;}
     void Discontinuity(double v) {value=v;++anchors;}
+    void CancelStartupHold() {++startupHoldCancels;}
+    void Pause(bool pause) {paused=pause;}
   } m_clock;
   struct Timer {void Set(std::chrono::milliseconds) {} } m_syncTimer;
   struct {bool streamsReady=false; double time_offset=0;} m_State;
@@ -359,9 +370,15 @@ struct Parent {
     enum { STREAM_NONE, STREAM_SOURCE_NONE };
     struct { void Clear(int,int) {} } m_SelectionStreams;
     void Prepare() {parent.Prepare();}
+    // Startup state belongs to the replacing player, not this teardown helper.
+    bool& m_startupSyncPending=parent.m_startupSyncPending;
+    void ResetStartupWindow(const void*) {resetStartupWindow(&parent);}
     void CompleteFileReplacement() { @REPLACE_FILE@ }
   };
   void CompleteFileReplacement() {Replacement(*this).CompleteFileReplacement();}
+  bool m_startupSyncPending=false;
+  bool IsPassthrough() const {return false;} bool CanSeek() const {return true;}
+  bool IsInMenuInternal() const {return false;}
   @PENDING_FIELDS@
   struct { void Suspend() {} } m_vs10Action;
   void FlushBuffers(double pts, bool accurate, bool sync, std::function<void()> complete={},bool preserveSubtitleGeometry=false);
@@ -1046,6 +1063,26 @@ int main() {
 '''
 
 
+def startup_helpers(root, parent):
+    """Real file-local startup restart bookkeeping from VideoPlayer.cpp, when present."""
+    if 'constexpr auto STARTUP_REPRIME_WINDOW' not in parent:
+        return 'void (*const resetStartupWindow)(const void*)=nullptr;'
+    helpers = parent[parent.index('constexpr auto STARTUP_REPRIME_WINDOW'):
+                     parent.index('// Requires g_startupReprimeMutex.')]
+    # Extracted without the anonymous namespace (no unused-function warnings for helpers
+    # a fixture never calls); the clock is each fixture's recording stand-in.
+    helpers = helpers.replace('void ReleaseStartupRestartClock(const void* owner, CDVDClock& clock)',
+                              'template<class Clock>\nvoid ReleaseStartupRestartClock(const void* owner, Clock& clock)')
+    return ('#include "' + str(root / 'xbmc/cores/VideoPlayer/StartupRestartSeek.h') + '"\n' + helpers +
+            'void (*const resetStartupWindow)(const void*)=ResetStartupWindow;\n')
+
+
+def seek_queue_state_locked(parent):
+    """Production SeekQueueStateLocked for fixtures that extract GetVideoSeekQueueState."""
+    marker = 'CVideoSeekQueueState SeekQueueStateLocked('
+    return block(parent, marker) if marker in parent else ''
+
+
 def harness(root=ROOT):
     queue = (root / 'xbmc/cores/VideoPlayer/DVDMessageQueue.cpp').read_text()
     queue_header = (root / 'xbmc/cores/VideoPlayer/DVDMessageQueue.h').read_text()
@@ -1067,11 +1104,16 @@ def harness(root=ROOT):
     # Enable only the parent's Amlogic invalidation hook for the recording API.
     # Native decoder internals retain their separate production-helper suites.
     methods = methods.replace('#if defined(HAS_LIBAMCODEC)', '#if 1')
+    # The fixture's input stream is a raw stand-in without menus; the startup handoff
+    # that queries it is unreachable with the prime setting off.
+    methods = methods.replace('std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream)',
+                              'fixtureMenus')
     close = block(video, 'void CVideoPlayerVideo::CloseStream(')
     retirement = close[close.index('  if (auto request ='):close.index('  m_pVideoCodec.reset();')]
     audio = (root / 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp').read_text()
     audio_header = (root / 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h').read_text()
     replacements = {
+        '@STARTUP_HELPERS@': startup_helpers(root, parent),
         '@REPLACE_FILE@': body(parent, 'void CVideoPlayer::CompleteFileReplacement('),
         '@HDR_TYPES@': ('#include "' + str(root / 'xbmc/utils/AgedMap.h') + '"\n' +
                         block(stream_interface, 'enum class StreamHdrType') + ';\n' +
@@ -1081,8 +1123,11 @@ def harness(root=ROOT):
         '@AUDIO_FLUSH@': block(audio, 'void CVideoPlayerAudio::Flush(bool sync, bool isSeek)'),
         '@AUDIO_FLUSH_MESSAGES@': block(audio_header, 'void FlushMessages()').replace(' override', ''),
         '@PUT@': block(queue, 'MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg,\n'),
-        '@PACKET_COUNT@': block(queue, 'unsigned CDVDMessageQueue::GetPacketCount('),
-        '@USER_TIME_SEEK_COUNT@': block(queue_header, '  unsigned GetUserTimeSeekCount() const'),
+        '@PACKET_COUNT@': '\n'.join(block(queue, signature) for signature in (
+            'unsigned CDVDMessageQueue::GetPacketCount(CDVDMsg::Message type)\n',
+            'unsigned CDVDMessageQueue::GetPacketCount(CDVDMsg::Message type, const void* excluded)')
+            if signature in queue),
+        '@USER_TIME_SEEK_COUNT@': block(queue_header, '  unsigned GetUserTimeSeekCount('),
         '@TIME_SEEK_MESSAGE@': block(messages, 'class CDVDMsgPlayerSeek :') + ';',
         '@QUEUE_FLUSH@': block(queue, 'void CDVDMessageQueue::Flush('),
         '@QUEUE_FLUSH_LOCKED@': block(queue, 'void CDVDMessageQueue::FlushLocked('),
