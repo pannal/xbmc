@@ -93,7 +93,9 @@ struct CAMLCodec {
   void SetStreamEOF(bool){}
   void SetDrain(bool enabled){draining=enabled;}
   void SetInputEnded(){ended=true;}
+  bool DVOpened() const {return true;}
 };
+void aml_dv_codec_pending(bool){}
 struct Converter {
   bool ready=true,valid=true,repair=true,hdr10Plus=false;
   int hdr10PlusFrom=-1; // The picture whose HDR10+ replaces the DV metadata.
@@ -125,6 +127,7 @@ struct CDVDVideoCodecAmlogic {
   size_t m_packagesBytes=0;
   std::optional<PendingInput> m_pendingInput;
   bool m_has_keyframe=true,m_opened=true,m_inputPauseAllowed=false;
+  bool m_dvCodecPending=false;
   int m_codecControlFlags=0;
   struct {int iFlags=0;} m_videobuffer;
   struct {bool ptsinvalid=false; int fpsrate=24000,fpsscale=1001;

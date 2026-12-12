@@ -950,6 +950,12 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
   m_processInfo.SetVideoDeintMethod("hardware");
   m_processInfo.SetVideoDAR(m_hints.aspect);
 
+  if (!m_dvCodecPending)
+  {
+    aml_dv_codec_pending(true);
+    m_dvCodecPending = true;
+  }
+
   m_has_keyframe = false;
 
   CLog::Log(LOGINFO, "{}: Opened Amlogic Codec", __MODULE_NAME__);
@@ -969,6 +975,13 @@ void CDVDVideoCodecAmlogic::Close(void)
     aml_kodi_reset_cd_cs();
     m_videoBufferPool = nullptr;
   };
+
+  if (m_dvCodecPending)
+  {
+    aml_dv_codec_pending(false);
+    m_dvCodecPending = false;
+  }
+
   if (m_Codec)
   {
     m_Codec->CloseDecoder(std::move(restore));
@@ -1328,6 +1341,13 @@ bool CDVDVideoCodecAmlogic::AddPreparedInput(const DemuxPacket* packet)
     m_videoBufferPool = std::make_shared<CAMLVideoBufferPool>();
     CAMLCodec::SetCaptureSource(m_Codec);
     m_opened = true;
+    // A decoder that skipped aml_dv_open() (windowed playback) stays pending
+    // until Close(), so a GUI restore cannot cycle DV under it.
+    if (m_dvCodecPending && m_Codec->DVOpened())
+    {
+      aml_dv_codec_pending(false);
+      m_dvCodecPending = false;
+    }
   }
 
   const bool added = m_Codec->AddData(pending.data, pending.size, pending.dts,
