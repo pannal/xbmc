@@ -162,8 +162,14 @@ PQ/BT.2020 signaling and no metadata overrides. Its 1800 native samples decoded
 1437/1440 IDs, with no interior unknown/ordering anomalies; startup IDs 1..3
 were unobserved, so **full pacing acceptance was inconclusive**. A native 4K
 SDR-output trial decoded 1435/1440 IDs with the same limitation.
-These hardware results predate the refresh-schedule, startup/EOF and sampling
-checks described above; those checks have not been re-run on the recordings.
+These recordings were later re-analyzed from their retained per-sample
+observations with the refresh-schedule, startup/EOF and sampling checks above.
+Both native 2160p24 runs remain `observed_clean` with `--display-rate
+24000/1001`; startup coverage is still incomplete. Converted 1080p59.94 runs
+(SDR, HDR10 and DV sources, 60 fps capture) decode every observed ID in order
+with only 2- or 3-sample holds, but with `--display-rate 60000/1001` they report
+direction-reversing 3:2 cadence shifts (SDR 82, HDR10 3, DV 1). These cannot be
+attributed to Kodi versus capture sampling.
 DV source pacing was also observed through converted SDR output, not native DV
 presentation. Physical HDMI clock calibration and HDR panel color/brightness
 remain unmeasured. Raw captures/device configuration/private media are not included.
