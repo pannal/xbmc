@@ -373,6 +373,10 @@ void aml_dv_send_hdr10_data();
 unsigned int aml_gui_dv_output_mode();
 bool aml_hdr10_metadata_limits_supported();
 void aml_apply_hdr10_metadata_limits();
+bool aml_lldv_vsif_suppress_supported();
+// Startup (userChange false) first adopts the kernel's current value, so a kernel built
+// with suppression on keeps it; afterwards the setting is written and read back.
+void aml_apply_lldv_vsif_suppress(bool userChange);
 void aml_dv_send_el_type();
 void aml_dv_send_profile(int dvprofile);
 void aml_set_chroma_loc_type(int type);

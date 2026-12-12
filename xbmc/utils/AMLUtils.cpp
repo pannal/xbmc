@@ -30,6 +30,7 @@
 #include <thread>
 
 #include "AMLUtils.h"
+#include "AMLLldvVsifPolicy.h"
 #include "AMLVideoMute.h"
 #include "utils/DetectorAdmission.h"
 #include "utils/ActiveAreaDetector.h"
@@ -1520,6 +1521,106 @@ void aml_apply_hdr10_metadata_limits()
       settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL), 0, 10000) : 0;
   CSysfsPath("/sys/module/hdmitx20/parameters/xbmc_hdr10_max_lum_override").Set(maxLum);
   CSysfsPath("/sys/module/hdmitx20/parameters/xbmc_hdr10_max_cll_override").Set(maxCll);
+}
+
+static const char* const AML_LLDV_VSIF_SUPPRESS =
+    "/sys/module/hdmi_tx_hw/parameters/lldv_vsif_suppress";
+static std::mutex s_lldvVsifMutex;
+
+bool aml_lldv_vsif_suppress_supported()
+{
+  return CSysfsPath(AML_LLDV_VSIF_SUPPRESS).Exists();
+}
+
+static std::optional<bool> aml_lldv_vsif_suppress_read()
+{
+  const auto value = CSysfsPath(AML_LLDV_VSIF_SUPPRESS).Get<std::string>();
+  return value ? AML_LLDV_VSIF::ParseKernelBool(*value) : std::nullopt;
+}
+
+void aml_apply_lldv_vsif_suppress(bool userChange)
+{
+  using namespace AML_LLDV_VSIF;
+
+  // Only the LLDV Dolby VSIF is affected.
+  std::unique_lock<std::mutex> lock(s_lldvVsifMutex);
+  const bool supported = aml_lldv_vsif_suppress_supported();
+  const bool adopted =
+      settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_LLDV_VSIF_SUPPRESS_ADOPTED);
+  const bool setting = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_LLDV_VSIF_SUPPRESS);
+  const Plan plan = Decide(supported, adopted, userChange, setting,
+                           supported ? aml_lldv_vsif_suppress_read() : std::nullopt);
+
+  switch (plan.action)
+  {
+    case Action::NONE:
+      return;
+    case Action::UNSUPPORTED:
+      CLog::Log(LOGWARNING, "{} - enabled, but the kernel lacks {}; the LLDV VSIF is still sent",
+                __FUNCTION__, AML_LLDV_VSIF_SUPPRESS);
+      CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning,
+                                            g_localizeStrings.Get(60652),
+                                            g_localizeStrings.Get(60655));
+      return;
+    case Action::READ_ERROR:
+      CLog::Log(LOGERROR, "{} - cannot read {}; kernel value left unchanged", __FUNCTION__,
+                AML_LLDV_VSIF_SUPPRESS);
+      CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Error,
+                                            g_localizeStrings.Get(60652),
+                                            g_localizeStrings.Get(60658));
+      return;
+    case Action::ADOPT_KERNEL:
+      settings()->SetBool(CSettings::SETTING_COREELEC_AMLOGIC_LLDV_VSIF_SUPPRESS_ADOPTED, true);
+      CLog::Log(LOGINFO, "{} - adopted kernel LLDV VSIF suppression {}", __FUNCTION__,
+                plan.value ? "on" : "off");
+      if (plan.value != setting)
+      {
+        lock.unlock();
+        settings()->SetBool(CSettings::SETTING_COREELEC_AMLOGIC_LLDV_VSIF_SUPPRESS, plan.value);
+      }
+      return;
+    case Action::WRITE:
+      break;
+  }
+
+  // Skip the write when the kernel already holds the value, e.g. after an adoption changed the
+  // setting to match it, or a Setup() with nothing to change.
+  const std::optional<bool> current = aml_lldv_vsif_suppress_read();
+  // The kernel value is adopted on first start only; later the setting wins, including over a
+  // boot parameter added afterwards (the kernel default is off).
+  if (!userChange && adopted && current && *current && !plan.value)
+    CLog::Log(LOGWARNING, "{} - setting (off) overrides the kernel's boot value of {} (on)",
+              __FUNCTION__, AML_LLDV_VSIF_SUPPRESS);
+  try
+  {
+    if (!current || *current != plan.value)
+      CSysfsPath(AML_LLDV_VSIF_SUPPRESS).Set(plan.value ? 1 : 0);
+  }
+  catch (const std::exception& e)
+  {
+    // A stale readback could match the request, so the failed write itself is the result.
+    CLog::Log(LOGERROR, "{} - write of LLDV VSIF suppression {} failed: {}", __FUNCTION__,
+              plan.value ? "on" : "off", e.what());
+    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Error,
+                                          g_localizeStrings.Get(60652),
+                                          g_localizeStrings.Get(60654));
+    return;
+  }
+  const std::optional<bool> readback = aml_lldv_vsif_suppress_read();
+  if (!Verified(plan.value, readback))
+  {
+    CLog::Log(LOGERROR, "{} - kernel did not accept LLDV VSIF suppression {} (readback {})",
+              __FUNCTION__, plan.value ? "on" : "off",
+              readback ? (*readback ? "on" : "off") : "unreadable");
+    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Error,
+                                          g_localizeStrings.Get(60652),
+                                          g_localizeStrings.Get(60654));
+    return;
+  }
+  CLog::Log(LOGINFO, "{} - LLDV VSIF suppression {}", __FUNCTION__, plan.value ? "on" : "off");
+  // Only a verified write takes ownership; a failure retries adoption at the next start.
+  if (!adopted)
+    settings()->SetBool(CSettings::SETTING_COREELEC_AMLOGIC_LLDV_VSIF_SUPPRESS_ADOPTED, true);
 }
 
 void aml_dv_send_hdr10_data()
