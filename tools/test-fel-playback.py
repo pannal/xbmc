@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Offline negative controls for FEL collection and log verification."""
+import unittest
+from fel_playback import GROUPS, check_window, check_events, check_log, expected
+
+
+def window(name="M", kind="seek", target=300, epoch=1):
+    key = name[0]
+    samples = []
+    for i in range(11):
+        h = dict(
+            route=[1, epoch, 2, 1, 2],
+            epoch=epoch,
+            enabled=1,
+            hpd=1,
+            hold=0,
+            off=0,
+            mode="1080p24hz" if key == "V" else "2160p24hz",
+            frac=1,
+            hdr={"H": "HDR10-GAMMA_ST2084", "V": "SDR"}.get(key, "DolbyVision-Std"),
+            w=1920 if key == "V" else 3840,
+            h={"H": 1600, "V": 1080}.get(key, 2160),
+            pts=i * 45000,
+            frames=i * 12,
+        )
+        samples.append(
+            dict(hw=h, audio="ac3", s=1, t=(target or 0) + i / 2, elapsed=2 + i / 2)
+        )
+    return dict(
+        name=name,
+        kind=kind,
+        target=target,
+        first=samples[0],
+        last=samples[-1],
+        samples=samples,
+        stalls=0,
+        arrival=2,
+    )
+
+
+def run_data():
+    rows = [dict(event="start", root="/tmp/fixture")]
+    gui = dict(
+        event="gui", hw=dict(mode="2160p60hz", frac=0, hdr="SDR", hpd=1, epoch=0)
+    )
+    seen = set()
+    lines = []
+    epoch = 0
+    for group in GROUPS:
+        rows.append(gui)
+        names = [n for n, _ in group]
+        for i, (name, seeks) in enumerate(group):
+            epoch += 1
+            lines.append(f"T:1 VideoPlayer::OpenFile: /tmp/fixture/{name}/{name}.mkv")
+            for stage in ["requested", "executing", "completed success=true"]:
+                lines.append(
+                    f"T:2 p3i-transition session={epoch} request=1 codec_op=1 stage={stage}"
+                )
+            lines.append("T:2 event=waitsync pts=11")
+            for target in [None] + seeks:
+                kind = "seek" if target else "switch" if i else "open"
+                rows.append(dict(event="request", name=name, kind=kind, target=target))
+                rows.append(dict(event="pass", **window(name, kind, target, epoch)))
+        rows.append(
+            dict(
+                event="prestop",
+                names=names,
+                rows=expected(seen.intersection(names)),
+                playing=True,
+            )
+        )
+        rows.append(dict(event="stopped"))
+        rows.append(dict(event="metadata", names=names, rows=expected(names), ok=True))
+        seen.update(names)
+    rows.extend(
+        [
+            gui,
+            dict(event="allmetadata", count=len(seen), rows=expected(seen), ok=True),
+            dict(event="done"),
+        ]
+    )
+    return rows, lines
+
+
+class Verification(unittest.TestCase):
+    def test_seek(self):
+        check_window(window())
+        r = window()
+        for s in r["samples"][1:]:
+            s["t"] -= 245
+        self.assertRaises(ValueError, check_window, r)
+        r = window()
+        r["samples"][5]["hw"] = r["samples"][4]["hw"]
+        self.assertRaises(ValueError, check_window, r)
+        r = window()
+        for s in r["samples"]:
+            s["hw"]["frames"] = int(s["hw"]["frames"] * 2 / 3)
+        self.assertRaises(ValueError, check_window, r)
+
+    def test_metadata(self):
+        rows, _ = run_data()
+        check_events(rows)
+        for event in (
+            "request",
+            "pass",
+            "metadata",
+            "stopped",
+            "prestop",
+            "allmetadata",
+            "done",
+        ):
+            self.assertRaises(
+                ValueError, check_events, [r for r in rows if r["event"] != event]
+            )
+        next(r for r in rows if r["event"] == "prestop")["rows"] = expected(["M0"])
+        self.assertRaises(ValueError, check_events, rows)
+
+    def test_logs(self):
+        rows, lines = run_data()
+        root = check_events(rows)
+        lines.insert(2, "T:2 Failed to open Amlogic Codec")
+        check_log(lines, root)
+        for extra in (
+            "T:1 CDVDVideoCodecFFmpeg::Open()",
+            "p3i-transition success=false",
+            "p3i-transition stage=exception",
+            lines[4],
+        ):
+            self.assertRaises(ValueError, check_log, lines + [extra], root)
+        lines[4] = lines[4].replace("request=1", "request=2")
+        self.assertRaises(ValueError, check_log, lines, root)
+
+
+if __name__ == "__main__":
+    unittest.main()

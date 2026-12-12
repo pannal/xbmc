@@ -30,7 +30,12 @@ def fixture():
     assert 'loader.LoadItemForPlayback(*playlistItem, m_streamDetailsJobs)' in gui
     assert 'm_streamDetailsJobs{false, 1, CJob::PRIORITY_LOW_PAUSABLE}' in read(
         'guilib/guiinfo/VideoGUIInfo.h')
-    assert 'CDVDFileInfo::GetFileStreamDetails(pItem)' in read('video/VideoInfoScanner.cpp')
+    scanner = between(read('video/VideoInfoScanner.cpp'),
+                      '    /* As HasStreamDetails() returns true for TV shows',
+                      '    CLog::Log(LOGDEBUG, "VideoInfoScanner: Adding new item')
+    save = between(read('video/VideoInfoScanner.cpp'),
+                   '      lResult = m_database.SetDetailsForMovie(movieDetails, art);',
+                   '      movieDetails.m_iDbId = lResult;')
     assert 'return LoadItemLookup(pItem, nullptr);' in loader
     started = between(read('application/Application.cpp'), '  case GUI_MSG_PLAYBACK_STARTED:',
                       '      CServiceBroker::GetGUI()->GetInfoManager().SetCurrentItem(*m_itemCurrentFile);')
@@ -49,6 +54,7 @@ def fixture():
                   '      // stack handling')
     frame = between(dvd, '  if (!picture.strDVELType.empty()', '  picture.Reset();')
     return (PRELUDE + manager + DATABASE + FRAME.replace('@FRAME@', frame).replace('@HDR@', hdr)
+            + SCAN.replace('@DECISION@', scanner).replace('@SAVE@', save)
             + job + LOADER.replace('@FLAGS@', flags) + playback
             + TESTS.replace('@BEFORE_LOAD@', before_load))
 
@@ -90,7 +96,7 @@ struct CThread {
 };
 enum { LOGERROR, LOGDEBUG };
 struct CLog {
-  template<typename... Args> static void Log(Args...) { assert(false); }
+  template<typename... Args> static void Log(int level, Args...) { assert(level == LOGDEBUG); }
   template<typename... Args> static void LogF(Args...) {}
 };
 struct CURL { static std::string GetRedacted(const std::string& path) { return path; } };
@@ -119,6 +125,12 @@ std::shared_ptr<CJobManager> CServiceBroker::GetJobManager() {
   return manager;
 }
 struct CStreamDetailVideo {
+  std::string codec;
+  int height = 0, width = 0, duration = 0;
+  std::string GetVideoCodec(int) const { return codec; }
+  int GetVideoHeight(int) const { return height; }
+  int GetVideoWidth(int) const { return width; }
+  int GetVideoDuration(int) const { return duration; }
   std::string m_strHdrType, m_strHdrTypeAlt, m_strDvProfile;
 };
 struct CVideoInfoTag {
@@ -152,6 +164,10 @@ struct CVideoDatabase {
     if (!rows.count(item.path)) return false;
     item.info.m_streamDetails = rows.at(item.path);
     return true;
+  }
+  long SetDetailsForMovie(const CVideoInfoTag& tag, int) {
+    rows[tag.m_strFileNameAndPath] = tag.m_streamDetails;
+    return 1;
   }
   void BeginTransaction() {}
   bool CommitTransaction() { return true; }
@@ -198,6 +214,21 @@ struct CDVDFileInfo {
     return true;
   }
 };
+"""
+
+SCAN = r"""
+// Run the scanner's flag check and movie persistence call. Bypass scraping,
+// trailer lookup and set assignment, which need a complete media library.
+void ScanMovie(CFileItem* pItem) {
+  CVideoDatabase m_database;
+  auto& movieDetails = *pItem->GetVideoInfoTag();
+  movieDetails.m_strFileNameAndPath = pItem->GetPath();
+  int art = 0;
+  long lResult = -1;
+  @DECISION@
+  @SAVE@
+  assert(lResult > 0);
+}
 """
 
 LOADER = r"""
@@ -268,8 +299,23 @@ int main() {
   loader.LoadItemLookup(&regular, nullptr);
   assert(rows.at("regular").m_strDvProfile == "7.6 MEL");
   assert(rows.at("regular").m_strHdrTypeAlt == "hdr10plus");
-  assert(CDVDFileInfo::GetFileStreamDetails(&scan));
-  rows["scan"] = scan.info.m_streamDetails;
+  const int beforeScan = probes;
+  ScanMovie(&scan);
+  assert(probes == beforeScan + 1);
+  assert(rows.at("scan").m_strHdrType == "dolbyvision");
+  assert(rows.at("scan").m_strHdrTypeAlt == "hdr10plus");
+  assert(rows.at("scan").m_strDvProfile == "7.6 MEL");
+  CFileItem off("off-scan"), complete("nfo");
+  config.flags = false;
+  ScanMovie(&off);
+  config.flags = true;
+  complete.info.m_streamDetails.codec = "hevc";
+  complete.info.m_streamDetails.width = 3840;
+  complete.info.m_streamDetails.height = 2160;
+  complete.info.m_streamDetails.duration = 90;
+  ScanMovie(&complete);
+  assert(probes == beforeScan + 1);
+  assert(rows.at("nfo").m_strHdrType.empty() && rows.at("off-scan").m_strHdrType.empty());
   const int before = probes;
   resume();
   assert(probes == before && rows.at("scan").m_strDvProfile == "7.6 MEL");
@@ -329,8 +375,8 @@ int main() {
   assert(decodes == frames && hdr.info.m_streamDetails.m_strHdrType == "hdr10");
   config.hdr10plus = true;
   picture = {"", true};
-  CDVDFileInfo::GetFileStreamDetails(&plus);
-  assert(decodes == frames + 1 && plus.info.m_streamDetails.m_strHdrType == "hdr10plus");
+  ScanMovie(&plus);
+  assert(decodes == frames + 1 && rows.at("plus").m_strHdrType == "hdr10plus");
   video = {StreamHdrType::HDR_TYPE_DOLBYVISION, {5, 0, false}};
   CDVDFileInfo::GetFileStreamDetails(&p5);
   assert(decodes == frames + 1 && p5.info.m_streamDetails.m_strDvProfile == "5.0");
