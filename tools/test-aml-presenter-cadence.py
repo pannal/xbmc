@@ -53,14 +53,15 @@ struct Frame:CAMLPresenter::Frame {
  bool Retire() override {TestClock::Add(2);return true;}
 };
 
-void steady(double refresh, bool sync, CAMLPresenter::Method method, bool reset=false, bool stall=false)
+void steady(double refresh, bool sync, CAMLPresenter::Method method, bool reset=false,
+            bool stall=false, double sourceRate=24000.0/1001)
 {
  TestClock::now={};int baseline=-1;uint64_t produced=0;CAMLPresenter* q=nullptr;
  currentEpoch=1;double seekOffset=0;
  stalled=false;stallAt=stall?60000000:0;bool resetDone=false,refreshDone=false;
  bool checkReset=false,afterStall=false;double tickBegan=0;
  int recoverySkips=-1;
- const double framePeriod=1e6*1001/24000;
+ const double framePeriod=1e6/sourceRate;
  CAMLPresenter::Hooks h;h.start=[] {return true;};h.finish=[]{};h.adjustClock=[](double){};
  h.timing=[&]{
   tickBegan=TestClock::Us();TestClock::Add(5);const double now=TestClock::Us();
@@ -205,8 +206,9 @@ void gui_refresh_selection()
 }
 int main(){
   PLAYBACK_DIAGNOSTICS::SetEnabled(true);
- steady(24000.0/1001,false,CAMLPresenter::Method::SINGLE);
- steady(24000.0/1001,true,CAMLPresenter::Method::SINGLE);
+ for(double rate : {24000./1001,24.,25.,30000./1001,30.,50.,60000./1001,60.})
+  for(bool sync : {false,true})
+   steady(rate,sync,CAMLPresenter::Method::SINGLE,false,false,rate);
  steady(48000.0/1001,true,CAMLPresenter::Method::SINGLE);
  steady(48000.0/1001,true,CAMLPresenter::Method::BOB);
  steady(60000.0/1001,false,CAMLPresenter::Method::SINGLE);

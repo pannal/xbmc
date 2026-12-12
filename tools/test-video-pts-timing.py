@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Replay decoded timestamps through AML GetPicture and VideoPlayer startup.
+
+The decoder queue, renderer delay and interlace reports are controlled inputs.
+This exercises timing after decode, without bitstream parsing or HDMI hardware.
+"""
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+VP = ROOT / "xbmc/cores/VideoPlayer"
+AML = VP / "DVDCodecs/Video"
+fixture = runpy.run_path(str(ROOT / "tools/test-aml-preroll.py"))
+extract = runpy.run_path(str(ROOT / "tools/test-render-slot-publication.py"))[
+    "function"
+]
+
+TESTS = r"""
+struct Player : CVideoPlayerVideo {
+  CMPEG2Cadence m_mpeg2Cadence;
+  double pts=0, frametime=0;
+  bool Submit() {
+    bool hasTimestamp=true;
+    @TIMING@
+  }
+};
+
+void near(double actual, double expected) {
+  assert(std::abs(actual-expected)<0.001);
+}
+
+int main() {
+  // Codec IDs exercise timing branches after decoded pictures are available.
+  const int formats[] = {@FORMATS@};
+  for (int id : formats) {
+    for (double fps : {24000./1001, 24., 25., 30000./1001, 30., 50., 60000./1001, 60.}) {
+      const double period=DVD_TIME_BASE/fps;
+      const auto ticks=std::lround(UNIT_FREQ/fps);
+      const double nominal=ticks*double(DVD_TIME_BASE)/UNIT_FREQ;
+      for (uint64_t base : {11ULL, 3600000000ULL}) {
+        CAMLCodec decoder;
+        Player video;
+        decoder.m_hints.codec=video.m_hints.codec=id;
+        decoder.storage.video_rate=ticks;
+        video.m_fFrameRate=fps;
+        // The first picture can arrive while the player is still caching.
+        const bool paused = base == 11;
+        video.m_speed=paused ? DVD_PLAYSPEED_PAUSE : DVD_PLAYSPEED_NORMAL;
+        video.m_renderManager.delay=paused ? 0 : -25;
+        uint64_t previous=base;
+        for (unsigned i=0; i<96; ++i) {
+          const uint64_t pts=base+std::llround(i*period);
+          decoder.incoming.push_back({pts,i,false});
+          assert(decoder.GetPicture(video.m_picture)==CDVDVideoCodec::VC_PICTURE);
+          const double duration=i ? double(pts-previous) : nominal;
+          near(video.m_picture.pts,pts);
+          near(video.m_picture.iDuration,duration);
+          assert(video.Submit());
+          near(video.m_picture.pts,pts);
+          near(video.pts,pts+(paused && i==0 ? 0 : duration));
+          assert(video.m_messageParent.starts==1);
+          near(video.m_messageParent.timestamp,paused ? 11. : base+nominal-25000.);
+          video.m_speed=DVD_PLAYSPEED_NORMAL;
+          video.m_syncState=IDVDStreamPlayer::SYNC_INSYNC;
+          previous=pts;
+        }
+      }
+    }
+  }
+
+  // A transient interlaced vfmt on progressive VC-1 must never add DI delay.
+  for (int id : {AV_CODEC_ID_HEVC, AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3})
+    for (bool hardware : {false,true}) for (bool di : {false,true})
+      for (bool flagged : {false,true}) {
+        Player video;
+        video.m_fFrameRate=50;
+        video.m_hints.codec=id;
+        video.m_hints.codecOptions=flagged ? CODEC_INTERLACED : 0;
+        video.m_processInfo.interlaced=true;
+        video.m_processInfo.hardware=hardware;
+        CSysfsPath::deinterlacer=di;
+        video.m_picture.dts=1000000;
+        video.m_picture.iDuration=20000;
+        video.m_renderManager.delay=15;
+        assert(video.Submit());
+        near(video.m_picture.pts,1000000);
+        const bool compensate=hardware && di && (flagged || id==AV_CODEC_ID_HEVC);
+        near(video.m_messageParent.timestamp,1035000+(compensate ? 240000 : 0));
+      }
+
+  Player missing;
+  missing.pts=500000;
+  missing.m_picture.iDuration=40000;
+  assert(missing.Submit());
+  near(missing.m_picture.pts,500000);
+  assert(missing.m_messageParent.timestamp==DVD_NOPTS_VALUE);
+
+  // The VC-1 repair clock survives a bad lookup and reanchors on a real seek.
+  for (int id : {AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3}) {
+    CAMLCodec decoder;
+    decoder.m_hints.codec=id;
+    decoder.m_repairTimestamps=true;
+    decoder.storage.video_rate=3840;
+    decoder.incoming={{1000000,1,false},{1200000,2,false},{300000000,3,false}};
+    for (int expected : {1000000,1040000,300000000}) {
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture)==CDVDVideoCodec::VC_PICTURE);
+      near(picture.pts,expected);
+      near(picture.iDuration,40000);
+    }
+  }
+  std::cout << "PASS " << std::size(formats) << " AML codec IDs, eight rates, startup, "
+               "seek, DI, DTS fallback, missing PTS and VC-1 repair\n";
+}
+"""
+
+
+def harness():
+    wrapper = (AML / "DVDVideoCodecAmlogic.cpp").read_text()
+    formats = sorted(set(re.findall(r"^\s*case (AV_CODEC_ID_\w+):", wrapper, re.M)))
+    assert {"AV_CODEC_ID_H264", "AV_CODEC_ID_HEVC", "AV_CODEC_ID_VC1"} <= set(formats)
+    other = [
+        name
+        for name in formats
+        if not re.search(r"\b" + name + r"\b", fixture["PREFIX"])
+    ]
+    ids = "enum { firstSyntheticId=100, " + ", ".join(other) + " };\n"
+    owner = (VP / "VideoPlayerVideo.cpp").read_text()
+    decode = extract(owner, "bool CVideoPlayerVideo::ProcessDecoderOutput(")
+    validate = decode[
+        decode.index("if (m_picture.dts == DVD_NOPTS_VALUE") : decode.index(
+            "if (m_fForcedAspectRatio"
+        )
+    ]
+    start = decode.index(
+        "if (m_picture.pts != DVD_NOPTS_VALUE)",
+        decode.index("if (m_fForcedAspectRatio"),
+    )
+    end = decode.index(";", decode.index("return OutputFrame(", start))
+    timing = validate + decode[start : end + 1]
+    output = extract(
+        owner, "CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture("
+    )
+    admission = fixture["ADMISSION"].replace(
+        "@START@", extract(owner, "bool CVideoPlayerVideo::OutputFrame(")
+    )
+    admission = admission.replace(
+        "@OUTPUT@", output.replace("#if defined(HAS_LIBAMCODEC)", "#if 1")
+    )
+    tests = TESTS.replace("@FORMATS@", ", ".join(formats)).replace("@TIMING@", timing)
+    return (
+        fixture["PREFIX"]
+        + ids
+        + fixture["method"](fixture["DEFAULT"].read_text())
+        + admission
+        + tests
+    )
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="video-timing-") as directory:
+        src = Path(directory) / "test.cpp"
+        src.write_text(harness())
+        binary = src.with_suffix("")
+        subprocess.run(
+            [
+                os.environ.get("CXX", "g++"),
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-no-pie",
+                "-I" + str(ROOT / "xbmc"),
+                str(src),
+                "-o",
+                str(binary),
+            ],
+            check=True,
+        )
+        subprocess.run([str(binary)], check=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay production DTS timestamp handling across coordinated resync.
+"""Replay production passthrough and decoded PCM timing across coordinated resync.
 
 Uses the complete GENERAL_RESYNC handler, codec-recreation gate, codec GetData,
 reset/resync methods and FloatingAverage. Parser output, clocks and audio sink
@@ -27,16 +27,12 @@ PREFIX = r'''
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/DVDCodecs/Audio/FloatingAverage.h"
 using namespace std::chrono_literals;
-constexpr int LOGDEBUG=0, LOGAUDIO=1;
-constexpr int AV_CODEC_ID_DTS=1, AV_CODEC_ID_TRUEHD=2, AV_CODEC_ID_AC3=3;
+constexpr int LOGDEBUG=0, LOGAUDIO=1, LOGERROR=2;
+constexpr int AV_CODEC_ID_DTS=1, AV_CODEC_ID_TRUEHD=2, AV_CODEC_ID_AC3=3, AV_CODEC_ID_EAC3=4;
 constexpr double LOCAL_NOPTS=-1.0, MAX_REASONABLE_PTS=86400000000.0;
 bool IsValidPts(double pts) {return pts >= 0 && pts <= MAX_REASONABLE_PTS;}
 struct CLog {template<class... T> static void Log(T...) {}};
-struct CAEStreamInfo {
-  enum DataType {STREAM_TYPE_DTSHD_MA, STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
-  DataType m_type=STREAM_TYPE_DTSHD_MA;
-  double GetDuration() const {return m_type==STREAM_TYPE_TRUEHD ? 20.0 : 512000.0/48000.0;}
-};
+@STREAM_INFO@
 struct Format {CAEStreamInfo m_streamInfo; int m_sampleRate=48000;};
 struct DVDAudioFrame {
   uint8_t* data[1]{}; int nb_frames=0, framesOut=0, planes=0, bits_per_sample=0;
@@ -58,6 +54,10 @@ public:
 };
 class CDVDAudioCodecPassthrough : public CDVDAudioCodec {
 public:
+  CDVDAudioCodecPassthrough() {
+    m_format.m_streamInfo.m_type=CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
+    m_format.m_streamInfo.m_sampleRate=48000;
+  }
   bool m_lavStyleSyncEnabled=true, m_needsResync=true, m_truehd_ptsCacheValid=false;
   double m_currentPts=LOCAL_NOPTS, m_nextPts=LOCAL_NOPTS, m_lastOutputPts=LOCAL_NOPTS;
   double m_internalClock=LOCAL_NOPTS, m_truehd_ptsCache=LOCAL_NOPTS;
@@ -95,15 +95,19 @@ public:
   int m_syncState=IDVDStreamPlayer::SYNC_STARTING, m_speed=DVD_PLAYSPEED_NORMAL;
   double m_audioClock=0, m_pcmOutputClock=LOCAL_NOPTS;
   bool m_paused=false, m_lavStylePcmSyncEnabled=false, m_pcmResyncTimestamp=false;
+  bool m_hasAudioTimestamp=false;
+  double StartPts(const DVDAudioFrame& audioframe) const;
   bool m_awaitingReseekResync=true;
   struct {int codec=AV_CODEC_ID_DTS;} m_streaminfo;
-  AudioSync::CFloatingAverage<double,256> m_pcmJitterTracker;
+  @PCM_POLICY@
+  void TrackPcm(DVDAudioFrame& audioframe);
+  void Advance(DVDAudioFrame& audioframe,int framesOutput);
   auto& Codec() {return *static_cast<CDVDAudioCodecPassthrough*>(m_pAudioCodec.get());}
   void Resync(double coordinated);
   void AssignMissingPts(DVDAudioFrame& audioframe);
 };
 void near(double actual,double expected,const char* name) {
-  if(std::abs(actual-expected)>0.001) {
+  if(!std::isfinite(actual) || std::abs(actual-expected)>0.001) {
     std::cerr<<name<<": expected "<<expected<<", got "<<actual<<'\n'; std::exit(1);
   }
 }
@@ -111,7 +115,84 @@ void check(bool value,const char* name) {if(!value) {std::cerr<<name<<'\n'; std:
 '''
 
 TESTS = r'''
+void pcmClocks() {
+  // Decoded codecs converge on the same sample clock. Split each submission
+  // to exercise the retained tail of a frame interrupted by a display change.
+  for (int rate : {32000,44100,48000,88200,96000,176400,192000})
+    for (int samples : {256,960,1024,1152,1536,4096}) {
+      Player player;
+      player.m_pAudioCodec.reset();
+      player.m_lavStylePcmSyncEnabled=true;
+      const double period=1e6*samples/rate;
+      for (double base : {1000000.,300000000.}) {
+        player.Resync(base-player.m_audioSink.delay);
+        check(player.m_pcmResyncTimestamp,"PCM must await a new source PTS");
+        for (int i=0; i<128; ++i) {
+          DVDAudioFrame frame;
+          frame.nb_frames=samples;
+          frame.duration=period;
+          const double pts=base+i*period;
+          frame.pts=pts+(i%2 ? 300. : 0.);
+          player.TrackPcm(frame);
+          near(frame.pts,pts,"PCM jitter leaked into output PTS");
+          check(!frame.hasDiscontinuity,"ordinary jitter reset the PCM clock");
+          player.Advance(frame,samples/4);
+          near(player.m_pcmOutputClock,pts+period/4,"partial PCM clock");
+          player.Advance(frame,samples-frame.framesOut);
+          near(player.m_pcmOutputClock,pts+period,"retained PCM tail");
+          near(player.m_audioClock,pts+period,"audio clock drift");
+        }
+      }
+    }
+}
+
+void formatClocks() {
+  using Info = CAEStreamInfo;
+  struct Case { Info::DataType type; int codec; unsigned rate; double period; };
+  const Case formats[] = {
+    {Info::STREAM_TYPE_AC3, AV_CODEC_ID_AC3, 48000, 32000},
+    {Info::STREAM_TYPE_EAC3, AV_CODEC_ID_EAC3, 48000, 32000},
+    {Info::STREAM_TYPE_TRUEHD, AV_CODEC_ID_TRUEHD, 48000, 20000},
+    {Info::STREAM_TYPE_TRUEHD, AV_CODEC_ID_TRUEHD, 96000, 20000},
+    {Info::STREAM_TYPE_TRUEHD, AV_CODEC_ID_TRUEHD, 192000, 20000},
+    {Info::STREAM_TYPE_TRUEHD, AV_CODEC_ID_TRUEHD, 44100, 3840e6/176400},
+    {Info::STREAM_TYPE_DTS_512, AV_CODEC_ID_DTS, 44100, 512e6/44100},
+    {Info::STREAM_TYPE_DTS_1024, AV_CODEC_ID_DTS, 48000, 1024e6/48000},
+    {Info::STREAM_TYPE_DTS_2048, AV_CODEC_ID_DTS, 48000, 2048e6/48000},
+    {Info::STREAM_TYPE_DTSHD_CORE, AV_CODEC_ID_DTS, 48000, 512e6/48000},
+    {Info::STREAM_TYPE_DTSHD, AV_CODEC_ID_DTS, 48000, 512e6/48000},
+    {Info::STREAM_TYPE_DTSHD_MA, AV_CODEC_ID_DTS, 96000, 512e6/48000},
+  };
+  for (const auto& test : formats) for (bool lav : {false,true}) {
+    Player player;
+    player.m_streaminfo.codec=test.codec;
+    auto& codec=player.Codec();
+    codec.m_lavStyleSyncEnabled=lav;
+    codec.m_format.m_sampleRate=test.rate;
+    auto& info=codec.m_format.m_streamInfo;
+    info.m_type=test.type;
+    info.m_sampleRate=test.rate;
+    if (test.type==Info::STREAM_TYPE_DTSHD_MA)
+      info.m_dtsPeriod=8192; // 96 kHz XLL, 48 kHz core
+    for (double base : {1000000., 300000000.}) {
+      codec.Reset();
+      player.Resync(base-player.m_audioSink.delay);
+      for (int i=0; i<512; ++i) {
+        const double input=base+i*test.period;
+        codec.Queue(input);
+        DVDAudioFrame frame;
+        codec.GetData(frame);
+        near(frame.duration,test.period,"passthrough period");
+        near(frame.pts,input,"PTS drift after resync");
+        check(!frame.hasDiscontinuity,"false discontinuity on continuous input");
+      }
+    }
+  }
+}
+
 int main() {
+  pcmClocks();
+  formatClocks();
   // Both sides of the captured 100ms tolerance boundary must retain truthful
   // labels, including a parser frame already buffered when RESYNC arrives.
   for(double pullback : {99000.0,101670.0,-99000.0}) {
@@ -143,9 +224,17 @@ int main() {
   fresh.AssignMissingPts(frame);
   near(frame.pts,fresh.m_audioClock,"unanchored player clock fallback retained");
   check(!frame.hasTimestamp && fresh.Codec().m_needsResync,"fallback became a source anchor");
+  check(fresh.StartPts(frame)==DVD_NOPTS_VALUE,"unanchored fallback started the clock");
   fresh.Codec().Queue(352811000);
   fresh.Codec().GetData(frame);
   near(frame.pts,352811000,"initial source anchor");
+  fresh.AssignMissingPts(frame);
+  near(fresh.StartPts(frame),352811000,"explicit audio start PTS");
+  fresh.m_hasAudioTimestamp=true;
+  fresh.m_audioClock=frame.pts+frame.duration;
+  frame.pts=DVD_NOPTS_VALUE;
+  fresh.AssignMissingPts(frame);
+  near(fresh.StartPts(frame),352811000+512e6/48000,"interpolated audio start PTS");
   fresh.Codec().Reset();
   check(fresh.Codec().m_parser.resets==1 && fresh.Codec().m_dataSize==0,"real reset clears parser");
   fresh.Resync(371855000); fresh.Codec().Queue(371957000); fresh.Codec().GetData(frame);
@@ -164,7 +253,7 @@ int main() {
   check(corrected,"real source discontinuity recovery removed");
   near(frame.pts,jump+299*512000000.0/48000.0,"real source discontinuity recovered");
   // Preserve non-DTS LAV behavior, disabled Full, pause and forward-flush guards.
-  for(int id : {AV_CODEC_ID_TRUEHD,AV_CODEC_ID_AC3}) {
+  for(int id : {AV_CODEC_ID_TRUEHD,AV_CODEC_ID_AC3,AV_CODEC_ID_EAC3}) {
     Player other; other.m_streaminfo.codec=id;
     other.Codec().m_internalClock=1000000; other.Codec().m_needsResync=false;
     other.Resync(500000);
@@ -184,12 +273,12 @@ int main() {
   check(recreated.m_needsResync,"DTS recreation acquired playback-clock estimate");
   recreated.Queue(1000000); recreated.GetData(frame);
   near(frame.pts,1000000,"DTS recreation source anchor");
-  for(int id : {AV_CODEC_ID_TRUEHD,AV_CODEC_ID_AC3}) {
+  for(int id : {AV_CODEC_ID_TRUEHD,AV_CODEC_ID_AC3,AV_CODEC_ID_EAC3}) {
     CDVDAudioCodecPassthrough other;
     Recreate(true,IDVDStreamPlayer::SYNC_INSYNC,&clock,sink,&other,id);
     near(other.m_internalClock,clock.value+sink.delay,"non-DTS recreation seed retained");
   }
-  std::cout<<"PASS: DTS buffered/initial/seek/recreation timestamps, both threshold sides, "
+  std::cout<<"PASS: PCM and passthrough clocks, DTS buffered/initial/seek/recreation timestamps, both threshold sides, "
               "missing PTS, discontinuity recovery, non-DTS and sink guards\n";
 }
 '''
@@ -204,6 +293,17 @@ def main():
     if args.baseline:
         audio = subprocess.check_output(['git', 'show', args.baseline + ':' + PLAYER], cwd=ROOT, text=True)
     codec = (ROOT / CODEC).read_text()
+    stream = ROOT / 'xbmc/cores/AudioEngine/Utils/AEStreamInfo'
+    info = extract(stream.with_suffix('.h').read_text(), 'class CAEStreamInfo\n') + ';\n'
+    info += extract(stream.with_suffix('.cpp').read_text(), 'double CAEStreamInfo::GetDuration()')
+    header = (ROOT / PLAYER).with_suffix('.h').read_text()
+    policy = header[header.index('static constexpr size_t PCM_JITTER_WINDOW_SIZE'):
+                    header.index('m_pcmJitterTracker;') + len('m_pcmJitterTracker;')]
+    track = extract(audio, 'if (m_lavStylePcmSyncEnabled && !audioframe.passthrough && audioframe.hasTimestamp)')
+    end = 'audioframe.framesOut += framesOutput;'
+    advance = audio[audio.index('m_audioClock += audioframe.duration'):audio.index(end)+len(end)]
+    start = audio.index('msg.timestamp =', audio.index(end))
+    start_pts = audio[start:audio.index(';', start)+1]
     resync = extract(audio, 'else if (pMsg->IsType(CDVDMsg::GENERAL_RESYNC))')
     resync = resync[resync.index('{'):]
     recreate = extract(audio, 'if (enableLavFull &&')
@@ -213,6 +313,10 @@ def main():
         'void CDVDAudioCodecPassthrough::Reset()',
         'void CDVDAudioCodecPassthrough::ResetLavSyncState()',
         'void CDVDAudioCodecPassthrough::SyncToResyncPts(double pts)'])
+    methods += ('\nvoid Player::TrackPcm(DVDAudioFrame& audioframe) {\n' + track + '\n}\n'
+                'double Player::StartPts(const DVDAudioFrame& audioframe) const {\n'
+                'struct { double timestamp; } msg;\n' + start_pts + '\nreturn msg.timestamp;\n}\n'
+                'void Player::Advance(DVDAudioFrame& audioframe,int framesOutput) {\n' + advance + '\n}\n')
     body = ('void Player::AssignMissingPts(DVDAudioFrame& audioframe) {audioframe.hasTimestamp=true;\n' + missing + '\n}\n'
             'void Player::Resync(double coordinated) {auto pMsg=std::make_shared<CDVDMsgDouble>(coordinated);\n' + resync + '\n}\n'
             'void Recreate(bool enableLavFull,int m_syncState,Clock* m_pClock,Sink& m_audioSink,\n'
@@ -222,7 +326,8 @@ def main():
     def run(actual, reject=False):
         with tempfile.TemporaryDirectory(prefix='dts-resync-') as temp:
             cpp, binary = Path(temp) / 'test.cpp', Path(temp) / 'test'
-            cpp.write_text(PREFIX + methods + actual + TESTS)
+            cpp.write_text(PREFIX.replace('@STREAM_INFO@', info).replace('@PCM_POLICY@', policy) +
+                           methods + actual + TESTS)
             subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
                             '-g', '-O1', '-fno-pie', '-no-pie', '-fsanitize=address,undefined',
                             '-I' + str(ROOT / 'xbmc'), str(cpp), '-o', str(binary)], check=True)
