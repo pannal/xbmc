@@ -19,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -212,6 +213,8 @@ private:
   float         GetBufferLevel(int new_chunk, int &data_len, int &free_len);
   int           DequeueBuffer();
   bool DrainHevcStill(float bufferLevel);
+  void ClearVc1SkipSlots();
+  void NoteVc1Input(int picture, double dts, double pts);
   unsigned int  GetDecoderVideoRate();
   std::string   GetHDRStaticMetadata();
 
@@ -286,10 +289,32 @@ private:
   // Consecutive timeline-rebuild steps outside the true-reorder band; a run
   // long enough means the timeline really moved and the chain re-anchors.
   size_t m_repairExcursionRun = 0;
+  // Pictures since the repaired VC-1 chain started (capped), see GetPicture.
+  uint32_t m_repairStartPictures = 0;
   // Replace the decoder's timestamps with a clean chain at the nominal rate
   // (coreelec.amlogic.vc1_repair_timestamps) - they are not trustworthy, see
   // OpenDecoder.
   bool m_repairTimestamps = false;
+  // VC-1 skipped frames (PTYPE 1111) fed to the decoder and not yet passed by
+  // the output. amvdec_vc1 emits no picture for a skipped frame, so its slot
+  // must be left empty in the rebuilt chain, and the chain steps over it
+  // exactly. On interlaced streams (or once a field picture is seen) slots are
+  // flagged `reordered` and only honoured where the decoder's own step
+  // confirms them. Fed by AddData, consumed by GetPicture, hence the lock.
+  // See NoteVc1Input and GetPicture.
+  struct Vc1SkipSlot
+  {
+    uint64_t pts;
+    uint64_t index; // input packet ordinal
+    bool reordered;
+  };
+  std::mutex m_vc1SkipMutex;
+  std::deque<Vc1SkipSlot> m_vc1SkipSlots;
+  uint64_t m_vc1InputIndex = 0;
+  uint64_t m_vc1LastReorderIndex = UINT64_MAX;
+  // INTERLACE from the Advanced Profile sequence header: -1 unknown (no skip
+  // detection), 0 progressive, 1 interlaced (picture headers lead with FCM).
+  int m_vc1Interlace = -1;
   bool m_keepMPEG2Progressive = false;
   // Recently output (display-order) pts, for corrupt-splice detection: a pts
   // that steps backwards onto a value already output is a broken splice
