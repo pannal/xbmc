@@ -98,6 +98,12 @@ def harness(root):
     source += "\n" + f.block(parent, "void CVideoPlayer::SetCaching(").replace("CVideoPlayer::", "Parent::")
     source += "\n" + f.seek_queue_state_locked(parent)
     source += "\n" + f.block(parent, "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState(bool ignoreScanSeeks)").replace("CVideoPlayer::", "Parent::")
+    if "void CVideoPlayer::QueueRewindResync(" in parent:
+        # An FF/RW return may owe its resync to a queued user seek; use the production helper.
+        source = replace(source, "  void DrainControls();\n",
+                         "  void DrainControls();\n  std::optional<bool> m_rewindResync;\n"
+                         "  void QueueRewindResync(bool);\n")
+        source += "\n" + f.block(parent, "void CVideoPlayer::QueueRewindResync(").replace("CVideoPlayer::", "Parent::")
     speed = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))")
     seek = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||")
     # The startup restart clock guard names the production player type.
