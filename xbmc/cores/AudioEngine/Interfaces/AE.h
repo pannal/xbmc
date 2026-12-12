@@ -266,6 +266,14 @@ public:
    */
   virtual bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) { return false; }
 
+  /*!
+   * \brief The display mode was set and the display reset is delayed
+   *
+   * A passthrough sink closed by the display loss may reopen now and carry codec silence
+   * until the reset, so the receiver can lock while the display settles.
+   */
+  virtual void OnDisplayModeSet() {}
+
 private:
   friend class IAEStreamDeleter;
   friend class IAESoundDeleter;
