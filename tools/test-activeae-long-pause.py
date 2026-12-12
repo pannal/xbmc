@@ -83,9 +83,18 @@ struct Message {
 struct CAEStreamInfo {
   enum {STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
   int m_type=STREAM_TYPE_TRUEHD;
+  // Only a display-switch bridge the reset kept rearms its silence period.
+  double GetDuration() const {assert(false);return 0;}
+};
+// A reconfigure checks whether saved bridge silence still fits; without prime there is none.
+struct CAEBitstreamPacker {
+  struct Map {unsigned int Count() const {return 8;}};
+  static unsigned int GetOutputRate(const CAEStreamInfo&) {return 192000;}
+  static Map GetOutputChannelMap(const CAEStreamInfo&) {return {};}
 };
 struct Format {
-  int m_dataFormat=AE_FMT_RAW, m_frames=61440, m_sampleRate=192000;
+  int m_dataFormat=AE_FMT_RAW, m_frames=61440;
+  unsigned int m_sampleRate=192000;
   CAEStreamInfo m_streamInfo;
 };
 struct Stats {};
@@ -95,7 +104,7 @@ static bool g_startupPrimePending=false;
 struct SinkConfig {Format format;Stats* stats;std::string* device;};
 struct SinkReply {Format format;double cacheTotal,latency;bool hasVolume;};
 struct Packet {
-  int nb_samples=0;
+  int nb_samples=0, pause_burst_ms=0;
   struct {int sample_rate=192000;} config;
 };
 struct CSampleBuffer {std::unique_ptr<Packet> pkt=std::make_unique<Packet>();};
@@ -122,6 +131,19 @@ struct CActiveAESink {
   void FailStartupHandoff();
   // Without startup prime no DTS-HD detector or TrueHD pause tracker exists to reset.
   void ResetStreamState(){}
+  // Startup prime is off, so no display-switch bridge starts, is kept or credits a prime.
+  bool m_sinkFallback=false,m_bridgeActive=false,m_bridgeKept=false;
+  std::chrono::steady_clock::time_point m_bridgeKeptAt;
+  uint64_t m_bridgeFrames=0,m_bridgeFramesAtKeep=0;
+  unsigned int m_bridgeCreditMs=0;
+  bool StartBridge(unsigned int){assert(false);return false;}
+  bool WriteBridgeBurst(){assert(false);return false;}
+  void CloseUnkeptBridge(const char*){assert(false);}
+  void StopBridge(const char*){assert(!m_bridgeActive);}
+  void ClearBridgeSource(){}
+  static bool SameBridgeInfo(const CAEStreamInfo&,const CAEStreamInfo&){assert(false);return false;}
+  void ReturnKeptBridgeEmpty(Message*,CSampleBuffer*){assert(false);}
+  SinkReply MakeConfigureReply();
   bool m_streamNoise=false,m_needIecPack=true,m_bStateMachineSelfTrigger=false;
   std::chrono::milliseconds m_extTimeout{0},m_extSilenceTimeout{0};
   std::chrono::minutes m_silenceTimeOut{1};
@@ -171,6 +193,7 @@ struct CActiveAESink {
   }
 };
 @TIMER@
+@CONFIGURE_REPLY@
 @FAIL_STARTUP@
 @SET_PAUSED@
 @STATES@
@@ -316,6 +339,8 @@ int main(){
         "@STARTUP@", block(header, "struct StartupRequest") + ";").replace(
         "@FAIL_STARTUP@", block(sink, "void CActiveAESink::FailStartupHandoff(")).replace(
         "@TIMER@", block(sink, "void CActiveAESink::SetSilenceTimer(")).replace(
+        "@CONFIGURE_REPLY@", block(sink, "SinkReply CActiveAESink::MakeConfigureReply(")
+        if "SinkReply CActiveAESink::MakeConfigureReply(" in sink else "").replace(
         "@SET_PAUSED@", block(sink, "void CActiveAESink::SetPaused(")).replace(
         "@PAUSE@", pause).replace("@RESUME@", resume).replace("@FREE@", free)
 

@@ -163,14 +163,25 @@ int main(int argc, char** argv) {
 #include <chrono>
 #include <iostream>
 #include <string>
+#include <vector>
 using namespace std::chrono_literals;
-struct CActiveAEControlProtocol { enum { INIT, DISPLAYRESET, DEVICECHANGE, DEVICECOUNTCHANGE, ACC }; };
+struct CActiveAEControlProtocol { enum { INIT, DISPLAYRESET, DISPLAYMODESET, DEVICECHANGE, DEVICECOUNTCHANGE, ACC }; };
+struct CSinkControlProtocol { enum { BRIDGE }; };
 enum { AE_TOP_CONFIGURED_PLAY, AE_TOP_ERROR, LOGDEBUG };
+enum { MODE_PCM, MODE_RAW };
 struct CLog { template<class... T> static void Log(int, const char*, T...) {} };
 struct Msg { void Reply(int) {} };
+struct Stream { unsigned int m_id = 0; };
 struct Engine {
   struct { void PurgeOut(int) {} void SendOutMessage(int) {} } m_controlPort;
-  struct { int enumerated = 0; void EnumerateSinkList(bool, const char*) { ++enumerated; } } m_sink;
+  struct {
+    int enumerated = 0;
+    void EnumerateSinkList(bool, const char*) { ++enumerated; }
+    // The refresh-switch bridge (#197); no stream plays here, so it is never sent.
+    struct { int bridges = 0; void SendOutMessage(int, const void*, size_t) { ++bridges; } } m_controlPort;
+  } m_sink;
+  int m_mode = MODE_PCM;
+  std::vector<Stream*> m_streams;
   struct { void SetSuspended(bool) {} } m_stats;
   std::atomic<bool> m_sinkCapabilitiesChanged{false};
   bool m_extSuspended = false, m_extError = false, m_extDeferData = true;
