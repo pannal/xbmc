@@ -56,7 +56,10 @@ struct CServiceBroker {
   static GUI* GetGUI();
   static Window* GetWinSystem(){static Window w;return &w;}
 """)
-    source = replace(source, "struct Parent {", cache_methods + INPUT + "\nstruct Parent {")
+    msec = "constexpr double DVD_MSEC_TO_TIME(double time){return time*1000;}\n"
+    # The lifecycle base may already provide the conversion.
+    input_support = INPUT.replace(msec, "") if "constexpr double DVD_MSEC_TO_TIME(" in source else INPUT
+    source = replace(source, "struct Parent {", cache_methods + input_support + "\nstruct Parent {")
     source = replace(source, "PLAYER_SEEK, PLAYER_VIDEO_RECOVERY",
                      "PLAYER_SEEK, PLAYER_SEEK_CHAPTER, PLAYER_VIDEO_RECOVERY")
     if "class CDVDMsgPlayerSeek :" not in source:
@@ -86,18 +89,27 @@ struct CServiceBroker {
     source = replace(source, "struct CVideoPlayerVideo {",
                      "struct CVideoPlayerVideo {\n  double currentPts=DVD_NOPTS_VALUE;double GetCurrentPts(){return currentPts;}")
     source = replace(source, "  CDVDMessageQueue queue;", PARENT_FIELDS + "\n  CDVDMessageQueue queue;")
+    # Playback fixes may add a scan filter to the queue-state query or move its
+    # count into a file-local helper; use whichever production shape is present.
+    queue_state = "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState()"
+    if queue_state not in parent:
+        queue_state = "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState(bool ignoreScanSeeks)"
+        source = replace(source, "  CVideoSeekQueueState GetVideoSeekQueueState();",
+                         "  CVideoSeekQueueState GetVideoSeekQueueState(bool ignoreScanSeeks=false);")
+    if hasattr(f, "seek_queue_state_locked"):
+        source += "\n" + f.seek_queue_state_locked(parent)
     source += "\n".join(f.block(parent, name).replace("CVideoPlayer::", "Parent::") for name in (
         "bool CVideoPlayer::QueueTimeSeek(", "void CVideoPlayer::ClearSeekTarget(",
         "void CVideoPlayer::ClearRejectedLargeSkip(", "bool CVideoPlayer::SeekTimeRelative(int64_t iTime)",
         "bool CVideoPlayer::SeekTimeRelative(int64_t iTime,",
-        "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState()",
+        queue_state,
         "void CVideoPlayer::FinishSeek(", "void CVideoPlayer::QueueRewindResync("))
     # Keep exactly the production locked state/intent publication. Earlier
     # UpdatePlayState providers are replaced by explicit clock samples below.
     update = f.block(parent, "void CVideoPlayer::UpdatePlayState(")
     tail = update[update.rindex("  std::unique_lock<CCriticalSection> lock(m_StateSection);"):]
     source += "\nvoid Parent::Publish(State state) {\n" + tail
-    seek = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||")
+    seek = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||").replace("CVideoPlayer*", "Parent*")
     source += """
 void Parent::DrainControls() {
   std::shared_ptr<CDVDMsg> pMsg; int lifecyclePriority=0;
