@@ -289,6 +289,8 @@ private:
   // Consecutive timeline-rebuild steps outside the true-reorder band; a run
   // long enough means the timeline really moved and the chain re-anchors.
   size_t m_repairExcursionRun = 0;
+  // Pictures since the repaired VC-1 chain started (capped), see GetPicture.
+  uint32_t m_repairStartPictures = 0;
   // Replace the decoder's timestamps with a clean chain at the nominal rate
   // (coreelec.amlogic.vc1_repair_timestamps) - they are not trustworthy, see
   // OpenDecoder.
