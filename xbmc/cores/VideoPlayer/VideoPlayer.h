@@ -491,6 +491,8 @@ protected:
   bool m_activeAreaVideoReady{false};
   std::chrono::steady_clock::time_point m_activeAreaWaitStart;
   std::atomic<uint64_t> m_detectorPlaybackId{0};
+  //! Early prime this player requested; another player's prime is not ours to cancel.
+  std::atomic<uint64_t> m_earlyPrimeGen{0};
   CGUIDialogProgressBarHandle* m_activeAreaProgress{nullptr}; // dialog owns the handle
 
   double GetQueueTime();
