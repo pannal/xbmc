@@ -100,6 +100,7 @@ public:
     GETSTATE,
     DISPLAYLOST,
     DISPLAYRESET,
+    DISPLAYMODESET,
     EARLYPRIME,
     CANCELEARLYPRIME,
     APPFOCUSED,
@@ -293,6 +294,7 @@ public:
 
   void OnLostDisplay() override;
   void OnResetDisplay() override;
+  void OnDisplayModeSet() override;
   uint64_t EarlyPrime(const std::string& key, const std::string& codec, int channels) override;
   void CancelEarlyPrime(uint64_t generation) override;
   void OnAppFocusChange(bool focus) override;

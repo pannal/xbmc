@@ -438,6 +438,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           m_extKeepConfig = std::chrono::milliseconds(*reinterpret_cast<unsigned int*>(msg->data));
           return;
         case CActiveAEControlProtocol::DISPLAYRESET:
+        case CActiveAEControlProtocol::DISPLAYMODESET:
           return;
         case CActiveAEControlProtocol::EARLYPRIME:
           // The message owns the data and frees it.
@@ -1026,6 +1027,17 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         bool displayReset = false;
         switch (signal)
         {
+        case CActiveAEControlProtocol::DISPLAYMODESET:
+          // Only a passthrough sink closed by the display loss while a stream is playing
+          // bridges; the sink decides whether a startup prime was cut short by it. The
+          // newest stream owns the start, so silence saved for an older one is not reused.
+          if (!m_extSuspended && m_mode == MODE_RAW && !m_streams.empty())
+          {
+            const unsigned int streamId = m_streams.back()->m_id;
+            m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::BRIDGE, &streamId,
+                                                sizeof(streamId));
+          }
+          return;
         case CActiveAEControlProtocol::DISPLAYRESET:
           if (m_extSuspended)
             return;
@@ -3880,6 +3892,11 @@ void CActiveAE::OnResetDisplay()
 {
   g_startupPrimeAbort = false;
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DISPLAYRESET);
+}
+
+void CActiveAE::OnDisplayModeSet()
+{
+  m_controlPort.SendOutMessage(CActiveAEControlProtocol::DISPLAYMODESET);
 }
 
 uint64_t CActiveAE::EarlyPrime(const std::string& key, const std::string& codec, int channels)

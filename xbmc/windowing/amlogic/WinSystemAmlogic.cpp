@@ -14,6 +14,7 @@
 #include <float.h>
 
 #include "ServiceBroker.h"
+#include "cores/AudioEngine/Interfaces/AE.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "cores/RetroPlayer/process/amlogic/RPProcessInfoAmlogic.h"
@@ -218,6 +219,12 @@ bool CWinSystemAmlogic::CreateNativeWindow(const std::string& name,
       (*i)->OnResetDisplay();
     }
     aml_hdr10plus_vsif_hold(false);
+  }
+  else if (IAE* ae = CServiceBroker::GetActiveAE())
+  {
+    // The mode is set; the reset waits for the display to settle. Passthrough audio can
+    // reopen now, so the receiver locks during that wait.
+    ae->OnDisplayModeSet();
   }
 
   // Make sure DV Display activates if enabled - TODO: Why needed?
