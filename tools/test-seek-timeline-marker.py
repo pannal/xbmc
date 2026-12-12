@@ -417,6 +417,16 @@ int main() {
    t.player.demux.duringSeek=[&]{t.player.SeekTime(500000);};
    t.player.DrainControls();assert(!t.player.m_rewindResync);
    assert((t.player.demux.targets==std::vector<double>{110000,500000,123000}));}
+  // Queued FF/RW scan steps still coalesce to the newest one, but a scan step
+  // queued after a user seek does not drop that seek.
+  {Trial t;for(double target:{100000.,110000.}){
+     CDVDMsgPlayerSeek::CMode m;m.time=target;m.trickplay=true;m.sync=false;
+     t.player.queue.Put(std::make_shared<CDVDMsgPlayerSeek>(m));}
+   t.player.DrainControls();assert(t.player.demux.targets==std::vector<double>{110000});}
+  {Trial t;t.player.SeekTime(500000);CDVDMsgPlayerSeek::CMode m;m.time=520000;m.trickplay=true;
+   m.sync=false;t.player.queue.Put(std::make_shared<CDVDMsgPlayerSeek>(m));t.player.DrainControls();
+   assert(t.player.demux.targets==std::vector<double>{500000});
+   assert(t.player.queue.GetPacketCount(CDVDMsg::PLAYER_SEEK)==1);}
   // Limits are zero until the first state update; an early seek is not clamped.
   {Trial t;t.player.m_State.timeMin=0;t.player.m_State.timeMax=0;
    t.player.SeekTime(700000);assert(cache.GetSeekTarget()==700000);}

@@ -4305,6 +4305,10 @@ void CVideoPlayer::HandleMessages()
       {
         std::unique_lock<CCriticalSection> lock(m_StateSection);
         seekSuperseded = GetVideoSeekQueueState().HasQueuedUserSeek();
+        // Only user seeks supersede a user seek, but a newer seek of any kind still
+        // replaces a queued FF/RW scan step, so scanning does not lag behind.
+        if (!seekSuperseded && msg.GetTrickPlay() && !msg.GetSync())
+          seekSuperseded = m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) > 0;
         if (!seekSuperseded && !msg.GetTrickPlay() && m_pendingLargeSkip != pMsg)
           m_pendingLargeSkip.reset();
         if (!seekSuperseded && !msg.GetTrickPlay() && m_pendingSeek != pMsg)
