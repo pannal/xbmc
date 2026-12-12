@@ -205,6 +205,16 @@ unsigned int aml_dv_dolby_vision_mode();
 void aml_dv_open(StreamHdrType hdrType, unsigned int bitDepth, AVColorPrimaries colorPrimaries = AVCOL_PRI_UNSPECIFIED, bool swDecoded = false, std::shared_ptr<const void> session = {}, StreamHdrType originalSourceHdrType = StreamHdrType::HDR_TYPE_NONE, bool startupBlackout = false);
 void aml_dv_close();
 bool aml_dv_playback_active();
+// An Amlogic codec is open but its decoder has not reached aml_dv_open() yet
+// (true), or it did or closed (false). GUI restores skip while any is pending.
+void aml_dv_codec_pending(bool pending);
+// coreelec.amlogic.dolbyvision.gui.after.sdr: what the Always-On DV GUI does
+// after playback that left the DV core disabled (e.g. SDR with VS10 bypass).
+enum DV_GUI_AFTER_SDR
+{
+  DV_GUI_AFTER_SDR_STAY_SDR = 0,
+  DV_GUI_AFTER_SDR_RETURN_TO_DV = 1,
+};
 // Hold DV_MODE_ON_DEMAND's DV output across the decoder closes of a Blu-ray
 // disc session's segment swaps; false releases it (DV off if no decoder is open).
 void aml_dv_set_disc_hold(bool hold);
@@ -238,10 +248,12 @@ void aml_hdr10plus_vsif_hold(bool hold);
 void aml_dv_display_auto_now();
 void aml_dv_start();
 // Restore the GUI IPT output mode after playback truly ended. All guard
-// checks (DV_MODE_ON, dv enabled, NOT playback-active, not already IPT) run
-// inside the DV-core critical section so the decision and the off->on cycle
-// are atomic vs a concurrent aml_dv_open() — a queued restore that lost the
-// race to a new playback no-ops instead of cycling over the live stream.
+// checks (DV_MODE_ON, NOT playback-active, no codec pending, dv enabled
+// unless "GUI after SDR playback" returns a bypassed playback to Dolby
+// Vision, not already IPT) run inside the DV-core critical section so the
+// decision and the off->on cycle are atomic vs a concurrent aml_dv_open() —
+// a queued restore that lost the race to a new playback no-ops instead of
+// cycling over the live stream.
 // Returns true when a restore cycle actually ran. reason = log tag.
 bool aml_dv_restore_gui_ipt(const char* reason);
 void aml_dv_wait_for_pipeline();

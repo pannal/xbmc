@@ -127,6 +127,7 @@ public:
   bool          AddData(uint8_t *pData, size_t size, double dts, double pts,
                         bool allowInputPause = false);
   bool          HasPendingInput() const { return m_inputPending; }
+  bool          DVOpened() const { return m_dvOpened; }
   CDVDVideoCodec::VCReturn GetPicture(VideoPicture& videoPicture);
 
   void          SetSpeed(int speed);

@@ -681,6 +681,7 @@ static void set_vsvdb_children_visible(bool show)
 static void set_dv_settings_visible(bool show)
 {
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_MODE_ON_LUMINANCE, show);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_AFTER_SDR, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_OSD_BRIGHTNESS, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE, show);
