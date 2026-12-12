@@ -180,6 +180,11 @@ struct CDolbyVisionAML:Callback {
   void schedule_vsvdb_payload_apply(){}
 };
 """
+    if "aml_lldv_vsif_suppress_supported()" in callback:
+        # The LLDV VSIF setting keeps its own visibility; it is not part of these lock cycles.
+        code = replace(code, "bool aml_support_dolby_vision(){return false;}\n",
+                       "bool aml_support_dolby_vision(){return false;}\n"
+                       "bool aml_lldv_vsif_suppress_supported(){return false;}\n")
     code += force_modes + callback + manual
     if case in MAINS:
         return code + MAINS[case]
