@@ -378,12 +378,12 @@ double CActiveAEStream::GetMaxDelay()
 
 void CActiveAEStream::Pause()
 {
-  m_activeAE->PauseStream(this, true);
+  m_activeAE->PauseStream(this);
 }
 
-void CActiveAEStream::Resume()
+void CActiveAEStream::Resume(bool trueHDSeek)
 {
-  m_activeAE->PauseStream(this, false);
+  m_activeAE->ResumeStream(this, trueHDSeek);
 }
 
 void CActiveAEStream::Drain(bool wait)

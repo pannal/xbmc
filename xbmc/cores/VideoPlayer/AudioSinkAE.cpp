@@ -209,11 +209,11 @@ void CAudioSinkAE::Pause()
   m_playingFramePts = DVD_NOPTS_VALUE;
 }
 
-void CAudioSinkAE::Resume()
+void CAudioSinkAE::Resume(bool trueHDSeek)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
-    m_pAudioStream->Resume();
+    m_pAudioStream->Resume(trueHDSeek);
   CLog::Log(LOGDEBUG,"CDVDAudio::Resume - resume audio stream");
 }
 

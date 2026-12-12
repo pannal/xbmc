@@ -158,7 +158,7 @@ public:
   double GetMaxDelay() override;
 
   void Pause() override;
-  void Resume() override;
+  void Resume(bool trueHDSeek = false) override;
   void Drain(bool wait) override;
   bool IsDraining() override;
   bool IsDrained() override;
@@ -248,6 +248,7 @@ protected:
   IAEClockCallback *m_pClock;
   CSyncError m_syncError;
   double m_lastSyncError;
+  bool m_trueHDSeek{false};
   CAESyncInfo::AESyncState m_syncState;
 };
 }

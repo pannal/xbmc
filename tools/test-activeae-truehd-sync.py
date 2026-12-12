@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Replay ActiveAE sync accounting with ordinary captured TrueHD errors.
 
-The sampler arithmetic, complete SyncStream and CSyncError are production code.
-Clock, delay, timer and packet pools are controlled host boundaries. This checks
-error units and convergence, not MAT bytes, live ALSA, receiver lock or scanout.
+Runs the production resume path, sampler arithmetic, SyncStream, CSyncError and
+raw output queueing. The clock, delay, timer and packet pools are controlled
+host boundaries. Receiver timing and physical delivery need device tests.
 """
 import argparse
 import os
@@ -34,10 +34,24 @@ def harness(engine):
                     engine.index("        if (error > maxError)", engine.index("// calculate sync error"))]
     sample = sample.replace("(*it)->", "stream->")
     constants = "\n".join(re.findall(r"constexpr double TRUEHD_SYNC_ERROR_SCALE = .*?;", engine))
-    resume = re.search(r"stream->m_syncState = [^;]+;", block(
-        engine, "case CActiveAEControlProtocol::RESUMESTREAM:")).group()
-    flush = re.search(r"stream->m_syncState = [^;]+;", block(
-        engine, "void CActiveAE::SFlushStream(")).group()
+    # Historical --describe-original inputs predate the seek resume message.
+    controls = engine if 'MsgStreamResume' in engine else (AE / 'ActiveAE.cpp').read_text()
+    flush = block(controls, "void CActiveAE::SFlushStream(")
+    flush = flush[flush.index('stream->m_paused ='):flush.index('stream->ResetFreeBuffers();')]
+    # Exercise both control handlers with the resume payload copied by the sender.
+    case = "case CActiveAEControlProtocol::RESUMESTREAM:"
+    play, idle = [block(s, case)[len(case):] for s in
+                  (controls, controls[controls.index('case AE_TOP_CONFIGURED_IDLE:'):])]
+    raw_guard = 'if (!(*it)->m_processingBuffers->m_outputSamples.empty()'
+    raw = block(controls[controls.rindex(raw_guard, 0, controls.index('buffer = SyncStream(*it')):], raw_guard)
+    sync = block(engine, "CSampleBuffer* CActiveAE::SyncStream(")
+    if 'MsgStreamResume' not in engine:
+        sync = sync.replace('CActiveAEStream *stream)', 'CActiveAEStream *stream, CSampleBuffer**)')
+    control = '\n'.join([
+        block((AE / 'ActiveAEStream.cpp').read_text(), 'void CActiveAEStream::Resume('),
+        block(controls, 'void CActiveAE::ResumeStream('),
+        block((ROOT / 'xbmc/cores/VideoPlayer/AudioSinkAE.cpp').read_text(),
+              'void CAudioSinkAE::Resume(')])
     return r'''
 #include <algorithm>
 #include <cassert>
@@ -46,6 +60,7 @@ def harness(engine):
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <mutex>
 using namespace std::chrono_literals;
 static long nowMs = 0;
 namespace XbmcThreads {
@@ -63,7 +78,8 @@ struct CAESyncInfo {enum AESyncState {SYNC_START, SYNC_MUTE, SYNC_ADJUST, SYNC_I
 struct CAEStreamInfo {
   enum Type {STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
   Type m_type = STREAM_TYPE_TRUEHD;
-  int GetDuration() const {return 20;}
+  double duration = 20;
+  double GetDuration() const {return duration;}
 };
 struct Format {CAEStreamInfo m_streamInfo; int m_frames = 960;};
 struct Clock {double value = 1000; double GetClock() const {return value;} double GetClockSpeed() const {return 1;}};
@@ -84,15 +100,25 @@ struct CSampleBuffer {
 };
 struct Buffers {
   Format m_inputFormat;
-  std::deque<CSampleBuffer*> m_outputSamples;
+  std::deque<CSampleBuffer*> m_outputSamples, m_inputSamples;
   void SetRR(double, double) {}
 };
 struct Pool {
-  CSampleBuffer buffer;
-  bool available = true;
-  CSampleBuffer* GetFreeBuffer() {return available ? &buffer : nullptr;}
+  CSampleBuffer buffer, extra;
+  bool available = true, spare = true;
+  int used = 0;
+  CSampleBuffer* GetFreeBuffer() {
+    if (!available) return nullptr;
+    if (!used++) return &buffer;
+    assert(used==2);
+    return spare ? &extra : nullptr;
+  }
 };
+struct CActiveAE;
 struct CActiveAEStream {
+  CActiveAE* m_activeAE = nullptr;
+  bool m_paused = false, m_trueHDSeek = false, m_started = false;
+  void Resume(bool);
   Clock clock;
   Clock* m_pClock = &clock;
   Buffers buffers;
@@ -105,10 +131,48 @@ struct CActiveAEStream {
   std::chrono::milliseconds GetErrorInterval() const {return 1000ms;}
   double CalcResampleRatio(double) const {return 1;}
 };
+@RESUME_MESSAGE@;
+struct CActiveAEControlProtocol {enum {RESUMESTREAM};};
+struct CSinkControlProtocol {enum {STREAMING};};
+using CCriticalSection = std::mutex;
+struct CAudioSinkAE {
+  CCriticalSection m_critSection;
+  CActiveAEStream* m_pAudioStream;
+  void Resume(bool);
+};
 struct AEDelayStatus {double delay = 0; double GetDelay() const {return delay;}};
-struct Stats {double delay = 0.1; void GetDelay(AEDelayStatus& status) {status.delay = delay;}};
+struct Stats {
+  double delay = 0.1;
+  int queued = 0;
+  void GetDelay(AEDelayStatus& status) {status.delay = delay;}
+  void UpdateStream(CActiveAEStream*) {}
+  void AddSamples(int count, int) {queued+=count;}
+};
 @CONSTANTS@
 struct CActiveAE {
+  struct Port {
+    MsgStreamResume message{};
+    void SendOutMessage(int signal, const void* ptr, size_t size) {
+      assert(signal==CActiveAEControlProtocol::RESUMESTREAM && size==sizeof(message));
+      std::memcpy(&message,ptr,size);
+    }
+  } m_controlPort;
+  struct Sink {
+    struct SinkPort {void SendOutMessage(int,void*,size_t) {}} m_controlPort;
+  } m_sink;
+  enum {AE_TOP_CONFIGURED_PLAY};
+  int m_state = -1;
+  std::chrono::milliseconds m_extTimeout{};
+  void ResumeStream(CActiveAEStream*,bool);
+  void dispatch(bool idle) {
+    struct Message {void* data;} message{&m_controlPort.message};
+    auto* msg=&message;
+    if (idle) @IDLE@
+    CActiveAEStream* stream;
+    bool streaming=false;
+    @PLAY@
+  }
+  void flush(CActiveAEStream* stream) {@FLUSH@}
   enum Mode {MODE_RAW, MODE_PCM, MODE_TRANSCODE};
   Mode m_mode = MODE_RAW;
   Format m_sinkFormat, m_encoderFormat;
@@ -116,7 +180,14 @@ struct CActiveAE {
   Pool pool;
   Pool* m_silenceBuffers = &pool;
   Stats m_stats;
-  CSampleBuffer* SyncStream(CActiveAEStream* stream);
+  CSampleBuffer* SyncStream(CActiveAEStream* stream, CSampleBuffer** seekPause=nullptr);
+  Buffers sinkBuffers, *m_sinkBuffers=&sinkBuffers;
+  int m_streams=1;
+  void rawStep(CActiveAEStream* stream) {
+    auto it=&stream;
+    CSampleBuffer* buffer;
+    @RAW@
+  }
   void Sample(CActiveAEStream* stream) {
     auto* buf = stream->m_processingBuffers->m_outputSamples.front();
     @PREDICATE@
@@ -125,6 +196,7 @@ struct CActiveAE {
     stream->m_syncError.Add(error);
   }
 };
+@CONTROL@
 @SYNC_STREAM@
 static void near(double actual, double expected) {
   if (std::abs(actual - expected) > 1e-7) {
@@ -140,6 +212,7 @@ struct Replay {
   int pauseMs = 0, droppedMs = 0;
   Replay(bool truehd = true, bool pcm = false) {
     nowMs = 0;
+    stream.m_activeAE = &engine;
     stream.m_syncError.Flush();
     stream.buffers.m_outputSamples.push_back(&packet);
     if (!truehd) {
@@ -148,6 +221,14 @@ struct Replay {
     }
     if (pcm) engine.m_mode = CActiveAE::MODE_PCM;
     if (!truehd || pcm) scale = 1;
+  }
+  void resume(bool seek, bool idle=false) {
+    CAudioSinkAE sink;
+    sink.m_pAudioStream=&stream;
+    stream.m_paused=true;
+    sink.Resume(seek);
+    engine.dispatch(idle);
+    assert(!stream.m_paused && stream.m_syncState==CAESyncInfo::SYNC_START);
   }
   void sample() {
     // Submit the same known physical lead through the production delay equation.
@@ -165,7 +246,26 @@ struct Replay {
     sample();
   }
   void step(bool checkUnits = true) {
-    auto* out = engine.SyncStream(&stream);
+    engine.pool.used=0;
+    CSampleBuffer* out=nullptr;
+    if (engine.m_mode==CActiveAE::MODE_RAW) {
+      engine.m_stats.queued=0;
+      engine.rawStep(&stream);
+      auto& queued=engine.sinkBuffers.m_inputSamples;
+      assert(!queued.empty() && queued.size()<=2 && int(queued.size())==engine.m_stats.queued);
+      if (queued.front()==&packet)
+        stream.buffers.m_outputSamples.push_back(&packet);
+      else
+        out=queued.front();
+      if (queued.size()==2) {
+        assert(out && queued.back()!=out && queued.back()!=&packet);
+        assert(queued.back()->pkt->pause_burst_ms==20 && !queued.back()->pkt->nb_samples);
+        assert(stream.m_syncState==CAESyncInfo::SYNC_INSYNC);
+        rawError-=20;
+        pauseMs+=20;
+      }
+      queued.clear();
+    } else out=engine.SyncStream(&stream);
     if (out) {
       double elapsed = engine.m_mode == CActiveAE::MODE_RAW ? out->pkt->pause_burst_ms :
                        out->pkt->nb_samples * 1000.0 / out->pkt->config.sample_rate;
@@ -197,6 +297,119 @@ struct Replay {
     step();
   }
 };
+void seekAdjustment() {
+  // Two runs of four playing seeks on 0753. Only the correction-triggering
+  // averages were logged. The other seeks are controls for acquisition.
+  struct Capture {double initial; int pause; double later;};
+  const Capture seeks[] = {
+    {41.206234,40,24.954888}, {58.517128,80,0}, {43.211698,40,0}, {52.639058,60,23.030590},
+    {40.094238,40,20.579136}, {58.463784,80,0}, {43.007381,40,0}, {47.032458,40,20.959084}
+  };
+  for (bool idle : {false,true}) for (bool seek : {false,true}) for (auto c : seeks) {
+    Replay r;
+    r.resume(seek,idle);
+    r.acquire(c.initial);
+    r.settle();
+    assert(r.pauseMs == c.pause + (seek ? 20 : 0) && r.droppedMs == 0);
+    assert(!r.stream.m_trueHDSeek);
+    // Replay the observed change in sink/clock conditions after acquisition.
+    // This projects the impact on feedback, not physical receiver timing.
+    unsigned int time;
+    if (c.later) {
+      r.rawError += (c.later - c.initial) / r.scale + c.pause;
+      r.nextWindow();
+      double feedback=r.stream.m_syncError.GetLastError(time);
+      near(feedback,c.later-(seek ? 9 : 0));
+      assert((feedback>20)==!seek);
+    }
+    // From here, identical sink offsets must produce identical feedback,
+    // including errors on either side of the player's correction gates.
+    for (double raw : {-61.,-59.,0.,44.,45.,70.,-220.,220.}) {
+      r.rawError=raw;
+      r.nextWindow();
+      near(r.stream.m_syncError.GetLastError(time),raw*r.scale);
+      assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC);
+      assert(r.pauseMs==c.pause+(seek ? 20 : 0) && r.droppedMs==0);
+    }
+    int before=r.pauseMs;
+    r.rawError=245.;
+    r.nextWindow();
+    r.settle();
+    assert(r.pauseMs-before==180); // normal >100 ms drift recovery
+  }
+  // The upper end can still exceed +20 ms after the extra burst.
+  // Never iterate to a tighter target, never change the negative path.
+  {
+    Replay r;
+    r.resume(true);
+    r.acquire(29);
+    // Avoid round-off in the fake sink subtraction at the exact +20 ms boundary.
+    r.stream.m_syncError.Flush(0ms);
+    r.stream.m_syncError.Add(29);
+    r.step();
+    assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC && r.pauseMs==20);
+  }
+  for (double error : {-179.,-42.,-29.,0.,19.,29.,29.001,38.999,39.,100.,101.,179.}) {
+    Replay plain,seek;
+    plain.acquire(error);
+    plain.settle();
+    seek.resume(true);
+    seek.acquire(error);
+    seek.settle();
+    int extra=(error>29 && error<=100) ? 20 : 0;
+    assert(seek.pauseMs==plain.pauseMs+extra && seek.droppedMs==plain.droppedMs);
+    assert(!seek.stream.m_trueHDSeek);
+  }
+  for (bool flush : {false,true}) {
+    Replay r;
+    r.resume(true);
+    r.acquire(41);
+    r.step();
+    if (flush) r.engine.flush(&r.stream); else r.resume(false);
+    assert(!r.stream.m_trueHDSeek);
+    r.acquire(41);
+    r.settle();
+    assert(r.pauseMs==60); // one before interruption, two on ordinary restart
+  }
+  // A delayed callback must already be using the normal 1-second average.
+  {
+    Replay r;
+    r.resume(true);
+    r.acquire(41);
+    r.step(); r.step();
+    assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC && r.pauseMs==60);
+    nowMs+=101;
+    r.rawError=180;
+    r.sample();
+    r.step();
+    assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC && r.pauseMs==60);
+  }
+  // If the pool has only the ordinary pause, proceed without the extra one.
+  {
+    Replay r;
+    r.resume(true);
+    r.acquire(41);
+    r.engine.pool.spare=false;
+    r.settle();
+    assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC && r.pauseMs==40);
+    near(r.rawError,41/.45-40);
+  }
+  // Even a wrongly flagged stream cannot change other formats or resampling.
+  enum Control { AC3, PCM, OTHER_PERIOD, RESAMPLE };
+  for (auto mode : {AC3, PCM, OTHER_PERIOD, RESAMPLE}) {
+    int baseline=0;
+    for (bool seek : {false,true}) {
+      Replay r(mode!=AC3,mode==PCM);
+      if (mode==OTHER_PERIOD) r.stream.m_format.m_streamInfo.duration=3840./176400*1000;
+      if (mode==RESAMPLE) r.stream.m_resampleMode=true;
+      r.resume(seek);
+      r.acquire(65);
+      r.settle();
+      if (!seek) baseline=r.pauseMs;
+      else assert(r.pauseMs==baseline);
+    }
+  }
+}
 int main(int argc, char**) {
   const bool describeOriginal = argc > 1;
   // Reported good/earlier-bad/newer-bad. Original correction counts are archived.
@@ -224,6 +437,7 @@ int main(int argc, char**) {
     assert(replay.pauseMs == correctedMs[i]);
   }
   if (describeOriginal) return 0;
+  seekAdjustment();
   // Negative error must use the same units; both signs retain packet granularity.
   for (bool truehd : {true, false}) for (double error : {-179.284037, 179.284037}) {
     Replay replay(truehd);
@@ -289,20 +503,20 @@ int main(int argc, char**) {
     Replay replay;
     replay.acquire(179.284037);
     replay.settle();
-    if (resume) {@RESUME@} else {@FLUSH@}
+    if (resume) replay.resume(false); else replay.engine.flush(&replay.stream);
     replay.acquire(171.458574);
     replay.settle();
     replay.nextWindow();
     assert(replay.stream.m_syncState == CAESyncInfo::SYNC_INSYNC);
   }
-  std::cout << "production TrueHD sync: captured errors, both signs, jitter, RAW/PCM, "
+  std::cout << "production TrueHD sync: bounded playing seeks, captured errors, both signs, jitter, RAW/PCM, "
                "recovery, resume/flush and unavailable boundaries PASS\n";
 }
 '''.replace("@SYNC_ERROR@", block(header, "class CSyncError")).replace(
         "@CONSTANTS@", constants).replace("@PREDICATE@", predicate).replace(
-        "@SAMPLE@", sample).replace("@SYNC_STREAM@", block(engine, "CSampleBuffer* CActiveAE::SyncStream(")).replace(
-        "@RESUME@", resume.replace("stream->", "replay.stream.")).replace(
-        "@FLUSH@", flush.replace("stream->", "replay.stream."))
+        "@SAMPLE@", sample).replace("@SYNC_STREAM@", sync).replace("@RAW@", raw).replace(
+        "@RESUME_MESSAGE@", block((AE/'ActiveAE.h').read_text(), 'struct MsgStreamResume')).replace(
+        "@IDLE@", idle).replace("@PLAY@", play).replace("@CONTROL@", control).replace("@FLUSH@", flush)
 
 
 def run(source, directory, name, original=False, fail=False):
@@ -345,6 +559,11 @@ def main():
                 "undamped-sampling": engine.replace("error *= TRUEHD_SYNC_ERROR_SCALE;", "error *= 1.0;"),
                 "relaxed-residual": engine.replace("if (fabs(error) < 30)", "if (fabs(error) < 120)"),
                 "wrong-local-residual": engine.replace("error -= correction;", "error -= ret->pkt->pause_burst_ms;"),
+                "missing-seek": engine.replace("stream->m_trueHDSeek = resume.trueHDSeek;",
+                                               "stream->m_trueHDSeek = false;"),
+                "repeat-seek-pause": engine.replace("stream->m_trueHDSeek = false;", "/* retained */"),
+                "uncounted-pause": engine.replace("seekPause ? 2 : 1", "1"),
+                "inclusive-seek-gate": engine.replace("== 20 && error > 20", "== 20 && error >= 20"),
             }
             for name, mutant in mutations.items():
                 assert mutant != engine, name + " did not change production"

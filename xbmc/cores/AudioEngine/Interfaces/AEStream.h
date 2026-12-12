@@ -127,8 +127,9 @@ public:
 
   /**
    * Resumes the stream after pausing
+   * @param trueHDSeek The player is resuming buffered TrueHD MAT after a playing seek.
    */
-  virtual void Resume() = 0;
+  virtual void Resume(bool trueHDSeek = false) = 0;
 
   /**
    * Start draining the stream

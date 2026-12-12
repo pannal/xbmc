@@ -701,14 +701,20 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           stream->m_paused = true;
           return;
         case CActiveAEControlProtocol::RESUMESTREAM:
-          stream = *(CActiveAEStream**)msg->data;
+        {
+          const auto& resume = *reinterpret_cast<const MsgStreamResume*>(msg->data);
+          stream = resume.stream;
           if (stream->m_paused)
+          {
             stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+            stream->m_trueHDSeek = resume.trueHDSeek;
+          }
           stream->m_paused = false;
           streaming = true;
           m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMING, &streaming, sizeof(bool));
           m_extTimeout = 0ms;
           return;
+        }
         case CActiveAEControlProtocol::FLUSHSTREAM:
           stream = *(CActiveAEStream**)msg->data;
           SFlushStream(stream);
@@ -959,16 +965,18 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CActiveAEControlProtocol::RESUMESTREAM:
-          CActiveAEStream *stream;
-          stream = *(CActiveAEStream**)msg->data;
+        {
+          const auto& resume = *reinterpret_cast<const MsgStreamResume*>(msg->data);
+          auto* stream = resume.stream;
           stream->m_paused = false;
           stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+          stream->m_trueHDSeek = resume.trueHDSeek;
           m_state = AE_TOP_CONFIGURED_PLAY;
           m_extTimeout = 0ms;
           return;
+        }
         case CActiveAEControlProtocol::FLUSHSTREAM:
-          stream = *(CActiveAEStream**)msg->data;
-          SFlushStream(stream);
+          SFlushStream(*reinterpret_cast<CActiveAEStream**>(msg->data));
           msg->Reply(CActiveAEControlProtocol::ACC);
           m_state = AE_TOP_CONFIGURED_PLAY;
           m_extTimeout = 0ms;
@@ -1585,6 +1593,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
   stream->m_streamPort->Purge();
   stream->m_bufferedTime = 0.0;
   stream->m_paused = false;
+  stream->m_trueHDSeek = false;
   stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
   stream->m_syncError.Flush();
   stream->ResetFreeBuffers();
@@ -2453,15 +2462,18 @@ bool CActiveAE::RunStages()
         if (!(*it)->m_processingBuffers->m_outputSamples.empty() && !(*it)->m_paused)
         {
           (*it)->m_started = true;
-          buffer = SyncStream(*it);
+          CSampleBuffer* seekPause = nullptr;
+          buffer = SyncStream(*it, &seekPause);
           m_stats.UpdateStream(*it);
           if (!buffer)
           {
             buffer = (*it)->m_processingBuffers->m_outputSamples.front();
             (*it)->m_processingBuffers->m_outputSamples.pop_front();
           }
-          m_stats.AddSamples(1, m_streams);
+          m_stats.AddSamples(seekPause ? 2 : 1, m_streams);
           m_sinkBuffers->m_inputSamples.push_back(buffer);
+          if (seekPause)
+            m_sinkBuffers->m_inputSamples.push_back(seekPause);
         }
       }
     }
@@ -2503,7 +2515,7 @@ bool CActiveAE::HasWork()
   return false;
 }
 
-CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream, CSampleBuffer** seekPause)
 {
   CSampleBuffer *ret = NULL;
 
@@ -2511,9 +2523,9 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
     return ret;
 
   // Corrections must use the same units as the error sampled in RunStages.
-  const double syncErrorScale =
-      (m_mode == MODE_RAW && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
-          ? TRUEHD_SYNC_ERROR_SCALE : 1.0;
+  const bool isTrueHDPassthrough =
+      m_mode == MODE_RAW && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
+  const double syncErrorScale = isTrueHDPassthrough ? TRUEHD_SYNC_ERROR_SCALE : 1.0;
 
   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
   {
@@ -2663,6 +2675,25 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
 
     if (fabs(error) < 30)
     {
+      // LAV Full can advance the clock by a frame above +20 ms. Queue at
+      // most one extra MAT pause with the last startup pause. Re-entering
+      // SYNC_ADJUST could pick up another average and extend the delay.
+      if (stream->m_trueHDSeek && isTrueHDPassthrough && !stream->m_resampleMode && ret &&
+          stream->m_format.m_streamInfo.GetDuration() == 20 && error > 20 &&
+          stream->m_lastSyncError <= threshold && seekPause)
+      {
+        if (auto* pause = m_silenceBuffers->GetFreeBuffer())
+        {
+          pause->pkt->nb_samples = 0;
+          pause->pkt->pause_burst_ms = 20;
+          *seekPause = pause;
+          error -= pause->pkt->pause_burst_ms * syncErrorScale;
+          CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - added 20 ms TrueHD seek pause, "
+                              "residual {:.3f} ms", error);
+        }
+      }
+      stream->m_trueHDSeek = false;
+
       if (stream->m_lastSyncError > threshold * 2)
       {
         stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
@@ -3671,15 +3702,16 @@ void CActiveAE::FlushStream(CActiveAEStream *stream)
   }
 }
 
-void CActiveAE::PauseStream(CActiveAEStream *stream, bool pause)
+void CActiveAE::PauseStream(CActiveAEStream* stream)
 {
   //! @todo pause sink, needs api change
-  if (pause)
-    m_controlPort.SendOutMessage(CActiveAEControlProtocol::PAUSESTREAM,
-                                   &stream, sizeof(CActiveAEStream*));
-  else
-    m_controlPort.SendOutMessage(CActiveAEControlProtocol::RESUMESTREAM,
-                                   &stream, sizeof(CActiveAEStream*));
+  m_controlPort.SendOutMessage(CActiveAEControlProtocol::PAUSESTREAM, &stream, sizeof(stream));
+}
+
+void CActiveAE::ResumeStream(CActiveAEStream* stream, bool trueHDSeek)
+{
+  MsgStreamResume resume{stream, trueHDSeek};
+  m_controlPort.SendOutMessage(CActiveAEControlProtocol::RESUMESTREAM, &resume, sizeof(resume));
 }
 
 void CActiveAE::SetStreamAmplification(CActiveAEStream *stream, float amplify)

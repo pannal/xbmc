@@ -156,6 +156,12 @@ struct MsgStreamSample
   CActiveAEStream *stream;
 };
 
+struct MsgStreamResume
+{
+  CActiveAEStream* stream;
+  bool trueHDSeek;
+};
+
 struct MsgStreamParameter
 {
   CActiveAEStream *stream;
@@ -299,7 +305,8 @@ protected:
   float GetCacheTotal() { return m_stats.GetCacheTotal(); }
   float GetMaxDelay() { return m_stats.GetMaxDelay(); }
   void FlushStream(CActiveAEStream *stream);
-  void PauseStream(CActiveAEStream *stream, bool pause);
+  void PauseStream(CActiveAEStream* stream);
+  void ResumeStream(CActiveAEStream* stream, bool trueHDSeek);
   void StopSound(CActiveAESound *sound);
   void SetStreamAmplification(CActiveAEStream *stream, float amplify);
   void SetStreamReplaygain(CActiveAEStream *stream, float rgain);
@@ -341,7 +348,7 @@ protected:
 
   bool RunStages();
   bool HasWork();
-  CSampleBuffer* SyncStream(CActiveAEStream *stream);
+  CSampleBuffer* SyncStream(CActiveAEStream* stream, CSampleBuffer** seekPause = nullptr);
 
   void ResampleSounds();
   bool ResampleSound(CActiveAESound *sound);

@@ -78,13 +78,13 @@ public:
   void Queue(double pts) {m_currentPts=pts; m_dataSize=128;}
 };
 struct Sink {
-  double delay=309333.333333; int flushes=0, resumes=0;
+  double delay=309333.333333; int flushes=0, resumes=0, seekResumes=0;
   double cacheTime=0.32;
   double GetCacheTime() const {return cacheTime;}
   void Pause() {}
   double GetDelay() const {return delay;}
   void Flush() {++flushes;}
-  void Resume() {++resumes;}
+  void Resume(bool trueHDSeek=false) {++resumes; seekResumes+=trueHDSeek;}
 };
 struct CDVDMsgDouble {double m_value; explicit CDVDMsgDouble(double pts):m_value(pts){}};
 struct CDVDMsgBool {bool m_value;};
@@ -226,10 +226,12 @@ void truehdSeek() {
     player.m_hasAudioTimestamp=true;
     player.m_audioSink.delay=seek.delay;
     const int flushes=player.m_audioSink.flushes, resumes=player.m_audioSink.resumes;
+    const int seekResumes=player.m_audioSink.seekResumes;
     player.Resync(seek.clock);
     near(player.m_audioClock,seek.clock+seek.delay,"TrueHD player coordination changed");
     check(player.m_audioSink.flushes==flushes && player.m_audioSink.resumes==resumes+1,
           "TrueHD sink coordination changed");
+    check(player.m_audioSink.seekResumes==seekResumes+1,"TrueHD playing seek lost resume marker");
     const double next=seek.major+320000;
     near(codec.m_internalClock,next,"TrueHD resync overwrote content clock");
     for (int i=0;i<1500;++i) {
@@ -246,6 +248,9 @@ void truehdSeek() {
     }
     near(frame.pts,branch+299*20000,"TrueHD discontinuity ignored");
     check(!player.m_seekResyncPending,"TrueHD seek exemption persisted");
+    player.m_syncState=IDVDStreamPlayer::SYNC_WAITSYNC;
+    player.Resync(seek.clock);
+    check(player.m_audioSink.seekResumes==seekResumes+1,"TrueHD marker repeated without seek");
   }
 
   enum Control { NON_SEEK, UNSYNCED, EMPTY, INVALID, RAW, NO_PTS, EARLY, FORWARD };
@@ -264,8 +269,31 @@ void truehdSeek() {
     p.m_audioClock=1020000;
     const double pts=control==FORWARD ? 3000000 : 650000;
     p.Resync(pts);
+    check(!p.m_audioSink.seekResumes,"TrueHD fallback armed seek adjustment");
     near(c.m_internalClock,pts+p.m_audioSink.delay,"TrueHD coordinated fallback lost");
     check(p.m_audioSink.flushes==(control==FORWARD ? 2 : 1),"TrueHD forward flush changed");
+  }
+  enum ResumeControl { DISPLAY_PAUSED, PAUSED, FAST, NO_LAV, OTHER_CODEC };
+  for (auto mode : {DISPLAY_PAUSED, PAUSED, FAST, NO_LAV, OTHER_CODEC}) {
+    Player p;
+    auto& c=p.Codec();
+    p.m_streaminfo.codec=mode==OTHER_CODEC ? AV_CODEC_ID_DTS : AV_CODEC_ID_TRUEHD;
+    c.m_format.m_streamInfo.m_type=CAEStreamInfo::STREAM_TYPE_TRUEHD;
+    c.m_packerMAT=std::make_unique<Packer>();
+    p.Flush(true,true);
+    c.Queue(1000000);
+    c.GetData(frame);
+    check(c.HasTrueHDMatClock(),"TrueHD test needs a valid buffered clock");
+    p.m_hasAudioTimestamp=true;
+    p.m_audioClock=1020000;
+    p.m_syncState=IDVDStreamPlayer::SYNC_WAITSYNC;
+    if(mode==DISPLAY_PAUSED) p.m_paused=true;
+    if(mode==PAUSED) p.m_speed=DVD_PLAYSPEED_PAUSE;
+    if(mode==FAST) p.m_speed=2*DVD_PLAYSPEED_NORMAL;
+    if(mode==NO_LAV) c.m_lavStyleSyncEnabled=false;
+    p.Resync(650000);
+    check(!p.m_audioSink.seekResumes && !p.m_seekResyncPending,"TrueHD ineligible resume marked");
+    check(p.m_audioSink.resumes==(mode!=DISPLAY_PAUSED && mode!=PAUSED),"TrueHD pause behavior changed");
   }
 }
 
@@ -430,9 +458,10 @@ def main():
 
     run(body, reject=bool(args.baseline))
     if args.negative_controls:
-        guard = '!(bufferedSeek && passthroughCodec->HasTrueHDMatClock())'
+        guard = '&& !trueHDSeek'
         assert body.count(guard) == 1
-        run(body.replace(guard, '!(bufferedSeek && false)'), reject=True)
+        run(body.replace(guard, ''), reject=True)
+        run(body.replace('Resume(trueHDSeek &&', 'Resume(false &&'), reject=True)
         for name, target in [('resync rewrites DTS', resync), ('recreation pre-seeds DTS', recreate)]:
             guard = ' && m_streaminfo.codec != AV_CODEC_ID_DTS' if target == resync else ' && hints.codec != AV_CODEC_ID_DTS'
             assert target.count(guard) == 1, name

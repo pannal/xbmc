@@ -658,6 +658,13 @@ void CVideoPlayerAudio::Process()
                                 m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
                                 m_streaminfo.codec == AV_CODEC_ID_TRUEHD &&
                                 m_audioSink.GetCacheTime() > 0;
+      const bool passthrough = m_pAudioCodec && m_pAudioCodec->NeedPassthrough();
+      auto* passthroughCodec = passthrough
+                                   ? dynamic_cast<CDVDAudioCodecPassthrough*>(m_pAudioCodec.get())
+                                   : nullptr;
+      const bool trueHDSeek = bufferedSeek && passthroughCodec &&
+                              passthroughCodec->IsLavStyleSyncEnabled() &&
+                              passthroughCodec->HasTrueHDMatClock();
       m_seekResyncPending = false;
       if (flushSink)
       {
@@ -666,7 +673,7 @@ void CVideoPlayerAudio::Process()
       m_audioClock = pts + delay;
       // Not while the display is lost: GENERAL_PAUSE resumes it when it returns.
       if (m_speed != DVD_PLAYSPEED_PAUSE && !m_paused)
-        m_audioSink.Resume();
+        m_audioSink.Resume(trueHDSeek && m_speed == DVD_PLAYSPEED_NORMAL);
       m_syncState = IDVDStreamPlayer::SYNC_INSYNC;
       m_syncTimer.Set(3000ms);
 
@@ -677,13 +684,10 @@ void CVideoPlayerAudio::Process()
       // On the first resync after a seek, timestamped TrueHD MAT bursts are
       // already queued. Keep the next burst on that timeline too. The player
       // clock and sink still follow the coordinated resync above.
-      if (m_pAudioCodec && m_pAudioCodec->NeedPassthrough())
+      if (passthrough)
       {
-        CDVDAudioCodecPassthrough* passthroughCodec =
-            dynamic_cast<CDVDAudioCodecPassthrough*>(m_pAudioCodec.get());
         if (passthroughCodec && m_streaminfo.codec != AV_CODEC_ID_DTS &&
-            passthroughCodec->IsLavStyleSyncEnabled() &&
-            !(bufferedSeek && passthroughCodec->HasTrueHDMatClock()))
+            passthroughCodec->IsLavStyleSyncEnabled() && !trueHDSeek)
         {
           passthroughCodec->ResetLavSyncState();  // Clear jitter tracker FIRST
           passthroughCodec->SyncToResyncPts(pts + delay);
