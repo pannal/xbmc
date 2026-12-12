@@ -36,6 +36,7 @@ def harness(engine):
 
 PREFIX = r'''
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -46,6 +47,8 @@ PREFIX = r'''
 #include <memory>
 #include <vector>
 using namespace std::chrono_literals;
+// Production bumps this before synchronous sink commands to stop a running startup prime.
+std::atomic<unsigned int> g_startupPrimeCancel{0};
 static long nowMs = 0;
 namespace XbmcThreads {
 template<class T = void> struct EndTime {
@@ -56,7 +59,7 @@ template<class T = void> struct EndTime {
 }
 constexpr int LOGERROR = 1, LOGINFO = 2;
 struct CLog {template<class... T> static void Log(int, T...) {}};
-struct CAESyncInfo {enum AESyncState {SYNC_START, SYNC_INSYNC};};
+struct CAESyncInfo {enum AESyncState {SYNC_START, SYNC_INSYNC, SYNC_STARTUP};};
 struct CAEStreamInfo {
   enum {STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
   int m_type = STREAM_TYPE_AC3;
@@ -201,6 +204,8 @@ struct CActiveAE {
   bool RunResumeEpoch();
   void SResumeStream(CActiveAEStream* stream, AEStreamResume reason = AEStreamResume::NORMAL);
   bool FlushEngine();
+  // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
+  void CancelStartupSync(CActiveAEStream* s) {assert(s->m_syncState != CAESyncInfo::SYNC_STARTUP);}
   void HandleGain(int signal, Message* msg);
 };
 '''

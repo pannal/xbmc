@@ -325,6 +325,7 @@ struct CDVDInputStream {
 ''', 1)
     seek = function(parent, 'void CVideoPlayer::Seek(bool bPlus,')
     methods = seek[:seek.index('\n  int64_t seekTarget;')] + '\n  ++timedSeeks;\n}\n'
+    methods += lifecycle['seek_queue_state_locked'](parent)
     methods += '\n'.join(function(parent, signature) for signature in (
         'int CVideoPlayer::SeekChapter(', 'int CVideoPlayer::GetPreviousChapter(',
         'CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState('))

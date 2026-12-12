@@ -62,8 +62,9 @@ struct CDVDDemuxUtils {static void FreeDemuxPacket(DemuxPacket* p){delete p;}};'
       '  bool inited=false; unsigned packets=0;\n  double duration=40000;double dts_end() const{return dts+duration;}')
     # Extend the shared hint instead of redeclaring it; retain the lifecycle
     # fixture's subtitle probe ownership field and every existing assertion.
-    source=source.replace('struct {std::shared_ptr<const void> subtitleProbeSource;} hint;',
+    source=source.replace('struct {std::shared_ptr<const void> subtitleProbeSource; int codec=0;} hint;',
       'struct {int codec=0,profile=0;std::shared_ptr<const void> subtitleProbeSource;} hint;',1)
+    # The lifecycle fixture already provides DVD_MSEC_TO_TIME.
     source=source.replace('#include <algorithm>', '#include <algorithm>\n#include <cmath>')
     source += '\n' + extract(parent,'static void UpdateLimits(')
     source += '\n' + extract(parent,'void CVideoPlayer::UpdateCorrection(').replace('CVideoPlayer::','Parent::')

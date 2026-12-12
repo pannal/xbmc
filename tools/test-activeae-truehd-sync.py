@@ -78,9 +78,9 @@ template<class T = void> struct EndTime {
 }
 @REASON@;
 @SYNC_ERROR@;
-constexpr int LOGDEBUG = 0, LOGAUDIO = 1;
+constexpr int LOGDEBUG = 0, LOGAUDIO = 1, LOGINFO = 2, LOGWARNING = 3;
 struct CLog {template<class... T> static void Log(int, T...) {}};
-struct CAESyncInfo {enum AESyncState {SYNC_START, SYNC_MUTE, SYNC_ADJUST, SYNC_INSYNC};};
+struct CAESyncInfo {enum AESyncState {SYNC_START, SYNC_MUTE, SYNC_ADJUST, SYNC_INSYNC, SYNC_STARTUP};};
 struct CAEStreamInfo {
   enum Type {STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
   Type m_type = STREAM_TYPE_TRUEHD;
@@ -88,12 +88,20 @@ struct CAEStreamInfo {
   double GetDuration() const {return duration;}
 };
 struct Format {CAEStreamInfo m_streamInfo; int m_frames = 960;};
+namespace AEStartupPrime {
+constexpr bool IsPrimeType(CAEStreamInfo::Type type) {
+  return type == CAEStreamInfo::STREAM_TYPE_TRUEHD || type == CAEStreamInfo::STREAM_TYPE_AC3;
+}
+}
+@STARTUP@;
 struct Clock {
   double value = 1000;
   double GetClock() const {return value;}
   double GetClockSpeed() const {return 1;}
   PLAYBACK_DIAGNOSTICS::SyncTrace* trace = nullptr;
   auto GetSyncTrace() const {return trace;}
+  // Startup prime is off, so the player never arms a startup hold.
+  bool WantsStartupSync() const {return false;} void CancelStartupSync() {assert(false);}
 };
 struct Config {int sample_rate = 48000, channels = 1;};
 struct Packet {
@@ -136,6 +144,7 @@ struct Pool {
 struct CActiveAE;
 struct CActiveAEStream {
   CActiveAE* m_activeAE = nullptr;
+  unsigned int m_id = 1;
   bool m_paused = false, m_started = false;
   AEStreamResume m_resumeReason=AEStreamResume::NORMAL;
   void Resume(AEStreamResume);
@@ -153,7 +162,8 @@ struct CActiveAEStream {
 };
 @RESUME_MESSAGE@;
 struct CActiveAEControlProtocol {enum {RESUMESTREAM};};
-struct CSinkControlProtocol {enum {STREAMING};};
+struct CSinkControlProtocol {enum {STREAMING, STARTUPDELAY, CANCELSTARTUP, ACC};};
+struct Message {int signal = 0; void Release() {}};
 struct CSinkDataProtocol {enum {SAMPLE};};
 using CCriticalSection = std::mutex;
 struct CAudioSinkAE {
@@ -183,6 +193,10 @@ struct CActiveAE {
       void SendOutMessage(int signal, void* value, size_t) {
         assert(signal == CSinkControlProtocol::STREAMING && *static_cast<bool*>(value));
       }
+      // No startup hold is armed, so SyncStream never requests the native startup delay.
+      bool SendOutMessageSync(int, Message**, std::chrono::seconds, const void*, size_t) {
+        assert(false); return false;
+      }
     } m_controlPort;
     struct {
       std::deque<CSampleBuffer*> sent;
@@ -200,6 +214,9 @@ struct CActiveAE {
   enum {AE_TOP_CONFIGURED_PLAY};
   int m_state = -1;
   std::chrono::milliseconds m_extTimeout{};
+  uint64_t m_startupEpoch = 0;
+  // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
+  void CancelStartupSync(CActiveAEStream* s) {assert(s->m_syncState != CAESyncInfo::SYNC_STARTUP);}
   void ResumeStream(CActiveAEStream*,AEStreamResume);
   void dispatch(bool idle) {
     struct Message {void* data;} message{&m_controlPort.message};
@@ -834,7 +851,8 @@ int main(int argc, char**) {
         "@SAMPLE@", sample).replace("@SYNC_STREAM@", sync).replace("@RAW@", raw).replace(
         "@RESUME_MESSAGE@", block((AE/'ActiveAE.h').read_text(), 'struct MsgStreamResume')).replace(
         "@IDLE@", idle).replace("@PLAY@", play).replace("@CONTROL@", control).replace("@FLUSH@", flush).replace(
-        "@SEND_PAUSED@", send_paused).replace("@RESUME_SYNC@", resume_sync)
+        "@SEND_PAUSED@", send_paused).replace("@RESUME_SYNC@", resume_sync).replace(
+        "@STARTUP@", block((AE / "ActiveAESink.h").read_text(), "struct StartupRequest"))
 
 
 def run(source, directory, name, original=False, fail=False, expect=None):
