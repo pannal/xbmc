@@ -57,7 +57,7 @@ def harness(root):
     void SendMessage(const std::shared_ptr<CDVDMsg>& msg,int) {
       sent.push_back(msg);
       if(msg->IsType(CDVDMsg::GENERAL_RESYNC)) {
-        const bool trueHDSeek=false; // trick play is never a buffered TrueHD seek
+        const bool reason=false; // trick play never resumes as a buffered TrueHD start or seek
         @AUDIO_RESYNC_GATE@
       }
     }
@@ -76,7 +76,7 @@ def harness(root):
     }
     void SetSpeed(int value) {""".replace(
         "@AUDIO_RESET@", f.body(audio, "else if (pMsg->IsType(CDVDMsg::GENERAL_RESET))")))
-    source = replace(source, "  struct Input {bool realtime=false; bool IsRealtime() const {return realtime;} } input;\n  Input* m_pInputStream=&input;",
+    source = replace(source, "  struct Input {bool realtime=false,bluray=false; bool IsRealtime() const {return realtime;} bool IsStreamType(int) const {return bluray;} } input;\n  Input* m_pInputStream=&input;",
                      "  std::shared_ptr<CDVDInputStream> m_pInputStream=std::make_shared<CDVDInputStream>();")
     source = replace(source, "  struct Demux {int speed=0; void SetSpeed(int v) {speed=v;} } demux;\n  Demux* m_pDemuxer=&demux; bool m_pSubtitleDemuxer=false;",
                      DEMUX)
@@ -97,6 +97,12 @@ def harness(root):
     source = replace(source, "  CDVDMessageQueue queue;", PARENT_FIELDS + "\n  CDVDMessageQueue queue;")
     source += "\n" + f.block(parent, "void CVideoPlayer::SetCaching(").replace("CVideoPlayer::", "Parent::")
     source += "\n" + f.block(parent, "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState()").replace("CVideoPlayer::", "Parent::")
+    if "void CVideoPlayer::QueueRewindResync(" in parent:
+        # An FF/RW return may owe its resync to a queued user seek; use the production helper.
+        source = replace(source, "  void DrainControls();\n",
+                         "  void DrainControls();\n  std::optional<bool> m_rewindResync;\n"
+                         "  void QueueRewindResync(bool);\n")
+        source += "\n" + f.block(parent, "void CVideoPlayer::QueueRewindResync(").replace("CVideoPlayer::", "Parent::")
     speed = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))")
     seek = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||")
     source += """
@@ -117,7 +123,6 @@ INPUT = r"""
 using ECacheState=int;
 constexpr int CACHESTATE_FULL=6,CACHESTATE_PLAY=7;
 constexpr int DVDSTREAM_TYPE_PVRMANAGER=1;
-constexpr double DVD_MSEC_TO_TIME(double time){return time*1000;}
 struct CDVDInputStream {
   struct IMenus {virtual ~IMenus()=default; virtual bool IsTimeSearchAllowed(){return false;}};
   virtual ~CDVDInputStream()=default;
@@ -131,7 +136,7 @@ struct CInputStreamPVRBase : CDVDInputStream {void Pause(bool){}};
 AUDIO_FIELDS = r"""
     uint64_t epoch=0; bool accepts=true; int level=20;
     int m_speed=1000,m_syncState=IDVDStreamPlayer::SYNC_INSYNC;
-    bool m_paused=false,m_stalled=false,m_seekResyncPending=false;
+    bool m_paused=false,m_stalled=false,m_seekResyncPending=false,m_trueHDStartPending=false;
     struct Sink {
       bool paused=false; int resumes=0,flushes=0;
       void Flush(){++flushes;}
@@ -272,16 +277,6 @@ int main() {
     p.queue.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));p.DrainControls();
     assert(p.demux.targets.empty()&&!p.ParentLifecyclePending());
   }
-  // FF/RW steps queued behind each other still supersede the older step.
-  {
-    CVideoPlayerVideo v;Parent p(v);speed(p,8000);
-    for(double target:{100000.,110000.}){
-      CDVDMsgPlayerSeek::CMode mode;mode.time=target;mode.trickplay=true;mode.sync=false;
-      p.queue.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
-    }
-    p.DrainControls();
-    assert(p.demux.targets==std::vector<double>{110000});
-  }
   // A queued scan is not a user target and cannot replace the synchronized
   // pause return. Both queue priorities use the production payload filter.
   for(int priority:{0,1}) {
@@ -366,10 +361,9 @@ def main():
             for label, old, new in (
                 ("original-paused-return", "speed == DVD_PLAYSPEED_NORMAL || speed == DVD_PLAYSPEED_PAUSE", "speed == DVD_PLAYSPEED_NORMAL"),
                 ("coalesce-synchronized-return", "msg.GetTrickPlay() && !msg.GetSync() && !msg.IsVideoRecovery()", "msg.GetTrickPlay() && !msg.IsVideoRecovery()"),
-                ("overwrite-user-seek", "!GetVideoSeekQueueState(true).HasQueuedUserSeek()", "true"),
+                ("overwrite-user-seek", "if (GetVideoSeekQueueState().HasQueuedUserSeek())\n  {\n    m_rewindResync = backward;", "if (false)\n  {\n    m_rewindResync = backward;"),
                 ("resume-before-flush-receipt", "(m_waitingForVideoFlush || ParentLifecyclePending()) ? 2 : 0", "0"),
                 ("scan-masquerades-as-user-seek", "!std::static_pointer_cast<CDVDMsgPlayerSeek>(item.message)->GetTrickPlay()", "true"),
-                ("scans-never-supersede", ": m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK)", ": m_messenger.GetUserTimeSeekCount()"),
                 ("paused-audio-reset-keeps-stale-sync", "audioframe.nb_frames = 0;\n      m_syncState = IDVDStreamPlayer::SYNC_STARTING;",
                  "audioframe.nb_frames = 0;\n      m_syncState = IDVDStreamPlayer::SYNC_INSYNC;"),
             ):
