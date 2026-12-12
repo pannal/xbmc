@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Offline negative controls for FEL collection and log verification."""
 import unittest
-from fel_playback import GROUPS, check_window, check_events, check_log, expected
+from fel_playback import (
+    CAPTURE_VERSION,
+    GROUPS,
+    check_window,
+    check_events,
+    check_log,
+    expected,
+)
 
 
 def window(name="M", kind="seek", target=300, epoch=1):
     key = name[0]
     samples = []
-    for i in range(11):
+    for i in range(13):
         h = dict(
             route=[1, epoch, 2, 1, 2],
             epoch=epoch,
@@ -22,6 +29,8 @@ def window(name="M", kind="seek", target=300, epoch=1):
             h={"H": 1600, "V": 1080}.get(key, 2160),
             pts=i * 45000,
             frames=i * 12,
+            display=1 + i * 12,
+            drops=4,
         )
         samples.append(
             dict(hw=h, audio="ac3", s=1, t=(target or 0) + i / 2, elapsed=2 + i / 2)
@@ -39,7 +48,7 @@ def window(name="M", kind="seek", target=300, epoch=1):
 
 
 def run_data():
-    rows = [dict(event="start", root="/tmp/fixture")]
+    rows = [dict(event="start", version=CAPTURE_VERSION, root="/tmp/fixture")]
     gui = dict(
         event="gui", hw=dict(mode="2160p60hz", frac=0, hdr="SDR", hpd=1, epoch=0)
     )
@@ -56,7 +65,8 @@ def run_data():
                 lines.append(
                     f"T:2 p3i-transition session={epoch} request=1 codec_op=1 stage={stage}"
                 )
-            lines.append("T:2 event=waitsync pts=11")
+            lines.append("T:2 p3i-video-sync event=waitsync pts=11")
+            lines.append("T:2 p3i-video-sync event=resync pts=-99989")
             for target in [None] + seeks:
                 kind = "seek" if target else "switch" if i else "open"
                 rows.append(dict(event="request", name=name, kind=kind, target=target))
@@ -83,6 +93,78 @@ def run_data():
 
 
 class Verification(unittest.TestCase):
+    def test_startup_loss(self):
+        for kind in ("switch", "open"):
+            r = window("Q", kind, None)
+            self.assertEqual(check_window(r)["steady_fps"], 24)
+            for sample in r["samples"][1:]:
+                sample["hw"]["pts"] += 90000
+            self.assertRaisesRegex(ValueError, "startup PTS gap", check_window, r)
+            for first_drop in (0, 1, 2):
+                for i, sample in enumerate(r["samples"]):
+                    sample["hw"]["drops"] = 29 if i >= first_drop else 0
+                with self.assertRaisesRegex(
+                    ValueError, "startup frame loss.*29.*24.00"
+                ):
+                    check_window(r)
+
+    def test_rollover_and_late_loss(self):
+        r = window("Q", "switch", None)
+        for sample in r["samples"]:
+            sample["hw"]["pts"] = (sample["hw"]["pts"] - 45000) % 2**32
+        r["last"]["hw"]["drops"] += 1
+        metrics = check_window(r)
+        self.assertEqual(metrics["startup_drops"], 4)
+        self.assertEqual(metrics["steady_drops"], 1)
+        for sample in r["samples"][6:]:
+            sample["hw"]["pts"] += 100000
+        self.assertRaisesRegex(ValueError, "clock|frame/PTS", check_window, r)
+
+    def test_steady_window(self):
+        r = window("M", "switch", None)
+        for i, sample in enumerate(r["samples"]):
+            sample["hw"]["display"] = 1 + i * 8
+        with self.assertRaisesRegex(ValueError, "steady cadence"):
+            check_window(r)
+        r = window("M", "open", None)
+        r["samples"] = r["samples"][:11]
+        r["last"] = r["samples"][-1]
+        self.assertRaisesRegex(ValueError, "clock", check_window, r)
+        r = window()
+        for s in r["samples"]:
+            s["hw"]["drops"] = 45
+        self.assertIsNone(check_window(r)["startup_drops"])
+        r["samples"][4]["hw"]["drops"] = 0
+        self.assertRaisesRegex(ValueError, "counters reset", check_window, r)
+
+    def test_legacy(self):
+        rows, _ = run_data()
+        for r in rows:
+            for s in r.get("samples", []):
+                del s["hw"]["display"], s["hw"]["drops"]
+        self.assertRaisesRegex(
+            ValueError, "missing display counters", check_events, rows
+        )
+        del rows[0]["version"]
+        self.assertEqual(check_events(rows), "/tmp/fixture")
+
+    def test_collection_failure_retains_cause(self):
+        rows, _ = run_data()
+        r = next(r for r in rows if r["event"] == "pass" and r["kind"] == "switch")
+        r.update(event="failed", reason="Q2d startup frame loss")
+        self.assertRaisesRegex(ValueError, "Q2d startup frame loss", check_events, rows)
+
+    def test_switch_sync(self):
+        rows, lines = run_data()
+        root = check_events(rows)
+        i = next(i for i, line in enumerate(lines) if "/Q2d/" in line)
+        lines.insert(i + 1, "T:2 p3i-video-sync event=resync pts=-71100")
+        self.assertRaisesRegex(ValueError, "Q2d premature", check_log, lines, root)
+        check_log(lines, root, check_switches=False)
+        del lines[i + 1]
+        lines.insert(i + 4, "T:2 p3i-video-sync event=flush-complete state=0")
+        self.assertRaisesRegex(ValueError, "Q2d premature", check_log, lines, root)
+
     def test_seek(self):
         check_window(window())
         r = window()

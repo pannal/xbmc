@@ -5,6 +5,11 @@ Use "verify run.jsonl kodi.log" on the host. For "collect manifest.json",
 supply local MKV paths keyed by M/Q/G (three P7 FEL), S (MEL with HDR10+),
 H (cropped HDR10), V (1080p VC-1), B (P5). Use the same editions for each
 comparison. Keep the manifest, log and output private. Only aliases are played.
+
+Version 2 records amvideo display and drop counters. On opens and switches
+the first second after signal lock belongs to startup. The steady window
+begins at the next poll and retains its full duration. Seeks reuse the
+provider, so only counter differences are meaningful there.
 """
 import argparse
 import json
@@ -26,6 +31,12 @@ GROUPS = [
     [("Mfresh", [450])],
 ]
 DURATION = {"open": 4.5, "switch": 3.7, "seek": 3.3}
+CAPTURE_VERSION = 2
+STARTUP_SECONDS = 1.0
+# GUI mode changes cost 4-6 frames on the AM6B+. Flag a burst over 1/3 s
+# at 24000/1001, even if it ended before the first RPC poll.
+MAX_STARTUP_DROPS = 8
+FEL_FPS = 24000 / 1001
 
 
 def require(condition, reason):
@@ -67,7 +78,16 @@ def ready(name, h):
     )
 
 
-def check_window(row):
+def steady_start(samples, kind):
+    if kind == "seek":
+        return samples[0]
+    return next(
+        (s for s in samples if s["elapsed"] - samples[0]["elapsed"] >= STARTUP_SECONDS),
+        None,
+    )
+
+
+def check_window(row, legacy=False):
     name, kind = row["name"], row["kind"]
     first, last = row["first"], row["last"]
     samples = row.get("samples", [first, last])
@@ -75,7 +95,7 @@ def check_window(row):
     # Legacy captures counted a single HDMI startup reset as a stall.
     require(
         row["stalls"] == 0
-        or ("samples" not in row and kind == "open" and row["stalls"] == 1),
+        or (legacy and "samples" not in row and kind == "open" and row["stalls"] == 1),
         name + " interrupted",
     )
     for s in samples:
@@ -97,6 +117,22 @@ def check_window(row):
                 and b["hw"]["pts"] != a["hw"]["pts"],
                 name + " frozen",
             )
+    if not legacy:
+        require("samples" in row, name + " missing samples")
+        for s in samples:
+            h = s["hw"]
+            require(
+                h.get("display", -1) > 0 and h.get("drops", -1) >= 0,
+                name + " missing display counters",
+            )
+        for a, b in zip(samples, samples[1:]):
+            require(
+                b["hw"]["display"] > a["hw"]["display"]
+                and b["hw"]["drops"] >= a["hw"]["drops"],
+                name + " display stalled or counters reset",
+            )
+        first = steady_start(samples, kind)
+        require(first is not None, name + " missing steady samples")
     dt = last["elapsed"] - first["elapsed"]
     pts = (last["hw"]["pts"] - first["hw"]["pts"]) % 2**32 / 90000
     frames = last["hw"]["frames"] - first["hw"]["frames"]
@@ -106,8 +142,36 @@ def check_window(row):
         and 0.75 * dt < last["t"] - first["t"] < 1.25 * dt,
         name + " clock",
     )
-    # fps_info counts consumption. Allow startup skew against video PTS.
-    require(20 <= frames / pts <= 27, name + " frame cadence")
+    require(20 <= frames / pts <= 27, name + " frame/PTS cadence")
+    if legacy:
+        return
+    # fps_info counts consumption. The sink's per-provider counters also
+    # capture skipped frames before the first poll. Seeks reuse the provider.
+    fps = (last["hw"]["display"] - first["hw"]["display"]) / dt
+    drops = last["hw"]["drops"] - first["hw"]["drops"]
+    startup = first["hw"]["drops"] if kind != "seek" else None
+    detail = f"startup drops={startup}, steady fps={fps:.2f}, steady drops={drops}"
+    require(20 <= fps <= 27, name + " steady cadence: " + detail)
+    require(
+        startup is None or startup <= MAX_STARTUP_DROPS,
+        name + " startup frame loss: " + detail,
+    )
+    gap = None
+    if startup is not None:
+        # A decoder timestamp jump can bypass the sink's drop counter.
+        initial = samples[0]["hw"]
+        span = (first["hw"]["pts"] - initial["pts"]) % 2**32 / 90000
+        gap = span - (first["hw"]["display"] - initial["display"]) / FEL_FPS
+        require(
+            abs(gap) * FEL_FPS <= MAX_STARTUP_DROPS + 0.5,
+            f"{name} startup PTS gap {gap:.3f}s: {detail}",
+        )
+    return dict(
+        startup_drops=startup,
+        startup_pts_gap_s=round(gap, 3) if gap is not None else None,
+        steady_fps=round(fps, 3),
+        steady_drops=drops,
+    )
 
 
 def check_events(rows):
@@ -115,6 +179,8 @@ def check_events(rows):
 
     def take(event):
         row = next(events, None)
+        if row and row["event"] == "failed":
+            raise ValueError(row["reason"])
         require(row and row["event"] == event, "expected " + event)
         return row
 
@@ -129,7 +195,10 @@ def check_events(rows):
         )
         return h["epoch"]
 
-    root = take("start")["root"]
+    start = take("start")
+    root = start["root"]
+    version = start.get("version", 1)
+    require(version in (1, CAPTURE_VERSION), "unknown capture version")
     seen = set()
     for group in GROUPS:
         epoch = gui()
@@ -144,7 +213,7 @@ def check_events(rows):
                         == (name, kind, target),
                         name + " sequence",
                     )
-                check_window(row)
+                check_window(row, legacy=version == 1)
                 current = row["first"]["hw"]["epoch"]
                 require(kind == "seek" or current != epoch, name + " stale provider")
                 epoch = current
@@ -173,7 +242,7 @@ def check_events(rows):
     return root
 
 
-def check_log(lines, root):
+def check_log(lines, root, check_switches=True):
     starts = [
         i
         for i, line in enumerate(lines)
@@ -225,6 +294,31 @@ def check_log(lines, root):
             first = next((line for line in part if "event=waitsync" in line), "")
             pts = re.search(r"\bpts=(-?\d+)\b", first)
             require(pts and 0 <= int(pts[1]) < 41708, name + " first picture")
+        elif check_switches:
+            # A later seek can produce a valid waitsync after a broken switch.
+            sync = [
+                (i, line)
+                for i, line in enumerate(part)
+                if "p3i-video-sync" in line
+                and ("event=waitsync " in line or "event=resync " in line)
+            ]
+            opened = next(
+                i
+                for i, line in enumerate(part)
+                if "p3i-transition" in line
+                and "codec_op=1 " in line
+                and "stage=completed" in line
+            )
+            require(
+                len(sync) >= 2
+                and opened < sync[0][0]
+                and "event=waitsync " in sync[0][1]
+                and "event=resync " in sync[1][1]
+                and not any(
+                    "event=flush-complete" in line for line in part[opened : sync[1][0]]
+                ),
+                name + " premature or missing switch sync",
+            )
 
 
 if __name__ == "__main__":
@@ -240,10 +334,16 @@ if __name__ == "__main__":
 
         run(json.loads(args.manifest.read_text()))
     else:
-        root = check_events(
-            [json.loads(l) for l in args.events.read_text().splitlines() if l.strip()]
-        )
-        check_log(args.log.read_text(errors="replace").splitlines(), root)
+        rows = [
+            json.loads(l) for l in args.events.read_text().splitlines() if l.strip()
+        ]
+        root = check_events(rows)
+        current = rows[0].get("version") == CAPTURE_VERSION
+        check_log(args.log.read_text(errors="replace").splitlines(), root, current)
+        if not current:
+            print(
+                "Legacy capture lacks separate startup loss and steady cadence checks"
+            )
         print(
             "PASS 9 GUI starts, 11 switches, 11 seeks, 20 decoder opens and 19 metadata rows"
         )

@@ -2,7 +2,16 @@
 
 import socket, json, time, os, re
 import tempfile, subprocess, shutil
-from fel_playback import GROUPS, DURATION, check_window, expected, ready, require
+from fel_playback import (
+    CAPTURE_VERSION,
+    GROUPS,
+    DURATION,
+    check_window,
+    expected,
+    ready,
+    require,
+    steady_start,
+)
 
 
 def rpc(method, params=None, timeout=12):
@@ -92,6 +101,7 @@ def num(v):
 
 def hw():
     video = "/sys/class/video/"
+    sink = "/sys/module/amvideo/parameters/"
     hdmi = "/sys/class/amhdmitx/amhdmitx0/"
     route = list(map(int, read(video + "presentation_route_state").split()))
     if len(route) == 5 and not route[3]:
@@ -115,6 +125,8 @@ def hw():
         pts=num(read("/sys/class/tsync/pts_video")),
         frames=fps.get("frames", -1),
         epoch=fps.get("epoch", -1),
+        display=num(read(sink + "display_frame_count")),
+        drops=num(read(sink + "drop_frame_count")),
         w=num(read(video + "frame_width")),
         h=num(read(video + "frame_height")),
     )
@@ -220,7 +232,8 @@ def observe(label, kind, path, before, target=None):
             startup_resets += 1
             samples.clear()
         samples.append(sample)
-        if elapsed - samples[0]["elapsed"] >= DURATION[kind]:
+        steady = steady_start(samples, kind)
+        if steady and elapsed - steady["elapsed"] >= DURATION[kind]:
             row = dict(
                 name=label,
                 kind=kind,
@@ -232,8 +245,12 @@ def observe(label, kind, path, before, target=None):
                 startup_resets=startup_resets,
                 stalls=0,
             )
-            check_window(row)
-            emit("pass", **row)
+            try:
+                metrics = check_window(row)
+            except ValueError as error:
+                emit("failed", reason=str(error), **row)
+                raise
+            emit("pass", **metrics, **row)
             return
     raise RuntimeError(label + " playback timed out")
 
@@ -321,6 +338,7 @@ def run(paths):
         require(not meta(), "alias already cached")
         emit(
             "start",
+            version=CAPTURE_VERSION,
             root=root,
             hw=hw(),
             logpos=os.stat("/storage/.kodi/temp/kodi.log").st_size,
