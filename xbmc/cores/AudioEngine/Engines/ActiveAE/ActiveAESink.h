@@ -76,6 +76,8 @@ public:
     SETNOISETYPE,
     STARTUPDELAY,
     CANCELSTARTUP,
+    PAUSE,
+    PAUSED,
   };
   enum InSignal
   {
@@ -103,6 +105,7 @@ public:
   {
     RETURNSAMPLE,
     ACC,
+    PAUSEDSAMPLE,
   };
 };
 
@@ -131,7 +134,8 @@ protected:
   void PrintSinks(std::string& driver);
   void GetDeviceFriendlyName(const std::string& device);
   void OpenSink();
-  void ReturnBuffers();
+  void ReturnBuffers(bool preserve = false);
+  void SetPaused(bool paused);
   void SetSilenceTimer();
   bool NeedIECPacking();
 
@@ -154,6 +158,8 @@ protected:
   void FailStartupHandoff();
   StartupRequest m_startupRequest{};
   XbmcThreads::EndTime<> m_startupDeadline;
+  bool m_extPaused{false};
+  bool m_pauseBridge{false};
   XbmcThreads::EndTime<> m_extSilenceTimer;
 
   CSampleBuffer m_sampleOfSilence;

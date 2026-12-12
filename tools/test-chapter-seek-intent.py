@@ -289,7 +289,7 @@ struct CDVDInputStream {
   int64_t GetTime() {return time;} int64_t GetChapterPos(int c) {return c==7 ? 3633 : c*400;}
   bool IsCurrentThread() const {return true;}
   void SynchronizeDemuxer() {++synchronizes;}
-  CVideoSeekQueueState GetVideoSeekQueueState();
+  CVideoSeekQueueState GetVideoSeekQueueState(bool ignoreScanSeeks=false);
   void Seek(bool,bool,bool); int SeekChapter(int); int GetPreviousChapter(); void Publish(State);
   void Back() {Seek(false,true,true);} void Next() {Seek(true,true,true);}
 ''', 1)
