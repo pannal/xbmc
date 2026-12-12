@@ -63,6 +63,7 @@ public:
   static void ReleaseConversionResources(EGLContext context);
   ~CAMLAFBCTexture();
   GLuint TakeTexture();
+  size_t GetAllocationSize() const { return m_length; }
 
 private:
   CAMLAFBCTexture() = default;

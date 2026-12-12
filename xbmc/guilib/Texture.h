@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -107,6 +108,8 @@ public:
    */
   virtual void SyncGPU(){};
   virtual void BindToUnit(unsigned int unit) = 0;
+  // Bytes its pixels take: an external GPU allocation where it has one.
+  virtual uint64_t GetMemoryUsage() const { return uint64_t{GetPitch()} * GetRows(); }
 
 private:
   // no copy constructor
