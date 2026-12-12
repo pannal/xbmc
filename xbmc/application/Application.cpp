@@ -3953,7 +3953,11 @@ void CApplication::ProcessSlow()
   // check for any idle curl connections
   g_curlInterface.CheckIdle();
 
-  CServiceBroker::GetGUI()->GetLargeTextureManager().CleanupUnusedImages();
+  // While anything but audio alone plays, also while it opens, keep unused images no longer than
+  // before: starting a video or a TV channel closes a window, and the player reports the video
+  // stream only once it has opened it.
+  CServiceBroker::GetGUI()->GetLargeTextureManager().CleanupUnusedImages(
+      false, appPlayer->IsPlaying() && !appPlayer->IsPlayingAudio());
 
   CServiceBroker::GetGUI()->GetTextureManager().FreeUnusedTextures(5000);
 
