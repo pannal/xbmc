@@ -1591,9 +1591,27 @@ static bool aml_seamless_set(const char* path, int value)
   }
   catch (const std::exception& e)
   {
-    CLog::Log(LOGERROR, "aml_apply_hdr10_seamless_transitions: {}", e.what());
+    CLog::Log(LOGERROR, "aml_seamless_set {}: {}", path, e.what());
     return false;
   }
+}
+
+bool aml_seamless_mode_refresh_supported()
+{
+  return CSysfsPath(AML_SEAMLESS_MODE_REFRESH).Exists();
+}
+
+void aml_apply_seamless_mode_refresh()
+{
+  if (!aml_seamless_mode_refresh_supported())
+    return;
+
+  const bool enabled = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH);
+  if (!aml_seamless_set(AML_SEAMLESS_MODE_REFRESH, enabled ? 1 : 0))
+    CLog::Log(LOGWARNING,
+              "aml_apply_seamless_mode_refresh: could not turn the same-mode refresh {}; the kernel "
+              "may not match the setting",
+              enabled ? "on" : "off");
 }
 
 void aml_apply_hdr10_seamless_transitions()
@@ -1603,8 +1621,9 @@ void aml_apply_hdr10_seamless_transitions()
 
   // The kernel only skips the mute when transport is unchanged and the target is plain HDR10.
   // Opt-in BT.2020 SDR output keeps colourimetry fixed across SDR/HDR10 changes, which also
-  // makes the HDR10 exit native. Enable order: bypass, BT.2020 SDR, same-mode gate; disable
-  // is a best-effort reverse-order cleanup that continues after a failed step.
+  // makes the HDR10 exit native. The same-mode refresh is a separate setting
+  // (aml_apply_seamless_mode_refresh). Enable order: bypass, BT.2020 SDR; disable is a
+  // best-effort reverse-order cleanup that continues after a failed step.
   const bool enabled = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS);
   const bool bt2020 =
       enabled && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020);
@@ -1614,14 +1633,10 @@ void aml_apply_hdr10_seamless_transitions()
       return;
     if (CSysfsPath(AML_SDR_BT2020_OUT).Exists())
       aml_seamless_set(AML_SDR_BT2020_OUT, bt2020 ? 1 : 0);
-    if (CSysfsPath(AML_SEAMLESS_MODE_REFRESH).Exists())
-      aml_seamless_set(AML_SEAMLESS_MODE_REFRESH, 1);
   }
   else
   {
     // Keep going after a failed step so as much as possible ends up off.
-    if (CSysfsPath(AML_SEAMLESS_MODE_REFRESH).Exists())
-      aml_seamless_set(AML_SEAMLESS_MODE_REFRESH, 0);
     // A pre-arm needs the bypass, so there is nothing to cancel while it is off.
     if (CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Get<int>().value_or(1) != 0)
       aml_hdr10_prearm_cancel();

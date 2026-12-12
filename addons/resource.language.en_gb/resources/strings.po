@@ -27516,7 +27516,17 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#60629"
-msgid "Experimental. Avoids display resyncs when switching between SDR and HDR10 at the same resolution, refresh rate and colour format: the HDR10 change is sent without the usual HDMI mute, and a display mode change that keeps the same HDMI timing updates the infoframes instead of resetting the link. Only the mute bypass is limited to plain HDR10 (or a Dolby Vision base layer when Dolby Vision output is off); HDR10+, HLG and Dolby Vision changes are still muted. The infoframe update applies to all output, including Dolby Vision and the mode re-applies Kodi itself makes. Turn off if the display fails to enter or leave HDR, or the picture is corrupted."
+msgid "Experimental. Switches between SDR and plain HDR10 (or a Dolby Vision base layer when Dolby Vision output is off) at the same resolution, refresh rate and colour format without the usual HDMI mute, so the display can change dynamic range without a resync. HDR10+, HLG and Dolby Vision changes are still muted. When Kodi re-applies the display mode, the display still resyncs unless \"Avoid HDMI resync on mode changes\" is also on. Turn off if the display fails to enter or leave HDR, or the picture is corrupted."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60659"
+msgid "Avoid HDMI resync on mode changes"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60660"
+msgid "Experimental. When Kodi re-applies a display mode whose resolution, refresh rate, colour format, colour depth and HDMI timing are unchanged, updates the HDMI signalling instead of resetting the link, so the display may not blank and resync. This can help when Dolby Vision VS10 processing turns on or off between videos but the output format stays the same (for example VS10 converting to SDR, followed by plain SDR). Changes to the timing, colour format or colour depth, and 3D, still resync, and Dolby Vision and other transition mutes are not affected. It can also skip the full reset Kodi normally makes after Dolby Vision ends, and can stop \"Re-assert HDR output after resolution change\" from resyncing the display. Turn off if the display shows the wrong picture mode, banding or wrong colours after starting or stopping a video."
 msgstr ""
 
 #: system/settings/settings.xml

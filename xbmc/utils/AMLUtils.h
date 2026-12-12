@@ -380,6 +380,9 @@ void aml_dv_send_hdr10_data();
 unsigned int aml_gui_dv_output_mode();
 bool aml_hdr10_metadata_limits_supported();
 void aml_apply_hdr10_metadata_limits();
+// The kernel can refresh infoframes instead of a modeset when the HDMI timing is unchanged.
+bool aml_seamless_mode_refresh_supported();
+void aml_apply_seamless_mode_refresh();
 bool aml_hdr10_seamless_transitions_supported();
 // The opt-in BT.2020 SDR output for seamless switching (am_vecm sdr_bt2020_out) is available.
 bool aml_sdr_bt2020_out_supported();

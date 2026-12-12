@@ -1011,6 +1011,7 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_LIMITER);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020);
   settingsManager->RegisterCallback(this, settingSet);
@@ -1021,6 +1022,9 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE, hdr10Limits);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL, hdr10Limits);
   aml_apply_hdr10_metadata_limits();
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH,
+              aml_seamless_mode_refresh_supported());
+  aml_apply_seamless_mode_refresh();
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS,
               aml_hdr10_seamless_transitions_supported());
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020,
@@ -1131,6 +1135,10 @@ void CDolbyVisionAML::apply_native_setting(const std::string& settingId)
   {
     aml_apply_hdr10_metadata_limits();
   }
+  else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH)
+  {
+    aml_apply_seamless_mode_refresh();
+  }
   else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020)
   {
@@ -1227,6 +1235,7 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_LIMITER ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL ||
+      setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020)
   {

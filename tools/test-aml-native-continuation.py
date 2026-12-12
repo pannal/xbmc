@@ -50,6 +50,10 @@ bool limitsSupported=true;
 int limitApplies=0;
 bool aml_hdr10_metadata_limits_supported(){return limitsSupported;}
 void aml_apply_hdr10_metadata_limits(){++limitApplies;}
+bool refreshSupported=true;
+int refreshApplies=0;
+bool aml_seamless_mode_refresh_supported(){return refreshSupported;}
+void aml_apply_seamless_mode_refresh(){++refreshApplies;}
 bool aml_hdr10_seamless_transitions_supported(){return true;}
 bool aml_sdr_bt2020_out_supported(){return true;}
 void aml_apply_hdr10_seamless_transitions(){}
@@ -193,14 +197,17 @@ void payload_freshness(){
 void hdr10_setup_without_dv(){
  ready();supported=false;values.overrideEdid=false;
  for(bool available:{false,true}){
-  limitsSupported=available;limitApplies=0;visible.clear();CDolbyVisionAML dv;
-  assert(dv.Setup()&&limitApplies==1&&!dv.m_registered);
+  limitsSupported=available;refreshSupported=!available;limitApplies=0;refreshApplies=0;visible.clear();CDolbyVisionAML dv;
+  assert(dv.Setup()&&limitApplies==1&&refreshApplies==1&&!dv.m_registered);
+  // The refresh gate is independent of the HDR10 controls and is applied even without DV.
+  const auto* refresh=CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH;
+  assert(values.callbacks.count(refresh)&&visible.at(refresh)==refreshSupported);
   for(const auto* key:{CSettings::SETTING_COREELEC_AMLOGIC_HDR10_LIMITER,
                       CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE,
                       CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL})
    assert(values.callbacks.count(key)&&visible.at(key)==available);
  }
- supported=true;limitsSupported=true;
+ supported=true;limitsSupported=true;refreshSupported=true;
 }
 int main(){display_nesting();native_owner_and_release();deferred_cancellation();deferred_active_and_failure();payload_freshness();hdr10_setup_without_dv();std::cout<<"PASS: explicit display nesting and cancellable native continuations (ASan/UBSan)\n";}
 '''
@@ -226,8 +233,18 @@ def run(code,patch=None,negative=False):
             assert result.returncode==0,result.stdout+result.stderr
             print(result.stdout.strip())
 
+def seamless_split():
+    utils=(ROOT/'xbmc/utils/AMLUtils.cpp').read_text()
+    hdr10=function(utils,'void aml_apply_hdr10_seamless_transitions(')
+    refresh=function(utils,'void aml_apply_seamless_mode_refresh(')
+    # The same-mode refresh gate has its own setting; the HDR10 switch must not touch it.
+    assert 'AML_SEAMLESS_MODE_REFRESH' not in hdr10 and 'SEAMLESS_MODE_REFRESH' in refresh
+    assert 'HDR10_SEAMLESS' not in refresh
+    print('PASS: same-mode refresh gate is independent of seamless HDR10 switching')
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--negative-controls',action='store_true');args=parser.parse_args()
+    seamless_split()
     code=source();run(code)
     if args.negative_controls:
         for label,path,old,new in [
@@ -242,6 +259,7 @@ def main():
         for label,old,new in [
             ('payload bypasses native gate','m_deferredWork.ScheduleNative(','m_deferredWork.Schedule('),
             ('lose exception suppression cleanup','m_applying_vsvdb = false;\n      throw;','throw;'),
+            ('skip same-mode refresh apply in Setup','aml_apply_seamless_mode_refresh();','(void)0;'),
         ]:
             assert code.count(old)==1
             run(code.replace(old,new),negative=True);print('REJECTED:',label)
