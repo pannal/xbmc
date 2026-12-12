@@ -85,6 +85,7 @@ struct Sink {
   double GetDelay() const {return delay;}
   void Flush() {++flushes;}
   void Resume(bool trueHDSeek=false) {++resumes; seekResumes+=trueHDSeek;}
+  bool ConsumeStartupResync() {return false;} // Startup prime is off.
 };
 struct CDVDMsgDouble {double m_value; explicit CDVDMsgDouble(double pts):m_value(pts){}};
 struct CDVDMsgBool {bool m_value;};

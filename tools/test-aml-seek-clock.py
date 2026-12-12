@@ -24,7 +24,7 @@ public:
 };
 #include "cores/VideoPlayer/DVDClock.h"
 #include "Presenter.h"
-constexpr int LOGDEBUG=0,LOGINFO=1;
+constexpr int LOGDEBUG=0,LOGINFO=1,LOGWARNING=2;
 struct CLog {template<class... T> static void Log(int,const char* format,T...){
  size_t count=0;for(std::string_view s(format);!s.empty();s.remove_prefix(1))if(s.front()=='{')++count;
  assert(count==sizeof...(T));
@@ -107,6 +107,10 @@ def main():
            'void CDVDClock::SetVsyncAdjust(', 'double CDVDClock::GetVsyncAdjust(',
            'double CDVDClock::ErrorAdjust(', 'void CDVDClock::Discontinuity(',
            'PLAYBACK_DIAGNOSTICS::ClockHistory::Report CDVDClock::GetDiagnosticEvents(']
+    if 'void CDVDClock::ExpireStartupHold(' in src:
+        # Reads call the startup-hold expiry; the fixture never starts a hold.
+        names+=['void CDVDClock::ExpireStartupHold(','void CDVDClock::CancelStartupHold(',
+                'void CDVDClock::SetSpeed(']
     methods='\n'.join(extract(src,n) for n in names)
     video=(ROOT/'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
     for name in ['resync','reset-complete','flush-complete','waitsync']:

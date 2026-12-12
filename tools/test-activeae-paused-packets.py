@@ -41,6 +41,7 @@ def harness(engine, sink, raw_delay=True):
                          stages.index("  if (m_settings.lowLatencyMode)")]
     return r'''
 #include <cassert>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -51,6 +52,8 @@ def harness(engine, sink, raw_delay=True):
 #include <mutex>
 #include <vector>
 using namespace std::chrono_literals;
+// Production bumps this before synchronous sink commands to stop a running startup prime.
+std::atomic<unsigned int> g_startupPrimeCancel{0};
 struct CLog {template<class... T> static void Log(int, T...) {}};
 constexpr int LOGERROR = 1, LOGINFO = 2;
 struct CSinkDataProtocol {enum {RETURNSAMPLE, ACC, PAUSEDSAMPLE, SAMPLE, DRAIN};};
@@ -98,6 +101,10 @@ void Message::Reply(int value, void* buffer, size_t) {
 struct CActiveAESink {
   Port m_dataPort;
   bool m_pauseBridge = false;
+  // Startup prime is off by default: the sink never arms its hold or enters PRIMED.
+  int m_state = 0; static constexpr int S_TOP_CONFIGURED_PLAY = 1, S_TOP_CONFIGURED_PRIMED = 2;
+  std::chrono::milliseconds m_extTimeout{0}; bool m_startupHold = false;
+  void FailStartupHandoff() {assert(!m_startupHold && m_state != S_TOP_CONFIGURED_PRIMED);}
   void ReturnBuffers(bool preserve = false);
   void Pause(Message* msg) {@SINK_PAUSE@}
 };
@@ -134,7 +141,7 @@ struct CAEStreamInfo {
  double GetDuration()const{return m_type==STREAM_TYPE_TRUEHD?20:32;}
 };
 struct AEAudioFormat {int m_dataFormat=AE_FMT_RAW; CAEStreamInfo m_streamInfo; unsigned int m_sampleRate=192000;};
-struct CAESyncInfo {enum AESyncState {SYNC_START, SYNC_INSYNC};};
+struct CAESyncInfo {enum AESyncState {SYNC_START, SYNC_INSYNC, SYNC_STARTUP};};
 struct Pool {
  std::deque<CSampleBuffer*> m_outputSamples,m_inputSamples;
  float GetDelay() {
@@ -211,6 +218,8 @@ struct CActiveAE {
   int m_state=0,configured=0,submitted=0;
   static constexpr int AE_TOP_CONFIGURED_PLAY=2;
   std::chrono::milliseconds m_extTimeout{0};
+  // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
+  void CancelStartupSync(CActiveAEStream* stream) {assert(stream->m_syncState != CAESyncInfo::SYNC_STARTUP);}
   bool FlushEngine();
   void Configure(){@CONFIGURE_GUARD@ ++configured;}
   bool RunStages(){@STAGES_GUARD@ ++submitted;return true;}

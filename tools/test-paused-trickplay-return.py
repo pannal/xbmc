@@ -96,9 +96,12 @@ def harness(root):
                      "  void SetCaching(ECacheState);")
     source = replace(source, "  CDVDMessageQueue queue;", PARENT_FIELDS + "\n  CDVDMessageQueue queue;")
     source += "\n" + f.block(parent, "void CVideoPlayer::SetCaching(").replace("CVideoPlayer::", "Parent::")
+    source += "\n" + f.seek_queue_state_locked(parent)
     source += "\n" + f.block(parent, "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState(bool ignoreScanSeeks)").replace("CVideoPlayer::", "Parent::")
     speed = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))")
     seek = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||")
+    # The startup restart clock guard names the production player type.
+    seek = seek.replace("        CVideoPlayer* player;", "        Parent* player;")
     source += """
 void Parent::DrainControls() {
   std::shared_ptr<CDVDMsg> pMsg; int lifecyclePriority=0;
@@ -117,7 +120,6 @@ INPUT = r"""
 using ECacheState=int;
 constexpr int CACHESTATE_FULL=6,CACHESTATE_PLAY=7;
 constexpr int DVDSTREAM_TYPE_PVRMANAGER=1;
-constexpr double DVD_MSEC_TO_TIME(double time){return time*1000;}
 struct CDVDInputStream {
   struct IMenus {virtual ~IMenus()=default; virtual bool IsTimeSearchAllowed(){return false;}};
   virtual ~CDVDInputStream()=default;
@@ -363,13 +365,19 @@ def main():
         directory = Path(temp)
         f.run(source, directory, "paused-trickplay-return")
         if args.negative_controls:
+            # #193 moved the seek count into SeekQueueStateLocked with an excluded restart seek.
+            scans = ((": messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK, excluded)",
+                      ": messenger.GetUserTimeSeekCount(excluded)")
+                     if "SeekQueueStateLocked(" in source else
+                     (": m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK)",
+                      ": m_messenger.GetUserTimeSeekCount()"))
             for label, old, new in (
                 ("original-paused-return", "speed == DVD_PLAYSPEED_NORMAL || speed == DVD_PLAYSPEED_PAUSE", "speed == DVD_PLAYSPEED_NORMAL"),
                 ("coalesce-synchronized-return", "msg.GetTrickPlay() && !msg.GetSync() && !msg.IsVideoRecovery()", "msg.GetTrickPlay() && !msg.IsVideoRecovery()"),
                 ("overwrite-user-seek", "!GetVideoSeekQueueState(true).HasQueuedUserSeek()", "true"),
                 ("resume-before-flush-receipt", "(m_waitingForVideoFlush || ParentLifecyclePending()) ? 2 : 0", "0"),
                 ("scan-masquerades-as-user-seek", "!std::static_pointer_cast<CDVDMsgPlayerSeek>(item.message)->GetTrickPlay()", "true"),
-                ("scans-never-supersede", ": m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK)", ": m_messenger.GetUserTimeSeekCount()"),
+                ("scans-never-supersede", *scans),
                 ("paused-audio-reset-keeps-stale-sync", "audioframe.nb_frames = 0;\n      m_syncState = IDVDStreamPlayer::SYNC_STARTING;",
                  "audioframe.nb_frames = 0;\n      m_syncState = IDVDStreamPlayer::SYNC_INSYNC;"),
             ):

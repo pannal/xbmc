@@ -10,6 +10,7 @@ HTTP/FFmpeg execution, A/V resync or physical playback timing.
 """
 import argparse
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 
@@ -66,11 +67,11 @@ template<class T=std::chrono::milliseconds> struct EndTime {
  bool IsTimePast()const{return nowMs>=end;}
 };
 }
-constexpr int LOGERROR=0, LOGDEBUG=1, LOGWARNING=2, LOGVIDEO=3, LOGAUDIO=4;
+constexpr int LOGERROR=0, LOGDEBUG=1, LOGWARNING=2, LOGVIDEO=3, LOGAUDIO=4, LOGINFO=5;
 struct CLog {template<class...T>static void Log(T&&...) {}};
 namespace fmt {template<class T>T* ptr(T* p){return p;}}
 inline int GetLastError(){return 0;}
-struct Settings {int GetInt(const char*){return 400;}};
+struct Settings {int GetInt(const char*){return 400;} bool GetBool(const char*){return false;}};
 struct SettingsComponent {std::shared_ptr<Settings> GetSettings(){return std::make_shared<Settings>();}};
 struct Logging {bool IsLogLevelLogged(int){return false;}};
 struct Messenger {void PostMsg(int){}};
@@ -81,6 +82,7 @@ struct CServiceBroker {
 };
 struct CSettings {
  static constexpr const char* SETTING_COREELEC_AMLOGIC_DV_AUDIO_SEAMLESSBRANCH="sync";
+ static constexpr const char* SETTING_COREELEC_AUDIO_STARTUP_PRIME="prime";
  static constexpr const char* SETTING_FILECACHE_READFACTOR="factor";};
 '''
 
@@ -152,6 +154,8 @@ struct Stream {
  bool IsStalled(){return false;}
  void SetSpeed(int value){speed=value;}
  void SendMessage(std::shared_ptr<CDVDMsgDouble> msg,int){++resyncs;pts=msg->value;}
+ double GetFirstSourcePts(){return DVD_NOPTS_VALUE;}
+ bool ArmStartupSync(){assert(false);return false;}
 };
 struct IDVDStreamPlayer {enum {SYNC_STARTING,SYNC_WAITSYNC,SYNC_INSYNC};};
 struct CCurrentStream {enum {AV_SYNC_NONE,AV_SYNC_CONT};};
@@ -159,6 +163,7 @@ struct Current {
  int id=1,syncState=IDVDStreamPlayer::SYNC_WAITSYNC,avsync=CCurrentStream::AV_SYNC_NONE;
  unsigned packets=21;
  double starttime=3843756000.0,cachetime=50000,cachetotal=100000;
+ struct {int codec=0;} hint;
 };
 enum ECacheState {CACHESTATE_FULL,CACHESTATE_INIT,CACHESTATE_PLAY,CACHESTATE_DONE,CACHESTATE_FLUSH};
 struct Clock {
@@ -175,6 +180,7 @@ inline int toasts=0;
 struct CGUIDialogKaiToast {static void QueueNotification(int,int){++toasts;}};
 struct Localize {int Get(int id){return id;}}g_localizeStrings;
 #define DVD_MSEC_TO_TIME(x) (1000.0*(x))
+@STARTUP@
 struct CVideoPlayer {
  Input* m_pInputStream;
  Demux demux;Demux* m_pDemuxer=&demux;
@@ -187,7 +193,8 @@ struct CVideoPlayer {
  bool m_bAbortRequest=false,m_bStop=false;
  bool ParentLifecyclePending(){return false;}
  bool WaitForActiveAreaDetection(){return false;}
- bool m_HasAudio=true,m_HasVideo=true;
+ bool m_HasAudio=true,m_HasVideo=true,m_startupSyncPending=true;
+ bool IsPassthrough(){return true;} bool CanSeek(){return true;} bool IsInMenuInternal(){return false;}
  int m_playSpeed=DVD_PLAYSPEED_NORMAL,m_streamPlayerSpeed=0;
  Clock m_clock;
  XbmcThreads::EndTime<> m_syncTimer,m_cachingTimer;
@@ -344,12 +351,27 @@ def generate(revision=None, mutant=None):
         'FULL': block(block(player, 'void CVideoPlayer::HandlePlaySpeed()'), 'if (m_caching == CACHESTATE_FULL)'),
         'CACHING': block(player, 'CacheInfo CVideoPlayer::GetCachingTimes()'),
         'SETCACHING': block(player, 'void CVideoPlayer::SetCaching('),
-        'SYNC': block(player, 'void CVideoPlayer::SynchronizeStreams('),
+        'SYNC': block(player, 'void CVideoPlayer::SynchronizeStreams(').replace(
+            # The fixture input has no menus (the IMenus cast needs a shared_ptr input).
+            'std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream)', 'fixtureMenus'),
+        'STARTUP': startup_helpers(player),
     }
     result = HARNESS
     for name, source in parts.items():
         result = result.replace('@' + name + '@', source)
     return result.replace('std::chrono::steady_clock', 'TestClock')
+
+
+def startup_helpers(player):
+    """Real startup restart bookkeeping (via the lifecycle fixture) plus prime-off stubs."""
+    if 'AEStartupPrime::IsPrimeCodec' not in player:
+        return ''
+    lifecycle = runpy.run_path(str(ROOT / 'tools/test-player-lifecycle.py'))
+    return lifecycle['startup_helpers'](ROOT, player) + r'''
+namespace AEStartupPrime {constexpr bool IsPrimeCodec(int){return false;}}
+struct FixtureNoMenus {bool IsTimeSearchAllowed() const {return true;}};
+FixtureNoMenus* fixtureMenus=nullptr;
+'''
 
 
 def run(source, observe=False, sanitize=False):

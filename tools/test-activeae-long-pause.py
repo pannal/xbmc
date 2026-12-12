@@ -64,14 +64,16 @@ template<class T = std::chrono::milliseconds> struct EndTime {
     expires=value==std::chrono::milliseconds::max()?value:now+value;
   }
   bool IsTimePast() const {return now >= expires;}
+  std::chrono::milliseconds GetTimeLeft() const {return expires > now ? expires - now : 0ms;}
 };
 }
 @ENUMS@
 @PARENTS@
-constexpr int LOGWARNING=0, LOGERROR=1, AE_FMT_RAW=1, AE_FMT_FLOAT=2;
+constexpr int LOGWARNING=0, LOGERROR=1, LOGINFO=2, AE_FMT_RAW=1, AE_FMT_FLOAT=2;
 struct CLog {template<class... T> static void Log(int,T...) {}};
 struct CThread {static void Sleep(std::chrono::milliseconds) {}};
-struct Protocol {std::string portName="test";};
+// Startup prime is off: the sink never holds a startup handoff, so it never reports one.
+struct Protocol {std::string portName="test";void SendInMessage(int,void*,size_t){assert(false);}};
 struct Message {
   void* data=nullptr;
   int reply=-1, returns=0;
@@ -87,6 +89,9 @@ struct Format {
   CAEStreamInfo m_streamInfo;
 };
 struct Stats {};
+struct AEDelayStatus {double delay=0;};
+@STARTUP@
+static bool g_startupPrimePending=false;
 struct SinkConfig {Format format;Stats* stats;std::string* device;};
 struct SinkReply {Format format;double cacheTotal,latency;bool hasVolume;};
 struct Packet {
@@ -99,6 +104,8 @@ struct Transport {
   TransportStats* stats;
   void Drain(){++stats->drains;}
   void Deinitialize(){++stats->closes;}
+  // Startup prime is off, so no STARTUPDELAY request asks for the native queue position.
+  bool GetStartupDelay(AEDelayStatus&){assert(false);return false;}
   double GetCacheTotal(){return .1;}
   double GetLatency(){return 0;}
   bool HasVolume(){return false;}
@@ -109,6 +116,12 @@ struct CActiveAESink {
   int m_state=S_TOP_CONFIGURED_PLAY,m_sinkLatency=0;
   bool m_extError=false,m_extStreaming=true,m_extPaused=false,m_extAppFocused=true;
   bool m_pauseBridge=false;
+  bool m_startupHold=false;
+  StartupRequest m_startupRequest{};
+  XbmcThreads::EndTime<> m_startupDeadline;
+  void FailStartupHandoff();
+  // Without startup prime no DTS-HD detector or TrueHD pause tracker exists to reset.
+  void ResetStreamState(){}
   bool m_streamNoise=false,m_needIecPack=true,m_bStateMachineSelfTrigger=false;
   std::chrono::milliseconds m_extTimeout{0},m_extSilenceTimeout{0};
   std::chrono::minutes m_silenceTimeOut{1};
@@ -158,9 +171,10 @@ struct CActiveAESink {
   }
 };
 @TIMER@
+@FAIL_STARTUP@
 @SET_PAUSED@
 @STATES@
-struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC};};
+struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC,SYNC_STARTUP};};
 struct CActiveAEStream {
   bool m_paused=false,m_drain=false,m_trueHDSeek=false;
   CAESyncInfo::AESyncState m_syncState=CAESyncInfo::SYNC_INSYNC;
@@ -181,6 +195,8 @@ struct CActiveAE {
     bool NeedIecPack() const {return m_controlPort.sink->m_needIecPack;}
   } m_sink{{&sink}};
   void SPreservePausedPackets(CActiveAEStream*){}
+  // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
+  void CancelStartupSync(CActiveAEStream* s){assert(s->m_syncState!=CAESyncInfo::SYNC_STARTUP);}
   void FlushEngine(){}
   // SPreservePausedPackets is a no-op here, so there is never preserved audio to release.
   void ReleasePausedSinkSamples(){}
@@ -297,6 +313,8 @@ int main(){
 }
 '''.replace("@ENUMS@", enums).replace("@PARENTS@", parents).replace(
         "@STATES@", block(sink, "void CActiveAESink::StateMachine(")).replace(
+        "@STARTUP@", block(header, "struct StartupRequest") + ";").replace(
+        "@FAIL_STARTUP@", block(sink, "void CActiveAESink::FailStartupHandoff(")).replace(
         "@TIMER@", block(sink, "void CActiveAESink::SetSilenceTimer(")).replace(
         "@SET_PAUSED@", block(sink, "void CActiveAESink::SetPaused(")).replace(
         "@PAUSE@", pause).replace("@RESUME@", resume).replace("@FREE@", free)

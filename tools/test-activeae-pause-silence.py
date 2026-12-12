@@ -96,6 +96,18 @@ struct CAEChannelInfo
 };
 """
 
+STARTUP_PRIME_H = """#pragma once
+#include <cstdint>
+#include <vector>
+namespace AEStartupPrime
+{
+inline bool MakeDtsSilence(const uint8_t*, unsigned int, bool, std::vector<uint8_t>&)
+{
+  return false;
+}
+} // namespace AEStartupPrime
+"""
+
 STREAM_INFO_H = """#pragma once
 #include <stdint.h>
 #include "AEChannelInfo.h"
@@ -134,6 +146,13 @@ def build(files, directory, sanitize):
     write("AEStreamInfo.h",
           STREAM_INFO_H + block(files["AEStreamInfo.h"], "class CAEStreamInfo\n{") + ";\n")
     sink = "\n\n".join(block(files["ActiveAESink.cpp"], marker) for marker in SINK_FUNCTIONS)
+    # Startup prime is off (default): its codec-silence block never runs and needs libav encoders.
+    prime = "  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_startupHold &&"
+    if prime in sink:
+        sink = sink.replace(block(sink, prime), "", 1)
+    if '#include "AEStartupPrime.h"' in files["AEBitstreamSilence.cpp"]:
+        # With startup prime off, OpenSink selects core-only DTS-HD pause silence.
+        write("AEStartupPrime.h", STARTUP_PRIME_H)
     duration = block(files["AEStreamInfo.cpp"], "double CAEStreamInfo::GetDuration() const")
     write("main.cpp", DRIVER.replace("@GET_DURATION@", duration).replace("@SINK@", sink))
     command = ["g++", "-std=c++17", "-O1", "-g", "-DTARGET_POSIX", f"-I{work}"]
@@ -155,6 +174,7 @@ def run(files, sanitize, after=None):
 
 DRIVER = r"""
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -199,7 +219,30 @@ struct FakeSink
     return frames;
   }
   void GetDelay(AEDelayStatus& status) { status.SetDelay(0.125); }
+  bool GetStartupDelay(AEDelayStatus&)
+  {
+    assert(false);
+    return false;
+  }
   void AddPause(int) {}
+};
+struct StartupRequest
+{
+  uint64_t epoch;
+  unsigned int streamId;
+  double pts;
+};
+struct StartupCommit
+{
+  StartupRequest request;
+  AEDelayStatus status;
+};
+struct CSinkControlProtocol
+{
+  enum
+  {
+    STARTUPCOMMIT
+  };
 };
 struct Stats
 {
@@ -238,6 +281,17 @@ struct CActiveAESink
   unsigned int OutputSamples(CSampleBuffer* samples);
   void SwapInit(CSampleBuffer* samples);
   void SetPaused(bool paused);
+  // Startup prime is off (default): no hold is armed and no TrueHD pause tracker or DTS-HD
+  // low-bit detector exists, so tracking is a no-op and TrueHD pauses send pause bursts.
+  bool m_startupHold = false;
+  StartupRequest m_startupRequest{};
+  struct
+  {
+    void SendInMessage(int, void*, size_t) { assert(false); }
+  } m_controlPort;
+  void FailStartupHandoff() { assert(!m_startupHold); }
+  void TrackPausePacket(const uint8_t*, unsigned int) {}
+  bool PackTrueHDPauseSilence() { return false; }
 };
 
 @SINK@
@@ -819,7 +873,9 @@ MUTANTS = [
      "  if (!paused && m_packer)\n    m_packer->ResetSilence();\n", "", 1),
     ("truehd-keeps-silence-source", "AEBitstreamPacker.cpp",
      "  else\n    ResetSilence();\n", "", 1),
-    ("stale-silent-frame", "AEBitstreamPacker.cpp", "    m_silence.clear();\n", "", 1),
+    ("stale-silent-frame", "AEBitstreamPacker.cpp",
+     "    m_lastPacket.assign(data, data + size);\n    m_silence.clear();\n",
+     "    m_lastPacket.assign(data, data + size);\n", 1),
     ("pause-cache-ignores-bursts", "AEBitstreamPacker.cpp",
      " && m_pauseIecBursts == iecBursts", "", 1),
     ("failed-packet-retried", "AEBitstreamPacker.cpp",

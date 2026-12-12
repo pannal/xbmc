@@ -48,6 +48,7 @@ source = source.replace('  CDVDMessageQueue queue;\n  bool m_bAbortRequest', '''
   std::vector<int> chapters;
   int switches=0, completedSeeks=0;
   bool m_bAbortRequest''')
+source += f.seek_queue_state_locked(parent)
 source += f.block(parent, 'CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState(bool ignoreScanSeeks)').replace('CVideoPlayer::', 'Parent::')
 source += f.block(parent, 'void CVideoPlayer::QueueAudioRecoverySeek()').replace('CVideoPlayer::', 'Parent::')
 selection = re.search(r'else if \((pMsg->IsType\(CDVDMsg::PLAYER_SEEK\).*?)\)\n    \{', parent, re.S).group(1)
