@@ -86,7 +86,8 @@ struct CWinSystemAmlogicGLESContext:CWinSystemAmlogic{
  void GuiABFinish(const char*){} // diagnostics are a boundary of the shutdown fixture
  void SetNativeGuiWait(bool){} // lease policy is covered by the native GUI wait fixture
  bool m_shutdownRequested=false;CAMLDisplayLifecycle m_displayLifecycle;
- std::unique_ptr<CAMLDisplayLifecycle::Mutation> m_shutdownAdmission;bool PrepareForShutdown();
+ std::unique_ptr<CAMLDisplayLifecycle::Mutation> m_shutdownAdmission;void StopVncGuiListener() {} // No VNC transport in this fixture.
+  bool PrepareForShutdown();
 };
 @PREPARE@
 template<class P>void until(P p){auto end=std::chrono::steady_clock::now()+3s;while(!p()){assert(std::chrono::steady_clock::now()<end);std::this_thread::sleep_for(1ms);}}

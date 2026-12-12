@@ -60,7 +60,7 @@ struct CFileItemList{int Size(){return 0;}};
 struct Params{CFileItemList list;CFileItemList& GetPlaylist(){return list;}};
 struct Playlist{void Add(PLAYLIST::Id,CFileItemList&){} void SetCurrentPlaylist(PLAYLIST::Id){}};
 struct Messenger{void PostMsg(int,int){}};
-struct Gfx {bool IsFullScreenVideo(){return true;}};
+struct Gfx {int GetVideoResolution(){return 0;}bool IsFullScreenVideo(){return true;}};
 struct Window {Gfx gfx;Gfx& GetGfxContext(){return gfx;}bool IsDisplayReadyForVideo(){return displayReady;}};
 struct Manager {int GetActiveWindow(){return 10025;}};
 struct Gui {Manager manager;Manager& GetWindowManager(){return manager;}};
@@ -105,7 +105,12 @@ struct CWinSystemAmlogicGLESContext {
  void ObserveEndDisplay(const char*,bool = false){}
  bool IsDisplayReadyForVideo(){return displayReady;}
  Gfx& GetGfxContext(){return CServiceBroker::GetWinSystem()->gfx;}
- uint64_t m_videoMuteHandoff{0};void PresentRenderImpl(bool rendered);
+""" + (ROOT / 'tools/aml-linear-display.inc').read_text() + r"""
+ bool aml_native_gui_needs_update(int){return false;}
+ static constexpr int VNC_GUI_READY=1;
+ static constexpr int MSG_NOSIGNAL=0;
+ int send(int,const int*,int,int){std::abort();}
+ uint64_t m_videoMuteHandoff{0};void MarkGuiDirty(){std::abort();}void PresentRenderImpl(bool rendered);
 };
 @AML@
 struct CRenderSystemGLES:CWinSystemAmlogicGLESContext{

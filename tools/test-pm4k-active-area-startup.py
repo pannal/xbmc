@@ -17,6 +17,7 @@ TEST = r'''
 uint64_t publish(){PM4K_STARTUP::Publish(true);return PM4K_STARTUP::Capture("script.plexmod");}
 void currentFrame(Parent& p,CVideoPlayerVideo& v){
  SStartMsg m{};m.player=VideoPlayer_VIDEO;m.epoch=v.GetSyncEpoch();m.timestamp=1000000;
+ m.subtitleProbeSource=p.m_CurrentVideo.hint.subtitleProbeSource;
  p.queue.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED,m));p.HandleMessages();
  p.m_CurrentVideo.packets=1;p.m_CurrentAudio.id=-1;
  p.SynchronizeStreams(false);p.HoldStep();

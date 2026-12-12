@@ -119,28 +119,37 @@ struct CTexture{int id=0;bool alpha=false;
 struct CGraphicContext{
  std::stack<CRect>m_clipRegions;std::stack<CPoint>m_origins;RENDER_ORDER order=RENDER_ORDER_ALL_BACK_TO_FRONT;
  bool transform=false;unsigned mergeAlpha=255;
- bool SetClipRegion(float,float,float,float);void RestoreClipRegion();void ClipRect(CRect&,CRect&,CRect*);
+ bool SetClipRegion(float,float,float,float);void RestoreClipRegion();void ClipRect(CRect&,CRect&,CRect* = nullptr);
  unsigned MergeColor(unsigned c){return (((mergeAlpha*(c>>24))/255)<<24)|(c&0x00ffffff);}
  float GetTransformDepth(int d=0){return .5f+d*.01f;}float GetNormalizedDepth(int d){return d*.01f;}
  RENDER_ORDER GetRenderOrder(){return order;}
- float ScaleFinalXCoord(float x,float y){return transform?x+.25f*y+3.5f:x;}
- float ScaleFinalYCoord(float x,float y){return transform?y-.25f*x+4.5f:y;}
- float ScaleFinalZCoord(float x,float y){return transform?x*.125f+y*.25f:0;}
+ float ScaleFinalXCoord(float x,float y)const{return transform?x+.25f*y+3.5f:x;}
+ float ScaleFinalYCoord(float x,float y)const{return transform?y-.25f*x+4.5f:y;}
+ float ScaleFinalZCoord(float x,float y)const{return transform?x*.125f+y*.25f:0;}
  void CaptureControlQuad(float*x,float*y,float*z){std::array<int64_t,12>q{};
   for(int i=0;i<4;++i){q[i*3]=Bits(x[i]);q[i*3+1]=Bits(y[i]);q[i*3+2]=Bits(z[i]);}rec.quads.push_back(q);}
 };
 struct Window{CGraphicContext gfx;bool limited=false;CGraphicContext&GetGfxContext(){return gfx;}bool UseLimitedColor(){return limited;}};
 static Window window;static CRenderSystemGLES renderer;
-struct CServiceBroker{static Window*GetWinSystem(){return &window;}};
+struct CServiceBroker{
+ static CServiceBroker* GetGUI(){static CServiceBroker gui;return &gui;}
+ CServiceBroker& GetLargeTextureManager(){return *this;}
+ void RequestImageUpload(const char*,bool){std::abort();}
+ static Window*GetWinSystem(){return &window;}};
 struct InfoColor{bool set=false;unsigned color=0xffffffff;
  explicit operator bool()const{return set;}explicit operator unsigned()const{return color;}};
-struct Info{CRect border{};bool m_infill=true;int orientation=0;InfoColor diffuseColor;};
+struct Info{const char* filename="";CRect border{};bool m_infill=true;int orientation=0;InfoColor diffuseColor;};
 struct TexArray{std::vector<std::shared_ptr<CTexture>>m_textures;bool m_texCoordsArePixels=false;int m_orientation=0;
  std::size_t size()const{return m_textures.size();}};
 '''
 
 DECLARATIONS = r'''
 class CGUITexture{public:
+ enum{NORMAL,LARGE};int m_isAllocated=NORMAL;
+ bool IsBackgroundRequest(){return false;}
+ void ScaleQuad(const CRect&,float*,float*,float*);
+ unsigned GetOwnColor(bool)const;
+ unsigned GetRenderColor(bool fade=true)const;
  virtual~CGUITexture()=default;void Render(int32_t depthOffset=0,int32_t overrideDepth=-1);
  void Render(float,float,float,float,float,float,float,float,float,float);
  virtual void Begin(UTILS::COLOR::Color)=0;virtual void End()=0;
@@ -173,6 +182,9 @@ def variant(sources, current):
     methods = [function(texture, sig) for sig in (
         'void CGUITexture::Render(int32_t depthOffset', 'void CGUITexture::Render(float left,',
         'void CGUITexture::OrientateTexture(', 'int CGUITexture::GetOrientation() const')]
+    if 'CGUITexture::ScaleQuad(' in texture:
+        methods += [function(texture, sig) for sig in ('void CGUITexture::ScaleQuad(',
+                    'UTILS::COLOR::Color CGUITexture::GetOwnColor(', 'UTILS::COLOR::Color CGUITexture::GetRenderColor(')]
     methods += [function(gles, sig) for sig in (
         'void CGUITextureGLES::Begin(', 'void CGUITextureGLES::End(', 'void CGUITextureGLES::Draw(float')]
     if current:

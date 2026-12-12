@@ -315,12 +315,15 @@ def connected_source():
     reset = function(owner, 'void CVideoPlayerVideo::ResetSubtitleProbe()')
     for name in ('invalidate', 'reset'):
         reset = reset.replace('aml_subtitle_active_area_'+name+'(', '::aml_subtitle_active_area_'+name+'(')
+    # Header types are shared by the decoder hints and the data cache.
+    hdr = function(player, 'enum class StreamHdrType') + ';'
+    player = hdr + '\n' + player.replace(hdr, '')
     fake = function(player, 'struct FakeCodec')
-    player = player.replace(fake+';', fake.replace('struct FakeCodec {','struct FakeCodec {virtual ~FakeCodec()=default;') + ';\nstruct CDVDVideoCodecFFmpeg:FakeCodec {void* GetHWAccel(){return nullptr;}};\nnamespace StreamHdrType {constexpr int HDR_TYPE_DOLBYVISION=1;}')
+    player = player.replace(fake+';', fake.replace('struct FakeCodec {','struct FakeCodec {virtual ~FakeCodec()=default;') + ';\nstruct CDVDVideoCodecFFmpeg:FakeCodec {void* GetHWAccel(){return nullptr;}};')
     player = player.replace('std::make_shared<FakeCodec>()', 'std::make_shared<CDVDVideoCodecFFmpeg>()')
     player = player.replace('struct CVideoPlayerVideo {', '''struct CVideoPlayerVideo {
 std::shared_ptr<const void> m_subtitleProbeSource;int m_subtitleProbeWidth=0,m_subtitleProbeHeight=0;double m_subtitleProbeAspect=0.0;
-struct {std::shared_ptr<const void> subtitleProbeSource;int hdrType=0;}m_hints;
+struct {std::shared_ptr<const void> subtitleProbeSource;StreamHdrType hdrType=StreamHdrType::HDR_TYPE_NONE;}m_hints;
 void ResetSubtitleProbe();''', 1) + '\n' + reset
     assert 'aml_subtitle_active_area_startup_admitted(m_hints.subtitleProbeSource);' in function(owner, 'if (decoderState == CDVDVideoCodec::VC_EOF)\n  {')
     # Hoist includes so C++/Kodi types keep their real namespace. Only the

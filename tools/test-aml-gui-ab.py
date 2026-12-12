@@ -52,7 +52,7 @@ def make_source(aml, header):
         'void CDirtyRegionTracker::MarkDirtyRegion(', 'CDirtyRegionList CDirtyRegionTracker::GetDirtyRegions()',
         'void CDirtyRegionTracker::CleanMarkedRegions(']) + '\n' + function(solver, 'void CFillViewportOnChangeRegionSolver::Solve(') + '\n' + function(solver, 'void CUnionDirtyRegionSolver::Solve(')
     wm_production = '\n'.join(function(wm, s) for s in ['void CGUIWindowManager::MarkDirty()',
-        'void CGUIWindowManager::MarkDirty(const CRect&', 'bool CGUIWindowManager::Render()'])
+        'void CGUIWindowManager::MarkDirty(const CRect&', 'bool CGUIWindowManager::Render('])
     app = function((ROOT/'xbmc/application/Application.cpp').read_text(), 'void CApplication::Render()')
     return (COMMON.replace('@BASE_METHODS@', methods).replace('@BASE_FIELDS@', fields)
             .replace('@GUIAB@', structure) + readers + '\n' + production + '\n'
@@ -198,7 +198,7 @@ struct Gfx {
  bool badScale=false;
  void GetGUIScaling(const RESOLUTION_INFO& r,float&sx,float&sy,TransformMatrix*matrix){sx=float(gl.width)/r.iWidth;sy=float(gl.height)/r.iHeight;*matrix=TransformMatrix::CreateScaler(sx,sy);if(badScale)sx=std::numeric_limits<float>::quiet_NaN();}
  int stereo=0;bool pq=false;bool IsTransferPQ(){return pq;}int GetStereoMode(){return stereo;}
- bool IsFullScreenVideo(){return true;}void SetStereoView(int){}
+ int GetVideoResolution(){return 0;}bool IsFullScreenVideo(){return true;}void SetStereoView(int){}
  int GetWidth(){return gl.width;}int GetHeight(){return gl.height;}
  CRect GetViewWindow(){return CRect(0,0,float(gl.width),float(gl.height));}
  CRect dirtyScissors;
@@ -215,6 +215,7 @@ class CRenderSystemBase {
 class CRenderSystemGLES:public CRenderSystemBase {public:bool begin=true,end=true;bool BeginRender(){return begin;}bool EndRender(){return end;}};
 class CWinSystemAmlogicGLESContext:public CWinSystemAmlogic,public CRenderSystemGLES {
  public:
+''' + (ROOT / 'tools/aml-linear-display.inc').read_text() + r'''
  @GUIAB@
  enum class MenuRoute{NONE,ACTIVE};MenuRoute m_menuRoute=MenuRoute::NONE;
  struct PendingSwitch {const char*path=nullptr;};std::array<PendingSwitch,2>m_pendingSwitches;
@@ -228,7 +229,12 @@ class CWinSystemAmlogicGLESContext:public CWinSystemAmlogic,public CRenderSystem
  int GetEGLDisplay(){return 1;}int GetEGLSurface(){return 1;}
  bool GuiABIdentity(std::vector<std::string>&);bool GuiABCurrent();void GuiABFinish(const char*);
  bool MessagePump();void GuiABBegin();bool GuiABDraw();void GuiABPresented(bool);void GuiABDrain();void GuiABMemoryFailure() noexcept;
- bool BeginRender();uint64_t m_videoMuteHandoff{0};void PresentRenderImpl(bool);
+ void PollVncGuiViewer(){}
+ bool BeginRender();bool aml_native_gui_needs_update(int){return false;}
+ static constexpr int VNC_GUI_READY=1;
+ static constexpr int MSG_NOSIGNAL=0;
+ int send(int,const int*,int,int){std::abort();}
+ uint64_t m_videoMuteHandoff{0};void PresentRenderImpl(bool);
  void ObserveEndDisplay(const char*,bool=false){}void ApplyPendingKernelSwitch(){}
  bool BeginGuiComposite(){return true;}bool EndGuiComposite(){return true;}
  void CancelGuiComposite(){GuiABFinish("render_cancelled");}
@@ -263,8 +269,8 @@ std::vector<uint8_t> NormalScene() {
 struct CGUIWindowManager {
  CDirtyRegionTracker m_tracker;std::vector<CGUIWindow*>m_activeDialogs;
  bool IsWindowActive(int){return home.fullscreen;}CGUIWindow*GetWindow(int){return &home;}
- int GetActiveWindow(){return 0;}void MarkDirty();void MarkDirty(const CRect&);bool Render();
- void RenderEx(){event("video");}void AfterRender(){event("after");}void PublishRenderBounds(){}
+ int GetActiveWindow(){return 0;}void MarkDirty();void MarkDirty(const CRect&);bool m_playerDebugRendered=false;bool Render(bool* = nullptr);
+ void RenderEx(){event("video");}void AfterRender(bool,bool){event("after");}void PublishRenderBounds(){}
  void RenderPass(){++count.gui;event("gui");
    // The normal mode3 pass redraws the full scene. Partial-region mode uses
    // the actual WM-selected dirty scissor; it cannot remove unrendered cues.

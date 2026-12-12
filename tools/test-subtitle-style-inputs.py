@@ -105,6 +105,8 @@ struct CApplicationPlayer {int calls=0;std::function<void(int)> callback;
   void SetSubtitleVerticalPosition(int pos,bool save){assert(!save);++calls;if(callback)callback(pos);}};
 struct Components {CApplicationPlayer player;template<class T>T* GetComponent(){return &player;}};
 struct CServiceBroker {
+  struct GUI {GUI& GetWindowManager(){return *this;} void MarkPlayerDebugRendered(){}};
+  static GUI* GetGUI(){static GUI gui;return &gui;}
   static Window* GetWinSystem(){static Window w;return &w;}
   static SettingsComponent* GetSettingsComponent(){static SettingsComponent s;return &s;}
   static Components& GetAppComponents(){static Components c;return c;}

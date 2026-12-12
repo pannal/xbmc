@@ -154,8 +154,8 @@ struct WindowManager
   std::vector<bool> results{true};
   size_t index{0};
   void RenderEx() {record("video");}
-  bool Render() {record("gui");assert(index<results.size());return results[index++];}
-  void AfterRender() {record("after");}
+  bool Render(bool*) {record("gui");assert(index<results.size());return results[index++];}
+  void AfterRender(bool,bool) {record("after");}
 };
 struct InfoProviders
 {
@@ -375,6 +375,26 @@ class CWinSystemAmlogicGLESContext : public CRenderSystemGLES, public CWinSystem
 {
 public:
   // Unarmed GUI A/B diagnostics are inert; the dedicated fixture exercises them.
+''' + (ROOT / 'tools/aml-linear-display.inc').read_text() + r'''
+  struct Mute {
+    void Expire(std::chrono::steady_clock::time_point){}
+    void Presented(uint64_t,bool,bool,bool){}
+  };
+  Mute aml_video_mute_controller(){return {};}
+  uint64_t m_videoMuteHandoff=0;
+  bool m_plainGuiCapture=false;
+  bool IsPrimaryContextCurrent(){return current;}
+  bool IsDisplayReadyForVideo(){return m_displayGeometryReady;}
+  struct Graphics {
+    int GetVideoResolution(){return 0;}
+    bool IsFullScreenVideo(){return false;}
+  };
+  Graphics GetGfxContext(){return {};}
+  void aml_native_gui_osd_present(bool){}
+  bool aml_native_gui_needs_update(int){return false;}
+  static constexpr int VNC_GUI_READY=1,MSG_NOSIGNAL=0;
+  int send(int,const int*,int,int){std::abort();}
+  void MarkGuiDirty(){std::abort();}
   void GuiABFinish(const char*) {}
   bool GuiABDraw() {return true;}
   void GuiABPresented(bool) {}

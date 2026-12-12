@@ -62,7 +62,7 @@ struct CEGLContextUtils{
  bool BindContext(){++binds;bound=bindSuccess;return bound;}
  void DestroySurface(){m_eglSurface=0;bound=false;}
 };
-struct Gfx{bool IsFullScreenVideo(){return true;}StreamHdrType hdr=StreamHdrType::HDR_TYPE_SDR;int GetStereoMode(){return 0;}StreamHdrType GetHDRType(){return hdr;}};
+struct Gfx{int GetVideoResolution(){return 0;}bool IsFullScreenVideo(){return true;}StreamHdrType hdr=StreamHdrType::HDR_TYPE_SDR;int GetStereoMode(){return 0;}int GetStereoModeForResolution(int){return GetStereoMode();}StreamHdrType GetHDRType(){return hdr;}};
 struct BrokerWindow{Gfx gfx;Gfx& GetGfxContext(){return gfx;}};
 // Keep the existing fixture on the normal DV handshake path.
 struct CSettings{static constexpr int SETTING_COREELEC_AMLOGIC_DV_HANDSHAKE_BYPASS=1;};
@@ -117,7 +117,12 @@ struct CWinSystemAmlogicGLESContext:CWinSystemAmlogic,CRenderSystemGLES{
  void ObserveEndDisplay(const char*,bool=false){}
  bool CreateNewWindow(const std::string&,bool,RESOLUTION_INFO&);bool DestroyWindow();
  bool ResetRenderSystem(int,int);bool SetFullScreen(bool,RESOLUTION_INFO&,bool);
- void SetVSyncImpl(bool)override;bool IsDisplayReadyForVideo(){return m_displayLifecycle.Ready()&&m_displayGeometryReady&&!m_delayDispReset&&CanRender();}uint64_t m_videoMuteHandoff{0};void PresentRenderImpl(bool);
+""" + (ROOT / 'tools/aml-linear-display.inc').read_text() + r"""
+ void SetVSyncImpl(bool)override;bool IsDisplayReadyForVideo(){return m_displayLifecycle.Ready()&&m_displayGeometryReady&&!m_delayDispReset&&CanRender();}bool aml_native_gui_needs_update(int){return false;}
+ static constexpr int VNC_GUI_READY=1;
+ static constexpr int MSG_NOSIGNAL=0;
+ int send(int,const int*,int,int){std::abort();}
+ uint64_t m_videoMuteHandoff{0};void MarkGuiDirty(){std::abort();}void PresentRenderImpl(bool);
 };
 """
 TESTS=r"""

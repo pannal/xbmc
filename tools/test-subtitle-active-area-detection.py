@@ -77,10 +77,16 @@ def source(aml=None):
     publication = scan.index('\n  if (source->nativeDV &&', final_start)
     # End at the enclosing scan scope before native publication, independent of comments.
     final = scan[final_start:scan.rindex('\n  }', final_start, publication)]
+    # Offline pixel tests exercise ordinary files without a native P8.1 tap.
+    if 'detect_native_fill_only(*source)' in final:
+        code += 'struct SelectPolicy { bool nativeP81=false, binding=false; };\n'
+        code += function(aml, 'static bool detect_native_fill_only(').replace('DetectSource&','SelectPolicy&') + '\n'
     code += 'bool Select(const uint16_t* samples_top,const uint16_t* samples_bottom,const uint16_t* samples_left,const uint16_t* samples_right,int validSamples,int lastWidth,int lastHeight,DetectResult& result,const bool* rejected=nullptr){\n'
     code += 'auto& state=s_detectState;bool known[7]{};const bool* samples_rejected=rejected?rejected:known;(void)samples_rejected;\n'
     if 'static bool detect_subtitle_consensus(' in aml:
         code += '(void)detect_subtitle_consensus;\n'
+    if 'detect_native_fill_only(*source)' in final:
+        code += 'SelectPolicy policy;auto* source=&policy;\n'
     code += 'constexpr int numSeeks=7;uint16_t detTop=0,detBottom=0,detLeft=0,detRight=0;{\n'
     if 'struct DetectSpatialSample' in aml:
         code += '(void)detect_tiered_consensus;constexpr bool spatialAccepted=false;constexpr bool spatialInvariant=false,authoredPositive=false;bool nativeHighConfidence=false;bool vertical_rejected[14]{},horizontal_rejected[14]{};DetectResult subtitleConsensus{};\n'

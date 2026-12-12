@@ -289,15 +289,19 @@ struct CApplicationPlayer {
 @ROUTER@
 constexpr int EXITCODE_QUIT=0,EXITCODE_POWERDOWN=1,EXITCODE_REBOOT=2;
 static int powerActions=0;
-struct PowerManager {void Powerdown(){++powerActions;} void Reboot(){++powerActions;}};
+struct PowerManager {bool Powerdown(){++powerActions;return true;} bool Reboot(){++powerActions;return true;}};
 struct CApplication {
  CApplicationPlayer player;bool m_bStop=false;std::optional<int> m_pendingStop;
  template<class T>T* GetComponent(){return &player;}
  bool IsStopPending() const;
+ std::atomic<int> watchdog{0};std::atomic<int>* m_shutdownWatchdogExitCode=&watchdog;
+ int m_ExitCode=0;
+ bool StopWithPowerAction(int);
  bool Stop(int exitCode){@STOP@m_bStop=true;return true;}
  void FrameMove(){player.ContinueClose();@FRAME@}
 } g_application;
 @PENDING@
+@POWER@
 // A Powerdown from a remote arrives in the first frame of the wait.
 static int frames=0;
 struct CallbackLoop {bool GetRenderGUI(){return true;}
@@ -320,6 +324,7 @@ struct WaitCondition {bool SuccessWaiting()const{return false;}};
 struct ProgressDialogHelper {
  enum wait_result {TimedOut,Canceled,Success};
  CGUIDialogProgress* m_dialog;
+ bool (*m_interrupt)()=nullptr;
  wait_result ShowAndWait(const WaitCondition&,unsigned,const std::string&);
 };
 @SHOW@
@@ -465,6 +470,8 @@ def main():
     shutdown = shutdown.replace('@STOP@', stop[stop.index('  if (m_pendingStop)'):stop.index('  CLog::Log')] +
                                 stop[stop.index('  const auto appPlayer = GetComponent<CApplicationPlayer>();'):
                                      stop.index('  // Safety net')])
+    power = function(app, 'bool CApplication::StopWithPowerAction(')
+    shutdown = shutdown.replace('@POWER@', power.replace('CServiceBroker::GetPowerManager()', 'PowerManager{}'))
     shutdown = shutdown.replace('@FRAME@', frame.replace('appPlayer->', 'player.').replace(
         'CServiceBroker::GetPowerManager()', 'PowerManager{}'))
     shutdown = shutdown.replace('@PENDING@', pending).replace('@LOOP@', function(windows, 'bool CGUIWindowManager::ProcessRenderLoop('))

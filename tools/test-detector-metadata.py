@@ -56,7 +56,7 @@ PREFIX = r'''
 #include <thread>
 #include <vector>
 using namespace std::chrono_literals;
-constexpr int DV_DETECT_RUNNING=0,DV_DETECT_SKIPPED=1,DV_DETECT_FAILED=2,DV_DETECT_TIMED_OUT=3,DV_DETECT_SKIP_IMAX=4,DV_DETECT_SKIP_NON16X9=5,LOGINFO=0,LOGWARNING=1,LOGDEBUG=2;
+constexpr int DV_DETECT_OK=6,DV_DETECT_RUNNING=0,DV_DETECT_SKIPPED=1,DV_DETECT_FAILED=2,DV_DETECT_TIMED_OUT=3,DV_DETECT_SKIP_IMAX=4,DV_DETECT_SKIP_NON16X9=5,LOGINFO=0,LOGWARNING=1,LOGDEBUG=2;
 constexpr int AVERROR_EXIT=-99,AVERROR_EOF=-1,AVSEEK_SIZE=0x10000,AVSEEK_FORCE=0x20000;
 constexpr int AVMEDIA_TYPE_VIDEO=1,AV_DISPOSITION_ATTACHED_PIC=1,AVFMTCTX_NOHEADER=1,AVFMT_FLAG_CUSTOM_IO=1,AVDISCARD_NONKEY=1,AVDISCARD_ALL=2,AVSEEK_FLAG_BACKWARD=1;
 constexpr int AV_PIX_FMT_YUV420P=0,AV_PIX_FMT_YUVJ420P=1,AV_PIX_FMT_YUV422P=2,AV_PIX_FMT_YUVJ422P=3,AV_PIX_FMT_YUV444P=4,AV_PIX_FMT_YUVJ444P=5,AV_PIX_FMT_NV12=6,AV_PIX_FMT_NV21=7,AV_PIX_FMT_YUV420P10LE=8,AV_PIX_FMT_P010LE=9;
@@ -64,7 +64,7 @@ struct CLog{template<class...T>static void Log(T...) {}};
 
 struct DetectResult{uint16_t top=0,bottom=0,left=0,right=0;bool highConfidence=false;};
 struct DetectSource{
- std::string path="fixture.mkv";int width=128,height=72;bool nativeDV=false,standalone=true;
+ std::string path="fixture.mkv";int width=128,height=72;bool nativeDV=false,standalone=true,subtitleOnly=false;
  int streamIndex=-1,codecHint=173,scannedWidth=0,scannedHeight=0,scannedStream=0,scannedCodec=0;bool uniqueStream=false;
  std::atomic<int>completedPositions{0},scanState{DV_DETECT_RUNNING};std::atomic<bool>timedOut{false};
  std::shared_ptr<DETECTOR_ADMISSION::PlaybackPolicy>policy=std::make_shared<DETECTOR_ADMISSION::PlaybackPolicy>(false,1);
@@ -73,6 +73,9 @@ struct DetectSource{
  std::shared_ptr<std::atomic<bool>>superseded=std::make_shared<std::atomic<bool>>(false);
  std::shared_ptr<const DetectResult> result,subtitleResult,retained,retainedSubtitle;
 };
+// File metadata fixtures have no live P8.1 tap or external binding.
+bool detect_native_fill_only(const DetectSource&){return false;}
+bool detect_native_result_enabled(const std::shared_ptr<DetectSource>& source){return source->nativeDV;}
 std::shared_ptr<DetectSource>s_detectSource;std::mutex s_detectSourceMutex;
 std::atomic<bool>s_detectThrottleActive=false,s_detectCacheStarved=false,s_detectStable=false;
 std::atomic<int>s_detectState=DV_DETECT_RUNNING;

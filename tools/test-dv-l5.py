@@ -38,7 +38,7 @@ def main():
     video_h = read("xbmc/cores/VideoPlayer/VideoPlayerVideo.h")
     frame = function(render, "void CRenderManager::UpdateGuiPresentationState(")
     policy = frame[frame.index("  const int subsSignalMode ="):
-                   frame.index("  m_playerPort->UpdateGuiRender", frame.index("  const int subsSignalMode ="))]
+                   frame.index("  bool drawGui = firstFrame", frame.index("  const int subsSignalMode ="))]
     # The GUI render pass must not overwrite the continuous policy with false.
     draw = function(render, "void CRenderManager::Render(")
     assert draw.count("aml_dv_set_subtitles(") == 1

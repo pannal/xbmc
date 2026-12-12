@@ -38,7 +38,7 @@ def harness(original_demux=None, original_output=None):
         'void SetPrerollTarget(', 'void CAMLCodec::SetPrerollTarget(')
     native += '\n' + aml['method']((original_output or VP / 'DVDCodecs/Video/AMLCodec.cpp').read_text())
     video = (VP / 'VideoPlayerVideo.cpp').read_text()
-    native += '\n' + aml['ADMISSION'].replace('@START@', extract(video, 'if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&')).replace(
+    native += '\n' + aml['ADMISSION'].replace('@START@', extract(video, 'bool CVideoPlayerVideo::OutputFrame(')).replace(
         '@OUTPUT@', extract(video, 'CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(').replace('#if defined(HAS_LIBAMCODEC)', '#if 1'))
     # Keep real native sentinel values across fixture boundaries. Undefine the
     # TimingConstants macros after its global include so fixture declarations

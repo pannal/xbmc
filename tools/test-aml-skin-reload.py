@@ -63,7 +63,8 @@ def main(negative_controls=False):
       OverlayBatch GetOverlays(int n){return slots[n];}
       void Flush(){for(auto& s:slots)s.clear();}''')
     picture = picture.replace('double GetClockSpeed() const {return 1;}', 'std::atomic<double> speed{1}; double GetClockSpeed() const {return speed;}')
-    code += picture + function(adapter, 'class CAMLPresenterSession\n') + ';\n'
+    code += picture + function(adapter, 'inline bool IsAMLTimedTextBatch(') + '\n'
+    code += function(adapter, 'class CAMLPresenterSession\n') + ';\n'
     code += BOUNDARIES + RENDERER
     for signature in ['void ResumeIndependentPresentation(', 'std::shared_ptr<CAMLCodec> PresenterCodec()',
                       'CVideoBuffer* PresentationBuffer(', 'int PreviousPts()']:
@@ -201,7 +202,7 @@ public:
   double m_presentpts=0;
   float m_fps=25;
   int m_latencyTweak=0,m_audioLatencyTweak=0,m_videoDelay=0;
-  struct {double pts=0;EFIELDSYNC presentfield=FS_NONE;EPRESENTMETHOD presentmethod=PRESENT_METHOD_SINGLE;AML_FRAME_L5::Bounds liveL5;} m_Queue[8];
+  struct {double pts=0;EFIELDSYNC presentfield=FS_NONE;EPRESENTMETHOD presentmethod=PRESENT_METHOD_SINGLE;AML_FRAME_L5::Bounds liveL5;bool timedText=false;} m_Queue[8];
   std::deque<int> m_free,m_queued,m_discard;
   OVERLAY::CRenderer m_overlays;
   struct {void Flush(){}} m_debugRenderer;

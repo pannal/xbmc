@@ -74,9 +74,14 @@ def program(baseline=False, revision=None):
                       'void CLanguageInvokerThread::OnStartup()', 'void CLanguageInvokerThread::Process()',
                       'void CLanguageInvokerThread::OnExit()', 'void CLanguageInvokerThread::OnException()']:
         code += function(lc, signature) + '\n'
-    for signature in ['void CLanguageInvokerThread::OnLaunchFailed()']:
+    for signature in ['void CLanguageInvokerThread::OnLaunchFailed()', 'bool CLanguageInvokerThread::Keeps(',
+                      'bool CLanguageInvokerThread::Reuseable(', 'bool CLanguageInvokerThread::Retired()']:
         if signature in lc:
             code += function(lc, signature) + '\n'
+    for signature in ['bool CScriptInvocationManager::OwnsClaim(', 'void CScriptInvocationManager::ReleaseLastInvokerThread()',
+                      'CLanguageInvokerThreadPtr CScriptInvocationManager::TakeReusableThread(']:
+        if signature in mc:
+            code += function(mc, signature) + '\n'
     for signature in ['CScriptInvocationManager::~CScriptInvocationManager()', 'void CScriptInvocationManager::Process()',
                       'void CScriptInvocationManager::Uninitialize()', 'int CScriptInvocationManager::GetReusablePluginHandle(',
                       'LanguageInvokerPtr CScriptInvocationManager::GetLanguageInvoker(',
@@ -93,6 +98,11 @@ def program(baseline=False, revision=None):
     for signature in ['void CScriptInvocationManager::RemoveFailedInvocation(', 'void CScriptInvocationManager::RemoveScriptPath(']:
         if signature in mc:
             code += function(mc, signature) + '\n'
+    # The thread constructor runs under the invoker mutex. Schedule the
+    # replacement after that mutex is released, before manager rollback.
+    code = code.replace('    RemoveFailedInvocation(invokerThread);',
+                        '    if(auto hook=std::exchange(beforeRollback,{}))hook();\n'
+                        '    RemoveFailedInvocation(invokerThread);')
     tests = TESTS
     if baseline:
         tests = tests.replace("auto completion=worker->m_future;", "auto completion=worker->m_future.share();")
@@ -195,7 +205,7 @@ using CCriticalSection=std::recursive_mutex;
 class ILanguageInvoker;class CScriptInvocationManager;
 namespace ADDON{struct IAddon{};using AddonPtr=std::shared_ptr<IAddon>;}
 std::atomic<int> failCode{0}, launches{0}, startupFailure{0};
-thread_local std::function<void()> beforeFailedLaunch,afterJoinUnlock;
+thread_local std::function<void()> beforeRollback,afterJoinUnlock;
 std::mutex logMutex;std::vector<std::string> messages;
 constexpr int LOGDEBUG=0,LOGERROR=1;
 template<class T>std::string Text(const T& value){return std::to_string(value);}
@@ -228,7 +238,6 @@ struct StringUtils{static void ToLower(std::string&){};};
 namespace KODI::TIME{template<class T>void Sleep(T value){std::this_thread::sleep_for(value);}}
 template<class...T>std::thread* LaunchThread(T&&...args){
  ++launches;if(int code=failCode.exchange(0)){
-  if(auto hook=std::exchange(beforeFailedLaunch,{}))hook();
   if(code==-1)throw std::bad_alloc();
   throw std::system_error(code,std::generic_category(),"injected launch");
  }
@@ -236,7 +245,6 @@ template<class...T>std::thread* LaunchThread(T&&...args){
 }
 template<class...T>std::shared_ptr<std::thread> LaunchSharedThread(T&&...args){
  ++launches;if(int code=failCode.exchange(0)){
-  if(auto hook=std::exchange(beforeFailedLaunch,{}))hook();
   if(code==-1)throw std::bad_alloc();
   throw std::system_error(code,std::generic_category(),"injected launch");
  }
@@ -270,10 +278,12 @@ struct Handler:ILanguageInvocationHandler{
  void OnExecutionEnded(ILanguageInvoker*)override{++ends;}
 };
 struct FakeInvoker:ILanguageInvoker{
- Handler& handler;std::atomic<int> ready{0};
+ Handler& handler;std::atomic<int> ready{0};bool block=false;CEvent entered,proceed;
  explicit FakeInvoker(Handler& h):ILanguageInvoker(&h),handler(h){}
  bool execute(const std::string&,const std::vector<std::string>&)override{
-  setState(InvokerStateRunning);++handler.executions;setState(InvokerStateScriptDone);++ready;return true;
+  setState(InvokerStateRunning);++handler.executions;
+  if(block){entered.Set();assert(proceed.Wait(2s));}
+  setState(InvokerStateScriptDone);++ready;return true;
  }
  bool stop(bool)override{return true;}
  void onExecutionDone()override{setState(InvokerStateExecutionDone);ILanguageInvoker::onExecutionDone();}
@@ -330,6 +340,8 @@ void OptionalStartupFailure(){
   auto live=std::static_pointer_cast<FakeInvoker>(thread->GetInvoker());
   Await([&]{return live->ready==1;});{std::lock_guard<std::mutex> lock(thread->m_mutex);}
   thread->Stop(true);
+  manager.Process();
+  assert(manager.GetReusablePluginHandle("startup.py")==-1);
   startupFailure=failure;assert(manager.ExecuteAsync("startup.py",live)==-1);
   assert(startupFailure==0&&live->GetState()==InvokerStateFailed);
   assert(!manager.m_lastInvokerThread&&manager.m_scripts.empty()&&manager.m_scriptPaths.empty());
@@ -377,13 +389,13 @@ void SuccessReuse(){
  auto invoker=std::static_pointer_cast<FakeInvoker>(thread->GetInvoker());
  Await([&]{return invoker->ready==1;});{std::lock_guard<std::mutex> lock(thread->m_mutex);}
  assert(manager.GetReusablePluginHandle("reused.py")==44);
- auto reused=manager.GetLanguageInvoker("reused.py");assert(reused==invoker);
- assert(manager.ExecuteAsync("reused.py",reused,{}, {},true,44)==id);
+ assert(manager.ExecuteAsync("reused.py",ADDON::AddonPtr(),{},true,44)==id);
+ auto reused=invoker;
  Await([&]{return invoker->ready==2;});{std::lock_guard<std::mutex> lock(thread->m_mutex);}
  assert(launches==before+1&&handler.starts==2&&handler.executions==2);
  thread->Stop(true);assert(!thread->CThread::IsRunning());
- // Explicit invoker overload can enter its existing cached-thread branch even
- // after that native thread retired. A failed restart must clean this branch too.
+ // Retire the completed registration and its reusable handle before relaunch.
+ manager.Process();assert(manager.GetReusablePluginHandle("reused.py")==-1);
  failCode=11;assert(manager.ExecuteAsync("reused.py",reused)==-1);
  assert(!manager.m_lastInvokerThread&&manager.m_scripts.empty()&&manager.m_scriptPaths.empty());
  assert(reused->GetState()==InvokerStateFailed);
@@ -404,17 +416,21 @@ void PathRetirement(){
  auto first=manager.ExecuteAsync("shared.py",std::make_shared<FakeInvoker>(handler),{}, {},true);
  auto firstThread=manager.m_lastInvokerThread;auto firstInvoker=std::static_pointer_cast<FakeInvoker>(firstThread->GetInvoker());
  Await([&]{return firstInvoker->ready==1;});{std::lock_guard<std::mutex> lock(firstThread->m_mutex);}
- auto second=manager.ExecuteAsync("shared.py",std::make_shared<FakeInvoker>(handler),{}, {},true);
- auto secondThread=manager.m_lastInvokerThread;auto secondInvoker=std::static_pointer_cast<FakeInvoker>(secondThread->GetInvoker());
- Await([&]{return secondInvoker->ready==1;});{std::lock_guard<std::mutex> lock(secondThread->m_mutex);}
+ // Keep the second invocation alive until path reassignment is observed.
+ auto secondInvoker=std::make_shared<FakeInvoker>(handler);
+ secondInvoker->block=true;
+ auto second=manager.ExecuteAsync("shared.py",secondInvoker,{}, {},true);
+ auto secondThread=manager.m_scripts.at(second).thread;
+ assert(secondInvoker->entered.Wait(1s));
  assert(first!=second);firstThread->Stop(true);manager.Process();
  assert(manager.IsRunning(second)&&manager.IsRunning("shared.py")&&manager.m_scriptPaths.at("shared.py")==second);
+ secondInvoker->proceed.Set();Await([&]{return !manager.IsRunning(second);});
  secondThread->Stop(true);manager.Process();
 }
 void ReentrantFailure(){
  Handler handler;CScriptInvocationManager manager;Setup(manager,handler);
  int later=-1;CLanguageInvokerThreadPtr retained;
- beforeFailedLaunch=[&]{
+ beforeRollback=[&]{
   later=manager.ExecuteAsync("overlap.py",std::make_shared<FakeInvoker>(handler),{}, {},true,91);
   retained=manager.m_lastInvokerThread;
  };

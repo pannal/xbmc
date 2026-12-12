@@ -41,13 +41,14 @@ static RecordingWorker s_detectWorker;
     code += r'''
 enum class StreamHdrType {HDR_TYPE_NONE};
 template<typename Hints>
-unsigned int RequestLiveHEVCBorders(const Hints&, StreamHdrType, bool, bool, bool) {return 0;}
+unsigned int RequestLiveDecoderBorders(const Hints&, StreamHdrType, bool, bool, bool, bool, bool) {return 0;}
+constexpr int VFORMAT_H264=1,STREAM_TYPE_FRAME=1;
 struct Hardware {
  struct Hints{int width,height;double aspect;struct{int dv_profile=8;}dovi;std::shared_ptr<const void> subtitleProbeSource;};
  Hints hints;Hints& m_hints=hints;
  StreamHdrType m_originalSourceHdrType=StreamHdrType::HDR_TYPE_NONE;
  std::shared_ptr<const void> m_dvSession;
- struct {unsigned int liveBorderToken=0;bool liveFrameL5=false;bool originalP81=false;} privateData;
+ struct {unsigned int liveBorderToken=0;bool liveFrameL5=false;bool originalP81=false,liveFELWithL5Scan=false;int video_format=0;struct{int dec_mode=0;}gcodec;} privateData;
  decltype(privateData)* am_private=&privateData;
  struct{double dar=0.0;void SetVideoDAR(double value){dar=value;}}m_processInfo;
  Hardware(int w,int h,double dar,const std::shared_ptr<const void>& selected):hints{w,h,dar,{},selected}{}

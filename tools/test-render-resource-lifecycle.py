@@ -147,6 +147,7 @@ using CDirtyRegion=int;
 using CDirtyRegionList=std::vector<int>;
 struct CEGLContextUtils
 {
+  void CloseTextureUploadContext(){}
   int display=1,context=1,surface=1;bool bindSucceeds=true;
   int GetEGLDisplay()const{return display;}
   int GetEGLContext()const{return context;}
@@ -237,6 +238,10 @@ public:
   void CancelGuiComposite();bool SetFullScreen(bool,RESOLUTION_INFO&,bool);
   bool ResizeWindow(int,int,int,int);
   bool ResetRenderSystem(int,int);
+''' + (ROOT / 'tools/aml-linear-display.inc').read_text() + r'''
+  uint64_t m_videoMuteHandoff=0;
+  struct Mute { void CancelHandoff(){} uint64_t HandoffGeneration(){return 0;} };
+  Mute aml_video_mute_controller(){return {};}
   bool PrepareForShutdown();bool RetireNativeTransactions(){return true;}
   // Native presentation admission and display diagnostics are fixture boundaries.
   void SetNativeGuiWait(bool){}
