@@ -11,6 +11,7 @@
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 
 #include <cassert>
+#include <cstdint>
 #include <list>
 #include <map>
 #include <memory>
@@ -265,6 +266,29 @@ public:
    * \return Returns true on success, else false.
    */
   virtual bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) { return false; }
+
+  /*!
+   * \brief Start the passthrough startup prime before the media is opened
+   *
+   * Uses the silence saved by an earlier play of the same item (key), or the first one saved
+   * for the library's audio codec and channel count. The prime continues when the opened
+   * stream matches it and is replaced otherwise. Does nothing unless the startup prime
+   * setting is on.
+   *
+   * \return generation of this playback's early prime, for CancelEarlyPrime(); 0 if none
+   */
+  virtual uint64_t EarlyPrime(const std::string& key, const std::string& codec, int channels)
+  {
+    return 0;
+  }
+
+  /*!
+   * \brief End an early prime that no stream took over (failed open, stop, no audio)
+   *
+   * Ignored unless generation is the one EarlyPrime() returned for the latest early prime,
+   * so a stopping playback cannot cancel the next one's.
+   */
+  virtual void CancelEarlyPrime(uint64_t generation) {}
 
 private:
   friend class IAEStreamDeleter;
