@@ -21,10 +21,12 @@
 #include "guilib/StereoscopicsManager.h"
 #include "music/MusicDatabase.h"
 #include "music/tags/MusicInfoTag.h"
+#include "profiles/ProfileManager.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingUtils.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/JobManager.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
@@ -69,6 +71,82 @@ void CVideoThumbLoader::OnLoaderFinish()
 
 namespace
 {
+bool ExtractStreamDetails(CFileItem& item)
+{
+  CLog::LogF(LOGDEBUG, "trying to extract filestream details from video file {}",
+             CURL::GetRedacted(item.GetPath()));
+  return CDVDFileInfo::GetFileStreamDetails(&item);
+}
+
+// The GUI item and its loader can both be gone by the time playback stops.
+// Keep the database path separate from the resolved playback URL.
+class CStreamDetailsJob final : public CJob
+{
+public:
+  explicit CStreamDetailsJob(const CFileItem& item)
+    : m_profileId(
+          CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetCurrentProfileId()),
+      m_path(item.HasVideoInfoTag() && !item.GetVideoInfoTag()->m_strFileNameAndPath.empty()
+                 ? item.GetVideoInfoTag()->m_strFileNameAndPath
+                 : item.GetPath()),
+      m_fileId(item.HasVideoInfoTag() ? item.GetVideoInfoTag()->m_iFileId : -1),
+      m_item(item)
+  {
+  }
+
+  bool operator==(const CJob* job) const override
+  {
+    const auto* other = dynamic_cast<const CStreamDetailsJob*>(job);
+    return other && m_profileId == other->m_profileId && m_path == other->m_path &&
+           m_fileId == other->m_fileId;
+  }
+
+  bool DoWork() override
+  {
+    if (!CanRun())
+      return false;
+
+    CVideoDatabase db;
+    if (!db.Open() || !NeedsDetails(db))
+      return false;
+
+    if (!ExtractStreamDetails(m_item) || !CanRun())
+      return false;
+
+    // A library scan can finish during the probe. Never replace its stream
+    // details, or write a stale copy of the item's art and other fields.
+    db.BeginTransaction();
+    if (NeedsDetails(db))
+      db.SetStreamDetailsForFile(m_item.GetVideoInfoTag()->m_streamDetails, m_path);
+    return db.CommitTransaction();
+  }
+
+private:
+  bool CanRun() const
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent();
+    const auto& profile = settings->GetProfileManager()->GetCurrentProfile();
+    return !ShouldCancel(0, 0) && profile.getId() == m_profileId && profile.canWriteDatabases() &&
+           settings->GetSettings()->GetBool(CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS);
+  }
+
+  bool NeedsDetails(CVideoDatabase& db) const
+  {
+    CFileItem stored(m_path, false);
+    if (db.GetStreamDetails(stored))
+      return false;
+
+    // A removed or replaced library file must not be recreated by an old job.
+    return m_fileId < 0 ||
+           (stored.HasVideoInfoTag() && stored.GetVideoInfoTag()->m_iFileId == m_fileId);
+  }
+
+  const int m_profileId;
+  const std::string m_path;
+  const int m_fileId;
+  CFileItem m_item;
+};
+
 std::vector<std::string> GetSettingListAsString(const std::string& settingID)
 {
   std::vector<CVariant> values =
@@ -172,6 +250,12 @@ bool CVideoThumbLoader::LoadItem(CFileItem* pItem)
   return result;
 }
 
+void CVideoThumbLoader::LoadItemForPlayback(CFileItem& item, CJobQueue& jobs)
+{
+  LoadItemCached(&item);
+  LoadItemLookup(&item, &jobs);
+}
+
 bool CVideoThumbLoader::LoadItemCached(CFileItem* pItem)
 {
   if (pItem->m_bIsShareOrDrive
@@ -233,6 +317,11 @@ bool CVideoThumbLoader::LoadItemCached(CFileItem* pItem)
 }
 
 bool CVideoThumbLoader::LoadItemLookup(CFileItem* pItem)
+{
+  return LoadItemLookup(pItem, nullptr);
+}
+
+bool CVideoThumbLoader::LoadItemLookup(CFileItem* pItem, CJobQueue* jobs)
 {
   if (pItem->m_bIsShareOrDrive || pItem->IsParentFolder() || pItem->GetPath() == "add")
     return false;
@@ -313,16 +402,15 @@ bool CVideoThumbLoader::LoadItemLookup(CFileItem* pItem)
       }
     }
 
-    // flag extraction mostly for non-library items - should end up somewhere else,
-    // like a VideoInfoLoader if it existed
+    // Extracting flags can seek and software-decode a UHD frame for DV or HDR10+.
+    // Playback needs the GUI thread free to retire the previous renderer.
     if (settings->GetBool(CSettings::SETTING_MYVIDEOS_EXTRACTFLAGS) &&
         CDVDFileInfo::CanExtract(*pItem) &&
         (!pItem->HasVideoInfoTag() || !pItem->GetVideoInfoTag()->HasStreamDetails()))
     {
-      // No tag or no details set, so extract them
-      CLog::LogF(LOGDEBUG, "trying to extract filestream details from video file {}",
-                 CURL::GetRedacted(pItem->GetPath()));
-      if (CDVDFileInfo::GetFileStreamDetails(pItem))
+      if (jobs)
+        jobs->AddJob(new CStreamDetailsJob(*pItem));
+      else if (ExtractStreamDetails(*pItem))
       {
         CVideoInfoTag* info = pItem->GetVideoInfoTag();
         m_videoDatabase->BeginTransaction();
