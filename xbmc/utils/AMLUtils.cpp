@@ -1522,6 +1522,161 @@ void aml_apply_hdr10_metadata_limits()
   CSysfsPath("/sys/module/hdmitx20/parameters/xbmc_hdr10_max_cll_override").Set(maxCll);
 }
 
+static const char* const AML_NATIVE_HDR_MUTE_BYPASS =
+    "/sys/class/amhdmitx/amhdmitx0/native_hdr_mute_bypass";
+static const char* const AML_SDR_BT2020_OUT = "/sys/module/am_vecm/parameters/sdr_bt2020_out";
+static const char* const AML_HDR_PREARM = "/sys/class/amhdmitx/amhdmitx0/hdr_prearm";
+static const char* const AML_SEAMLESS_MODE_REFRESH =
+    "/sys/class/amhdmitx/amhdmitx0/seamless_mode_refresh";
+
+bool aml_hdr10_seamless_transitions_supported()
+{
+  return CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Exists();
+}
+
+bool aml_sdr_bt2020_out_supported()
+{
+  return aml_hdr10_seamless_transitions_supported() && CSysfsPath(AML_SDR_BT2020_OUT).Exists();
+}
+
+// Writes value unless the node already holds it, so repeated Setup() calls leave the kernel
+// alone. Returns false if the write failed.
+static bool aml_seamless_set(const char* path, int value)
+{
+  CSysfsPath node(path);
+  if (!node.Exists())
+    return false;
+  const std::optional<int> current = node.Get<int>();
+  if (current && *current == value)
+    return true;
+  try
+  {
+    node.Set(value);
+    return true;
+  }
+  catch (const std::exception& e)
+  {
+    CLog::Log(LOGERROR, "aml_apply_hdr10_seamless_transitions: {}", e.what());
+    return false;
+  }
+}
+
+void aml_apply_hdr10_seamless_transitions()
+{
+  if (!aml_hdr10_seamless_transitions_supported())
+    return;
+
+  // The kernel only skips the mute when transport is unchanged and the target is plain HDR10.
+  // Opt-in BT.2020 SDR output keeps colourimetry fixed across SDR/HDR10 changes, which also
+  // makes the HDR10 exit native. Enable order: bypass, BT.2020 SDR, same-mode gate; disable
+  // is a best-effort reverse-order cleanup that continues after a failed step.
+  const bool enabled = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS);
+  const bool bt2020 =
+      enabled && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020);
+  if (enabled)
+  {
+    if (!aml_seamless_set(AML_NATIVE_HDR_MUTE_BYPASS, 1))
+      return;
+    if (CSysfsPath(AML_SDR_BT2020_OUT).Exists())
+      aml_seamless_set(AML_SDR_BT2020_OUT, bt2020 ? 1 : 0);
+    if (CSysfsPath(AML_SEAMLESS_MODE_REFRESH).Exists())
+      aml_seamless_set(AML_SEAMLESS_MODE_REFRESH, 1);
+  }
+  else
+  {
+    // Keep going after a failed step so as much as possible ends up off.
+    if (CSysfsPath(AML_SEAMLESS_MODE_REFRESH).Exists())
+      aml_seamless_set(AML_SEAMLESS_MODE_REFRESH, 0);
+    // A pre-arm needs the bypass, so there is nothing to cancel while it is off.
+    if (CSysfsPath(AML_NATIVE_HDR_MUTE_BYPASS).Get<int>().value_or(1) != 0)
+      aml_hdr10_prearm_cancel();
+    if (CSysfsPath(AML_SDR_BT2020_OUT).Exists())
+      aml_seamless_set(AML_SDR_BT2020_OUT, 0);
+    aml_seamless_set(AML_NATIVE_HDR_MUTE_BYPASS, 0);
+  }
+}
+
+// Stream changes open the next decoder before closing the previous one, so only the latest
+// HDR10 opener owns (and may cancel) the single kernel pre-arm.
+static std::atomic<uint64_t> s_hdrPrearmOwner{0};
+static std::atomic<uint64_t> s_hdrPrearmTokens{0};
+// Makes each arm or cancel write and its ownership update one step, so a stale
+// owner's cancel can't land between a new arm and its takeover. Leaf lock.
+static std::mutex s_hdrPrearmMutex;
+
+static void aml_hdr10_prearm_cancel_locked()
+{
+  s_hdrPrearmOwner.store(0);
+  // Idle or already released pre-arms ignore cancel; failure must not break playback teardown.
+  std::ofstream file(AML_HDR_PREARM);
+  if (file)
+    file << 0;
+}
+
+bool aml_hdr10_prearm_plain_route(StreamHdrType hdrType)
+{
+  // DV output (On demand engages it only after Open), VS10 conversion and HDR10+ to DV P8.1
+  // conversion never send the plain HDR10 packet that releases a pre-arm.
+  if (aml_is_dv_enable())
+    return false;
+  if (!aml_dolby_vision_enabled())
+    return true;
+  return hdrType == StreamHdrType::HDR_TYPE_HDR10 &&
+         aml_vs10_by_setting(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10) >=
+             DOLBY_VISION_OUTPUT_MODE_BYPASS &&
+         aml_vs10_by_setting(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS) >=
+             DOLBY_VISION_OUTPUT_MODE_BYPASS &&
+         !settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_CONVERT);
+}
+
+bool aml_hdr10_prearm_enabled()
+{
+  // The kernel only pre-arms from the BT.2020 SDR output, so skip the write without it.
+  return settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS) &&
+         settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020) &&
+         CSysfsPath(AML_HDR_PREARM).Exists();
+}
+
+uint64_t aml_hdr10_prearm()
+{
+  if (!aml_hdr10_prearm_enabled())
+    return 0;
+
+  // The kernel rejects (EAGAIN) unless the current output is eligible for a native HDR10 entry;
+  // rejection is a normal fallback to the existing entry path, so don't log it as an error.
+  std::lock_guard<std::mutex> lock(s_hdrPrearmMutex);
+  std::ofstream file(AML_HDR_PREARM);
+  file << 1;
+  file.close();
+  const bool armed = static_cast<bool>(file);
+  // A rejection while the previous decoder still owns a pre-arm (pending, or already released
+  // or idle, where cancel is a no-op) takes that ownership over instead of letting its close
+  // return the output to SDR under this stream.
+  const bool held = s_hdrPrearmOwner.load() != 0;
+  CLog::Log(LOGINFO, "aml_hdr10_prearm: {}",
+            armed ? "armed" : (held ? "taken over" : "not eligible"));
+  if (!armed && !held)
+    return 0;
+  const uint64_t token = s_hdrPrearmTokens.fetch_add(1) + 1;
+  s_hdrPrearmOwner.store(token);
+  return token;
+}
+
+void aml_hdr10_prearm_cancel(uint64_t token)
+{
+  if (!token)
+    return;
+  std::lock_guard<std::mutex> lock(s_hdrPrearmMutex);
+  if (s_hdrPrearmOwner.compare_exchange_strong(token, 0))
+    aml_hdr10_prearm_cancel_locked();
+}
+
+void aml_hdr10_prearm_cancel()
+{
+  std::lock_guard<std::mutex> lock(s_hdrPrearmMutex);
+  aml_hdr10_prearm_cancel_locked();
+}
+
 void aml_dv_send_hdr10_data()
 {
   HDRStaticMetadataInfo hdrStaticMetadataInfo;
