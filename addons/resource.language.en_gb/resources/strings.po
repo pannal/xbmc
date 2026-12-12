@@ -27499,6 +27499,27 @@ msgctxt "#60627"
 msgid "For Player-Led output on projectors whose automatic dynamic-range detection flip-flops between SDR and HDR. Re-applies the Dolby Vision / VS10 output after the resolution switches at playback start (the same effect as manually toggling the VS10 mode). May cause a brief blip at playback start, so leave this off unless you actually see SDR/HDR flickering."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#60628"
+msgid "Seamless SDR/HDR10 switching"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60629"
+msgid "Experimental. Avoids display resyncs when switching between SDR and HDR10 at the same resolution, refresh rate and colour format: the HDR10 change is sent without the usual HDMI mute, and a display mode change that keeps the same HDMI timing updates the infoframes instead of resetting the link. Only the mute bypass is limited to plain HDR10 (or a Dolby Vision base layer when Dolby Vision output is off); HDR10+, HLG and Dolby Vision changes are still muted. The infoframe update applies to all output, including Dolby Vision and the mode re-applies Kodi itself makes. Turn off if the display fails to enter or leave HDR, or the picture is corrupted."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60656"
+msgid "Send SDR as BT.2020"
+msgstr ""
+
+#. Help text for setting "Send SDR as BT.2020" of label #60656
+#: system/settings/settings.xml
+msgctxt "#60657"
+msgid "Sends SDR video and menus with BT.2020 colour signalling (colour-converted, so they should look unchanged) on displays that accept HDR10 and BT.2020. The colour signalling then stays the same between SDR and HDR10, so returning from HDR10 to SDR can also avoid a display resync, and HDR10 is signalled while the video loads so the display can switch before the picture appears (not when the display mode changes for playback, during a codec change within a stream, when another video is started during playback, or on HDR10+ displays). Some displays show SDR with wrong colours this way; leave off unless switching between SDR and HDR10 still causes a resync."
+msgstr ""
+
 #. "Dolby Vision HDR Bypass"
 #: system/settings/settings.xml
 msgctxt "#60644"

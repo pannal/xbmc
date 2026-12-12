@@ -28,8 +28,49 @@
 #include "settings/lib/Setting.h"
 #include "settings/lib/SettingsManager.h"
 #include "threads/Thread.h"
+#include "windowing/GraphicContext.h"
+#include "windowing/Resolution.h"
+#include "windowing/WinSystem.h"
 
 #define __MODULE_NAME__ "DVDVideoCodecAmlogic"
+
+// Opened codec instances; another one is still open during an in-stream codec change.
+static std::atomic<int> s_openCodecs{0};
+
+// HDR10+ displays skip pre-arm. An unreadable capability skips it too.
+static bool prearm_hdr10plus_display()
+{
+  try
+  {
+    return aml_display_support_hdr10plus();
+  }
+  catch (const std::exception& e)
+  {
+    CLog::Log(LOGWARNING, "{}: hdr_cap unreadable, no HDR10 pre-arm: {}", __MODULE_NAME__,
+              e.what());
+    return true;
+  }
+}
+
+// Whether playback is expected to keep the current output mode. A later refresh-rate or
+// resolution switch cancels a pre-arm, so skip it when the target is different or unknown.
+static bool prearm_output_mode_kept(const CDVDStreamInfo& hints)
+{
+  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+          CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) == ADJUST_REFRESHRATE_OFF)
+    return true;
+  if (hints.fpsrate <= 0 || hints.fpsscale <= 0 || hints.width <= 0 || hints.height <= 0)
+    return false;
+  const auto winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem)
+    return false;
+  const RESOLUTION current = winSystem->GetGfxContext().GetVideoResolution();
+  if (current == RES_INVALID)
+    return false;
+  const float fps = static_cast<float>(hints.fpsrate) / static_cast<float>(hints.fpsscale);
+  return CResolutionUtils::ChooseBestResolution(fps, hints.width, hints.height,
+                                                !hints.stereo_mode.empty()) == current;
+}
 
 CAMLVideoBufferPool::~CAMLVideoBufferPool()
 {
@@ -845,6 +886,27 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
 
   m_has_keyframe = false;
 
+  // Signal plain HDR10 (including a DV base layer played without DV) while the stream loads,
+  // so the display finishes its HDR switch behind black instead of over the first frames.
+  // Skipped while another codec is open (in-stream change: its frames are still shown; also
+  // a new video started during playback, as the player opens it before closing the old one),
+  // on HDR10+ displays (HDR10+ is only detected in the stream later) and when the output mode
+  // will change.
+  if (m_hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 &&
+      m_hints.colorPrimaries == AVCOL_PRI_BT2020 &&
+      (m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+       m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION) &&
+      aml_hdr10_prearm_enabled() && s_openCodecs.load() == 0 &&
+      !prearm_hdr10plus_display() && prearm_output_mode_kept(m_hints) &&
+      aml_hdr10_prearm_plain_route(m_hints.hdrType))
+    m_hdrPrearm = aml_hdr10_prearm();
+
+  if (!m_countedOpen)
+  {
+    ++s_openCodecs;
+    m_countedOpen = true;
+  }
+
   CLog::Log(LOGINFO, "{}: Opened Amlogic Codec", __MODULE_NAME__);
   return true;
 FAIL:
@@ -855,6 +917,19 @@ FAIL:
 void CDVDVideoCodecAmlogic::Close(void)
 {
   CLog::Log(LOGINFO, "{}::{}", __MODULE_NAME__, __FUNCTION__);
+
+  if (m_countedOpen)
+  {
+    --s_openCodecs;
+    m_countedOpen = false;
+  }
+
+  // A pre-arm that never saw video returns the output to SDR; a released one ignores this.
+  if (m_hdrPrearm)
+  {
+    aml_hdr10_prearm_cancel(m_hdrPrearm);
+    m_hdrPrearm = 0;
+  }
 
   auto restore = [this] {
     // Keep the original order under admission, including synchronous settings
