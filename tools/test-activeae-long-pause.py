@@ -302,6 +302,21 @@ int main(){
         "@PAUSE@", pause).replace("@RESUME@", resume).replace("@FREE@", free)
 
 
+def with_queued_audio(source, sink):
+    # The keep-alive drain change tracks queued real audio in the sink state machine and gets
+    # the written delay from OutputSamples; give the stub the real header-only tracker.
+    if "m_queuedAudio" not in sink:
+        return source
+    tracker = (ROOT / "xbmc/cores/AudioEngine/Utils/AEQueuedAudioTracker.h").read_text()
+    stub = "struct CActiveAESink {\n"
+    output = "  unsigned int OutputSamples(CSampleBuffer* sample) {\n"
+    assert stub in source and output in source
+    source = source.replace(stub, tracker.replace("#pragma once", "") + stub +
+                            "  CAEQueuedAudioTracker m_queuedAudio;\n", 1)
+    return source.replace(output, "  unsigned int OutputSamples(CSampleBuffer* sample, "
+                          "double* delaySeconds = nullptr) {\n    if(delaySeconds)*delaySeconds=.02;\n", 1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--negative-control", action="store_true")
@@ -344,7 +359,7 @@ def main():
             if name != "production":
                 assert impl != sink or ae_impl != engine, name
             source, binary = root / (name + ".cpp"), root / name
-            source.write_text(harness(impl, ae_impl))
+            source.write_text(with_queued_audio(harness(impl, ae_impl), impl))
             subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                             "-fsanitize=address,undefined", "-fno-pie", "-no-pie",
                             str(source), "-o", str(binary)], check=True)

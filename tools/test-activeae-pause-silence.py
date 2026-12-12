@@ -119,6 +119,22 @@ def read_sources():
     return {name: path.read_text(encoding="utf-8") for name, path in SOURCES.items()}
 
 
+def with_queued_audio(driver, sink, work):
+    # The keep-alive drain change reports the written delay and tracks keep-alive silence;
+    # match that signature and give the stub sink the real header-only tracker.
+    if "double* delaySeconds)" not in sink.split("\n", 1)[0]:
+        return driver
+    tracker = "AEQueuedAudioTracker.h"
+    (work / tracker).write_text((UTILS / tracker).read_text(encoding="utf-8"), encoding="utf-8")
+    stub = "struct CActiveAESink\n{\n"
+    output = "  unsigned int OutputSamples(CSampleBuffer* samples);\n"
+    assert stub in driver and output in driver
+    driver = driver.replace(stub, f'#include "{tracker}"\n' + stub +
+                            "  CSampleBuffer m_sampleOfSilence;\n  CAEQueuedAudioTracker m_queuedAudio;\n", 1)
+    return driver.replace(output, "  unsigned int OutputSamples(CSampleBuffer* samples, "
+                          "double* delaySeconds = nullptr);\n", 1)
+
+
 def build(files, directory, sanitize):
     work = pathlib.Path(directory)
     (work / "utils").mkdir()
@@ -135,7 +151,8 @@ def build(files, directory, sanitize):
           STREAM_INFO_H + block(files["AEStreamInfo.h"], "class CAEStreamInfo\n{") + ";\n")
     sink = "\n\n".join(block(files["ActiveAESink.cpp"], marker) for marker in SINK_FUNCTIONS)
     duration = block(files["AEStreamInfo.cpp"], "double CAEStreamInfo::GetDuration() const")
-    write("main.cpp", DRIVER.replace("@GET_DURATION@", duration).replace("@SINK@", sink))
+    write("main.cpp", with_queued_audio(
+        DRIVER.replace("@GET_DURATION@", duration).replace("@SINK@", sink), sink, work))
     command = ["g++", "-std=c++17", "-O1", "-g", "-DTARGET_POSIX", f"-I{work}"]
     if sanitize:
         command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
