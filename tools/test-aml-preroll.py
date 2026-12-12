@@ -59,12 +59,12 @@ constexpr int MIN_DECODER_VIDEO_RATE = 1, MAX_DECODER_VIDEO_RATE = 96000;
 constexpr int LOGERROR = 1, LOGWARNING = 2, LOGDEBUG = 3, LOGVIDEO = 4;
 int errors=0;
 struct CLog { template<typename... T> static void Log(int level,T&&...) {if(level==LOGERROR) ++errors;} };
-enum class MPEG2OutputMode { UNKNOWN, INTERLACED_FIELD, PROGRESSIVE };
+#include "cores/VideoPlayer/MPEG2Cadence.h"
 struct VideoPicture
 {
   int iFlags = 0, amlFrameL5 = 0;
   MPEG2OutputMode mpeg2OutputMode = MPEG2OutputMode::UNKNOWN;
-  double iDuration = 0, dts = DVD_NOPTS_VALUE, pts = DVD_NOPTS_VALUE;
+  double iDuration = 0, iRepeatPicture = 0, dts = DVD_NOPTS_VALUE, pts = DVD_NOPTS_VALUE;
   std::shared_ptr<const void> amlDVSession;
   std::string stereoMode;
 };
@@ -176,7 +176,11 @@ enum class EINTERLACEMETHOD {VS_INTERLACEMETHOD_NONE};
 struct SStartMsg {std::shared_ptr<const void> subtitleProbeSource;uint64_t epoch=0;int player=0;double cachetime=0,cachetotal=0,timestamp=0;};
 struct CDVDMsg {enum {PLAYER_AVCHANGE,PLAYER_STARTED};explicit CDVDMsg(int){}virtual ~CDVDMsg()=default;};
 template<class T>struct CDVDMsgType:CDVDMsg {T value;CDVDMsgType(int t,T v):CDVDMsg(t),value(v){}};
-struct CSysfsPath {explicit CSysfsPath(const char*){}bool Exists(){return false;}};
+struct CSysfsPath {
+  static inline bool deinterlacer=false;
+  explicit CSysfsPath(const char*){}
+  bool Exists(){return deinterlacer;}
+};
 struct IDVDStreamPlayer {enum ESyncState {SYNC_STARTING,SYNC_WAITSYNC,SYNC_INSYNC};};
 struct CRenderManager {
   struct BufferReservation {};
@@ -185,13 +189,16 @@ struct CRenderManager {
   auto Configure(const VideoPicture&,float,int,int,unsigned){return status;}
   int WaitForBuffer(BufferReservation&,bool&,std::chrono::milliseconds){++waits;return capacity;}
   bool AddVideoPicture(BufferReservation&,const VideoPicture&,int,bool&,EINTERLACEMETHOD,bool){++published;return true;}
-  double GetDelay(){return 0;}
+  int delay=0;
+  int GetDelay(){return delay;}
 };
 struct CVideoPlayerVideo:IDVDStreamPlayer {
   enum EOutputState {OUTPUT_NORMAL,OUTPUT_AGAIN,OUTPUT_ABORT,OUTPUT_DROPPED};
   bool m_bAbortOutput=false,m_bFpsInvalid=false,m_stalled=false;
   double m_fFrameRate=24000./1001.;int m_speed=1000;
   uint64_t m_syncEpoch=7;ESyncState m_syncState=SYNC_STARTING;
+  enum class DrainKind {NONE, STREAM_CHANGE};
+  struct {DrainKind kind=DrainKind::NONE;} m_drain;
   VideoPicture m_picture;
   bool m_bStop=false;
   std::atomic<uint64_t> m_syncRequest{7};
@@ -203,7 +210,8 @@ struct CVideoPlayerVideo:IDVDStreamPlayer {
     std::string stereo;
     struct Settings {int m_Orientation=0;EINTERLACEMETHOD m_InterlaceMethod=EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE;} settings;
     std::string GetVideoStereoMode(){return stereo;}void SetVideoStereoMode(std::string v){stereo=v;}
-    bool GetVideoInterlaced(){return false;}bool IsVideoHwDecoder(){return true;}
+    bool interlaced=false,hardware=true;
+    bool GetVideoInterlaced(){return interlaced;}bool IsVideoHwDecoder(){return hardware;}
     Settings& GetVideoSettings(){return settings;}
     bool Supports(EINTERLACEMETHOD){return true;}
     EINTERLACEMETHOD GetDeinterlacingMethodDefault(){return EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE;}
@@ -333,6 +341,20 @@ int main(int argc, char**)
     activeAreaPending=false;activeAreaHeld=false;
     using Status=CRenderLifecycle::Status;
     const auto previousErrors=errors;
+    {
+      CVideoPlayerVideo replacement;
+      double frametime=0;
+      replacement.m_drain.kind=CVideoPlayerVideo::DrainKind::STREAM_CHANGE;
+      replacement.m_renderManager.status=Status::PENDING;
+      assert(replacement.OutputFrame(frametime,{5000000,true}));
+      replacement.m_renderManager.status=Status::COMPLETED;
+      assert(replacement.OutputFrame(frametime,replacement.m_retryOutput.value()));
+      assert(replacement.m_renderManager.published==1 && !replacement.m_messageParent.starts);
+      assert(replacement.m_syncState==IDVDStreamPlayer::SYNC_STARTING);
+      replacement.m_drain={};
+      assert(replacement.OutputFrame(frametime,{0,true}));
+      assert(replacement.m_messageParent.starts==1 && replacement.m_messageParent.timestamp==0);
+    }
     for (bool timestamp : {true,false}) {
       CVideoPlayerVideo delayed;
       auto& renderer=delayed.m_renderManager;

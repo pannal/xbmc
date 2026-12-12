@@ -1198,7 +1198,9 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 #endif
     m_mpeg2Cadence.Drain();
     m_isEOS = true;
-    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
+    // A replacement flush already assigned the new sync epoch. The retiring
+    // decoder's EOF must finish its drain without starting the new clock.
+    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING && m_drain.kind != DrainKind::STREAM_CHANGE)
     {
       m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
       SStartMsg msg;
@@ -1378,8 +1380,9 @@ bool CVideoPlayerVideo::OutputFrame(double& frametime, OutputTiming timing)
     m_ptsTracker.Flush();
   }
 
+  // A tail picture can also complete on a renderer retry during that drain.
   if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&
-      output == OUTPUT_NORMAL &&
+      output == OUTPUT_NORMAL && m_drain.kind != DrainKind::STREAM_CHANGE &&
       !(m_picture.iFlags & DVP_FLAG_DROPPED))
   {
     m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;

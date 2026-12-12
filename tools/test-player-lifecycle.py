@@ -748,7 +748,53 @@ static void stale_and_clock_policy() {
   }
 }
 
-static void audio_resync_after_startup_eof() {
+static void replacement_waits_for_new_video() {
+  for (int algorithm : {0, 1, 3, 4, 5}) {
+    CVideoPlayerVideo video;
+    Parent parent(video);
+    auto* settings = CServiceBroker::GetSettingsComponent();
+    const int saved = std::exchange(settings->algorithm, algorithm);
+    video.Flush(true);
+    complete(video);
+    assert(video.m_syncState == IDVDStreamPlayer::SYNC_STARTING);
+    // Both codecs share the flush epoch. Audio can start during the old codec's drain.
+    parent.m_CurrentVideo.packets = 9;
+    parent.m_CurrentAudio.packets = 677;
+    start(parent, VideoPlayer_AUDIO, parent.audio.GetSyncEpoch(), 300000);
+    video.m_drain.kind = CVideoPlayerVideo::DrainKind::STREAM_CHANGE;
+    assert(!video.Recover(CDVDVideoCodec::VC_EOF));
+    assert(video.m_isEOS && video.m_syncState == IDVDStreamPlayer::SYNC_STARTING);
+    assert(receive(video.m_messageParent, 0) == MSGQ_TIMEOUT);
+    parent.HandleMessages();
+    parent.SynchronizeStreams(false);
+    assert(parent.m_clock.anchors == 0);
+    assert(video.m_messageQueue.GetPacketCount(CDVDMsg::GENERAL_RESYNC) == 0);
+
+    video.m_drain = {};
+    // The first accepted picture on the AM6B+ reports 11 us with 100 ms cache.
+    SStartMsg picture{};
+    picture.player = VideoPlayer_VIDEO;
+    picture.epoch = video.GetSyncEpoch();
+    picture.timestamp = 11;
+    picture.cachetime = 50000;
+    picture.cachetotal = 100000;
+    parent.queue.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, picture));
+    parent.HandleMessages();
+    parent.SynchronizeStreams(false);
+    assert(parent.m_clock.anchors == 1 && parent.m_clock.value == -99989);
+    int priority = 0;
+    std::shared_ptr<CDVDMsg> sync;
+    assert(video.m_messageQueue.Get(sync, 0ms, priority) == MSGQ_OK);
+    assert(sync->IsType(CDVDMsg::GENERAL_RESYNC));
+    assert(std::static_pointer_cast<CDVDMsgDouble>(sync)->m_value == -99989);
+    assert(!parent.audio.sent.empty());
+    assert(parent.audio.sent.back()->IsType(CDVDMsg::GENERAL_RESYNC));
+    assert(std::static_pointer_cast<CDVDMsgDouble>(parent.audio.sent.back())->m_value == -99989);
+    settings->algorithm = saved;
+  }
+}
+
+static void audio_resync_after_startup_eof(bool inputEnded) {
   CVideoPlayerVideo video;
   Parent parent(video);
   auto* settings = CServiceBroker::GetSettingsComponent();
@@ -757,6 +803,9 @@ static void audio_resync_after_startup_eof() {
   start(parent, VideoPlayer_AUDIO, parent.audio.GetSyncEpoch(), 10000000);
 
   video.m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+  video.m_inputEnded = inputEnded;
+  if (inputEnded)
+    video.m_drain.kind = CVideoPlayerVideo::DrainKind::INPUT;
   video.Recover(CDVDVideoCodec::VC_EOF);
   std::shared_ptr<CDVDMsg> started;
   int priority = 0;
@@ -921,7 +970,9 @@ int main() {
   paused_input(); startup_timeout_wait(); timeout_recovery(); subtitle_geometry_intent();
   audio_seek_eof(); queues(); continuation(); multiple_flushes(); failed_lifecycle();
   cancelled_session(); parent_wait(); nested_and_renderer(); replacement_hdr(); stale_and_clock_policy();
-  audio_resync_after_startup_eof();
+  replacement_waits_for_new_video();
+  audio_resync_after_startup_eof(false);
+  audio_resync_after_startup_eof(true);
 }
 '''
 
