@@ -99,6 +99,7 @@ public:
     GETSTATE,
     DISPLAYLOST,
     DISPLAYRESET,
+    DISPLAYMODESET,
     APPFOCUSED,
     KEEPCONFIG,
     TIMEOUT,
@@ -283,6 +284,7 @@ public:
 
   void OnLostDisplay() override;
   void OnResetDisplay() override;
+  void OnDisplayModeSet() override;
   void OnAppFocusChange(bool focus) override;
 
 private:
