@@ -2582,6 +2582,8 @@ bool CRenderManager::UpdateAMLPresenter()
   auto* renderer = static_cast<CRendererAML*>(m_pRenderer);
   CRect source, destination;
   const auto generation = renderer->PrepareIndependentControl(source, destination);
+  m_amlPresenter->SetRealtime(m_realtimeStream);
+  m_amlPresenter->SetFullscreen(CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo());
   m_amlPresenter->SetTiming(
       static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS()),
       static_cast<double>(m_fps),

@@ -7626,6 +7626,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     state.cantempo = false;
 
     m_processInfo->SetStateRealtime(realtime);
+    m_renderManager.SetRealtimeStream(realtime);
   }
 
   if (chaptersFromClock)

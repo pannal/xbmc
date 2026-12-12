@@ -6,6 +6,7 @@
 
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "utils/PlaybackDiagnostics.h"
+#include "utils/log.h"
 
 #include <algorithm>
 #include <atomic>
@@ -195,6 +196,11 @@ public:
     return !m_stop && request.frame && request.frame == m_pending.frame &&
            request.generation == m_pending.generation && request.generation == m_control;
   }
+  // Live display-lag trim (any thread): drop due frames worth up to this much
+  // time, in whole frames, rounding to the nearest frame.
+  void RequestDrop(double us) { m_dropRequest = us; }
+  // Changes when the presented pictures switch between fields and whole frames.
+  uint64_t CadenceGeneration() const { return m_cadenceGeneration; }
   void ResetClock()
   {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -473,6 +479,31 @@ private:
   {
     return !combined && render > next - duration;
   }
+  void TrackCadence(double pts) // worker, mutex held
+  {
+    const double step = pts - m_cadencePts;
+    m_cadencePts = pts;
+    if (!(step > 0 && step < 100000))
+    {
+      m_cadenceRun = 0;
+      return;
+    }
+    const int kind = step < 30000 ? 1 : 2; // 1: fields (50/60 a second), 2: whole frames
+    if (kind != m_cadenceCandidate)
+    {
+      m_cadenceCandidate = kind;
+      m_cadenceRun = 0;
+    }
+    if (++m_cadenceRun < 25 || kind == m_cadence)
+      return;
+    const bool first = m_cadence == 0;
+    m_cadence = kind;
+    if (!first)
+    {
+      ++m_cadenceGeneration;
+      CLog::Log(LOGDEBUG, "p3i-lipsync: pictures are now {}", kind == 1 ? "fields" : "whole frames");
+    }
+  }
   void Select(const Timing& timing) // worker, mutex held
   {
     if (!timing.paused || !timing.frameAdvance)
@@ -523,6 +554,28 @@ private:
       m_retired.push_back(std::move(m_past));
     if (render >= next || m_forceNext || m_queue.front()->force || forwardStep)
     {
+      // Live latency step: drop the frames the new latency has overtaken, all in
+      // this pass, then show the next one now, so the presenter is on schedule
+      // at once instead of carrying up to 62 ms of lateness (ShouldSkip).
+      double drop = !timing.paused ? m_dropRequest.exchange(0) : 0;
+      const double requested = drop;
+      const size_t depth = m_queue.size();
+      int dropped = 0;
+      while (drop > 0 && m_queue.size() >= 3 && !m_forceNext && !m_queue.front()->force &&
+             timing.speed > 0)
+      {
+        const double frame = m_queue[1]->pts - m_queue[0]->pts;
+        if (frame <= 0 || drop < frame / 2)
+          break;
+        m_retired.push_back(std::move(m_queue.front()));
+        m_queue.pop_front();
+        ++m_progress.discarded;
+        ++dropped;
+        drop -= frame;
+      }
+      if (requested > 0)
+        CLog::Log(LOGINFO, "p3i-lipsync: dropped {} frame(s) for {:.1f} ms requested (queue {}), next pts={:.3f}",
+                  dropped, requested / 1000.0, depth, m_queue.front()->pts / DVD_TIME_BASE);
       if (m_current)
         m_retired.push_back(std::move(m_current));
       double diff = render - next;
@@ -551,6 +604,7 @@ private:
       m_late = static_cast<int>(std::max(0.0, diff / duration));
       m_current = std::move(m_queue.front());
       m_queue.pop_front();
+      TrackCadence(m_current->pts);
       m_renderPts = m_current->pts - timing.latency;
     }
     else if (CanCombine(render, next, duration, combined))
@@ -559,6 +613,7 @@ private:
       m_past = std::move(m_current);
       m_current = std::move(m_queue.front());
       m_queue.pop_front();
+      TrackCadence(m_current->pts);
       m_renderPts = m_current->pts - duration / 2 - timing.latency;
     }
     if (m_current && m_current.get() != previous)
@@ -869,6 +924,10 @@ private:
   size_t m_count{0};
   std::vector<uint64_t> m_reservations;
   std::deque<std::shared_ptr<Frame>> m_queue;
+  std::atomic<double> m_dropRequest{0}; // live display-lag trim, DVD time units
+  std::atomic<uint64_t> m_cadenceGeneration{0};
+  double m_cadencePts{0};
+  int m_cadence{0}, m_cadenceCandidate{0}, m_cadenceRun{0};
   std::shared_ptr<Frame> m_current, m_past;
   std::optional<int64_t> m_invalidatedAdvanceCount;
   std::vector<std::shared_ptr<Frame>> m_retired;
