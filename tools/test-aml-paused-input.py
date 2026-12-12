@@ -25,6 +25,43 @@ void dumpfile_write(Private*,uint8_t*,int) {}
 int accept(uint8_t* data,int size) {delivered.insert(delivered.end(),data,data+size);return size;}
 void clean() {delivered.clear();calls=headers=checkins=conversions=0;deviceWrite=accept;}
 
+void firstPacket(bool defer, bool success) {
+ clean();
+ CDVDVideoCodecAmlogic wrapper;
+ wrapper.m_opened=false;
+ wrapper.dual=true;
+ wrapper.m_packages.emplace_back(new uint8_t[1],1,false,42);
+ auto codec=wrapper.m_Codec;
+ codec->openSucceeds=success;
+ uint8_t bytes[]{1,2,3}; DemuxPacket packet{bytes,3,42,43};
+ errors=0;
+ if(defer) {
+   decltype(CAMLSession::FenceDisplay()) display;
+   onConvert=[&]{
+     display=CAMLSession::FenceDisplay();
+     assert(CAMLSession::TryBeginDisplay(display));
+   };
+   assert(!wrapper.Feed(packet) && wrapper.LifecyclePending());
+   onConvert={};
+   assert(!wrapper.Feed(packet) && conversions==1);
+   assert(codec->trace.empty() && errors==0 && calls==0 && wrapper.m_packages.size()==1);
+   assert(CAMLSession::EndDisplay(display,CAMLSession::DisplayPhase::READY));
+   assert(wrapper.ContinueLifecycle()==success);
+ }
+ assert(wrapper.Feed(packet)==success);
+ assert(wrapper.LifecycleFailed()!=success && conversions==1);
+ if(success) {
+   assert(errors==0 && wrapper.m_opened && calls==1 && headers==1 && checkins==1);
+   assert(delivered==std::vector<uint8_t>(bytes,bytes+3));
+   assert(wrapper.m_packages.empty() && !wrapper.m_pendingInput);
+   assert(codec->trace==std::vector<std::string>{"open"});
+ } else {
+   assert(errors==1 && calls==0 && !wrapper.m_opened);
+   assert((codec->trace==std::vector<std::string>{"open","close"}));
+ }
+ wrapper.Close();
+ assert(!wrapper.m_pendingInput && wrapper.m_packages.empty());
+}
 void partial(bool dual, bool twice) {
  clean(); CDVDVideoCodecAmlogic wrapper;assert(wrapper.m_Codec->OpenDecoder());
  wrapper.m_Codec->trace.clear();wrapper.m_inputPauseAllowed=true;
@@ -128,6 +165,7 @@ void admission() {
  player.m_speed=1000;assert(player.CanOutputPicture());
 }
 int main(){
+ for(bool defer:{false,true})for(bool success:{false,true})firstPacket(defer,success);
  partial(false,false);partial(true,false);partial(true,true);
  cancel(false);cancel(true);hardError();wrongIdentity();landing(false);landing(true);admission();
  boundary(false,false,false);boundary(true,false,false);boundary(false,true,false);
@@ -156,7 +194,7 @@ def harness(baseline=False):
     source=source.replace('constexpr int AML_G12B=1;',
                           'struct DemuxPacket{uint8_t* pData;uint32_t iSize;double dts,pts;};\nconstexpr int AML_G12B=1;')
     source=source.replace('int codec{AV_CODEC_ID_H264};} m_hints;',
-                          'int codec{AV_CODEC_ID_H264};bool ptsinvalid=false;} m_hints;')
+                          'int codec{AV_CODEC_ID_H264};bool ptsinvalid=false;int fpsrate=24,fpsscale=1;} m_hints;')
     source=source.replace('std::optional<int> m_pendingInput;',r'''
  struct PendingInput{const DemuxPacket* packet;uint8_t* data;uint32_t size;bool dualLayer;};
  std::optional<PendingInput> m_pendingInput;bool m_inputPauseAllowed=false,dual=false;
@@ -164,23 +202,35 @@ def harness(baseline=False):
  bool Feed(const DemuxPacket&);
  std::vector<uint8_t> converted;
 ''')
+    source=source.replace('struct CLog {template<class... T> static void Log(T&&...) {}};',
+                          'int errors=0; struct CLog {template<class... T> static void Log(int level, T&&...) {if(level==LOGERROR)++errors;}};')
+    source=source.replace('bool OpenDecoder();','static void SetCaptureSource(const std::shared_ptr<CAMLCodec>&){} bool OpenDecoder();')
+    source+='''\nusing CAMLVideoBufferPool=int;
+constexpr int DV_MODE_ON=1;
+int aml_dv_mode(){return 0;}
+void aml_dv_set_osd_max(int){}
+'''
     write=function(codec,'int write_av_packet(').replace('am_private_t','Private')
     declarations='int check_in_pts(Private*,am_packet_t*);\nint write_header(Private*,am_packet_t*);\nvoid dumpfile_write(Private*,uint8_t*,int);\n'
     prefix=wrapper[wrapper.index('  if (!ContinueLifecycle())',wrapper.index('bool CDVDVideoCodecAmlogic::AddData(')):]
     prefix=prefix[:prefix.index('  // More input after')]
     feed=r'''
 extern int conversions;
+std::function<void()> onConvert;
 bool CDVDVideoCodecAmlogic::Feed(const DemuxPacket& packet){
 @PREFIX@
  ++conversions;
+ if(onConvert)onConvert();
  // A conversion invalidates its previous output. An unintended second
  // conversion therefore corrupts the native suffix and the exact-byte oracle.
  converted.assign(packet.pData,packet.pData+packet.iSize);
  if(conversions>1)for(auto& byte:converted)byte=0xee;
- m_pendingInput=PendingInput{&packet,converted.data(),packet.iSize,dual};
- return AddPreparedInput(packet);
+ auto* pData=converted.data();
+ auto iSize=packet.iSize;
+ bool dual_layer_converted=dual;
+ @SUBMIT@
 }
-'''.replace('@PREFIX@',prefix)
+'''.replace('@PREFIX@',prefix).replace('@SUBMIT@',wrapper[wrapper.index('  m_pendingInput = PendingInput{'):wrapper.index('\n}',wrapper.index('  m_pendingInput = PendingInput{'))])
     # cancel()->replacement deliberately performs a second independent conversion.
     feed=feed.replace('if(conversions>1)for(auto& byte:converted)byte=0xee;',
                        'if(m_Codec->HasPendingInput())for(auto& byte:converted)byte=0xee;')
@@ -212,7 +262,7 @@ def main():
         mutants=[
             ('hide hard error behind pause','if (!write_failed && am_private->am_pkt.isvalid && pauseInput())','if (am_private->am_pkt.isvalid && pauseInput())'),
             ('reinitialize pending packet','if (!m_inputPending)','if (true)'),
-            ('reconvert on resume','if (m_pendingInput && m_Codec && m_Codec->HasPendingInput())','if (false)'),
+            ('reconvert on resume','if (m_pendingInput && m_Codec && (!m_opened || m_Codec->HasPendingInput()))','if (false)'),
             ('discard paused cursor','m_inputPending = true;','m_inputPending = false;'),
             ('block paused landing','if (!allowInputPause ||','if ((allowInputPause && false) ||'),
             ('block frame advance','m_processInfo.IsFrameAdvance())','false)'),

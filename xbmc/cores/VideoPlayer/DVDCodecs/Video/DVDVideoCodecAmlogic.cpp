@@ -916,9 +916,9 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
   if (!ContinueLifecycle())
     return false;
 
-  // A pause can interrupt a partially written, converted packet. The requeued
-  // message owns its raw data; keeping the converter untouched owns its output.
-  if (m_pendingInput && m_Codec && m_Codec->HasPendingInput())
+  // The requeued message owns the raw data. Preserve converter output while
+  // waiting for the first open or resuming a partially written packet.
+  if (m_pendingInput && m_Codec && (!m_opened || m_Codec->HasPendingInput()))
     return AddPreparedInput(packet);
   m_pendingInput.reset();
 
@@ -942,9 +942,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
   uint8_t *pData(packet.pData);
   uint32_t iSize(packet.iSize);
-  int data_added = false;
   bool dual_layer_converted = false;
-  bool set_osd_max = false;
   if (pData)
   {
     if (m_bitstream)
@@ -1040,39 +1038,11 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       else
         m_has_keyframe = true;
     }
-    FrameRateTracking( pData, iSize, packet.dts, packet.pts);
-
-    if (!m_opened)
-    {
-      if (packet.pts == DVD_NOPTS_VALUE)
-        m_hints.ptsinvalid = true;
-
-      CLog::Log(LOGINFO, "CDVDVideoCodecAmlogic::{}: Open decoder: fps:{:d}/{:d}", __FUNCTION__, m_hints.fpsrate, m_hints.fpsscale);
-      if (!m_Codec || !m_Codec->OpenDecoder())
-      {
-        CLog::Log(LOGERROR, "CDVDVideoCodecAmlogic::{}: Failed to open Amlogic Codec", __FUNCTION__);
-        return false;
-      }
-
-      m_videoBufferPool = std::shared_ptr<CAMLVideoBufferPool>(new CAMLVideoBufferPool());
-      CAMLCodec::SetCaptureSource(m_Codec);
-
-      m_opened = true;
-      set_osd_max = true;
-    }
+    FrameRateTracking(pData, iSize, packet.dts, packet.pts);
   }
 
   m_pendingInput = PendingInput{&packet, pData, iSize, dual_layer_converted};
-  data_added = AddPreparedInput(packet);
-
-  // Make change in luminance as late a possible to try and avoid starting change in luminance in menu.
-  if (set_osd_max)
-  {
-    // if DV_MODE_ON (i.e. on in Kodi Menu), then set graphics max to 0 (OSD luminance will be handled by amlogic).
-    if (aml_dv_mode() == DV_MODE_ON) aml_dv_set_osd_max(0);
-  }
-
-  return data_added;
+  return AddPreparedInput(packet);
 }
 
 bool CDVDVideoCodecAmlogic::AddPreparedInput(const DemuxPacket& packet)
@@ -1084,6 +1054,30 @@ bool CDVDVideoCodecAmlogic::AddPreparedInput(const DemuxPacket& packet)
     return false;
   }
   const auto pending = *m_pendingInput;
+  if (!m_Codec)
+  {
+    CLog::Log(LOGERROR, "CDVDVideoCodecAmlogic::{}: No decoder", __FUNCTION__);
+    return false;
+  }
+
+  const bool opening = pending.data && !m_opened;
+  if (opening)
+  {
+    if (packet.pts == DVD_NOPTS_VALUE)
+      m_hints.ptsinvalid = true;
+
+    // False also means admission is pending. ContinueLifecycle reports any
+    // terminal failure, including when completion happens between retries.
+    if (!m_Codec->OpenDecoder())
+      return false;
+
+    CLog::Log(LOGINFO, "CDVDVideoCodecAmlogic::{}: Open decoder: fps:{:d}/{:d}", __FUNCTION__,
+              m_hints.fpsrate, m_hints.fpsscale);
+    m_videoBufferPool = std::make_shared<CAMLVideoBufferPool>();
+    CAMLCodec::SetCaptureSource(m_Codec);
+    m_opened = true;
+  }
+
   const bool added = m_Codec->AddData(pending.data, pending.size, packet.dts,
                                     m_hints.ptsinvalid ? DVD_NOPTS_VALUE : packet.pts,
                                     m_inputPauseAllowed);
@@ -1096,6 +1090,9 @@ bool CDVDVideoCodecAmlogic::AddPreparedInput(const DemuxPacket& packet)
   // continuation pins the original conversion and the native packet cursor.
   if (added || !m_Codec->HasPendingInput())
     m_pendingInput.reset();
+  // Delay luminance changes until after the first packet submission.
+  if (opening && aml_dv_mode() == DV_MODE_ON)
+    aml_dv_set_osd_max(0);
   return added;
 }
 

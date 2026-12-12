@@ -2007,7 +2007,8 @@ bool CAMLCodec::ContinueLifecycle()
   if (!success)
     HandoffVideoHold();
   const auto completed = m_session.Diagnostics();
-  CLog::Log(LOGINFO, "p3i-transition t_us={} session={} epoch={} request={} codec_op={} stage=completed "
+  CLog::Log(success ? LOGINFO : LOGERROR,
+            "p3i-transition t_us={} session={} epoch={} request={} codec_op={} stage=completed "
             "success={} execution_us={} qbuf={} drop={} qbuf_errors={} qbuf_us={} "
             "poll(ready/timeout/error/other/us)={}/{}/{}/{}/{}",
             PLAYBACK_DIAGNOSTICS::NowUs(), diagnostic.id, completed.epoch, m_lifecycleRequest.serial,
