@@ -1002,9 +1002,29 @@ TEST(TestAEStartupPrime, PresentationHoldEndsOnReleasePauseCancelOrTimeout)
   {
     StartupClock clock;
     clock.HoldStartupPresentation(10.0);
-    clock.Pause(true);
+    clock.Pause(true); // a paused start shows its picture
     EXPECT_FALSE(clock.IsStartupPresentationHeld());
-    clock.HoldStartupPresentation(10.0); // a paused start shows its picture
+    clock.Pause(false); // resuming before the startup sync hides it again
+    EXPECT_TRUE(clock.IsStartupPresentationHeld());
+    clock.Pause(true);
+    clock.ReleaseStartupPresentation(); // the sync ran while paused
+    clock.Pause(false);
+    EXPECT_FALSE(clock.IsStartupPresentationHeld());
+  }
+  {
+    StartupClock clock;
+    clock.Pause(true);
+    clock.HoldStartupPresentation(10.0);
+    EXPECT_FALSE(clock.IsStartupPresentationHeld());
+    clock.Pause(false);
+    EXPECT_TRUE(clock.IsStartupPresentationHeld());
+  }
+  {
+    StartupClock clock;
+    clock.HoldStartupPresentation(10.0);
+    clock.Pause(true);
+    clock.ReachStartupPresentationDeadline();
+    clock.Pause(false);
     EXPECT_FALSE(clock.IsStartupPresentationHeld());
   }
   {

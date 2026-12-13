@@ -44,7 +44,8 @@ public:
   bool IsStartupHeld(uint64_t generation = 0);
   // Keeps pictures off screen (the player reports buffering) from stream start
   // until the startup hold ends. An armed startup hold implies it; release,
-  // pause, CancelStartupHold() or the timeout show pictures again.
+  // pause, CancelStartupHold() or the timeout show pictures again. Resuming before
+  // the hold is released or expires hides them again.
   void HoldStartupPresentation(double timeoutSeconds);
   void ReleaseStartupPresentation();
   bool IsStartupPresentationHeld();
@@ -99,6 +100,7 @@ protected:
   int m_startupHoldSpeed;
   int64_t m_startupHoldDeadline{0};
   bool m_startupPresentation{false};
+  bool m_startupPresentationParked{false};
   int64_t m_startupPresentationDeadline{0};
   std::unique_ptr<CVideoReferenceClock> m_videoRefClock;
 
