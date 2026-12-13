@@ -156,7 +156,6 @@ CACHE = (CACHE_INCLUDES + "struct CDataCacheCore {" + CACHE_MEMBERS + "};\n"
 INPUT = r"""
 using ECacheState=int;
 constexpr int DVDSTREAM_TYPE_DVD=1,DVDSTATE_SEEK=1;
-constexpr double DVD_MSEC_TO_TIME(double time){return time*1000;}
 struct CDVDInputStream {
   struct IMenus {virtual ~IMenus()=default;virtual bool IsTimeSearchAllowed(){return false;}};
   virtual ~CDVDInputStream()=default;

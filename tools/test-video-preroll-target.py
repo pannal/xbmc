@@ -64,7 +64,7 @@ struct CDVDDemuxUtils {static void FreeDemuxPacket(DemuxPacket* p){delete p;}};'
     # fixture's subtitle probe ownership field and every existing assertion.
     source=source.replace('struct {std::shared_ptr<const void> subtitleProbeSource;} hint;',
       'struct {int codec=0,profile=0;std::shared_ptr<const void> subtitleProbeSource;} hint;',1)
-    source=source.replace('#include <algorithm>', '#include <algorithm>\n#include <cmath>\nconstexpr double DVD_MSEC_TO_TIME(double x){return x*1000;}')
+    source=source.replace('#include <algorithm>', '#include <algorithm>\n#include <cmath>')
     source += '\n' + extract(parent,'static void UpdateLimits(')
     source += '\n' + extract(parent,'void CVideoPlayer::UpdateCorrection(').replace('CVideoPlayer::','Parent::')
     source += '\n' + extract(parent,'bool CVideoPlayer::CheckContinuity(').replace('CVideoPlayer::CheckContinuity','Parent::CheckNativeContinuity')
