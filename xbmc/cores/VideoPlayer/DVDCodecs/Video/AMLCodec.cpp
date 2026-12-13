@@ -2263,6 +2263,8 @@ bool CAMLCodec::OpenDecoderInternal()
   m_reorderQueue.clear();
   m_repairExcursionRun = 0;
   m_repairStartPictures = 0;
+  m_repairStartAnchorRun = 0;
+  m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   m_outPtsRingPos = 0;
   m_outPtsRingCount = 0;
   m_dst_rect.SetRect(0, 0, 0, 0);
@@ -3013,6 +3015,8 @@ void CAMLCodec::ResetInternal()
   m_reorderQueue.clear();
   m_repairExcursionRun = 0;
   m_repairStartPictures = 0;
+  m_repairStartAnchorRun = 0;
+  m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   ClearVc1SkipSlots();
   m_outPtsRingPos = 0;
   m_outPtsRingCount = 0;
@@ -3840,28 +3844,30 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       // a second ahead. Flattening that jump left the whole chain behind the
       // pictures, and the skips in those openings kept resetting the
       // excursion run, so it only re-anchored 2.3 s in, as a visible 459 ms
-      // jump. In the first pictures of a chain a forward jump is those dropped
-      // pictures, not timestamp debris, so take it at once, while the
-      // opening is still on screen for one picture rather than mid-scene.
+      // jump. In the first pictures of a chain a sustained forward jump is
+      // those dropped pictures, not timestamp debris; require two consecutive
+      // consistent pictures before committing so a single bad decoder lookup
+      // cannot re-base the chain ahead and force a backwards snap later.
       // The ordinary start-up debris reaches four frames (The Hangover's
       // opening steps +4 at its sixth picture); a drop of pictures is a
       // second or more. Eight unexplained frames keep clear of the first.
       constexpr uint32_t START_PICTURES = 8;
       constexpr double START_REANCHOR_FRAMES = 8.0;
+      constexpr uint32_t START_REANCHOR_CONFIRM = 2;
       // Recorded skips explain their part of a step first: Three Kings opens
       // with an I picture and 23 skips, three times over, and those steps are
       // the skips. Only what is left over counts as dropped pictures.
-      const bool startWindow = m_repairStartPictures < START_PICTURES;
-      if (startWindow)
+      const bool startWindow = m_repairStartPictures < START_PICTURES || m_repairStartAnchorRun > 0;
+      if (m_repairStartPictures < START_PICTURES)
         m_repairStartPictures++;
 
+      const uint64_t raw_pts = m_cur_pts;
       uint32_t skipsKept = 0;
       if (repair_speed && step_frames > -REANCHOR_FRAMES && step_frames < REANCHOR_FRAMES)
       {
         std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
         if (!m_vc1SkipSlots.empty())
         {
-          const uint64_t raw_pts = m_cur_pts;
           // Slots more than a second behind both timelines are behind us.
           const uint64_t horizon = std::min(m_last_pts, raw_pts);
           constexpr uint64_t SKIP_SLOT_HORIZON = static_cast<uint64_t>(DVD_TIME_BASE);
@@ -3935,19 +3941,77 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       // now: after a seek into Three Kings' 6549 s cluster the skips start one
       // picture after the chain, and counting only adjacent ones read the run
       // of 11 as dropped pictures.
-      bool startReanchor = false;
+      bool startCandidate = false;
       if (repair_speed && startWindow && step_frames < REANCHOR_FRAMES &&
           step_frames - (1.0 + skipsKept) >= START_REANCHOR_FRAMES)
       {
         std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
         const uint64_t from = m_last_pts;
-        const uint64_t to = m_cur_pts;
+        const uint64_t to = raw_pts;
         const auto skipsBetween = std::count_if(m_vc1SkipSlots.begin(), m_vc1SkipSlots.end(),
                                                 [from, to](const Vc1SkipSlot& slot)
                                                 { return slot.pts > from && slot.pts < to; });
-        startReanchor = step_frames - (1.0 + skipsKept + static_cast<double>(skipsBetween)) >=
-                        START_REANCHOR_FRAMES;
+        startCandidate = step_frames - (1.0 + skipsKept + static_cast<double>(skipsBetween)) >=
+                         START_REANCHOR_FRAMES;
       }
+
+      bool startReanchor = false;
+      if (startCandidate)
+      {
+        if (m_repairStartAnchorRun == 0)
+        {
+          m_repairStartAnchorRun = 1;
+          m_repairStartAnchorPts = raw_pts;
+        }
+        else
+        {
+          const double anchorStep =
+              raw_pts >= m_repairStartAnchorPts
+                  ? static_cast<double>(raw_pts - m_repairStartAnchorPts)
+                  : -static_cast<double>(m_repairStartAnchorPts - raw_pts);
+          size_t skipsSinceAnchor = 0;
+          if (raw_pts > m_repairStartAnchorPts)
+          {
+            std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
+            const uint64_t prev = m_repairStartAnchorPts;
+            skipsSinceAnchor = static_cast<size_t>(std::count_if(
+                m_vc1SkipSlots.begin(), m_vc1SkipSlots.end(),
+                [prev, raw_pts](const Vc1SkipSlot& slot)
+                { return slot.pts > prev && slot.pts < raw_pts; }));
+          }
+          const double anchorFrames = anchorStep / rate_duration;
+          const bool consistent =
+              anchorFrames > -TRUE_REORDER_FRAMES &&
+              anchorFrames < TRUE_REORDER_FRAMES + static_cast<double>(skipsSinceAnchor);
+          if (consistent)
+          {
+            m_repairStartAnchorRun++;
+            m_repairStartAnchorPts = raw_pts;
+          }
+          else if (m_repairStartPictures < START_PICTURES)
+          {
+            m_repairStartAnchorRun = 1;
+            m_repairStartAnchorPts = raw_pts;
+          }
+          else
+          {
+            m_repairStartAnchorRun = 0;
+            m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+          }
+        }
+        if (m_repairStartAnchorRun >= START_REANCHOR_CONFIRM)
+        {
+          startReanchor = true;
+          m_repairStartAnchorRun = 0;
+          m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+        }
+      }
+      else
+      {
+        m_repairStartAnchorRun = 0;
+        m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+      }
+
       if (startReanchor)
       {
         // Skips before the new anchor belong to the dropped pictures.
@@ -3961,8 +4025,9 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
                              m_vc1SkipSlots.end());
       }
 
-      if (startReanchor || skipsKept > 0 ||
-          (step_frames > -TRUE_REORDER_FRAMES && step_frames < TRUE_REORDER_FRAMES))
+      const double residual_frames = step_frames - static_cast<double>(skipsKept);
+      if (startReanchor ||
+          (residual_frames > -TRUE_REORDER_FRAMES && residual_frames < TRUE_REORDER_FRAMES))
         m_repairExcursionRun = 0;
       else
         m_repairExcursionRun++;
@@ -3993,6 +4058,8 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       {
         // Re-anchored on the decoder's value - the chain re-bases here.
         m_repairExcursionRun = 0;
+        m_repairStartAnchorRun = 0;
+        m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
       }
       videoPicture.iDuration = rate_duration;
     }
@@ -4078,6 +4145,8 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       m_reorderQueue.clear();
       m_repairExcursionRun = 0;
       m_repairStartPictures = 0;
+      m_repairStartAnchorRun = 0;
+      m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
       ClearVc1SkipSlots();
       return CDVDVideoCodec::VC_EOF;
     }

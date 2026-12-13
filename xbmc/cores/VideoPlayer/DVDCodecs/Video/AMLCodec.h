@@ -291,6 +291,10 @@ private:
   size_t m_repairExcursionRun = 0;
   // Pictures since the repaired VC-1 chain started (capped), see GetPicture.
   uint32_t m_repairStartPictures = 0;
+  // Consecutive startup pictures confirming a sustained forward shift before
+  // re-basing the repaired chain, and the previous candidate's raw decoder PTS.
+  uint32_t m_repairStartAnchorRun = 0;
+  uint64_t m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   // Replace the decoder's timestamps with a clean chain at the nominal rate
   // (coreelec.amlogic.vc1_repair_timestamps) - they are not trustworthy, see
   // OpenDecoder.
