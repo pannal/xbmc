@@ -122,6 +122,7 @@ public:
     std::function<void(double)> selected;
     std::function<void(int)> cadenceChanged;
     std::function<void(int, double, size_t, double)> liveDropped;
+    std::function<void(double, double, size_t, double)> liveHeld;
   };
 
   CAMLPresenter(size_t capacity, Hooks hooks)
@@ -200,9 +201,22 @@ public:
     return !m_stop && request.frame && request.frame == m_pending.frame &&
            request.generation == m_pending.generation && request.generation == m_control;
   }
-  // Live display-lag trim (any thread): drop due frames worth up to this much
-  // time, in whole frames, rounding to the nearest frame.
-  void RequestDrop(double us) { m_dropRequest = us; }
+  // Live display-lag trim (any thread): positive drops due frames, negative
+  // holds display refreshes, updating LiveShift() by the exact amount applied.
+  void RequestShift(double deltaUs, double minShiftUs = -150000.0, double maxShiftUs = 300000.0)
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_shiftRequest = deltaUs;
+    m_liveShiftMin = minShiftUs;
+    m_liveShiftMax = maxShiftUs;
+  }
+  void ResetLiveShift()
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_liveShift.store(0);
+    m_shiftRequest = 0;
+  }
+  double LiveShift() const { return m_liveShift.load(); }
   // Changes when the presented pictures switch between fields and whole frames.
   uint64_t CadenceGeneration() const { return m_cadenceGeneration; }
   void ResetClock()
@@ -465,6 +479,7 @@ public:
 private:
   void CancelQueued() // mutex held
   {
+    m_shiftRequest = 0;
     m_count -= m_reservations.size();
     m_reservations.clear();
     while (!m_queue.empty())
@@ -509,6 +524,33 @@ private:
         m_hooks.cadenceChanged(kind);
     }
   }
+  void ApplyLiveDrop(double& render, double& applied, int& dropped) // worker, mutex held
+  {
+    double drop = m_shiftRequest;
+    m_shiftRequest = 0;
+    const double requested = drop;
+    const double baseShift = m_liveShift.load();
+    const size_t depth = m_queue.size();
+    while (drop > 0 && m_queue.size() >= 3 && !m_queue.front()->force)
+    {
+      const double frame = m_queue[1]->pts - m_queue[0]->pts;
+      if (frame <= 0 || drop < frame / 2 || baseShift + applied + frame > m_liveShiftMax)
+        break;
+      m_retired.push_back(std::move(m_queue.front()));
+      m_queue.pop_front();
+      ++m_progress.discarded;
+      ++dropped;
+      drop -= frame;
+      applied += frame;
+    }
+    if (applied > 0)
+    {
+      m_liveShift.store(baseShift + applied);
+      render += applied;
+    }
+    if (requested > 0 && m_hooks.liveDropped)
+      m_hooks.liveDropped(dropped, requested, depth, m_queue.front()->pts);
+  }
   void Select(const Timing& timing) // worker, mutex held
   {
     if (!timing.paused || !timing.frameAdvance)
@@ -541,6 +583,26 @@ private:
     const int skipsBefore = m_skipped;
     const auto depthBefore = m_queue.size();
     const auto headEpoch = m_queue.front()->epoch;
+    const bool canShift =
+        !timing.paused && timing.speed > 0 && !m_forceNext && !m_queue.front()->force;
+    if (canShift && m_current && m_shiftRequest < 0)
+    {
+      const double liveShift = m_liveShift.load();
+      if (-m_shiftRequest >= duration / 2 && liveShift - duration >= m_liveShiftMin)
+      {
+        m_shiftRequest += duration;
+        if (m_shiftRequest > -duration / 2)
+          m_shiftRequest = 0;
+        const double newShift = liveShift - duration;
+        m_liveShift.store(newShift);
+        if (m_past)
+          m_retired.push_back(std::move(m_past));
+        if (m_hooks.liveHeld)
+          m_hooks.liveHeld(duration, newShift, m_queue.size(), m_queue.front()->pts);
+        return;
+      }
+      m_shiftRequest = 0;
+    }
     if (timing.sync)
     {
       if (!timing.paused)
@@ -562,32 +624,20 @@ private:
     const bool combined = bool(m_past);
     if (m_past)
       m_retired.push_back(std::move(m_past));
+    double applied = 0;
+    double traceNext = next;
     if (render >= next || m_forceNext || m_queue.front()->force || forwardStep)
     {
-      // Live latency step: drop the frames the new latency has overtaken, all in
-      // this pass, then show the next one now, so the presenter is on schedule
-      // at once instead of carrying up to 62 ms of lateness (ShouldSkip).
-      double drop = !timing.paused ? m_dropRequest.exchange(0) : 0;
-      const double requested = drop;
-      const size_t depth = m_queue.size();
+      // Live latency step: drop the frames requested, update LiveShift() by
+      // the exact frame time removed, and advance render by the same amount so
+      // diff and ShouldSkip stay invariant.
       int dropped = 0;
-      while (drop > 0 && m_queue.size() >= 3 && !m_forceNext && !m_queue.front()->force &&
-             timing.speed > 0)
-      {
-        const double frame = m_queue[1]->pts - m_queue[0]->pts;
-        if (frame <= 0 || drop < frame / 2)
-          break;
-        m_retired.push_back(std::move(m_queue.front()));
-        m_queue.pop_front();
-        ++m_progress.discarded;
-        ++dropped;
-        drop -= frame;
-      }
-      if (requested > 0 && m_hooks.liveDropped)
-        m_hooks.liveDropped(dropped, requested, depth, m_queue.front()->pts);
+      if (canShift && m_shiftRequest > 0)
+        ApplyLiveDrop(render, applied, dropped);
       if (m_current)
         m_retired.push_back(std::move(m_current));
       const double postDropNext = dropped > 0 ? m_queue.front()->pts : next;
+      traceNext = postDropNext;
       double diff = render - postDropNext;
       const auto queued = m_queue.size();
       const auto epoch = m_queue.front()->epoch;
@@ -607,31 +657,39 @@ private:
           m_skipEpisodes.pop_front();
           ++m_lostSkipEpisodes;
         }
+        Timing epTiming = timing;
+        epTiming.latency += applied;
         m_skipEpisodes.push_back({++m_skipSerial, PLAYBACK_DIAGNOSTICS::NowUs(), epoch,
-                                  queued, m_skipped - skipped, timing, postDropNext, render,
+                                  queued, m_skipped - skipped, epTiming, postDropNext, render,
                                   m_syncOffset, m_loopGapUs, m_wakeLateUs});
       }
       m_late = static_cast<int>(std::max(0.0, diff / duration));
       m_current = std::move(m_queue.front());
       m_queue.pop_front();
       TrackCadence(m_current->pts);
-      m_renderPts = m_current->pts - timing.latency;
+      m_renderPts = m_current->pts - (timing.latency + applied);
     }
     else if (CanCombine(render, next, duration, combined))
     {
+      int dropped = 0;
+      if (canShift && m_shiftRequest > 0)
+        ApplyLiveDrop(render, applied, dropped);
+      if (dropped > 0)
+        traceNext = m_queue.front()->pts;
       m_late = 0;
       m_past = std::move(m_current);
       m_current = std::move(m_queue.front());
       m_queue.pop_front();
       TrackCadence(m_current->pts);
-      m_renderPts = m_current->pts - duration / 2 - timing.latency;
+      m_renderPts = m_current->pts - duration / 2 - (timing.latency + applied);
     }
     if (timing.trace && timing.sync && !timing.paused && timing.speed > 0)
     {
       timing.trace->video.Add({PLAYBACK_DIAGNOSTICS::NowUs(), timing.clockSerial, headEpoch,
-                               timing.clock, timing.latency, duration, next, phaseBefore,
-                               m_syncOffset, render - next, m_current ? m_current->pts : DVD_NOPTS_VALUE,
-                               depthBefore, samplesBefore, m_skipped - skipsBefore,
+                               timing.clock, timing.latency + applied, duration, traceNext,
+                               phaseBefore, m_syncOffset, render - traceNext,
+                               m_current ? m_current->pts : DVD_NOPTS_VALUE, depthBefore,
+                               samplesBefore, m_skipped - skipsBefore,
                                m_current.get() != previous});
     }
     if (m_current && m_current.get() != previous)
@@ -942,7 +1000,9 @@ private:
   size_t m_count{0};
   std::vector<uint64_t> m_reservations;
   std::deque<std::shared_ptr<Frame>> m_queue;
-  std::atomic<double> m_dropRequest{0}; // live display-lag trim, DVD time units
+  std::atomic<double> m_liveShift{0}; // applied live shift, DVD time units (written under m_mutex)
+  double m_shiftRequest{0};           // pending live shift, DVD time units (m_mutex)
+  double m_liveShiftMin{-150000.0}, m_liveShiftMax{300000.0}; // m_mutex
   std::atomic<uint64_t> m_cadenceGeneration{0};
   double m_cadencePts{0};
   int m_cadence{0}, m_cadenceCandidate{0}, m_cadenceRun{0};

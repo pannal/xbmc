@@ -141,7 +141,7 @@ public:
       timing.frameAdvance = frameAdvance && frameAdvance();
       if (m_realtime)
       {
-        timing.latency += m_lagCorrection.load();
+        timing.latency += queue->LiveShift();
         if (!timing.paused)
           ScheduleLagMeasure(timing.speed);
       }
@@ -172,6 +172,13 @@ public:
                 "p3i-lipsync: dropped {} frame(s) for {:.1f} ms requested (queue {}), next "
                 "pts={:.3f}",
                 dropped, requested / 1000.0, depth, nextPts / DVD_TIME_BASE);
+    };
+    hooks.liveHeld = [](double heldUs, double newShiftUs, size_t depth, double nextPts)
+    {
+      CLog::Log(LOGINFO,
+                "p3i-lipsync: held 1 refresh ({:.1f} ms), shift now {:.1f} ms (queue {}), next "
+                "pts={:.3f}",
+                heldUs / 1000.0, newShiftUs / 1000.0, depth, nextPts / DVD_TIME_BASE);
     };
     queue = std::make_unique<CAMLPresenter>(capacity, std::move(hooks));
     queue->Restore(std::move(current), std::move(queued), previousPts);
@@ -212,13 +219,13 @@ public:
     // afresh: no correction, no pending drop, first measurement 8 s from now.
     std::lock_guard<std::mutex> lock(m_lagMutex);
     ++m_lagGeneration;
-    m_lagCorrection = 0;
     m_lagApplied = false;
     m_lagReset = true;
     m_lagFollowUp = -1;
     m_lagStep = 0;
+    m_lagStepBase = 0;
     m_lagFailedSteps = 0;
-    queue->RequestDrop(0);
+    queue->ResetLiveShift();
     CLog::Log(LOGINFO, "p3i-lipsync: stream {} live, correction reset",
               realtime ? "is" : "is no longer");
   }
@@ -299,7 +306,7 @@ private:
   static constexpr double LAG_MIN_CORRECTION_MS = -150;
   static constexpr double LAG_MAX_CORRECTION_MS = 300;
   std::atomic_bool m_realtime{false};
-  std::atomic<double> m_lagCorrection{0}; // DVD time units
+  // Applied live shift is owned by CAMLPresenter::LiveShift().
   std::atomic_bool m_lagRunning{false}, m_lagStop{false}, m_lagApplied{false}, m_lagReset{false};
   std::atomic<uint64_t> m_lagGeneration{0};
   std::atomic_bool m_fullscreen{true}, m_viewChanged{false};
@@ -312,7 +319,7 @@ private:
   // Helper-owned, under m_lagMutex: the last step (signed), checked by the next
   // measurement, failed steps in one direction, and the view and picture
   // cadence they were made in.
-  double m_lagStep{0};
+  double m_lagStep{0}, m_lagStepBase{0};
   int m_lagFailedSteps{0}, m_lagFailedSign{0};
   uint64_t m_lagContextView{0}, m_lagContextCadence{0};
 
@@ -405,7 +412,9 @@ private:
       uint32_t vpts;
       if (ReadDisplayedVpts(vpts))
       {
-        const double clock = m_clock.GetClock();
+        // ActiveAE syncs audio to GetClock() + GetVsyncAdjust(); include it so
+        // the random vsync phase cancels out instead of biasing live sync early.
+        const double clock = m_clock.GetClock() + m_clock.GetVsyncAdjust();
         if (std::abs(m_clock.GetClockSpeed() - 1.0) > 0.01 || !m_fullscreen ||
             view != m_viewGeneration || cadence != queue->CadenceGeneration())
         {
@@ -461,34 +470,54 @@ private:
         m_lagContextView = view;
         m_lagContextCadence = cadence;
         m_lagStep = 0;
+        m_lagStepBase = 0;
         m_lagFailedSteps = 0;
       }
-      const double before = m_lagCorrection.load();
+      const double minShift = DVD_MSEC_TO_TIME(LAG_MIN_CORRECTION_MS);
+      const double maxShift = DVD_MSEC_TO_TIME(LAG_MAX_CORRECTION_MS);
+      const double before = queue->LiveShift();
+      const double actualStep = m_lagStep != 0 ? before - m_lagStepBase : 0;
+      const double expectedResidual = m_lagStep - actualStep;
+      const double residualDelta = error - expectedResidual;
       const bool usable = std::abs(median) < DVD_MSEC_TO_TIME(500) && iqr < DVD_MSEC_TO_TIME(15);
-      double after = before;
+      double requested = 0;
       const char* note = "";
       if (!usable)
         followUp = 5;
-      else if (m_lagStep != 0 && (m_lagStep > 0 ? error > m_lagStep / 2 : error < m_lagStep / 2))
+      else if (m_lagStep != 0 && actualStep == 0)
       {
-        // The last step did not reach the screen (a step smaller than the frame
-        // rounding can move nothing): undo it rather than stack latency the
-        // picture never follows.
-        after = std::clamp(before - m_lagStep, DVD_MSEC_TO_TIME(LAG_MIN_CORRECTION_MS),
-                           DVD_MSEC_TO_TIME(LAG_MAX_CORRECTION_MS));
-        m_lagCorrection = after;
+        // Requested shift was below a frame/refresh quantum or queue-blocked,
+        // so LiveShift() did not move: count it as a failed step in that
+        // direction (nothing to undo) so we don't retry every 3 s forever.
         const int sign = m_lagStep > 0 ? 1 : -1;
         m_lagFailedSteps = sign == m_lagFailedSign ? m_lagFailedSteps + 1 : 1;
         m_lagFailedSign = sign;
         m_lagStep = 0;
+        m_lagStepBase = before;
+        followUp = 5;
+        note = ", last step was not applied";
+      }
+      else if (actualStep != 0 &&
+               (actualStep > 0 ? residualDelta > actualStep / 2 : residualDelta < actualStep / 2))
+      {
+        // The last step that actually dropped/held did not reach the screen:
+        // request the exact inverse shift so presenter state stays exact.
+        requested = -actualStep;
+        queue->RequestShift(requested, minShift, maxShift);
+        const int sign = actualStep > 0 ? 1 : -1;
+        m_lagFailedSteps = sign == m_lagFailedSign ? m_lagFailedSteps + 1 : 1;
+        m_lagFailedSign = sign;
+        m_lagStep = 0;
+        m_lagStepBase = before;
         followUp = 5;
         note = ", last step did not reach the screen, undone";
       }
       else
       {
-        if (m_lagStep > 0)
+        if (actualStep != 0)
           m_lagFailedSteps = 0; // it landed
         m_lagStep = 0;
+        m_lagStepBase = before;
         bool apply = !m_lagApplied || std::abs(error) >= DVD_MSEC_TO_TIME(LAG_UPDATE_THRESHOLD_MS);
         // Hold only sub-frame errors: a step that small may never reach the screen.
         // A larger error (the kernel delay moved again) is always corrected.
@@ -500,24 +529,23 @@ private:
         }
         if (apply)
         {
-          after = std::clamp(before + error, DVD_MSEC_TO_TIME(LAG_MIN_CORRECTION_MS),
-                             DVD_MSEC_TO_TIME(LAG_MAX_CORRECTION_MS));
-          m_lagCorrection = after;
+          const double target = std::clamp(before + error, minShift, maxShift);
+          requested = target - before;
           m_lagApplied = true;
-          if (after > before)
-            queue->RequestDrop(after - before);
-          if (after != before)
+          if (requested != 0)
           {
-            m_lagStep = after - before;
+            queue->RequestShift(requested, minShift, maxShift);
+            m_lagStepBase = before;
+            m_lagStep = requested;
             followUp = 3; // check it landed
           }
         }
       }
       CLog::Log(LOGINFO,
                 "p3i-lipsync: display lag {:.1f} ms vs intended {:.1f} ms (n={} iqr={:.1f} ms), "
-                "correction {:.1f} -> {:.1f} ms{}",
+                "shift {:.1f} ms, requesting {:+.1f} ms{}",
                 median / 1000.0, -stockLatency / 1000.0, lags.size(), iqr / 1000.0,
-                before / 1000.0, after / 1000.0, note);
+                before / 1000.0, requested / 1000.0, note);
       m_lagFollowUp = followUp;
     }
     else if (!m_lagStop)
