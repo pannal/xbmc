@@ -214,8 +214,8 @@ protected:
   // Early prime: codec silence saved by an earlier start carries the passthrough sink from
   // play press until the player configures the stream. A stream with the same codec, rate,
   // channels, DTS period, E-AC-3 repeat and byte order keeps the sink; any other reopens
-  // it. The silence it wrote is credited against the startup prime, which still writes at
-  // least MIN_PRIME_MS; TrueHD gets no credit.
+  // it. The silence it wrote is credited against the startup prime, which writes only the
+  // rest of the configured length, possibly none; TrueHD gets no credit.
   bool StartEarlyPrime();
   bool WriteEarlyBurst();
   void StopEarlyPrime(const char* reason);
