@@ -2260,12 +2260,10 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
     }
     if (m_earlyCreditMs > 0)
     {
-      // The early prime has already sent this much of the silence, so the prime writes only
-      // the rest. It never drops below its minimum, though: a receiver that re-locks on the
-      // switch from the cached silence to the content's needs that much content-matched
-      // silence, so an early prime that ran close to or past the length adds up to that.
-      codecMs = std::max(std::min(codecMs, AEStartupPrime::MIN_PRIME_MS),
-                         codecMs > m_earlyCreditMs ? codecMs - m_earlyCreditMs : 0u);
+      // Every frame the early prime wrote plays before the prime's: the frames still queued in
+      // the device play out first. So the prime writes only the rest of the configured length,
+      // and the receiver hears exactly that much silence ahead of the content.
+      codecMs = codecMs > m_earlyCreditMs ? codecMs - m_earlyCreditMs : 0u;
       CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms early prime", codecMs,
                 m_earlyCreditMs);
       m_earlyCreditMs = 0;
