@@ -300,6 +300,7 @@ private:
   // recovery advances monotonically in catch-up mode instead of snapping back.
   bool m_repairStartAnchored = false;
   bool m_repairCatchup = false;
+  bool m_repairStartBehind = false;
   uint32_t m_repairStartVerifyRun = 0;
   // Replace the decoder's timestamps with a clean chain at the nominal rate
   // (coreelec.amlogic.vc1_repair_timestamps) - they are not trustworthy, see

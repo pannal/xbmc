@@ -135,6 +135,7 @@ public:
   uint32_t m_repairStartPictures = 0, m_repairStartAnchorRun = 0;
   uint64_t m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   bool m_repairStartAnchored = false, m_repairCatchup = false;
+  bool m_repairStartBehind = false;
   uint32_t m_repairStartVerifyRun = 0;
   struct Vc1SkipSlot { uint64_t pts; uint64_t index; bool reordered; };
   std::mutex m_vc1SkipMutex;

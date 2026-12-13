@@ -294,6 +294,48 @@ int main() {
     }
   }
 
+  // Case I: one outlier splits the verification window. Four good pictures
+  // on either side cannot confirm an anchor that then disappears.
+  for (int id : {AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3}) {
+    for (unsigned outlier : {7U, 20U}) {
+      CAMLCodec decoder;
+      decoder.m_hints.codec = id;
+      decoder.m_repairTimestamps = true;
+      decoder.storage.video_rate = kRate4004;
+      double prevPts = -1.0;
+      for (unsigned i = 0; i < 32; ++i) {
+        const unsigned frame = i == 7 ? outlier : (i > 0 && i < 12 ? i + 9 : i);
+        decoder.incoming.push_back({frame * kNominalStep, i, false});
+        VideoPicture picture;
+        assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+        assert(picture.pts > prevPts);
+        if (i >= 25)
+          near(picture.pts, i * kNominalStep);
+        prevPts = picture.pts;
+      }
+    }
+  }
+
+  // Case J: a forward spike followed by one late lookup is ordinary reorder
+  // noise. Catch-up here would leave a permanent three-quarter-frame offset.
+  for (int id : {AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3}) {
+    // Include a late lookup just as the general excursion budget expires.
+    for (unsigned late : {4U, 11U}) {
+      CAMLCodec decoder;
+      decoder.m_hints.codec = id;
+      decoder.m_repairTimestamps = true;
+      decoder.storage.video_rate = kRate4004;
+      for (unsigned i = 0; i < 18; ++i) {
+        const unsigned frame = i == 0 || i == late ? i : (i >= 3 && i < late ? i + 14 : i + 9);
+        decoder.incoming.push_back({frame * kNominalStep, i, false});
+        VideoPicture picture;
+        assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+        if (i >= 2)
+          near(picture.pts, (i + 9) * kNominalStep);
+      }
+    }
+  }
+
   std::cout << "PASS " << std::size(formats) << " AML codec IDs, eight rates, startup, "
                "seek, DI, DTS fallback, missing PTS and VC-1 repair/skip/startup cases\n";
 }

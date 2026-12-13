@@ -2266,6 +2266,7 @@ bool CAMLCodec::OpenDecoderInternal()
   m_repairStartAnchorRun = 0;
   m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   m_repairStartAnchored = false;
+  m_repairStartBehind = false;
   m_repairCatchup = false;
   m_repairStartVerifyRun = 0;
   m_outPtsRingPos = 0;
@@ -3021,6 +3022,7 @@ void CAMLCodec::ResetInternal()
   m_repairStartAnchorRun = 0;
   m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   m_repairStartAnchored = false;
+  m_repairStartBehind = false;
   m_repairCatchup = false;
   m_repairStartVerifyRun = 0;
   ClearVc1SkipSlots();
@@ -3875,6 +3877,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         {
           m_repairCatchup = false;
           m_repairStartAnchored = false;
+          m_repairStartBehind = false;
           m_repairStartVerifyRun = 0;
         }
         else if (raw_pts <= m_last_pts)
@@ -3889,6 +3892,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         {
           m_repairCatchup = false;
           m_repairStartAnchored = false;
+          m_repairStartBehind = false;
           m_repairStartVerifyRun = 0;
           m_repairExcursionRun = 0;
           if (raw_pts - m_last_pts <= static_cast<uint64_t>(rate_duration))
@@ -4075,30 +4079,28 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       else
         m_repairExcursionRun++;
 
-      bool enteredCatchup = false;
-      if (!startReanchor && m_repairStartAnchored)
+      // Verify only consecutive in-band pictures. The general excursion
+      // count includes forward spikes, so it cannot confirm a return behind
+      // the startup anchor. Require two consecutive late lookups for that.
+      const bool behind = m_repairStartAnchored && !startReanchor && repair_speed &&
+                          step_frames > -REANCHOR_FRAMES && step_frames <= -TRUE_REORDER_FRAMES;
+      const bool enterCatchup = behind && m_repairStartBehind;
+      m_repairStartBehind = behind;
+      if (m_repairStartAnchored && !startReanchor)
       {
-        if (inBand)
-        {
-          if (++m_repairStartVerifyRun >= EXCURSION_RUN_LIMIT)
-            m_repairStartAnchored = false;
-        }
-        else if (repair_speed && step_frames > -REANCHOR_FRAMES &&
-                 step_frames <= -TRUE_REORDER_FRAMES && m_repairExcursionRun >= 2)
-        {
-          m_repairCatchup = true;
+        if (!inBand)
           m_repairStartVerifyRun = 0;
-          m_repairExcursionRun = 0;
-          const uint64_t catchupStep =
-              static_cast<uint64_t>(std::max(1.0, rate_duration * 0.25));
-          m_cur_pts = m_last_pts + catchupStep;
-          enteredCatchup = true;
-        }
+        else if (++m_repairStartVerifyRun >= EXCURSION_RUN_LIMIT)
+          m_repairStartAnchored = false;
       }
 
-      if (enteredCatchup)
+      if (enterCatchup)
       {
-        // Monotonic catch-up already set m_cur_pts above.
+        m_repairCatchup = true;
+        m_repairExcursionRun = 0;
+        const uint64_t catchupStep =
+            static_cast<uint64_t>(std::max(1.0, rate_duration * 0.25));
+        m_cur_pts = m_last_pts + catchupStep;
       }
       else if (startReanchor)
       {
@@ -4118,7 +4120,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       }
       else if (repair_speed &&
           (step_frames > -REANCHOR_FRAMES) && (step_frames < REANCHOR_FRAMES) &&
-          m_repairExcursionRun <= EXCURSION_RUN_LIMIT)
+          (behind || m_repairExcursionRun <= EXCURSION_RUN_LIMIT))
       {
         m_cur_pts = m_last_pts + rate_duration;
       }
@@ -4129,6 +4131,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         m_repairStartAnchorRun = 0;
         m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
         m_repairStartAnchored = false;
+        m_repairStartBehind = false;
         m_repairCatchup = false;
         m_repairStartVerifyRun = 0;
       }
@@ -4220,6 +4223,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       m_repairStartAnchorRun = 0;
       m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
       m_repairStartAnchored = false;
+      m_repairStartBehind = false;
       m_repairCatchup = false;
       m_repairStartVerifyRun = 0;
       ClearVc1SkipSlots();
