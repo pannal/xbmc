@@ -871,6 +871,9 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
                         __MODULE_NAME__, __FUNCTION__, convertDovi);
               m_bitstream->SetConvertDovi(convertDovi);
             }
+            else if (!m_hints.is_dual_track && m_hints.dovi.bl_present_flag &&
+                     m_hints.dovi.rpu_present_flag)
+              m_bitstream->SetMissingElRepair(true);
           }
         }
 
@@ -1051,6 +1054,8 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
   {
     if (m_bitstream)
     {
+      if (packet.isDualStream)
+        m_bitstream->SetMissingElRepair(false);
       if (packet.isDualStream && aml_dolby_vision_enabled())
       {
         CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: {} package with dts: {:.3f}, pts: {:.3f} and size {} arrived, list {} empty", __FUNCTION__,
@@ -1099,14 +1104,18 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       {
         // Block Addition FEL: EL may be in AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL side data
         bool ba_el_found = false;
-        if (m_hints.dovi_el_type == DOVIELType::TYPE_FEL && aml_dolby_vision_enabled() &&
-            packet.pSideData && packet.iSideDataElems > 0)
+        if (packet.pSideData && packet.iSideDataElems > 0)
         {
           const auto* sd = static_cast<const AVPacketSideData*>(packet.pSideData);
           for (int i = 0; i < packet.iSideDataElems; i++)
           {
             if (sd[i].type == AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL && sd[i].size > 8)
             {
+              // Side data can carry EL before the first RPU identifies the stream as FEL.
+              m_bitstream->SetMissingElRepair(false);
+              if (m_hints.dovi_el_type != DOVIELType::TYPE_FEL || !aml_dolby_vision_enabled())
+                break;
+
               uint8_t* el_data = sd[i].data + 8; // skip 8-byte BlockAddID prefix
               int el_size = static_cast<int>(sd[i].size) - 8;
 
