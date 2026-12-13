@@ -248,7 +248,7 @@ void hdr10_independent_policy(){
   {CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE,"limits"},
   {CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL,"limits"},
   {CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH,"moderefresh"},
-  {CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS,"seamless"}};
+  {CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING,"seamless"}};
  for(const auto& [key,effectName]:cases){
   CDolbyVisionAML dv;CAMLSession s;init(dv,s);enabled=false;playing=false;
   settings()->Put(KEY(TV_PRESET),TV_PRESET_AUTO);

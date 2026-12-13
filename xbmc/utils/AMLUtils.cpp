@@ -1620,19 +1620,25 @@ void aml_apply_hdr10_seamless_transitions()
     return;
 
   // The kernel only skips the mute when transport is unchanged and the target is plain HDR10.
-  // Opt-in BT.2020 SDR output keeps colourimetry fixed across SDR/HDR10 changes, which also
-  // makes the HDR10 exit native. The same-mode refresh is a separate setting
-  // (aml_apply_seamless_mode_refresh). Enable order: bypass, BT.2020 SDR; disable is a
-  // best-effort reverse-order cleanup that continues after a failed step.
-  const bool enabled = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS);
-  const bool bt2020 =
-      enabled && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020);
+  // SDR is sent as BT.2020, which keeps colourimetry fixed across SDR/HDR10 changes so both
+  // directions stay native; without that kernel node the feature stays off. Any value other
+  // than On (e.g. 2, the dropped "keep SDR as BT.709" mode) is off. The same-mode refresh is a
+  // separate setting (aml_apply_seamless_mode_refresh). Enable order: bypass, BT.2020 SDR;
+  // disable is a best-effort reverse-order cleanup that continues after a failed step.
+  const bool enabled = settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING) ==
+                           HDR10_SEAMLESS_ON &&
+                       aml_sdr_bt2020_out_supported();
   if (enabled)
   {
     if (!aml_seamless_set(AML_NATIVE_HDR_MUTE_BYPASS, 1))
       return;
-    if (CSysfsPath(AML_SDR_BT2020_OUT).Exists())
-      aml_seamless_set(AML_SDR_BT2020_OUT, bt2020 ? 1 : 0);
+    if (!aml_seamless_set(AML_SDR_BT2020_OUT, 1))
+    {
+      // Never leave the bypass on with BT.709 SDR, which the setting no longer offers.
+      CLog::Log(LOGWARNING, "aml_apply_hdr10_seamless_transitions: BT.2020 SDR could not be "
+                            "enabled; turning seamless switching off");
+      aml_seamless_set(AML_NATIVE_HDR_MUTE_BYPASS, 0);
+    }
   }
   else
   {
@@ -1682,9 +1688,9 @@ bool aml_hdr10_prearm_plain_route(StreamHdrType hdrType)
 bool aml_hdr10_prearm_enabled()
 {
   // The kernel only pre-arms from the BT.2020 SDR output, so skip the write without it.
-  return settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_TRANSITIONS) &&
-         settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SDR_BT2020) &&
-         CSysfsPath(AML_HDR_PREARM).Exists();
+  return settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING) ==
+             HDR10_SEAMLESS_ON &&
+         aml_sdr_bt2020_out_supported() && CSysfsPath(AML_HDR_PREARM).Exists();
 }
 
 uint64_t aml_hdr10_prearm()
