@@ -6,6 +6,7 @@
 
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "utils/PlaybackDiagnostics.h"
+#include "utils/PlaybackSyncTrace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -53,6 +54,8 @@ public:
     bool paused{false};
     bool frameAdvance{false};
     int64_t advanceCount{0};
+    PLAYBACK_DIAGNOSTICS::SyncTrace* trace{nullptr};
+    uint64_t clockSerial{0};
   };
   enum class OverlayContent
   {
@@ -533,6 +536,11 @@ private:
     const double duration = static_cast<double>(DVD_TIME_BASE) / timing.refresh;
     double render = timing.clock + timing.latency;
     const double next = timing.speed < 0 ? render : m_queue.front()->pts;
+    const double phaseBefore = m_syncOffset;
+    const int samplesBefore = m_samples;
+    const int skipsBefore = m_skipped;
+    const auto depthBefore = m_queue.size();
+    const auto headEpoch = m_queue.front()->epoch;
     if (timing.sync)
     {
       if (!timing.paused)
@@ -617,6 +625,14 @@ private:
       m_queue.pop_front();
       TrackCadence(m_current->pts);
       m_renderPts = m_current->pts - duration / 2 - timing.latency;
+    }
+    if (timing.trace && timing.sync && !timing.paused && timing.speed > 0)
+    {
+      timing.trace->video.Add({PLAYBACK_DIAGNOSTICS::NowUs(), timing.clockSerial, headEpoch,
+                               timing.clock, timing.latency, duration, next, phaseBefore,
+                               m_syncOffset, render - next, m_current ? m_current->pts : DVD_NOPTS_VALUE,
+                               depthBefore, samplesBefore, m_skipped - skipsBefore,
+                               m_current.get() != previous});
     }
     if (m_current && m_current.get() != previous)
     {

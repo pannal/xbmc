@@ -133,7 +133,10 @@ public:
         timing.latency = m_latency;
         fps = m_fps;
       }
-      timing.clock = m_clock.GetClock(timing.paused, timing.advanceCount);
+      if (auto* trace = m_clock.GetSyncTrace(); trace && PLAYBACK_DIAGNOSTICS::Enabled())
+        timing.trace = trace;
+      timing.clock = m_clock.GetClock(timing.paused, timing.advanceCount, true,
+                                      timing.trace ? &timing.clockSerial : nullptr);
       timing.speed = m_clock.GetClockSpeed();
       timing.frameAdvance = frameAdvance && frameAdvance();
       if (m_realtime)

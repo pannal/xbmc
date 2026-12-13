@@ -63,6 +63,7 @@ def harness(engine):
 #include <deque>
 #include <iostream>
 #include <mutex>
+#include "utils/PlaybackSyncTrace.h"
 using namespace std::chrono_literals;
 static long nowMs = 0;
 namespace XbmcThreads {
@@ -85,7 +86,13 @@ struct CAEStreamInfo {
   double GetDuration() const {return duration;}
 };
 struct Format {CAEStreamInfo m_streamInfo; int m_frames = 960;};
-struct Clock {double value = 1000; double GetClock() const {return value;} double GetClockSpeed() const {return 1;}};
+struct Clock {
+  double value = 1000;
+  double GetClock() const {return value;}
+  double GetClockSpeed() const {return 1;}
+  PLAYBACK_DIAGNOSTICS::SyncTrace* trace = nullptr;
+  auto GetSyncTrace() const {return trace;}
+};
 struct Config {int sample_rate = 48000, channels = 1;};
 struct Packet {
   Config config;
@@ -578,6 +585,32 @@ int main(int argc, char**) {
     assert(replay.pauseMs == correctedMs[i]);
   }
   if (describeOriginal) return 0;
+  {
+    PLAYBACK_DIAGNOSTICS::SyncTrace trace;
+    Replay plain;
+    plain.resume(true);
+    plain.acquire(36);
+    plain.settle();
+    PLAYBACK_DIAGNOSTICS::SetEnabled(true);
+    Replay traced;
+    traced.stream.clock.trace = &trace;
+    traced.resume(true);
+    traced.acquire(36);
+    assert(trace.audio.Count()==1);
+    trace.audio.Visit([&](const auto& a){
+      near(a.rawErrorMs,36/.45);
+      near(a.delayMs,traced.engine.m_stats.delay*1000);
+      near(a.ptsMs,traced.packet.timestamp);
+      assert(a.state==CAESyncInfo::SYNC_MUTE);
+    });
+    traced.settle();
+    near(plain.rawError,traced.rawError);
+    assert(plain.pauseMs==traced.pauseMs && plain.droppedMs==traced.droppedMs);
+    PLAYBACK_DIAGNOSTICS::SetEnabled(false);
+    const auto count=trace.audio.Count();
+    traced.sample();
+    assert(trace.audio.Count()==count);
+  }
   startupAdjustment();
   seekAdjustment();
   // Negative error must use the same units; both signs retain packet granularity.
@@ -666,7 +699,7 @@ def run(source, directory, name, original=False, fail=False):
     cpp, binary = directory / (name + ".cpp"), directory / name
     cpp.write_text(source)
     subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=address,undefined", "-fno-pie", "-no-pie", str(cpp), "-o", str(binary)], check=True)
+                    "-I"+str(ROOT/"xbmc"), "-fsanitize=address,undefined", "-fno-pie", "-no-pie", str(cpp), "-o", str(binary)], check=True)
     env = dict(os.environ)
     env.setdefault("ASAN_OPTIONS", "detect_leaks=0")
     result = subprocess.run([str(binary)] + (["original"] if original else []), env=env,
@@ -694,6 +727,8 @@ def main():
         run(harness(engine), directory, "production", original=args.describe_original)
         if args.negative_control:
             mutations = {
+                "scaled-trace-error": engine.replace("pts, delay, error, (*it)->m_syncState",
+                                                     "pts, delay, error * 0.45, (*it)->m_syncState"),
                 "unscaled-pause": engine.replace("ret->pkt->pause_burst_ms * syncErrorScale;",
                                                  "ret->pkt->pause_burst_ms;"),
                 "unscaled-drop": engine.replace("stream->m_format.m_streamInfo.GetDuration() * syncErrorScale;",

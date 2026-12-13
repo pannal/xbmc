@@ -147,7 +147,10 @@ struct CDVDClock {
   double GetClock() const {if(pausedClock>=0)return pausedClock;return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();}
   double GetClockSpeed() const {return 1;}
   bool IsPaused() const {return false;}
-  double GetClock(bool& paused,int64_t& advanceCount) const {paused=IsPaused();advanceCount=advances;return GetClock();}
+  PLAYBACK_DIAGNOSTICS::SyncTrace* GetSyncTrace() const {return nullptr;}
+  double GetClock(bool& paused,int64_t& advanceCount,bool=true,uint64_t* serial=nullptr) const {
+    paused=IsPaused();advanceCount=advances;if(serial)*serial=0;return GetClock();
+  }
   bool GetClockInfo(int& missed,double& speed,double& refresh) {missed=0;speed=1;refresh=1000;return false;}
   void SetVsyncAdjust(double) {}
   PLAYBACK_DIAGNOSTICS::ClockHistory::Report GetDiagnosticEvents(uint64_t) {return {};}

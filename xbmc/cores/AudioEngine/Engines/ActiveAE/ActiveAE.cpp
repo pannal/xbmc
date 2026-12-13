@@ -22,6 +22,7 @@
 #include "cores/DataCacheCore.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/PlaybackSyncTrace.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
 
@@ -2112,6 +2113,8 @@ bool CActiveAE::RunStages()
         double playingPts = pts - delay;
         double maxError = ((*it)->m_syncState == CAESyncInfo::SYNC_INSYNC) ? 1000 : 5000;
         double error = playingPts - (*it)->m_pClock->GetClock();
+        if (auto* trace = (*it)->m_pClock->GetSyncTrace(); trace && PLAYBACK_DIAGNOSTICS::Enabled())
+          trace->audio.Add({PLAYBACK_DIAGNOSTICS::NowUs(), pts, delay, error, (*it)->m_syncState});
 
         // underestimate error for TrueHD passthrough
         // oscillations should be less than frametime 40ms to avoid unnecessary a/v sync corrections

@@ -62,7 +62,7 @@ double CDVDClock::GetClock(bool interpolated /*= true*/)
   return GetClock(paused, advanceCount, interpolated);
 }
 
-double CDVDClock::GetClock(bool& paused, int64_t& advanceCount, bool interpolated)
+double CDVDClock::GetClock(bool& paused, int64_t& advanceCount, bool interpolated, uint64_t* serial)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
@@ -71,6 +71,8 @@ double CDVDClock::GetClock(bool& paused, int64_t& advanceCount, bool interpolate
   m_lastSystemTime = current;
 
   const auto clock = SystemToPlaying(current);
+  if (serial)
+    *serial = m_diagnosticHistory.Serial();
   paused = m_pauseClock != 0;
   advanceCount = m_advanceCount;
   return clock;

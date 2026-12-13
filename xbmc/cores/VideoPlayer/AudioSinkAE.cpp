@@ -31,6 +31,8 @@ using namespace std::chrono_literals;
 
 CAudioSinkAE::CAudioSinkAE(CDVDClock *clock) : m_pClock(clock)
 {
+  if (clock)
+    m_syncTrace = clock->GetSyncTrace();
   m_bPassthrough = false;
   m_iBitsPerSample = 0;
   m_sampleRate = 0;

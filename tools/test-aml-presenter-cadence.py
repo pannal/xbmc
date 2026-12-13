@@ -451,8 +451,43 @@ void live_drop_recomputes_lateness()
   }
 }
 
+void trace_equivalence(){
+ auto trace=std::make_unique<PLAYBACK_DIAGNOSTICS::SyncTrace>();
+ CAMLPresenter::Hooks hooks;hooks.adjustClock=[](double){};
+ CAMLPresenter plain(16,hooks),traced(16,hooks);
+ plain.Show(true);traced.Show(true);
+ const double period=1e6*1001/24000;
+ for(int i=0;i<1600;++i){
+  for(auto q:{&plain,&traced}){
+   while(q->m_queue.size()<6){
+    auto f=std::make_shared<Frame>();
+    f->pts=(i+q->Skipped()+q->m_queue.size())*period;
+    q->m_queue.push_back(f);
+   }
+   CAMLPresenter::Timing t{(i+(i>=100))*period+10000-195000,1,24000./1001,195000,true};
+   if(q==&traced)t.trace=trace.get();
+   t.clockSerial=i;
+   q->Select(t);
+   q->m_retired.clear();
+  }
+  assert(plain.m_current->pts==traced.m_current->pts&&plain.Skipped()==traced.Skipped());
+  assert(plain.m_samples==traced.m_samples&&plain.m_syncOffset==traced.m_syncOffset);
+  assert(plain.m_error==traced.m_error&&plain.m_renderPts==traced.m_renderPts);
+ }
+ assert(plain.Skipped()==1&&trace->video.Count()==1600&&trace->video.Lost()==64);
+ uint64_t serial=64;
+ trace->video.Visit([&](const auto& v){
+  assert(v.clockSerial==serial&&v.samples==int(serial%31)&&v.skipped==(serial==100));
+  assert(v.advanced&&v.selected==(serial+(serial>=100))*period);
+  ++serial;
+ });
+ assert(serial==1600);
+ plain.TakeFrames();traced.TakeFrames();
+}
+
 int main(){
   PLAYBACK_DIAGNOSTICS::SetEnabled(true);
+ trace_equivalence();
  paused_selection();
  step_credits();
  for(double rate : {24000./1001,24.,25.,30000./1001,30.,50.,60000./1001,60.})
@@ -497,6 +532,9 @@ def main():
                 result.check_returncode()
         run(source)
         if args.negative_control:
+            needle='      timing.trace->video.Add('
+            assert source.count(needle)==1
+            run(source.replace(needle,'      m_syncOffset += 1;\n'+needle),True)
             needle='          nextTick += period;'
             assert source.count(needle)==1
             run(source.replace(needle,'          nextTick = iterationStart; // restored deadline drift\n'+needle),True)

@@ -10,6 +10,7 @@
 
 #include "threads/CriticalSection.h"
 #include "utils/PlaybackDiagnostics.h"
+#include "utils/PlaybackSyncTrace.h"
 
 #include <memory>
 #include <stdint.h>
@@ -24,10 +25,14 @@ public:
   ~CDVDClock();
 
   double GetClock(bool interpolated = true);
-  double GetClock(bool& paused, int64_t& advanceCount, bool interpolated = true);
+  double GetClock(bool& paused, int64_t& advanceCount, bool interpolated = true,
+                  uint64_t* serial = nullptr);
   double GetClock(double& absolute, bool interpolated = true);
 
   PLAYBACK_DIAGNOSTICS::ClockHistory::Report GetDiagnosticEvents(uint64_t after);
+  // Enabled only during player construction, before either producer starts.
+  void EnableSyncTrace() { m_syncTrace = std::make_unique<PLAYBACK_DIAGNOSTICS::SyncTrace>(); }
+  PLAYBACK_DIAGNOSTICS::SyncTrace* GetSyncTrace() const { return m_syncTrace.get(); }
 
   double ErrorAdjust(double error, const char* log);
   void Discontinuity(double clock, double absolute);
@@ -66,6 +71,7 @@ protected:
   double SystemToPlaying(int64_t system);
 
   PLAYBACK_DIAGNOSTICS::ClockHistory m_diagnosticHistory;
+  std::unique_ptr<PLAYBACK_DIAGNOSTICS::SyncTrace> m_syncTrace;
   CCriticalSection m_critSection;
   int64_t m_systemUsed;
   int64_t m_startClock;

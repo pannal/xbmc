@@ -40,6 +40,7 @@
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "dialogs/GUIDialogKaiToast.h"
+#include "filesystem/File.h"
 #include "dialogs/GUIDialogExtendedProgressBar.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -900,6 +901,12 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   m_processInfo->SetTempo(1.0);
   m_processInfo->SetFrameAdvance(false);
 
+#if defined(HAS_LIBAMCODEC)
+  // Explicit local opt-in. No file probes on the player workers.
+  if (PLAYBACK_DIAGNOSTICS::Enabled() &&
+      XFILE::CFile::Exists("special://temp/p3i-sync-trace", false))
+    m_clock.EnableSyncTrace();
+#endif
   CreatePlayers();
 
   m_displayLost = false;
@@ -907,6 +914,46 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   m_bCloseRequest = false;
   CServiceBroker::GetWinSystem()->Register(this);
 }
+
+namespace
+{
+// Batch only after the renderer, decoder and audio stream have retired.
+void LogSyncTrace(const PLAYBACK_DIAGNOSTICS::SyncTrace& trace, uint64_t id)
+{
+  const auto dump = [id](const char* kind, const auto& history, auto format)
+  {
+    std::string rows;
+    const auto flush = [&]
+    {
+      if (!rows.empty())
+        CLog::Log(LOGDEBUG, "p3i-sync-{} render={} rows={}", kind, id, rows);
+      rows.clear();
+    };
+    history.Visit([&](const auto& sample)
+    {
+      rows += format(sample);
+      if (rows.size() >= 2048)
+        flush();
+    });
+    flush();
+  };
+  dump("v", trace.video, [](const auto& v)
+  {
+    return StringUtils::Format("{},{},{},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},"
+                               "{:.2f},{},{},{},{};",
+                               v.atUs, v.clockSerial, v.epoch, v.clock, v.latency, v.period, v.head,
+                               v.before, v.after, v.lateness, v.selected, v.depth, v.samples,
+                               v.skipped, static_cast<int>(v.advanced));
+  });
+  dump("a", trace.audio, [](const auto& a)
+  {
+    return StringUtils::Format("{},{:.3f},{:.3f},{:.3f},{};", a.atUs, a.ptsMs, a.delayMs,
+                               a.rawErrorMs, a.state);
+  });
+  CLog::Log(LOGDEBUG, "p3i-sync-end render={} video={} audio={} lost_video={} lost_audio={}",
+            id, trace.video.Count(), trace.audio.Count(), trace.video.Lost(), trace.audio.Lost());
+}
+} // namespace
 
 CVideoPlayer::~CVideoPlayer()
 {
@@ -918,6 +965,8 @@ CVideoPlayer::~CVideoPlayer()
     CThread::Sleep(10ms);
   FinishActiveAreaProgress();
   DestroyPlayers();
+  if (const auto* trace = m_clock.GetSyncTrace(); trace && PLAYBACK_DIAGNOSTICS::Enabled())
+    LogSyncTrace(*trace, m_renderManager.DiagnosticId());
 
   while (m_outboundEvents->IsProcessing())
   {

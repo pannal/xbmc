@@ -16,6 +16,10 @@ extern "C" {
 }
 
 class IAudioCallback;
+namespace PLAYBACK_DIAGNOSTICS
+{
+struct SyncTrace;
+}
 
 enum class AEStreamResume
 {
@@ -33,6 +37,10 @@ public:
   virtual ~IAEClockCallback() = default;
   virtual double GetClock() = 0;
   virtual double GetClockSpeed() { return 1.0; }
+  PLAYBACK_DIAGNOSTICS::SyncTrace* GetSyncTrace() const { return m_syncTrace; }
+
+protected:
+  PLAYBACK_DIAGNOSTICS::SyncTrace* m_syncTrace{nullptr};
 };
 
 class CAESyncInfo
