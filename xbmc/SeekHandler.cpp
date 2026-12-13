@@ -13,6 +13,7 @@
 #include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
+#include "application/ApplicationStackHelper.h"
 #include "cores/DataCacheCore.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -80,10 +81,13 @@ void CSeekHandler::Configure()
 
 void CSeekHandler::Reset()
 {
+  // Recursive: Seek() and FrameMove() reset while holding it.
+  std::unique_lock<CCriticalSection> lock(m_critSection);
   m_requireSeek = false;
   m_analogSeek = false;
   m_seekStep = 0;
   m_seekSize = 0;
+  m_seekBase.reset();
   m_timeCodePosition = 0;
 }
 
@@ -117,6 +121,10 @@ void CSeekHandler::Seek(bool forward, float amount, float duration /* = 0 */, bo
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
+  // A newer accepted seek owns the destination; start a new preview from it.
+  if (IsSuperseded())
+    Reset();
+
   // not yet seeking
   if (!m_requireSeek)
   {
@@ -128,6 +136,7 @@ void CSeekHandler::Seek(bool forward, float amount, float duration /* = 0 */, bo
     }
 
     m_requireSeek = true;
+    m_seekBase = CServiceBroker::GetDataCacheCore().GetSeekTarget(m_seekIntent);
     m_analogSeek = analogSeek;
     m_seekDelay = analogSeek ? analogSeekDelay : m_seekDelays.at(type);
   }
@@ -189,14 +198,33 @@ void CSeekHandler::SeekSeconds(int seconds)
 
 int CSeekHandler::GetSeekSize() const
 {
-  return MathUtils::round_int(m_seekSize);
+  if (m_seekBase)
+    return MathUtils::round_int(GetSeekTime() - g_application.GetTime());
+  return MathUtils::round_int(
+      m_seekSize + CServiceBroker::GetDataCacheCore().GetSeekTargetOffset() / 1000.0);
+}
+
+double CSeekHandler::GetSeekTime() const
+{
+  const auto target = m_seekBase ? m_seekBase : CServiceBroker::GetDataCacheCore().GetSeekTarget();
+  if (!target)
+    return g_application.GetTime() + m_seekSize;
+
+  const auto stackHelper =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationStackHelper>();
+  const uint64_t stackStart =
+      stackHelper->IsPlayingRegularStack() ? stackHelper->GetCurrentStackPartStartTimeMs() : 0;
+  return *target / 1000.0 + stackStart / 1000.0 + m_seekSize;
 }
 
 void CSeekHandler::SetSeekSize(double seekSize)
 {
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-  int64_t playTime = appPlayer->GetTime();
+  if (!m_seekBase)
+    m_seekBase = CServiceBroker::GetDataCacheCore().GetSeekTarget(m_seekIntent);
+  const int64_t playTime =
+      m_seekBase.value_or(appPlayer->GetTime());
   double minSeekSize = (appPlayer->GetMinTime() - playTime) / 1000.0;
   double maxSeekSize = (appPlayer->GetMaxTime() - playTime) / 1000.0;
 
@@ -205,25 +233,46 @@ void CSeekHandler::SetSeekSize(double seekSize)
     : std::max(seekSize, minSeekSize);
 }
 
+bool CSeekHandler::IsSuperseded() const
+{
+  // Retiring the request a preview was based on keeps the generation; only a
+  // newer admitted seek or chapter request advances it.
+  return m_requireSeek && CServiceBroker::GetDataCacheCore().GetSeekIntent() != m_seekIntent;
+}
+
 bool CSeekHandler::InProgress() const
 {
-  return m_requireSeek || CServiceBroker::GetDataCacheCore().IsSeeking();
+  return m_requireSeek || CServiceBroker::GetDataCacheCore().GetSeekTarget().has_value() ||
+         CServiceBroker::GetDataCacheCore().IsSeeking();
 }
 
 void CSeekHandler::FrameMove()
 {
-  if (m_timer.GetElapsedMilliseconds() >= m_seekDelay && m_requireSeek)
+  if (m_requireSeek)
   {
     std::unique_lock<CCriticalSection> lock(m_critSection);
 
-    // perform relative seek
-    auto& components = CServiceBroker::GetAppComponents();
-    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-    appPlayer->SeekTimeRelative(static_cast<int64_t>(m_seekSize * 1000));
+    if (IsSuperseded())
+    {
+      // Drop the stale preview so it cannot override the newer destination.
+      m_seekChanged = true;
+      Reset();
+    }
+    else if (m_requireSeek && m_timer.GetElapsedMilliseconds() >= m_seekDelay)
+    {
+      // A preview based on an outstanding request owns its absolute destination,
+      // even if that older request has since completed at a different keyframe.
+      auto& components = CServiceBroker::GetAppComponents();
+      const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+      // The player rechecks the intent at admission; a seek admitted since the
+      // check above drops this preview instead of being overridden by it.
+      appPlayer->SeekTimeRelative(static_cast<int64_t>(m_seekSize * 1000), m_seekBase,
+                                  m_seekIntent);
 
-    m_seekChanged = true;
+      m_seekChanged = true;
 
-    Reset();
+      Reset();
+    }
   }
 
   if (m_timeCodePosition > 0 && m_timerTimeCode.GetElapsedMilliseconds() >= 2500)

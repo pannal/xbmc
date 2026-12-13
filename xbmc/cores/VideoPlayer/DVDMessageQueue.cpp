@@ -205,6 +205,7 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
           return item.priority > 0 && !item.message->IsType(CDVDMsg::DEMUXER_PACKET);
         if (lifecyclePending == 2)
           return item.message->IsType(CDVDMsg::PLAYER_STARTED) ||
+                 item.message->IsType(CDVDMsg::PLAYER_REPORT_STATE) ||
                  item.message->IsType(CDVDMsg::PLAYER_ABORT);
         return item.message->IsType(CDVDMsg::GENERAL_RESYNC) ||
                item.message->IsType(CDVDMsg::GENERAL_PAUSE);

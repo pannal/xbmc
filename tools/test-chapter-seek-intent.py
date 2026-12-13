@@ -23,7 +23,7 @@ function = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['
 def harness(parent):
     methods = '\n'.join(function(parent, signature) for signature in (
         'void CVideoPlayer::Seek(bool bPlus,', 'int CVideoPlayer::SeekChapter(',
-        'int CVideoPlayer::GetPreviousChapter(', 'void CVideoPlayer::QueueTimeSeek(',
+        'int CVideoPlayer::GetPreviousChapter(', 'bool CVideoPlayer::QueueTimeSeek(',
         'void CVideoPlayer::ClearRejectedLargeSkip('))
     update = function(parent, 'void CVideoPlayer::UpdatePlayState(')
     # Keep the actual final state lock and retirement statements, avoiding the
@@ -43,6 +43,7 @@ PRELUDE = r'''
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 using CCriticalSection = std::recursive_mutex;
@@ -69,7 +70,7 @@ struct Messenger {
   }
   int GetPacketCount(int type) const {return type==CDVDMsg::PLAYER_SEEK ? queuedTime : queued;}
 };
-struct State {bool canseek=true; int chapter=7; double time=3638907;};
+struct State {bool canseek=true; int chapter=7; double time=3638907,timeMin=0,timeMax=6400000;};
 struct CAdvancedSettings {
   bool m_videoUseTimeSeeking=true;
   int m_videoTimeSeekForwardBig=600,m_videoTimeSeekBackwardBig=-600;
@@ -81,7 +82,15 @@ struct Settings {
   std::shared_ptr<CAdvancedSettings> advanced=std::make_shared<CAdvancedSettings>();
   auto GetAdvancedSettings(){return advanced;}
 };
-struct CServiceBroker {static Settings* GetSettingsComponent(){static Settings s;return &s;}};
+enum {LOGDEBUG};
+struct CLog {template<class... A> static void Log(A&&...) {}};
+struct CServiceBroker {
+  static Settings* GetSettingsComponent(){static Settings s;return &s;}
+  struct Cache {int admitted=0;void SetSeekTarget(std::optional<int64_t>) {}
+    void AdmitSeekTarget(std::optional<int64_t>) {++admitted;}
+    uint64_t GetSeekIntent() const {return admitted;}};
+  static Cache& GetDataCacheCore(){static Cache c;return c;}
+};
 static struct {
   struct Item {bool IsStack(){return false;}} item;
   Item& CurrentFileItem(){return item;}
@@ -96,6 +105,11 @@ public:
   CurrentStream m_CurrentVideo,m_CurrentAudio;
   std::atomic<int> m_chapterSeekTarget{0}; int m_caching=CACHESTATE_DONE;
   std::shared_ptr<CDVDMsgPlayerSeek> m_pendingLargeSkip;
+  std::shared_ptr<CDVDMsgPlayerSeek> m_pendingSeek;
+  struct {int64_t GetTimeWithoutCuts(int64_t time){return time;}} m_Edl;
+  void ClearSeekTarget(){m_pendingSeek.reset();}
+  struct QueueState {bool queued;bool HasQueuedUserSeek()const{return queued;}};
+  QueueState GetVideoSeekQueueState(){return {m_messenger.queuedTime>0||m_messenger.queued>0};}
   struct ProcessInfo {int64_t GetMaxTime(){return 6400000;}} processInfo;
   ProcessInfo* m_processInfo=&processInfo;
   struct Callback {void OnPlayBackSeek(int64_t,int64_t){}} m_callback;
@@ -111,7 +125,7 @@ public:
   }
   void SynchronizeDemuxer(){assert(OtherThreadCanLock());}
   void Seek(bool,bool,bool); int SeekChapter(int); int GetPreviousChapter(); void Publish(State);
-  void QueueTimeSeek(const CDVDMsgPlayerSeek::CMode&,bool=false);
+  bool QueueTimeSeek(const CDVDMsgPlayerSeek::CMode&,bool=false,std::optional<uint64_t> =std::nullopt);
   void ClearRejectedLargeSkip(const CDVDMsg*);
   void Back(){Seek(false,true,true);} void Next(){Seek(true,true,true);}
   void Caught(int chapter){m_messenger.queued=0;m_caching=CACHESTATE_DONE;lifecycle=false;Publish({true,chapter});}
@@ -176,8 +190,14 @@ int main(){
   // Failed queue insertion does not manufacture an intent or replace an
   // existing one. Publication/queue insertion hold the same state lock;
   // SynchronizeDemuxer checks that it has been released before waiting.
-  {CVideoPlayer p;p.m_messenger.accept=false;p.Back();assert(p.m_chapterSeekTarget==0);}
-  {CVideoPlayer p;p.Back();p.m_messenger.accept=false;p.Back();assert(p.m_chapterSeekTarget==6);}
+  // Only accepted requests advance the seek intent that cancels stale previews.
+  {auto& cache=CServiceBroker::GetDataCacheCore();int before=cache.admitted;
+   CVideoPlayer p;p.m_messenger.accept=false;p.Back();assert(p.m_chapterSeekTarget==0);
+   assert(cache.admitted==before);}
+  {auto& cache=CServiceBroker::GetDataCacheCore();int before=cache.admitted;
+   CVideoPlayer p;p.Back();assert(cache.admitted==before+1);
+   p.m_messenger.accept=false;p.Back();assert(p.m_chapterSeekTarget==6);
+   assert(cache.admitted==before+1);}
   {CVideoPlayer p;p.m_messenger.beforePut=[&]{assert(!p.OtherThreadCanLock());};
    p.Back();p.Publish({true,7});assert(p.m_chapterSeekTarget==6);
    p.Caught(6);assert(p.m_chapterSeekTarget==0);}
@@ -240,6 +260,14 @@ def chapter_handler_harness(parent):
     messages = (ROOT / 'xbmc/cores/VideoPlayer/DVDMessage.h').read_text()
     message = function(messages, 'class CDVDMsgPlayerSeekChapter') + ';'
     source = source.replace('PLAYER_ABORT, PLAYER_SEEK,', 'PLAYER_ABORT, PLAYER_SEEK_CHAPTER, PLAYER_SEEK,', 1)
+    if 'struct CDataCacheCore {' in source:
+        source = source.replace('struct CDataCacheCore {', '''struct CDataCacheCore {
+  int admitted=0; void AdmitSeekTarget(std::optional<int64_t>) {++admitted;}''', 1)
+    else:
+        source = source.replace('  void PostMsg(int) {}\n};', '''  void PostMsg(int) {}
+  struct Cache {int admitted=0; void AdmitSeekTarget(std::optional<int64_t>) {++admitted;}};
+  static Cache& GetDataCacheCore() {static Cache cache; return cache;}
+};''', 1)
     source = source.replace('struct CDVDMsgGeneralSynchronize : CDVDMsg {',
                             message + '\nstruct CDVDMsgGeneralSynchronize : CDVDMsg {', 1)
     source = source.replace('struct IPlayerCallback { int starts=0; void OnAVStarted(int) {++starts;} };', r'''
@@ -284,6 +312,8 @@ struct CDVDInputStream {
   CDVDMessageQueue& m_messenger=queue;
   CCriticalSection m_StateSection; std::atomic<int> m_chapterSeekTarget{0};
   std::shared_ptr<CDVDMsg> m_pendingLargeSkip;
+  std::optional<bool> m_rewindResync; std::vector<bool> resyncs;
+  void QueueRewindResync(bool backward) {resyncs.push_back(backward);}
   int64_t time=3636289; int count=12,timedSeeks=0,synchronizes=0;
   int GetChapter() {return m_State.chapter;} int GetChapterCount() {return count;}
   int64_t GetTime() {return time;} int64_t GetChapterPos(int c) {return c==7 ? 3633 : c*400;}
@@ -387,6 +417,12 @@ static void chapter_handlers() {
    p.m_CurrentVideo.syncState=p.m_CurrentAudio.syncState=IDVDStreamPlayer::SYNC_INSYNC;
    p.SetCaching(CACHESTATE_DONE);auto state=p.m_State;state.chapter=5;p.Publish(state);
    assert(p.m_chapterSeekTarget==0);}
+  // A rejected chapter seek re-queues a resync owed by a return from FF/RW;
+  // an accepted one flushes and settles it.
+  for(bool accepted:{false,true})
+  {CVideoPlayerVideo video; Parent p(video); p.demux.accepted=accepted; p.m_rewindResync=true;
+   p.Next(); p.HandleMessages(); assert(!p.m_rewindResync);
+   assert(p.resyncs==(accepted?std::vector<bool>{}:std::vector<bool>{true}) && "chapter_owed_resync");}
 }
 '''
 
@@ -444,6 +480,7 @@ def main():
                 ('unnormalized-failed-intent','int failedChapter = std::max(msg.GetChapter(), 1);','int failedChapter = msg.GetChapter();', 'failed_normalized_cleared'),
                 ('dispatch-chapter-during-flush','ParentLifecyclePending() ? 2 : 0','0', 'second_seek_waits_first_receipt'),
                 ('chapter-flush-inaccurate','FlushBuffers(start, true, true, [this, start, blurayChapter, chapterTime, chapter = msg.GetChapter()]','FlushBuffers(start, false, true, [this, start, blurayChapter, chapterTime, chapter = msg.GetChapter()]', 'first_seek_accurate'),
+                ('drop-chapter-owed-resync','          QueueRewindResync(*owedResync);','          {}', 'chapter_owed_resync'),
                 ('chapter-callback-before-receipt','if (request && request->state == CVideoFlushRequest::State::PENDING)','if (false && request && request->state == CVideoFlushRequest::State::PENDING)', 'accepted_callback_waits_receipt'),
             ]
             for name,old,new,assertion in handler_controls:

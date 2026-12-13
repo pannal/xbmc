@@ -276,6 +276,7 @@ struct CSingleExit {explicit CSingleExit(CCriticalSection&) {}};
 struct CApplicationPlayer {
  mutable CCriticalSection m_playerLock;
  std::shared_ptr<IPlayer> m_pPlayer,m_closingPlayer;
+ struct {void Reset(){}} m_seekHandler;
  struct {std::shared_ptr<CFileItem> pItem;} m_nextItem;
  bool m_shutdown=false,m_closeAcknowledged=false,m_waitForPlaybackStop=false;std::map<std::thread::id,int> m_controls;
  std::vector<std::shared_ptr<CEvent>> m_closeCompletionEvents,m_retiredCloseCompletionEvents;
