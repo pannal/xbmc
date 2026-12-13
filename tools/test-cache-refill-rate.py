@@ -172,6 +172,8 @@ struct Clock {
  void Discontinuity(double value){pts=value;}
  void SetSpeed(int value){speed=value;}
  void SetSpeedAdjust(double){}
+ void ReleaseStartupPresentation(){}
+ bool IsStartupPresentationHeld(){return false;}
 };
 struct CFileItem {};
 struct IPlayerCallback {void OnAVStarted(CFileItem){}};

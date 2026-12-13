@@ -63,7 +63,8 @@ double CDVDClock::GetClock(bool interpolated /*= true*/)
   return GetClock(paused, advanceCount, interpolated);
 }
 
-double CDVDClock::GetClock(bool& paused, int64_t& advanceCount, bool interpolated, uint64_t* serial)
+double CDVDClock::GetClock(bool& paused, int64_t& advanceCount, bool interpolated, uint64_t* serial,
+                           bool* presentationHeld)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
@@ -75,6 +76,8 @@ double CDVDClock::GetClock(bool& paused, int64_t& advanceCount, bool interpolate
   const auto clock = SystemToPlaying(current);
   if (serial)
     *serial = m_diagnosticHistory.Serial();
+  if (presentationHeld)
+    *presentationHeld = m_startupHold || m_startupPresentation;
   paused = m_pauseClock != 0;
   advanceCount = m_advanceCount;
   return clock;
@@ -120,6 +123,8 @@ void CDVDClock::Pause(bool pause)
 
   if (pause && !m_paused)
   {
+    // A paused startup shows its picture, as it does without the startup hold.
+    m_startupPresentation = false;
     if (m_startupHold)
     {
       // The pause owns the frozen clock now; the startup commitment will be rejected.
@@ -279,6 +284,8 @@ bool CDVDClock::StartupHold(double timeoutSeconds, uint64_t& generation)
   if (!m_pauseClock)
     m_pauseClock = current;
   m_startupHold = true;
+  // The armed hold now keeps pictures off screen until it ends.
+  m_startupPresentation = false;
   if (++m_startupHoldGeneration == 0)
     ++m_startupHoldGeneration;
   generation = m_startupHoldGeneration;
@@ -290,6 +297,8 @@ bool CDVDClock::StartupHold(double timeoutSeconds, uint64_t& generation)
 void CDVDClock::CancelStartupHold(uint64_t generation)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (generation == 0)
+    m_startupPresentation = false;
   if (!m_startupHold || (generation != 0 && generation != m_startupHoldGeneration))
     return;
   m_startupHold = false;
@@ -304,8 +313,36 @@ bool CDVDClock::IsStartupHeld(uint64_t generation)
   return m_startupHold && (generation == 0 || generation == m_startupHoldGeneration);
 }
 
+void CDVDClock::HoldStartupPresentation(double timeoutSeconds)
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (m_paused || !(timeoutSeconds > 0))
+    return;
+  m_startupPresentation = true;
+  m_startupPresentationDeadline =
+      m_videoRefClock->GetTime() + static_cast<int64_t>(timeoutSeconds * m_systemFrequency);
+}
+
+void CDVDClock::ReleaseStartupPresentation()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  m_startupPresentation = false;
+}
+
+bool CDVDClock::IsStartupPresentationHeld()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  ExpireStartupHold(m_videoRefClock->GetTime());
+  return m_startupHold || m_startupPresentation;
+}
+
 void CDVDClock::ExpireStartupHold(int64_t system)
 {
+  if (m_startupPresentation && system >= m_startupPresentationDeadline)
+  {
+    CLog::Log(LOGWARNING, "CDVDClock - startup presentation hold expired; showing video");
+    m_startupPresentation = false;
+  }
   if (!m_startupHold || system < m_startupHoldDeadline)
     return;
   CLog::Log(LOGWARNING, "CDVDClock - startup hold expired; resuming legacy synchronization");

@@ -148,8 +148,9 @@ struct CDVDClock {
   double GetClockSpeed() const {return 1;}
   bool IsPaused() const {return false;}
   PLAYBACK_DIAGNOSTICS::SyncTrace* GetSyncTrace() const {return nullptr;}
-  double GetClock(bool& paused,int64_t& advanceCount,bool=true,uint64_t* serial=nullptr) const {
-    paused=IsPaused();advanceCount=advances;if(serial)*serial=0;return GetClock();
+  std::atomic<bool> presentationHeld{false};
+  double GetClock(bool& paused,int64_t& advanceCount,bool=true,uint64_t* serial=nullptr,bool* held=nullptr) const {
+    paused=IsPaused();advanceCount=advances;if(serial)*serial=0;if(held)*held=presentationHeld;return GetClock();
   }
   bool GetClockInfo(int& missed,double& speed,double& refresh) {missed=0;speed=1;refresh=1000;return false;}
   void SetVsyncAdjust(double) {}
@@ -419,10 +420,34 @@ void UnapprovedStartup() {
   auto frames=session.queue->TakeFrames();assert(frames.size()==1);frames.clear();
   assert(buffers==0 && codec->AcquirePresentation(codec->GetOperationEpoch()));
 }
+void StartupPresentationHold() {
+  auto codec=std::make_shared<CAMLCodec>(); CDVDClock clock;
+  CAMLPresenterSession session(codec,clock,4,std::make_shared<int>(1));
+  session.Authorize();
+  session.SetTiming(1000,25,0); session.queue->Show(true);
+  clock.presentationHeld=true;
+  {
+  auto slot=session.queue->Reserve(2s); assert(slot);
+  VideoPicture picture;
+  auto* buffer=new CAMLVideoBuffer(7); buffer->Set(codec,7,40,7,1);
+  picture.videoBuffer=buffer; picture.pts=clock.GetClock()-100000;
+  auto content=std::make_shared<CAMLPresenterSession::OverlayObservation>();
+  content->overlays.push_back(7);
+  auto frame=std::make_shared<CAMLPresenterSession::Frame>(picture,content);
+  frame->force=true; // the player's startup first picture
+  assert(session.queue->Publish(slot,frame));
+  }
+  std::this_thread::sleep_for(50ms);
+  assert(!session.queue->PendingControl().frame && codec->polls==0); // buffering screen stays up
+  clock.presentationHeld=false;
+  Acknowledge(session);
+  Await([&] {return codec->polls>0;});
+  assert(session.Stop()); auto frames=session.queue->TakeFrames(); frames.clear(); assert(buffers==0);
+}
 void RouteProgress();
 int main(int argc,char**) {
   PLAYBACK_DIAGNOSTICS::SetEnabled(argc>1);
-  AdapterPacing(); UnapprovedStartup(); RouteProgress(); IndependentProgress(); OverlayDuringNativePoll(); ControlsAndEpochs(); HeldBobDrain(); PendingHandoffAndDrain(); CancelAfterSubmit(); LateFramesAndNativeFence();
+  AdapterPacing(); UnapprovedStartup(); StartupPresentationHold(); RouteProgress(); IndependentProgress(); OverlayDuringNativePoll(); ControlsAndEpochs(); HeldBobDrain(); PendingHandoffAndDrain(); CancelAfterSubmit(); LateFramesAndNativeFence();
   std::cout<<"production presenter scenarios passed\n";
 }
 '''

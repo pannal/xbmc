@@ -26,7 +26,7 @@ public:
 
   double GetClock(bool interpolated = true);
   double GetClock(bool& paused, int64_t& advanceCount, bool interpolated = true,
-                  uint64_t* serial = nullptr);
+                  uint64_t* serial = nullptr, bool* presentationHeld = nullptr);
   double GetClock(double& absolute, bool interpolated = true);
 
   PLAYBACK_DIAGNOSTICS::ClockHistory::Report GetDiagnosticEvents(uint64_t after);
@@ -42,6 +42,12 @@ public:
   bool StartupHold(double timeoutSeconds, uint64_t& generation);
   void CancelStartupHold(uint64_t generation = 0);
   bool IsStartupHeld(uint64_t generation = 0);
+  // Keeps pictures off screen (the player reports buffering) from stream start
+  // until the startup hold ends. An armed startup hold implies it; release,
+  // pause, CancelStartupHold() or the timeout show pictures again.
+  void HoldStartupPresentation(double timeoutSeconds);
+  void ReleaseStartupPresentation();
+  bool IsStartupPresentationHeld();
   void Discontinuity(double clock = 0LL)
   {
     Discontinuity(clock, GetAbsoluteClock());
@@ -92,6 +98,8 @@ protected:
   uint64_t m_startupHoldGeneration{0};
   int m_startupHoldSpeed;
   int64_t m_startupHoldDeadline{0};
+  bool m_startupPresentation{false};
+  int64_t m_startupPresentationDeadline{0};
   std::unique_ptr<CVideoReferenceClock> m_videoRefClock;
 
   int64_t m_systemFrequency;
