@@ -1937,7 +1937,8 @@ bool CRenderManager::AddVideoPicture(BufferReservation& reservation,
       return false;
     reservation.m_owner = nullptr;
     reservation.m_asyncOwner.reset();
-    if (wait)
+    // The startup prime keeps the forced first picture unselected; do not wait for it.
+    if (wait && !m_dvdClock.IsStartupPresentationHeld())
       m_amlPresenter->queue->WaitSelected(frame, 200ms);
     return true;
   }

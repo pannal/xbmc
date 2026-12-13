@@ -123,7 +123,10 @@ void CDVDClock::Pause(bool pause)
 
   if (pause && !m_paused)
   {
-    // A paused startup shows its picture, as it does without the startup hold.
+    // A paused startup shows its picture, as it does without the startup hold. A pause
+    // before the startup sync (such as a display loss for a mode switch) hides it again
+    // on resume.
+    m_startupPresentationParked = m_startupPresentation;
     m_startupPresentation = false;
     if (m_startupHold)
     {
@@ -144,6 +147,10 @@ void CDVDClock::Pause(bool pause)
   {
     m_paused = false;
     SetSpeed(m_speedAfterPause);
+    if (m_startupPresentationParked &&
+        m_videoRefClock->GetTime() < m_startupPresentationDeadline)
+      m_startupPresentation = true;
+    m_startupPresentationParked = false;
   }
 }
 
@@ -286,6 +293,7 @@ bool CDVDClock::StartupHold(double timeoutSeconds, uint64_t& generation)
   m_startupHold = true;
   // The armed hold now keeps pictures off screen until it ends.
   m_startupPresentation = false;
+  m_startupPresentationParked = false;
   if (++m_startupHoldGeneration == 0)
     ++m_startupHoldGeneration;
   generation = m_startupHoldGeneration;
@@ -298,7 +306,10 @@ void CDVDClock::CancelStartupHold(uint64_t generation)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (generation == 0)
+  {
     m_startupPresentation = false;
+    m_startupPresentationParked = false;
+  }
   if (!m_startupHold || (generation != 0 && generation != m_startupHoldGeneration))
     return;
   m_startupHold = false;
@@ -316,17 +327,22 @@ bool CDVDClock::IsStartupHeld(uint64_t generation)
 void CDVDClock::HoldStartupPresentation(double timeoutSeconds)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
-  if (m_paused || !(timeoutSeconds > 0))
+  if (!(timeoutSeconds > 0))
     return;
-  m_startupPresentation = true;
   m_startupPresentationDeadline =
       m_videoRefClock->GetTime() + static_cast<int64_t>(timeoutSeconds * m_systemFrequency);
+  // A paused start shows its picture; the hold applies once the clock resumes.
+  if (m_paused)
+    m_startupPresentationParked = true;
+  else
+    m_startupPresentation = true;
 }
 
 void CDVDClock::ReleaseStartupPresentation()
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
   m_startupPresentation = false;
+  m_startupPresentationParked = false;
 }
 
 bool CDVDClock::IsStartupPresentationHeld()
