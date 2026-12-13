@@ -16,6 +16,7 @@
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 
+#include <array>
 #include <atomic>
 #include <list>
 #include <memory>
@@ -159,7 +160,7 @@ struct MsgStreamSample
 struct MsgStreamResume
 {
   CActiveAEStream* stream;
-  bool trueHDSeek;
+  AEStreamResume reason;
 };
 
 struct MsgStreamParameter
@@ -192,7 +193,8 @@ struct MsgStreamFFmpegInfo
 class CEngineStats
 {
 public:
-  void Reset(unsigned int sampleRate, bool pcm);
+  void Flush();
+  void SetSink(const SinkReply& sink, bool pcm);
   void UpdateSinkDelay(const AEDelayStatus& status, int samples);
   void AddSamples(int samples, const std::list<CActiveAEStream*>& streams);
   void GetDelay(AEDelayStatus& status);
@@ -206,23 +208,23 @@ public:
   float GetMaxDelay() const;
   float GetWaterLevel();
   void SetSuspended(bool state);
-  void SetCurrentSinkFormat(const AEAudioFormat& SinkFormat);
-  void SetSinkCacheTotal(float time) { m_sinkCacheTotal = time; }
-  void SetSinkLatency(float time) { m_sinkLatency = time; }
   void SetSinkNeedIec(bool needIEC) { m_sinkNeedIecPack = needIEC; }
   bool IsSuspended();
   AEAudioFormat GetCurrentSinkFormat();
-protected:
-  float m_sinkCacheTotal;
-  float m_sinkLatency;
-  int m_bufferedSamples;
-  unsigned int m_sinkSampleRate;
+
+private:
+  void ResetCounters();
+
+  float m_sinkCacheTotal{0.0f};
+  float m_sinkLatency{0.0f};
+  int m_bufferedSamples{0};
+  unsigned int m_sinkSampleRate{44100};
   AEDelayStatus m_sinkDelay;
-  bool m_suspended;
+  bool m_suspended{false};
   AEAudioFormat m_sinkFormat;
-  bool m_pcmOutput;
+  bool m_pcmOutput{true};
   bool m_sinkNeedIecPack{false};
-  CCriticalSection m_lock;
+  mutable CCriticalSection m_lock;
   struct StreamStats
   {
     unsigned int m_streamId;
@@ -306,7 +308,7 @@ protected:
   float GetMaxDelay() { return m_stats.GetMaxDelay(); }
   void FlushStream(CActiveAEStream *stream);
   void PauseStream(CActiveAEStream* stream);
-  void ResumeStream(CActiveAEStream* stream, bool trueHDSeek);
+  void ResumeStream(CActiveAEStream* stream, AEStreamResume reason);
   void StopSound(CActiveAESound *sound);
   void SetStreamAmplification(CActiveAEStream *stream, float amplify);
   void SetStreamReplaygain(CActiveAEStream *stream, float rgain);
@@ -354,7 +356,8 @@ protected:
 
   bool RunStages();
   bool HasWork();
-  CSampleBuffer* SyncStream(CActiveAEStream* stream, CSampleBuffer** seekPause = nullptr);
+  CSampleBuffer* SyncStream(CActiveAEStream* stream,
+                            std::array<CSampleBuffer*, 2>* extraPauses = nullptr);
 
   void ResampleSounds();
   bool ResampleSound(CActiveAESound *sound);

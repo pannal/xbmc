@@ -381,9 +381,9 @@ void CActiveAEStream::Pause()
   m_activeAE->PauseStream(this);
 }
 
-void CActiveAEStream::Resume(bool trueHDSeek)
+void CActiveAEStream::Resume(AEStreamResume reason)
 {
-  m_activeAE->ResumeStream(this, trueHDSeek);
+  m_activeAE->ResumeStream(this, reason);
 }
 
 void CActiveAEStream::Drain(bool wait)

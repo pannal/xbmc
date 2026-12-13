@@ -6,6 +6,7 @@
 
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "utils/PlaybackDiagnostics.h"
+#include "utils/PlaybackSyncTrace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -49,6 +51,11 @@ public:
     double refresh{60};
     double latency{0};
     bool sync{false};
+    bool paused{false};
+    bool frameAdvance{false};
+    int64_t advanceCount{0};
+    PLAYBACK_DIAGNOSTICS::SyncTrace* trace{nullptr};
+    uint64_t clockSerial{0};
   };
   enum class OverlayContent
   {
@@ -63,6 +70,10 @@ public:
     Method method{Method::SINGLE};
     bool force{false};
     bool presented{false};
+    int64_t advanceCount{0}; // consumed frame steps; preserved through skin migration
+    // Count before this frame consumed a paused step, refunded if it is
+    // invalidated before its first successful submission.
+    std::optional<int64_t> stepBase;
     std::atomic<bool> selected{false};
     // A submitted picture may supply the GUI during an admitted native pacing wait.
     std::atomic<bool> pollingSubmitted{false};
@@ -109,6 +120,8 @@ public:
     std::function<Timing()> timing;
     std::function<void(double)> adjustClock;
     std::function<void(double)> selected;
+    std::function<void(int)> cadenceChanged;
+    std::function<void(int, double, size_t, double)> liveDropped;
   };
 
   CAMLPresenter(size_t capacity, Hooks hooks)
@@ -187,6 +200,11 @@ public:
     return !m_stop && request.frame && request.frame == m_pending.frame &&
            request.generation == m_pending.generation && request.generation == m_control;
   }
+  // Live display-lag trim (any thread): drop due frames worth up to this much
+  // time, in whole frames, rounding to the nearest frame.
+  void RequestDrop(double us) { m_dropRequest = us; }
+  // Changes when the presented pictures switch between fields and whole frames.
+  uint64_t CadenceGeneration() const { return m_cadenceGeneration; }
   void ResetClock()
   {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -434,6 +452,15 @@ public:
     return frames;
   }
   int PreviousPts() const { return m_previousPts; } // only after Stop
+  // Only after Stop and before TakeFrames: the paused-step count consumed by
+  // the selected picture, or retained after that picture was invalidated.
+  std::optional<int64_t> ConsumedAdvanceCount() const
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_current)
+      return m_current->advanceCount;
+    return m_invalidatedAdvanceCount;
+  }
 
 private:
   void CancelQueued() // mutex held
@@ -456,42 +483,116 @@ private:
   {
     return !combined && render > next - duration;
   }
+  void TrackCadence(double pts) // worker, mutex held
+  {
+    const double step = pts - m_cadencePts;
+    m_cadencePts = pts;
+    if (!(step > 0 && step < 100000))
+    {
+      m_cadenceRun = 0;
+      return;
+    }
+    const int kind = step < 30000 ? 1 : 2; // 1: fields (50/60 a second), 2: whole frames
+    if (kind != m_cadenceCandidate)
+    {
+      m_cadenceCandidate = kind;
+      m_cadenceRun = 0;
+    }
+    if (++m_cadenceRun < 25 || kind == m_cadence)
+      return;
+    const bool first = m_cadence == 0;
+    m_cadence = kind;
+    if (!first)
+    {
+      ++m_cadenceGeneration;
+      if (m_hooks.cadenceChanged)
+        m_hooks.cadenceChanged(kind);
+    }
+  }
   void Select(const Timing& timing) // worker, mutex held
   {
+    if (!timing.paused || !timing.frameAdvance)
+      m_invalidatedAdvanceCount.reset();
+    if (m_current && (!timing.paused || !timing.frameAdvance))
+      m_current->advanceCount = timing.advanceCount;
     if (m_queue.empty() || (!m_show && !m_forceNext && !m_queue.front()->force))
       return;
+    const auto consumed = m_current ? std::optional<int64_t>{m_current->advanceCount}
+                                    : m_invalidatedAdvanceCount;
+    const bool stepped = timing.frameAdvance && consumed &&
+                         timing.advanceCount != *consumed;
+    if (timing.paused && !stepped && m_current &&
+        !m_forceNext && !m_queue.front()->force)
+      return;
+    const bool pausedStep = timing.paused && stepped &&
+                            !m_forceNext && !m_queue.front()->force;
+    const auto* previous = m_current.get();
+    const auto advanceCount = consumed.value_or(timing.advanceCount);
+    // A paused clock never reaches a picture beyond a PTS gap; an explicit
+    // forward step selects the next picture regardless.
+    const bool forwardStep = pausedStep && timing.advanceCount > advanceCount;
     std::stable_sort(m_queue.begin(), m_queue.end(),
                      [](const auto& a, const auto& b) { return a->pts < b->pts; });
     const double duration = static_cast<double>(DVD_TIME_BASE) / timing.refresh;
     double render = timing.clock + timing.latency;
     const double next = timing.speed < 0 ? render : m_queue.front()->pts;
+    const double phaseBefore = m_syncOffset;
+    const int samplesBefore = m_samples;
+    const int skipsBefore = m_skipped;
+    const auto depthBefore = m_queue.size();
+    const auto headEpoch = m_queue.front()->epoch;
     if (timing.sync)
     {
-      m_error += std::fmod(render - next, duration);
-      if (++m_samples > 30)
+      if (!timing.paused)
       {
-        m_syncOffset = m_error / m_samples;
-        m_error = 0;
-        m_samples = 0;
-        m_hooks.adjustClock(-m_syncOffset);
+        m_error += std::fmod(render - next, duration);
+        if (++m_samples > 30)
+        {
+          m_syncOffset = m_error / m_samples;
+          m_error = 0;
+          m_samples = 0;
+          m_hooks.adjustClock(-m_syncOffset);
+        }
       }
       render += duration / 2 - m_syncOffset;
     }
-    else
+    else if (!timing.paused)
       m_hooks.adjustClock(0);
 
     const bool combined = bool(m_past);
     if (m_past)
       m_retired.push_back(std::move(m_past));
-    if (render >= next || m_forceNext || m_queue.front()->force)
+    if (render >= next || m_forceNext || m_queue.front()->force || forwardStep)
     {
+      // Live latency step: drop the frames the new latency has overtaken, all in
+      // this pass, then show the next one now, so the presenter is on schedule
+      // at once instead of carrying up to 62 ms of lateness (ShouldSkip).
+      double drop = !timing.paused ? m_dropRequest.exchange(0) : 0;
+      const double requested = drop;
+      const size_t depth = m_queue.size();
+      int dropped = 0;
+      while (drop > 0 && m_queue.size() >= 3 && !m_forceNext && !m_queue.front()->force &&
+             timing.speed > 0)
+      {
+        const double frame = m_queue[1]->pts - m_queue[0]->pts;
+        if (frame <= 0 || drop < frame / 2)
+          break;
+        m_retired.push_back(std::move(m_queue.front()));
+        m_queue.pop_front();
+        ++m_progress.discarded;
+        ++dropped;
+        drop -= frame;
+      }
+      if (requested > 0 && m_hooks.liveDropped)
+        m_hooks.liveDropped(dropped, requested, depth, m_queue.front()->pts);
       if (m_current)
         m_retired.push_back(std::move(m_current));
-      double diff = render - next;
+      const double postDropNext = dropped > 0 ? m_queue.front()->pts : next;
+      double diff = render - postDropNext;
       const auto queued = m_queue.size();
       const auto epoch = m_queue.front()->epoch;
       const int skipped = m_skipped;
-      while (ShouldSkip(diff, m_queue.size()))
+      while (!pausedStep && ShouldSkip(diff, m_queue.size()))
       {
         m_retired.push_back(std::move(m_queue.front()));
         m_queue.pop_front();
@@ -507,12 +608,13 @@ private:
           ++m_lostSkipEpisodes;
         }
         m_skipEpisodes.push_back({++m_skipSerial, PLAYBACK_DIAGNOSTICS::NowUs(), epoch,
-                                  queued, m_skipped - skipped, timing, next, render, m_syncOffset,
-                                  m_loopGapUs, m_wakeLateUs});
+                                  queued, m_skipped - skipped, timing, postDropNext, render,
+                                  m_syncOffset, m_loopGapUs, m_wakeLateUs});
       }
       m_late = static_cast<int>(std::max(0.0, diff / duration));
       m_current = std::move(m_queue.front());
       m_queue.pop_front();
+      TrackCadence(m_current->pts);
       m_renderPts = m_current->pts - timing.latency;
     }
     else if (CanCombine(render, next, duration, combined))
@@ -521,7 +623,24 @@ private:
       m_past = std::move(m_current);
       m_current = std::move(m_queue.front());
       m_queue.pop_front();
+      TrackCadence(m_current->pts);
       m_renderPts = m_current->pts - duration / 2 - timing.latency;
+    }
+    if (timing.trace && timing.sync && !timing.paused && timing.speed > 0)
+    {
+      timing.trace->video.Add({PLAYBACK_DIAGNOSTICS::NowUs(), timing.clockSerial, headEpoch,
+                               timing.clock, timing.latency, duration, next, phaseBefore,
+                               m_syncOffset, render - next, m_current ? m_current->pts : DVD_NOPTS_VALUE,
+                               depthBefore, samplesBefore, m_skipped - skipsBefore,
+                               m_current.get() != previous});
+    }
+    if (m_current && m_current.get() != previous)
+    {
+      m_current->stepBase = pausedStep ? std::optional<int64_t>{advanceCount} : std::nullopt;
+      m_current->advanceCount = pausedStep
+                                    ? advanceCount + (timing.advanceCount > advanceCount ? 1 : -1)
+                                    : timing.advanceCount;
+      m_invalidatedAdvanceCount.reset();
     }
   }
   void Run()
@@ -687,6 +806,8 @@ private:
               ++m_progress.qbufAttempts;
             if (result == Frame::Submission::BLOCKED)
               ++m_progress.blocked;
+            if (result == Frame::Submission::SUBMITTED || result == Frame::Submission::REUSED)
+              frame->stepBase.reset();
           }
           if (result == Frame::Submission::SUBMITTED || result == Frame::Submission::REUSED)
             submitted = true;
@@ -696,6 +817,8 @@ private:
             m_pending = {};
             m_controlSinceUs = 0;
             ++m_progress.discarded;
+            m_invalidatedAdvanceCount =
+                m_current->stepBase.value_or(m_current->advanceCount);
             m_retired.push_back(std::move(m_current));
             advance = true;
             submitted = false;
@@ -819,7 +942,12 @@ private:
   size_t m_count{0};
   std::vector<uint64_t> m_reservations;
   std::deque<std::shared_ptr<Frame>> m_queue;
+  std::atomic<double> m_dropRequest{0}; // live display-lag trim, DVD time units
+  std::atomic<uint64_t> m_cadenceGeneration{0};
+  double m_cadencePts{0};
+  int m_cadence{0}, m_cadenceCandidate{0}, m_cadenceRun{0};
   std::shared_ptr<Frame> m_current, m_past;
+  std::optional<int64_t> m_invalidatedAdvanceCount;
   std::vector<std::shared_ptr<Frame>> m_retired;
   Observation m_observation;
   uint64_t m_guiTimingGeneration{0};

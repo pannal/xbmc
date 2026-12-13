@@ -226,6 +226,9 @@ struct CBitstreamConverter {
   static int GetChromaSampleLocType(int,const uint8_t*,size_t,bool* signalled) {*signalled=false; return CHROMA_LOC_NO_SPS;}
 };
 void aml_set_chroma_loc_type(int) {}
+enum class Vc1Picture { UNKNOWN, I, P, B, BI, SKIPPED, FIELD };
+static int vc1_sequence_interlace(const uint8_t*, size_t, size_t) { return -1; }
+static Vc1Picture vc1_picture_type(const uint8_t*, size_t, int) { return Vc1Picture::UNKNOWN; }
 @DV_CANCEL@
 class CAMLCodec {
 public:
@@ -308,6 +311,9 @@ public:
   float m_decoder_stream_buffer{0.0f},m_decoder_buffer{0.0f};
   float m_minimum_buffer_level{},m_decoder_minimum_stream_buffer{},m_decoder_minimum_buffer{};
   bool m_no_data_since_reset{true},m_abort{false},m_resetHoldsVideo{true};
+  bool m_repairTimestamps{false};
+  int m_vc1Interlace{-1};
+  void NoteVc1Input(int, double, double) {}
   std::atomic<int> m_chromaLocPackets{0};
   struct {
     bool ptsinvalid{false};

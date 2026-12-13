@@ -84,6 +84,7 @@ set(SOURCES ActorProtocol.cpp
             XMLUtils.cpp)
 
 set(HEADERS PlaybackDiagnostics.h
+            PlaybackSyncTrace.h
             ActorProtocol.h
             AgedMap.h
             AlarmClock.h

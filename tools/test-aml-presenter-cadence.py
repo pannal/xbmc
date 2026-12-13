@@ -204,8 +204,292 @@ void gui_refresh_selection()
  next->epoch=2;
  assert(gui()==958333);
 }
+void paused_selection()
+{
+ int adjustments=0;
+ CAMLPresenter::Hooks h;h.adjustClock=[&](double){++adjustments;};
+ CAMLPresenter q(4,h);q.Show(true);
+ auto held=std::make_shared<Frame>();held->pts=0;held->presented=true;
+ auto next=std::make_shared<Frame>();next->pts=41708;
+ q.Restore(held,{next},-1);
+ for(int i=0;i<40;++i)q.Select({1000000,1,24000.0/1001,0,true,true});
+ assert(q.m_current==held&&q.m_queue.size()==1);
+ assert(adjustments==0); // paused selection must not discipline the clock
+ next->force=true;
+ q.Select({1000000,1,24000.0/1001,0,true,true});
+ assert(q.m_current==next&&q.m_queue.empty());
+ q.TakeFrames();
+
+ CAMLPresenter stepping(4,h);stepping.Show(true);
+ auto stepHeld=std::make_shared<Frame>();stepHeld->pts=0;
+ auto stepNext=std::make_shared<Frame>();stepNext->pts=41708;
+ auto future=std::make_shared<Frame>();future->pts=83416;
+ stepping.Restore(stepHeld,{stepNext,future},-1);
+ const int beforeStep=adjustments;
+ stepping.Select({41708,1,24000.0/1001,0,true,true,true,1});
+ assert(stepping.m_current==stepNext); // actual frame advance need not set Frame::force
+ for(int i=0;i<40;++i)stepping.Select({41708,1,24000.0/1001,0,true,true,true,1});
+ assert(stepping.m_current==stepNext&&adjustments==beforeStep);
+ stepping.TakeFrames();
+
+ // A forward step crosses a PTS gap the paused clock never reaches, then holds.
+ CAMLPresenter gap(4,h);gap.Show(true);
+ auto gapHeld=std::make_shared<Frame>();gapHeld->pts=0;gapHeld->presented=true;
+ auto gapNext=std::make_shared<Frame>();gapNext->pts=125124;
+ auto gapAfter=std::make_shared<Frame>();gapAfter->pts=166832;
+ gap.Restore(gapHeld,{gapNext,gapAfter},-1);
+ for(int i=0;i<120;++i)gap.Select({41708,1,24000.0/1001,0,true,true,true,1});
+ assert(gap.m_current==gapNext&&gapNext->advanceCount==1&&gap.Skipped()==0);
+ assert(gap.m_queue.size()==1&&gap.m_queue.front()==gapAfter); // held until the next step
+ gap.Select({83416,1,24000.0/1001,0,true,true,true,2});
+ assert(gap.m_current==gapAfter&&gapAfter->advanceCount==2);
+ gap.TakeFrames();
+
+ CAMLPresenter initial(4,h);initial.Show(true);
+ auto first=std::make_shared<Frame>();first->pts=0;
+ initial.Restore(nullptr,{first},-1);
+ initial.Select({0,1,24000.0/1001,0,false,true});
+ assert(initial.m_current==first); // permit a paused startup/replacement frame
+ auto draining=std::make_shared<Frame>();draining->pts=41708;
+ initial.m_queue.push_back(draining);
+ initial.m_forceNext=true;
+ initial.Select({0,1,24000.0/1001,0,false,true});
+ assert(initial.m_current==draining); // preserve explicit queue draining
+ initial.TakeFrames();
+}
+void step_credits()
+{
+ const double period=1e6*1001/24000;
+ for(double latency:{0.,60000.,100000.})for(double offset:{0.,-60000.}){
+  CAMLPresenter::Hooks h;h.adjustClock=[](double){assert(false);};
+  CAMLPresenter q(8,h);q.Show(true);q.m_syncOffset=offset;
+  auto held=std::make_shared<Frame>();held->pts=0;held->presented=true;
+  std::vector<std::shared_ptr<CAMLPresenter::Frame>> frames;
+  for(int i=1;i<=6;++i){auto f=std::make_shared<Frame>();f->pts=i*period;frames.push_back(f);}
+  q.Restore(held,frames,-1);
+  q.Select({0,1,24000.0/1001,latency,true,true,true,0});
+  assert(q.m_current==held); // the flag precedes the actual clock advance
+  q.Select({period,1,24000.0/1001,latency,true,true,true,1});
+  assert(q.m_current==frames[0]&&q.Skipped()==0); // latency must not drop the requested frame
+  for(int i=0;i<40;++i)q.Select({period,1,24000.0/1001,latency,true,true,true,1});
+  assert(q.m_current==frames[0]);
+  for(int i=0;i<40;++i)q.Select({3*period,1,24000.0/1001,latency,true,true,true,3});
+  assert(q.m_current==frames[2]&&q.Skipped()==0); // two queued single-step requests
+  q.TakeFrames();
+ }
+ CAMLPresenter::Hooks h;h.adjustClock=[](double){};
+ CAMLPresenter q(8,h);q.Show(true);
+ auto held=std::make_shared<Frame>();held->presented=true;
+ q.Restore(held,{},-1);
+ q.Select({0,1,24000.0/1001,0,false,false,false,17});
+ assert(held->advanceCount==17); // baseline is recorded even with an empty queue
+ q.Select({0,1,24000.0/1001,0,false,true,true,17});
+ q.Select({3*period,1,24000.0/1001,0,false,true,true,20});
+ assert(held->advanceCount==17); // FrameAdvance(3) before picture delivery
+ std::vector<std::shared_ptr<Frame>> frames;
+ for(int i=1;i<=3;++i){
+  auto f=std::make_shared<Frame>();f->pts=i*period;frames.push_back(f);q.m_queue.push_back(f);
+  q.Select({3*period,1,24000.0/1001,0,false,true,true,20});
+  assert(q.m_current==f&&f->advanceCount==17+i);
+ }
+ for(int i=0;i<40;++i)q.Select({3*period,1,24000.0/1001,0,false,true,true,20});
+ assert(q.m_current==frames[2]);
+ q.ResetClock();q.Discard();
+ auto next=std::make_shared<Frame>();next->pts=4*period;q.m_queue.push_back(next);
+ q.Select({3*period,1,24000.0/1001,0,false,true,true,20});
+ assert(q.m_current==frames[2]); // timing resets do not authorize another step
+ q.Select({4*period,1,24000.0/1001,0,false,true,true,21});
+ assert(q.m_current==next&&next->advanceCount==21);
+ q.TakeFrames();
+}
+
+
+void live_drop_recomputes_lateness()
+{
+  auto makeQueue = [](int& droppedOut, double& nextOut, size_t& depthOut)
+  {
+    CAMLPresenter::Hooks hooks;
+    hooks.adjustClock = [](double) {};
+    hooks.liveDropped = [&](int dropped, double, size_t depth, double nextPts)
+    {
+      droppedOut = dropped;
+      depthOut = depth;
+      nextOut = nextPts;
+    };
+    auto q = std::make_unique<CAMLPresenter>(16, std::move(hooks));
+    q->m_show = true;
+    for (int i = 0; i < 9; ++i)
+    {
+      auto f = std::make_shared<Frame>();
+      f->pts = i * 20000.0;
+      f->epoch = 1;
+      f->method = CAMLPresenter::Method::SINGLE;
+      f->force = false;
+      q->m_queue.push_back(std::move(f));
+    }
+    return q;
+  };
+
+  // Pannal's exact 4 cases: 40, 60, 80, 100 ms corrections on a 50 Hz queue.
+  for (double corr : {40000.0, 60000.0, 80000.0, 100000.0})
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    q->RequestDrop(corr);
+    CAMLPresenter::Timing timing{};
+    timing.refresh = 50.0;
+    timing.clock = 0.0;
+    timing.latency = corr;
+    timing.speed = 1.0;
+    timing.sync = false;
+    q->Select(timing);
+    assert(q->m_current && q->m_current->pts == corr);
+    assert(dropped == static_cast<int>(corr / 20000.0));
+    assert(depth == 9);
+    assert(nextPts == corr);
+    assert(q->m_skipped == 0);
+    assert(q->m_late == 0);
+    assert(q->m_skipEpisodes.empty());
+  }
+
+  // 62 ms ShouldSkip boundary after an 80 ms live drop: 60 ms residual does
+  // not trigger an extra skip.
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    q->RequestDrop(80000.0);
+    CAMLPresenter::Timing timing{};
+    timing.refresh = 50.0;
+    timing.clock = 60000.0;
+    timing.latency = 80000.0;
+    timing.speed = 1.0;
+    timing.sync = false;
+    q->Select(timing);
+    assert(q->m_current && q->m_current->pts == 80000.0);
+    assert(dropped == 4);
+    assert(q->m_skipped == 0);
+    assert(q->m_skipEpisodes.empty());
+    assert(q->m_late == 3);
+  }
+
+  // 70 ms residual after an 80 ms live drop skips post-drop 80 ms, selects
+  // 100 ms, and records post-drop queue diagnostics (pts=80 ms, queued=5).
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    q->RequestDrop(80000.0);
+    CAMLPresenter::Timing timing{};
+    timing.refresh = 50.0;
+    timing.clock = 70000.0;
+    timing.latency = 80000.0;
+    timing.speed = 1.0;
+    timing.sync = false;
+    q->Select(timing);
+    assert(q->m_current && q->m_current->pts == 100000.0);
+    assert(dropped == 4);
+    assert(q->m_skipped == 1);
+    assert(q->m_late == 2);
+    assert(q->m_skipEpisodes.size() == 1);
+    const auto& ep = q->m_skipEpisodes.back();
+    assert(ep.pts == 80000.0);
+    assert(ep.queued == 5);
+    assert(ep.count == 1);
+    assert(ep.render == 150000.0);
+  }
+
+  // A paused forward step must neither trigger nor consume a pending live drop.
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    auto held = std::move(q->m_queue.front());
+    q->m_queue.pop_front();
+    held->presented = true;
+    held->advanceCount = 0;
+    q->m_current = std::move(held);
+    q->RequestDrop(80000.0);
+
+    CAMLPresenter::Timing paused{};
+    paused.refresh = 50.0;
+    paused.clock = 20000.0;
+    paused.latency = 80000.0;
+    paused.speed = 1.0;
+    paused.sync = false;
+    paused.paused = true;
+    paused.frameAdvance = true;
+    paused.advanceCount = 1;
+    q->Select(paused);
+    assert(q->m_current && q->m_current->pts == 20000.0);
+    assert(q->m_current->advanceCount == 1);
+    assert(dropped == -1);
+    assert(q->m_skipped == 0);
+
+    // Resuming consumes the preserved drop request cleanly.
+    CAMLPresenter::Timing resumed{};
+    resumed.refresh = 50.0;
+    resumed.clock = 40000.0;
+    resumed.latency = 80000.0;
+    resumed.speed = 1.0;
+    resumed.sync = false;
+    resumed.paused = false;
+    resumed.frameAdvance = false;
+    resumed.advanceCount = 1;
+    q->Select(resumed);
+    assert(q->m_current && q->m_current->pts == 120000.0);
+    assert(dropped == 4);
+    assert(depth == 7);
+    assert(nextPts == 120000.0);
+    assert(q->m_skipped == 0);
+    assert(q->m_late == 0);
+  }
+}
+
+void trace_equivalence(){
+ auto trace=std::make_unique<PLAYBACK_DIAGNOSTICS::SyncTrace>();
+ CAMLPresenter::Hooks hooks;hooks.adjustClock=[](double){};
+ CAMLPresenter plain(16,hooks),traced(16,hooks);
+ plain.Show(true);traced.Show(true);
+ const double period=1e6*1001/24000;
+ for(int i=0;i<1600;++i){
+  for(auto q:{&plain,&traced}){
+   while(q->m_queue.size()<6){
+    auto f=std::make_shared<Frame>();
+    f->pts=(i+q->Skipped()+q->m_queue.size())*period;
+    q->m_queue.push_back(f);
+   }
+   CAMLPresenter::Timing t{(i+(i>=100))*period+10000-195000,1,24000./1001,195000,true};
+   if(q==&traced)t.trace=trace.get();
+   t.clockSerial=i;
+   q->Select(t);
+   q->m_retired.clear();
+  }
+  assert(plain.m_current->pts==traced.m_current->pts&&plain.Skipped()==traced.Skipped());
+  assert(plain.m_samples==traced.m_samples&&plain.m_syncOffset==traced.m_syncOffset);
+  assert(plain.m_error==traced.m_error&&plain.m_renderPts==traced.m_renderPts);
+ }
+ assert(plain.Skipped()==1&&trace->video.Count()==1600&&trace->video.Lost()==64);
+ uint64_t serial=64;
+ trace->video.Visit([&](const auto& v){
+  assert(v.clockSerial==serial&&v.samples==int(serial%31)&&v.skipped==(serial==100));
+  assert(v.advanced&&v.selected==(serial+(serial>=100))*period);
+  ++serial;
+ });
+ assert(serial==1600);
+ plain.TakeFrames();traced.TakeFrames();
+}
+
 int main(){
   PLAYBACK_DIAGNOSTICS::SetEnabled(true);
+ trace_equivalence();
+ paused_selection();
+ step_credits();
  for(double rate : {24000./1001,24.,25.,30000./1001,30.,50.,60000./1001,60.})
   for(bool sync : {false,true})
    steady(rate,sync,CAMLPresenter::Method::SINGLE,false,false,rate);
@@ -218,7 +502,8 @@ int main(){
  bounded_events();
  queued_text_wakes_gui_before_onset();
  gui_refresh_selection();
- std::cout<<"PASS cadence/reset/refresh/stall recovery and bounded skip events\n";
+ live_drop_recomputes_lateness();
+ std::cout<<"PASS cadence/reset/refresh/stall recovery, bounded skip events and live-drop lateness\n";
 }
 '''
 
@@ -241,15 +526,22 @@ def main():
                             '-I'+str(out),str(out/'test.cpp'),'-o',str(out/'test')],check=True)
             result=subprocess.run([str(out/'test')],capture_output=negative,text=True,timeout=20)
             if negative:
-                assert result.returncode!=0 and 'presenter.Skipped()==baseline' in result.stderr, result
-                print('Rejected negative control: rebasing every deadline accumulates steady-playback skips')
+                assert result.returncode!=0 and 'Assertion' in result.stderr, result
+                print('Rejected negative control')
             else:
                 result.check_returncode()
         run(source)
         if args.negative_control:
+            needle='      timing.trace->video.Add('
+            assert source.count(needle)==1
+            run(source.replace(needle,'      m_syncOffset += 1;\n'+needle),True)
             needle='          nextTick += period;'
             assert source.count(needle)==1
             run(source.replace(needle,'          nextTick = iterationStart; // restored deadline drift\n'+needle),True)
+            run(source.replace('timing.advanceCount != *consumed', 'true'),True)
+            run(source.replace(' || forwardStep)', ' || (forwardStep && false))'),True)
+            run(source.replace('!pausedStep && ShouldSkip(diff, m_queue.size())',
+                               'ShouldSkip(diff, m_queue.size())'),True)
 
 
 if __name__=='__main__':

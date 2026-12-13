@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay ActiveAE sync accounting with ordinary captured TrueHD errors.
+"""Replay ActiveAE sync accounting with captured TrueHD start and seek errors.
 
 Runs the production resume path, sampler arithmetic, SyncStream, CSyncError and
 raw output queueing. The clock, delay, timer and packet pools are controlled
@@ -35,7 +35,7 @@ def harness(engine):
     sample = sample.replace("(*it)->", "stream->")
     constants = "\n".join(re.findall(r"constexpr double TRUEHD_SYNC_ERROR_SCALE = .*?;", engine))
     # Historical --describe-original inputs predate the seek resume message.
-    controls = engine if 'MsgStreamResume' in engine else (AE / 'ActiveAE.cpp').read_text()
+    controls = engine if 'AEStreamResume' in engine else (AE / 'ActiveAE.cpp').read_text()
     flush = block(controls, "void CActiveAE::SFlushStream(")
     flush = flush[flush.index('stream->m_paused ='):flush.index('stream->ResetFreeBuffers();')]
     # Exercise both control handlers with the resume payload copied by the sender.
@@ -46,16 +46,18 @@ def harness(engine):
     raw = block(controls[controls.rindex(raw_guard, 0, controls.index('buffer = SyncStream(*it')):], raw_guard)
     sync = block(engine, "CSampleBuffer* CActiveAE::SyncStream(")
     if 'MsgStreamResume' not in engine:
-        sync = sync.replace('CActiveAEStream *stream)', 'CActiveAEStream *stream, CSampleBuffer**)')
+        sync = sync.replace('CActiveAEStream *stream)', 'CActiveAEStream *stream, std::array<CSampleBuffer*, 2>*)')
     control = '\n'.join([
         block((AE / 'ActiveAEStream.cpp').read_text(), 'void CActiveAEStream::Resume('),
         block(controls, 'void CActiveAE::ResumeStream('),
         block((ROOT / 'xbmc/cores/VideoPlayer/AudioSinkAE.cpp').read_text(),
               'void CAudioSinkAE::Resume(')])
+    reason = block((AE.parents[1] / "Interfaces/AEStream.h").read_text(), "enum class AEStreamResume")
     resume_sync = block(controls, "void CActiveAE::SResumeStream(")
     send_paused = block(controls, "void CActiveAE::SendPausedSinkSamples(")
     return r'''
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -63,6 +65,7 @@ def harness(engine):
 #include <deque>
 #include <iostream>
 #include <mutex>
+#include "utils/PlaybackSyncTrace.h"
 using namespace std::chrono_literals;
 static long nowMs = 0;
 namespace XbmcThreads {
@@ -73,6 +76,7 @@ template<class T = void> struct EndTime {
   auto GetStartTime() const {return std::chrono::steady_clock::time_point(std::chrono::milliseconds(start));}
 };
 }
+@REASON@;
 @SYNC_ERROR@;
 constexpr int LOGDEBUG = 0, LOGAUDIO = 1, LOGINFO = 2, LOGWARNING = 3;
 struct CLog {template<class... T> static void Log(int, T...) {}};
@@ -90,9 +94,15 @@ constexpr bool IsPrimeType(CAEStreamInfo::Type type) {
 }
 }
 @STARTUP@;
-struct Clock {double value = 1000; double GetClock() const {return value;} double GetClockSpeed() const {return 1;}
+struct Clock {
+  double value = 1000;
+  double GetClock() const {return value;}
+  double GetClockSpeed() const {return 1;}
+  PLAYBACK_DIAGNOSTICS::SyncTrace* trace = nullptr;
+  auto GetSyncTrace() const {return trace;}
   // Startup prime is off, so the player never arms a startup hold.
-  bool WantsStartupSync() const {return false;} void CancelStartupSync() {assert(false);}};
+  bool WantsStartupSync() const {return false;} void CancelStartupSync() {assert(false);}
+};
 struct Config {int sample_rate = 48000, channels = 1;};
 struct Packet {
   Config config;
@@ -114,22 +124,30 @@ struct Buffers {
   void SetRR(double, double) {}
 };
 struct Pool {
-  CSampleBuffer buffer, extra;
-  bool available = true, spare = true;
-  int used = 0;
+  CSampleBuffer buffer, extra, second;
+  bool available = true;
+  size_t spares = 2;
+  std::deque<CSampleBuffer*> m_freeSamples;
+  void reset() {
+    m_freeSamples.clear();
+    if (available) m_freeSamples.push_back(&buffer);
+    if (available && spares) m_freeSamples.push_back(&extra);
+    if (available && spares>1) m_freeSamples.push_back(&second);
+  }
   CSampleBuffer* GetFreeBuffer() {
-    if (!available) return nullptr;
-    if (!used++) return &buffer;
-    assert(used==2);
-    return spare ? &extra : nullptr;
+    if (m_freeSamples.empty()) return nullptr;
+    auto* sample=m_freeSamples.front();
+    m_freeSamples.pop_front();
+    return sample;
   }
 };
 struct CActiveAE;
 struct CActiveAEStream {
   CActiveAE* m_activeAE = nullptr;
   unsigned int m_id = 1;
-  bool m_paused = false, m_trueHDSeek = false, m_started = false;
-  void Resume(bool);
+  bool m_paused = false, m_started = false;
+  AEStreamResume m_resumeReason=AEStreamResume::NORMAL;
+  void Resume(AEStreamResume);
   Clock clock;
   Clock* m_pClock = &clock;
   Buffers buffers;
@@ -151,7 +169,7 @@ using CCriticalSection = std::mutex;
 struct CAudioSinkAE {
   CCriticalSection m_critSection;
   CActiveAEStream* m_pAudioStream;
-  void Resume(bool);
+  void Resume(AEStreamResume);
 };
 struct AEDelayStatus {double delay = 0; double GetDelay() const {return delay;}};
 struct Stats {
@@ -192,14 +210,14 @@ struct CActiveAE {
   bool m_pausePreserved = false, m_resumeEpoch = false, m_trueHDPauseHeld = false;
   XbmcThreads::EndTime<> m_resumeEpochTimer;
   void SendPausedSinkSamples();
-  void SResumeStream(CActiveAEStream* stream, bool trueHDSeek = false);
+  void SResumeStream(CActiveAEStream* stream, AEStreamResume reason = AEStreamResume::NORMAL);
   enum {AE_TOP_CONFIGURED_PLAY};
   int m_state = -1;
   std::chrono::milliseconds m_extTimeout{};
   uint64_t m_startupEpoch = 0;
   // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
   void CancelStartupSync(CActiveAEStream* s) {assert(s->m_syncState != CAESyncInfo::SYNC_STARTUP);}
-  void ResumeStream(CActiveAEStream*,bool);
+  void ResumeStream(CActiveAEStream*,AEStreamResume);
   void dispatch(bool idle) {
     struct Message {void* data;} message{&m_controlPort.message};
     auto* msg=&message;
@@ -216,7 +234,7 @@ struct CActiveAE {
   Pool pool;
   Pool* m_silenceBuffers = &pool;
   Stats m_stats;
-  CSampleBuffer* SyncStream(CActiveAEStream* stream, CSampleBuffer** seekPause=nullptr);
+  CSampleBuffer* SyncStream(CActiveAEStream* stream, std::array<CSampleBuffer*, 2>* extraPauses=nullptr);
   Buffers sinkBuffers, *m_sinkBuffers=&sinkBuffers;
   int m_streams=1;
   void rawStep(CActiveAEStream* stream) {
@@ -261,15 +279,19 @@ struct Replay {
     if (!truehd || pcm) scale = 1;
   }
   void resume(bool seek, bool idle=false) {
+    resume(seek ? AEStreamResume::TRUEHD_SEEK : AEStreamResume::NORMAL,idle);
+  }
+  void resume(AEStreamResume reason, bool idle=false) {
     CAudioSinkAE sink;
     sink.m_pAudioStream=&stream;
     stream.m_paused=true;
-    sink.Resume(seek);
+    sink.Resume(reason);
     engine.dispatch(idle);
     assert(!stream.m_paused && stream.m_syncState==CAESyncInfo::SYNC_START);
   }
   void dispatchResume(bool idle, bool seek=false) {
-    engine.m_controlPort.message = MsgStreamResume{&stream, seek};
+    engine.m_controlPort.message =
+        MsgStreamResume{&stream, seek ? AEStreamResume::TRUEHD_SEEK : AEStreamResume::NORMAL};
     engine.dispatch(idle);
     assert(!stream.m_paused);
   }
@@ -289,20 +311,20 @@ struct Replay {
     sample();
   }
   void step(bool checkUnits = true) {
-    engine.pool.used=0;
+    engine.pool.reset();
     CSampleBuffer* out=nullptr;
     if (engine.m_mode==CActiveAE::MODE_RAW) {
       engine.m_stats.queued=0;
       engine.rawStep(&stream);
       auto& queued=engine.sinkBuffers.m_inputSamples;
-      assert(!queued.empty() && queued.size()<=2 && int(queued.size())==engine.m_stats.queued);
+      assert(!queued.empty() && queued.size()<=3 && int(queued.size())==engine.m_stats.queued);
       if (queued.front()==&packet)
         stream.buffers.m_outputSamples.push_back(&packet);
       else
         out=queued.front();
-      if (queued.size()==2) {
-        assert(out && queued.back()!=out && queued.back()!=&packet);
-        assert(queued.back()->pkt->pause_burst_ms==20 && !queued.back()->pkt->nb_samples);
+      for (size_t i=1;i<queued.size();++i) {
+        assert(out && queued[i]!=out && queued[i]!=&packet && queued[i]!=queued[i-1]);
+        assert(queued[i]->pkt->pause_burst_ms==20 && !queued[i]->pkt->nb_samples);
         assert(stream.m_syncState==CAESyncInfo::SYNC_INSYNC);
         rawError-=20;
         pauseMs+=20;
@@ -340,6 +362,133 @@ struct Replay {
     step();
   }
 };
+void startupAdjustment() {
+  using Reason=AEStreamResume;
+  // Initial scaled error, original startup silence and later scaled error.
+  // The two lower residuals on affected switches overlap clean starts.
+  // Leave their original clock correction in place.
+  struct Capture {double initial; int pause; double later;};
+  for (bool idle : {false,true}) {
+    for (auto c : {Capture{133.672633,240,29.561865}, Capture{155.149781,280,24.724809}}) {
+      Replay r;
+      r.resume(Reason::TRUEHD_START,idle);
+      r.acquire(c.initial);
+      r.settle();
+      assert(r.pauseMs==c.pause+40 && !r.droppedMs);
+      assert(r.stream.m_resumeReason==Reason::NORMAL);
+      r.rawError+=(c.later-c.initial)/r.scale+c.pause;
+      r.nextWindow();
+      unsigned int t;
+      double feedback=r.stream.m_syncError.GetLastError(t);
+      near(feedback,c.later-18);
+      assert(feedback>0 && feedback<20);
+      for (double raw : {-220.,-61.,-59.,0.,44.,45.,70.,220.}) {
+        r.rawError=raw;
+        r.nextWindow();
+        near(r.stream.m_syncError.GetLastError(t),raw*r.scale);
+        assert(r.pauseMs==c.pause+40 && !r.droppedMs);
+      }
+      r.rawError=245.;
+      r.nextWindow();
+      r.settle();
+      assert(r.pauseMs==c.pause+40+180); // unchanged drift recovery
+    }
+    // Confirmed lead but no pair for ambiguous feedback. The last two
+    // captures were clean switches despite a >260 ms resync mismatch.
+    for (auto c : {Capture{168.017168,320,28.803768}, Capture{158.213183,300,32.808821},
+                   Capture{148.965002,280,0}, Capture{149.127326,280,0}}) {
+      Replay r;
+      r.resume(Reason::TRUEHD_START,idle);
+      r.acquire(c.initial);
+      r.settle();
+      assert(r.pauseMs==c.pause && !r.droppedMs && r.stream.m_resumeReason==Reason::NORMAL);
+      if (c.later) {
+        r.rawError+=(c.later-c.initial)/r.scale+c.pause;
+        r.nextWindow();
+        unsigned int t;
+        near(r.stream.m_syncError.GetLastError(t),c.later);
+      }
+    }
+    for (auto c : {Capture{129.097794,240,13.132},Capture{97.210663,160,16.875},
+                   Capture{115.995776,200,16.106},Capture{104.433555,180,16.552},
+                   Capture{101.258415,160,17.518},Capture{129.206361,240,15.369},
+                   Capture{132.735030,240,17.417}}) {
+      Replay r;
+      r.resume(Reason::NORMAL,idle);
+      r.acquire(c.initial);
+      r.settle();
+      assert(r.pauseMs==c.pause && !r.droppedMs);
+      r.rawError+=(c.later-c.initial)/r.scale+c.pause;
+      r.nextWindow();
+      unsigned int t;
+      near(r.stream.m_syncError.GetLastError(t),c.later);
+    }
+  }
+  // No partial pair or deferred retry on pool pressure. Never turn
+  // a seek, a small error, or a negative correction into a startup pair.
+  struct Boundary {double initial; bool pair;};
+  const Boundary boundaries[]={{-135,false},{0,false},{41,false},{99,false},{100,false},
+                               {101,true},{105,false},{106.01,true},{155,true},{200,true}};
+  for (size_t spares : {0,1,2}) for (auto [initial,pair] : boundaries) {
+    Replay normal;
+    normal.acquire(initial);
+    normal.settle();
+    Replay r;
+    r.resume(Reason::TRUEHD_START);
+    r.engine.pool.spares=spares;
+    r.acquire(initial);
+    r.settle();
+    assert(r.pauseMs==normal.pauseMs+(spares==2 && pair ? 40 : 0));
+    assert(r.droppedMs==normal.droppedMs && r.stream.m_resumeReason==Reason::NORMAL);
+  }
+  // A later average cannot inherit the initial large error after a stall.
+  {
+    Replay r;
+    r.resume(Reason::TRUEHD_START);
+    r.acquire(155);
+    r.engine.pool.available=false;
+    r.step();
+    r.engine.pool.available=true;
+    nowMs+=101;
+    r.sample();
+    r.settle();
+    assert(r.pauseMs==280 && r.stream.m_resumeReason==Reason::NORMAL);
+  }
+  // Exactly 25 ms left after nine ordinary packets must stay untouched.
+  {
+    Replay r;
+    r.resume(Reason::TRUEHD_START);
+    r.acquire(106);
+    r.stream.m_syncError.Flush(0ms);
+    r.stream.m_syncError.Add(106);
+    r.settle();
+    assert(r.pauseMs==180);
+  }
+  for (bool flush : {false,true}) {
+    Replay r;
+    r.resume(Reason::TRUEHD_START);
+    r.acquire(155);
+    r.step();
+    if (flush) r.engine.flush(&r.stream); else r.resume(false);
+    r.acquire(155);
+    r.settle();
+    assert(r.pauseMs==20+280 && r.stream.m_resumeReason==Reason::NORMAL);
+  }
+  enum Control {AC3, PCM, OTHER_PERIOD, RESAMPLE};
+  for (auto mode : {AC3,PCM,OTHER_PERIOD,RESAMPLE}) {
+    int baseline=0;
+    for (auto reason : {Reason::NORMAL,Reason::TRUEHD_START}) {
+      Replay r(mode!=AC3,mode==PCM);
+      if (mode==OTHER_PERIOD) r.stream.m_format.m_streamInfo.duration=3840./176400*1000;
+      if (mode==RESAMPLE) r.stream.m_resampleMode=true;
+      r.resume(reason);
+      r.acquire(155);
+      r.settle();
+      if (reason==Reason::NORMAL) baseline=r.pauseMs;
+      else assert(r.pauseMs==baseline);
+    }
+  }
+}
 void seekAdjustment() {
   // Two runs of four playing seeks on 0753. Only the correction-triggering
   // averages were logged. The other seeks are controls for acquisition.
@@ -354,7 +503,7 @@ void seekAdjustment() {
     r.acquire(c.initial);
     r.settle();
     assert(r.pauseMs == c.pause + (seek ? 20 : 0) && r.droppedMs == 0);
-    assert(!r.stream.m_trueHDSeek);
+    assert(r.stream.m_resumeReason==AEStreamResume::NORMAL);
     // Replay the observed change in sink/clock conditions after acquisition.
     // This projects the impact on feedback, not physical receiver timing.
     unsigned int time;
@@ -401,7 +550,7 @@ void seekAdjustment() {
     seek.settle();
     int extra=(error>29 && error<=100) ? 20 : 0;
     assert(seek.pauseMs==plain.pauseMs+extra && seek.droppedMs==plain.droppedMs);
-    assert(!seek.stream.m_trueHDSeek);
+    assert(seek.stream.m_resumeReason==AEStreamResume::NORMAL);
   }
   for (bool flush : {false,true}) {
     Replay r;
@@ -409,7 +558,7 @@ void seekAdjustment() {
     r.acquire(41);
     r.step();
     if (flush) r.engine.flush(&r.stream); else r.resume(false);
-    assert(!r.stream.m_trueHDSeek);
+    assert(r.stream.m_resumeReason==AEStreamResume::NORMAL);
     r.acquire(41);
     r.settle();
     assert(r.pauseMs==60); // one before interruption, two on ordinary restart
@@ -432,7 +581,7 @@ void seekAdjustment() {
     Replay r;
     r.resume(true);
     r.acquire(41);
-    r.engine.pool.spare=false;
+    r.engine.pool.spares=0;
     r.settle();
     assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC && r.pauseMs==40);
     near(r.rawError,41/.45-40);
@@ -496,6 +645,33 @@ int main(int argc, char**) {
     assert(replay.pauseMs == correctedMs[i]);
   }
   if (describeOriginal) return 0;
+  {
+    PLAYBACK_DIAGNOSTICS::SyncTrace trace;
+    Replay plain;
+    plain.resume(true);
+    plain.acquire(36);
+    plain.settle();
+    PLAYBACK_DIAGNOSTICS::SetEnabled(true);
+    Replay traced;
+    traced.stream.clock.trace = &trace;
+    traced.resume(true);
+    traced.acquire(36);
+    assert(trace.audio.Count()==1);
+    trace.audio.Visit([&](const auto& a){
+      near(a.rawErrorMs,36/.45);
+      near(a.delayMs,traced.engine.m_stats.delay*1000);
+      near(a.ptsMs,traced.packet.timestamp);
+      assert(a.state==CAESyncInfo::SYNC_MUTE);
+    });
+    traced.settle();
+    near(plain.rawError,traced.rawError);
+    assert(plain.pauseMs==traced.pauseMs && plain.droppedMs==traced.droppedMs);
+    PLAYBACK_DIAGNOSTICS::SetEnabled(false);
+    const auto count=trace.audio.Count();
+    traced.sample();
+    assert(trace.audio.Count()==count);
+  }
+  startupAdjustment();
   seekAdjustment();
   // Negative error must use the same units; both signs retain packet granularity.
   for (bool truehd : {true, false}) for (double error : {-179.284037, 179.284037}) {
@@ -528,13 +704,14 @@ int main(int argc, char**) {
   // A large initial average retains the extra mute/re-measure recovery window.
   {
     Replay replay;
+    replay.resume(AEStreamResume::TRUEHD_START);
     replay.acquire(205);
     for (int i = 0; i < 100; ++i) {
       replay.step();
       if (replay.stream.m_syncState == CAESyncInfo::SYNC_MUTE) break;
     }
     assert(replay.stream.m_syncState == CAESyncInfo::SYNC_MUTE);
-    assert(replay.pauseMs == 400);
+    assert(replay.pauseMs == 400 && replay.stream.m_resumeReason==AEStreamResume::NORMAL);
     nowMs += 101;
     replay.sample();
     replay.settle();
@@ -568,7 +745,7 @@ int main(int argc, char**) {
       replay.stream.m_syncError.Add(1000);
       replay.dispatchResume(idle, seek);
       assert(replay.stream.m_syncState == CAESyncInfo::SYNC_INSYNC);
-      assert(!replay.stream.m_trueHDSeek);
+      assert(replay.stream.m_resumeReason == AEStreamResume::NORMAL);
       int paused = replay.pauseMs, dropped = replay.droppedMs;
       replay.rawError = 0;
       replay.sample();
@@ -576,7 +753,8 @@ int main(int argc, char**) {
       assert(replay.pauseMs == paused && replay.droppedMs == dropped);
     } else {
       if (resume) replay.resume(seek, idle); else replay.engine.flush(&replay.stream);
-      assert(replay.stream.m_trueHDSeek == (resume && seek));
+      assert(replay.stream.m_resumeReason ==
+             (resume && seek ? AEStreamResume::TRUEHD_SEEK : AEStreamResume::NORMAL));
       replay.acquire(171.458574);
       replay.settle();
     }
@@ -626,10 +804,10 @@ int main(int argc, char**) {
     unsigned int time;
     near(replay.stream.m_syncError.GetLastError(time), 27);
   }
-  std::cout << "production TrueHD sync: bounded playing seeks, captured errors, both signs, jitter, RAW/PCM, "
+  std::cout << "production TrueHD sync: bounded starts and playing seeks, captured errors, both signs, jitter, RAW/PCM, "
                "recovery, resume/flush, pause preservation and unavailable boundaries PASS\n";
 }
-'''.replace("@SYNC_ERROR@", block(header, "class CSyncError")).replace(
+'''.replace("@REASON@", reason).replace("@SYNC_ERROR@", block(header, "class CSyncError")).replace(
         "@CONSTANTS@", constants).replace("@PREDICATE@", predicate).replace(
         "@SAMPLE@", sample).replace("@SYNC_STREAM@", sync).replace("@RAW@", raw).replace(
         "@RESUME_MESSAGE@", block((AE/'ActiveAE.h').read_text(), 'struct MsgStreamResume')).replace(
@@ -642,7 +820,7 @@ def run(source, directory, name, original=False, fail=False):
     cpp, binary = directory / (name + ".cpp"), directory / name
     cpp.write_text(source)
     subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=address,undefined", "-fno-pie", "-no-pie", str(cpp), "-o", str(binary)], check=True)
+                    "-I"+str(ROOT/"xbmc"), "-fsanitize=address,undefined", "-fno-pie", "-no-pie", str(cpp), "-o", str(binary)], check=True)
     env = dict(os.environ)
     env.setdefault("ASAN_OPTIONS", "detect_leaks=0")
     result = subprocess.run([str(binary)] + (["original"] if original else []), env=env,
@@ -670,6 +848,8 @@ def main():
         run(harness(engine), directory, "production", original=args.describe_original)
         if args.negative_control:
             mutations = {
+                "scaled-trace-error": engine.replace("pts, delay, error, (*it)->m_syncState",
+                                                     "pts, delay, error * 0.45, (*it)->m_syncState"),
                 "forced-resume-mute": engine.replace(
                     "if (trueHD && held && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC)",
                     "if (false && trueHD && held && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC)"),
@@ -684,10 +864,16 @@ def main():
                 "undamped-sampling": engine.replace("error *= TRUEHD_SYNC_ERROR_SCALE;", "error *= 1.0;"),
                 "relaxed-residual": engine.replace("if (fabs(error) < 30)", "if (fabs(error) < 120)"),
                 "wrong-local-residual": engine.replace("error -= correction;", "error -= ret->pkt->pause_burst_ms;"),
-                "missing-seek": engine.replace("stream->m_trueHDSeek = trueHDSeek;",
-                                               "stream->m_trueHDSeek = trueHDSeek && false;"),
-                "repeat-seek-pause": engine.replace("stream->m_trueHDSeek = false;", "/* retained */"),
-                "uncounted-pause": engine.replace("seekPause ? 2 : 1", "1"),
+                "missing-seek": engine.replace(
+                    "stream->m_resumeReason = reason;",
+                    "stream->m_resumeReason = reason == AEStreamResume::TRUEHD_SEEK ? AEStreamResume::NORMAL : reason;"),
+                "repeat-seek-pause": engine.replace("stream->m_resumeReason = AEStreamResume::NORMAL;", "(void)0;"),
+                "uncounted-pause": engine.replace("(extraPauses[1] != nullptr)", "0"),
+                "stale-start": engine.replace("if (newerror && stream->m_syncState == CAESyncInfo::SYNC_ADJUST &&",
+                                              "if (false && stream->m_syncState == CAESyncInfo::SYNC_ADJUST &&"),
+                "no-start-margin": engine.replace("&& error > 25 &&", "&& error > 20 &&"),
+                "one-start-pause": engine.replace("start ? 2 :", "start ? 1 :"),
+                "ungated-start": engine.replace("stream->m_lastSyncError > threshold &&", "true &&"),
                 "inclusive-seek-gate": engine.replace("== 20 && error > 20", "== 20 && error >= 20"),
                 "audible-raw-acquisition": engine.replace(
                     "buf->pkt->pause_burst_ms = stream->m_processingBuffers->m_inputFormat.m_streamInfo.GetDuration();",

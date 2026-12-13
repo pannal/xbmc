@@ -547,7 +547,7 @@
         <setting id="disc.allowbdjtopmenu" type="boolean" label="69242" help="69243">
           <requirement>HAVE_LIBBLURAY_BDJ</requirement>
           <level>3</level>
-          <default>false</default>
+          <default>true</default>
           <control type="toggle" />
         </setting>
       </group>

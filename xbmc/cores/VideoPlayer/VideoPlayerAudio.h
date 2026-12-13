@@ -124,6 +124,7 @@ protected:
   bool SwitchCodecIfNeeded();
   void ArmAnchorTrim(bool fromDisplayReset = false);
   void CloseAnchorTrimEpoch(const char* reason, double lastErrorMs);
+  bool IsTrueHDStartupLead(double pts, double delay) const;
   void SetSyncType(bool passthrough);
 
   CDVDMessageQueue m_messageQueue;
@@ -142,6 +143,7 @@ protected:
   double m_audioClock;
   bool m_hasAudioTimestamp{false};
   bool m_seekResyncPending{false};
+  bool m_trueHDStartPending{false};
 
   CAudioSinkAE m_audioSink; // audio output device
   CDVDClock* m_pClock; // dvd master clock

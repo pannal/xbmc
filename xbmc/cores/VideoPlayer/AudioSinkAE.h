@@ -35,7 +35,7 @@ public:
   void SetVolume(float fVolume);
   void SetDynamicRangeCompression(long drc);
   void Pause();
-  void Resume(bool trueHDSeek = false);
+  void Resume(AEStreamResume reason = AEStreamResume::NORMAL);
   bool Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool needresampler);
   bool IsValidFormat(const DVDAudioFrame &audioframe);
   void Destroy(bool finish);

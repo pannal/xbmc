@@ -63,6 +63,7 @@ public:
     event.error = error;
     event.adjustment = adjustment;
   }
+  uint64_t Serial() const { return m_serial; }
   Report Since(uint64_t after) const
   {
     Report result{m_serial, 0, {}};

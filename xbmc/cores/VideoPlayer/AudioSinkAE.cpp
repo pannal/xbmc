@@ -33,6 +33,8 @@ using namespace std::chrono_literals;
 
 CAudioSinkAE::CAudioSinkAE(CDVDClock *clock) : m_pClock(clock)
 {
+  if (clock)
+    m_syncTrace = clock->GetSyncTrace();
   m_bPassthrough = false;
   m_iBitsPerSample = 0;
   m_sampleRate = 0;
@@ -230,11 +232,11 @@ void CAudioSinkAE::Pause()
   m_playingFramePts = DVD_NOPTS_VALUE;
 }
 
-void CAudioSinkAE::Resume(bool trueHDSeek)
+void CAudioSinkAE::Resume(AEStreamResume reason)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
-    m_pAudioStream->Resume(trueHDSeek);
+    m_pAudioStream->Resume(reason);
   CLog::Log(LOGDEBUG,"CDVDAudio::Resume - resume audio stream");
 }
 

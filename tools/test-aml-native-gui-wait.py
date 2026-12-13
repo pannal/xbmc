@@ -91,7 +91,7 @@ struct CWinSystemAmlogicGLESContext : CWinSystemBase {
  struct GL {int surface=1;int GetEGLSurface(){return surface;}} m_pGLContext;
  std::string m_framebuffer_name="fb2";
  NativeGuiWaitResult SetNativeGuiWait(bool enabled);
- struct Gfx {double GetFPS(){return 24.0;}} gfx;
+ struct Gfx {double GetFPS(){return 24.0;} bool IsFullScreenVideo(){return true;}} gfx;
  Gfx& GetGfxContext(){return gfx;}
 };
 @WINDOW@
@@ -108,10 +108,13 @@ struct ActivationSession : Gate {
  bool authorized=false;
  void Authorize(){assert(FakeIO::held);authorized=true;}
  void SetTiming(double,double,double){}
+ void SetRealtime(bool realtime){assert(!realtime);}
+ void SetFullscreen(bool fullscreen){assert(fullscreen);}
  void ApplyControl(const CRect&,const CRect&){}
 };
 struct CRenderManager {
  std::shared_ptr<ActivationSession> m_amlPresenter;
+ bool m_realtimeStream=false;
  CCriticalSection m_statelock,m_presentlock;
  CRendererAML renderer; CRendererAML* m_pRenderer=&renderer;
  float m_fps=24.0f;int m_latencyTweak=0,m_audioLatencyTweak=0,m_videoDelay=0,m_QueueSkip=0;

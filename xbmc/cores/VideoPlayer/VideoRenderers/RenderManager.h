@@ -178,6 +178,7 @@ public:
   void DiscardBuffer();
 
   void SetDelay(int delay) { m_videoDelay = delay; }
+  void SetRealtimeStream(bool realtime) { m_realtimeStream = realtime; }
   int GetDelay() { return m_videoDelay; }
 
   void SetVideoSettings(const CVideoSettings& settings);
@@ -280,6 +281,7 @@ protected:
   /// Display latency updated in PrepareNextRender in DVD clock units, includes m_latencyTweak
   double m_displayLatency = 0.0;
   std::atomic_int m_videoDelay = {};
+  std::atomic_bool m_realtimeStream{false};
 
   int m_QueueSize = 2;
   int m_QueueSkip = 0;
@@ -292,6 +294,9 @@ protected:
     AML_FRAME_L5::Bounds liveL5;
 #if defined(HAS_LIBAMCODEC)
     bool timedText{false};
+    int64_t advanceCount{0};
+    // Consumed count before the paused step that selected this picture.
+    std::optional<int64_t> stepBase{};
 #endif
   } m_Queue[NUM_BUFFERS]{};
 

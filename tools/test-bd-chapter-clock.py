@@ -100,6 +100,7 @@ PRELUDE = r'''
 #include <cstdint>
 #include <ctime>
 #include <memory>
+#include <optional>
 #include <limits>
 #include <functional>
 #include <mutex>
@@ -166,7 +167,8 @@ struct CDVDDemuxFFmpeg {
   bool SeekTime(double,bool,double*){assert(false && "unexpected_time_seek");return false;}
   double ConvertTimestamp(int64_t,int,int);
 };
-struct CacheCore {std::vector<std::pair<std::string,int64_t>> chapters;void SetChapters(const decltype(chapters)& c){chapters=c;}};
+struct CacheCore {std::vector<std::pair<std::string,int64_t>> chapters;void SetChapters(const decltype(chapters)& c){chapters=c;}
+  int admitted=0;void AdmitSeekTarget(std::optional<int64_t> t){assert(!t);++admitted;}};
 struct CServiceBroker {static CacheCore& GetDataCacheCore(){static CacheCore c;return c;}};
 namespace XFILE {struct SCacheStatus {int64_t forward=0;};}
 struct CDVDMsg {enum {PLAYER_SEEK_CHAPTER,PLAYER_SEEK};explicit CDVDMsg(int){} virtual ~CDVDMsg()=default;};
@@ -185,9 +187,12 @@ struct CVideoPlayer {
   SPlayerState m_State;mutable CCriticalSection m_StateSection;Clock m_clock;
   Stream m_CurrentVideo,m_CurrentAudio;CDVDDemuxFFmpeg* m_pDemuxer=nullptr;
   std::shared_ptr<CDVDInputStream> m_pInputStream;
+  struct RenderManager {void SetRealtimeStream(bool){}} m_renderManager;
   ProcessInfo process;ProcessInfo* m_processInfo=&process;Edl m_Edl;
   Messenger m_messenger;std::atomic<int> m_chapterSeekTarget{0};
-  std::shared_ptr<CDVDMsg> m_pendingLargeSkip;
+  std::shared_ptr<CDVDMsg> m_pendingLargeSkip,m_pendingSeek;
+  struct SeekQueueState {bool queued=false;bool HasQueuedUserSeek() const{return queued;}} seekQueue;
+  SeekQueueState GetVideoSeekQueueState(){return seekQueue;}void ClearSeekTarget(){m_pendingSeek.reset();}
   double m_demuxSeekBasePts=DVD_NOPTS_VALUE;int m_caching=CACHESTATE_DONE,m_messageQueueTimeSize=10;
   struct {int state=0;std::chrono::steady_clock::time_point iDVDStillStartTime;std::chrono::milliseconds iDVDStillTime{0};}m_dvd;
   bool lifecycle=false,playerThread=true;int timedSeeks=0;

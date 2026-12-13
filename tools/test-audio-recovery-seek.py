@@ -26,6 +26,7 @@ source = source.replace('bool IsInited() const', '''
   bool IsInited() const''')
 source = source.replace('struct CVideoPlayerAudio {', '\n'.join((
     f.block(queue, 'bool CDVDMessageQueue::PutIfNoMessages('),
+    *([] if 'class CDVDMsgPlayerSeek :' in source else [f.block(messages, 'class CDVDMsgPlayerSeek :') + ';']),
     f.block(messages, 'class CDVDMsgPlayerSeekChapter :') + ';',
     'struct CVideoPlayerAudio {')))
 source = source.replace('struct {bool streamsReady=false; double time_offset=0;} m_State;',
@@ -38,6 +39,7 @@ source = source.replace('  CDVDMessageQueue queue;\n  bool m_bAbortRequest', '''
   CDVDMessageQueue& m_messenger=queue;
   CCriticalSection m_StateSection;
   std::shared_ptr<CDVDMsgPlayerSeek> m_pendingLargeSkip;
+  std::optional<bool> m_rewindResync;
   bool m_waitingForVideoFlush=false;
   long GetUpdatedTime() {return -76;}
   CVideoSeekQueueState GetVideoSeekQueueState(bool ignoreScanSeeks=false);
@@ -57,6 +59,8 @@ superseded = parent[parent.index('      bool seekSuperseded;'):parent.index('   
 superseded += f.block(parent, '      if (seekSuperseded)')
 chapter_branch = parent.split('else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER))')[1]
 chapter_superseded = chapter_branch[chapter_branch.index('      m_videoRecoveryGate.CancelPending();'):chapter_branch.index('      m_processInfo->SeekFinished(0);')]
+if 'owedResync' in chapter_superseded:
+    chapter_superseded += '      (void)owedResync;\n'
 guard = f.block(parent, '      if (m_CurrentVideo.id >= 0 &&\n          m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC)')
 # Both production audio switch paths must request recovery without appending a seek.
 audio_branch = parent.split('else if (pMsg->IsType(CDVDMsg::PLAYER_SET_AUDIOSTREAM))')[1].split('else if (pMsg->IsType(CDVDMsg::PLAYER_SET_VIDEOSTREAM))')[0]
