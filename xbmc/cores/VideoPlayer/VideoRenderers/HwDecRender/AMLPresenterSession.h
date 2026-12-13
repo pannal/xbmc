@@ -302,6 +302,7 @@ private:
   // late, so the matching whole frames are dropped at the same time.
   using SteadyClock = std::chrono::steady_clock;
   static constexpr double LAG_UPDATE_THRESHOLD_MS = 10;
+  static constexpr double LAG_QUANTUM_MARGIN_MS = 1.5; // measurement noise allowance
   static constexpr double LAG_HOLD_MAX_MS = 25; // above this, a held direction is retried
   static constexpr double LAG_MIN_CORRECTION_MS = -150;
   static constexpr double LAG_MAX_CORRECTION_MS = 300;
@@ -329,6 +330,16 @@ private:
   uint64_t m_lagContextView{0}, m_lagContextCadence{0};
 
 public:
+  // Error (ms) worth correcting once a correction is in. Steps are whole display
+  // refreshes, so an error of half a refresh or less cannot be improved: a step
+  // would land as far out on the other side and the next check would step back
+  // (+10.5 -> -9.5 -> +10.5 ms at 50 Hz, a visible hold or drop every 5 s).
+  static double UpdateThresholdMs(double refreshHz)
+  {
+    const double half = refreshHz > 0 ? 500.0 / refreshHz : 0;
+    return std::max(LAG_UPDATE_THRESHOLD_MS, half + LAG_QUANTUM_MARGIN_MS);
+  }
+
   // How far the clock moved beyond the time that passed (DVD time units), or 0
   // when the previous sample is unknown or too old to compare (pause, stall).
   static double ClockStep(double lastClock, double clock, double elapsedUs, double speed)
@@ -469,10 +480,11 @@ private:
       std::sort(lags.begin(), lags.end());
       const double median = lags[lags.size() / 2];
       const double iqr = lags[lags.size() * 3 / 4] - lags[lags.size() / 4];
-      double stockLatency;
+      double stockLatency, refresh;
       {
         std::lock_guard<std::mutex> lock(m_mutex);
         stockLatency = m_latency; // latency tweaks and the user audio offset
+        refresh = m_refresh;
       }
       // Intended: pts on screen at clock + stock latency, i.e. lag = -stockLatency.
       const double error = median + stockLatency;
@@ -549,7 +561,7 @@ private:
           m_lagFailedSteps = 0; // it landed
         m_lagStep = 0;
         m_lagStepBase = before;
-        bool apply = !m_lagApplied || std::abs(error) >= DVD_MSEC_TO_TIME(LAG_UPDATE_THRESHOLD_MS);
+        bool apply = !m_lagApplied || std::abs(error) > DVD_MSEC_TO_TIME(UpdateThresholdMs(refresh));
         // Hold only sub-frame errors: a step that small may never reach the screen.
         // A larger error (the kernel delay moved again) is always corrected.
         if (apply && m_lagFailedSteps >= 2 && (error > 0 ? 1 : -1) == m_lagFailedSign &&

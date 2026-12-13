@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 extract = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
 
 NEGATIVE = [
+    # Fixed 10 ms threshold: +10.5 ms at 50 Hz steps to -9.5 and back, every 5 s.
+    ('    return std::max(LAG_UPDATE_THRESHOLD_MS, half + LAG_QUANTUM_MARGIN_MS);\n',
+     '    return LAG_UPDATE_THRESHOLD_MS + 0 * half;\n'),
     # Clock steps ignored: the live lag would stay off until the next 30 s check.
     ('    const bool clockStepped = std::abs(step) > CLOCK_STEP_THRESHOLD_US;\n',
      '    const bool clockStepped = false && std::abs(step) > CLOCK_STEP_THRESHOLD_US;\n'),
@@ -463,6 +466,15 @@ void LiveClockStepRemeasures() {
   assert(std::abs(S::ClockStep(1000000,1060000,20000,1.0)-40000)<1);
   assert(std::abs(S::ClockStep(1000000,1020200,20000,1.01))<1);
   assert(S::ClockStep(1000000,5000000,2000000,1.0)==0);
+  // Settled threshold: above half a refresh, so one step never overshoots into
+  // an error that is corrected back (no ping-pong); never below 10 ms.
+  assert(std::abs(S::UpdateThresholdMs(50)-11.5)<1e-9);
+  assert(std::abs(S::UpdateThresholdMs(24)-(500.0/24+1.5))<1e-9);
+  assert(S::UpdateThresholdMs(60)==10 && S::UpdateThresholdMs(0)==10);
+  for(double hz : {23.976,24.0,25.0,29.97,50.0,59.94,60.0}) {
+    const double q=1000/hz, t=S::UpdateThresholdMs(hz);
+    for(double e=t+0.01; e<q; e+=0.25) assert(std::abs(e-q)<e); // a step always improves
+  }
   // Wired through the live path: a step on the running clock is noticed.
   auto codec=std::make_shared<CAMLCodec>(); CDVDClock clock;
   CAMLPresenterSession session(codec,clock,4,std::make_shared<int>(0));
