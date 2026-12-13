@@ -1420,7 +1420,6 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           {
             // The display reset reconfigures the format the bridge already carries.
             m_bridgeKept = true;
-            m_bridgeKeptAt = std::chrono::steady_clock::now();
             m_bridgeFramesAtKeep = m_bridgeFrames;
             m_requestedFormat.m_streamInfo = data->format.m_streamInfo;
             m_sinkFormat.m_streamInfo = data->format.m_streamInfo;
@@ -1712,20 +1711,16 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           // the reset: credit only that part against the prime. The receiver can re-acquire
           // the stream when the video mode changes, so bridging before the reset doesn't
           // count. A bridge that was not kept carried a link the reset broke again. The
-          // credit is bounded by the silence written since the reset, and is dropped below
+          // credit is the silence written since the reset, and is dropped below
           // when the transport is not running at the handoff. TrueHD gets no credit: the
           // bridge loops its silence, so the restarted stream's timeline jumps and the
           // decoder mutes while it restarts, which the full prime covers.
           if (m_bridgeActive && m_bridgeKept &&
               m_sinkFormat.m_streamInfo.m_type != CAEStreamInfo::STREAM_TYPE_TRUEHD)
           {
-            const auto playedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      std::chrono::steady_clock::now() - m_bridgeKeptAt)
-                                      .count();
-            const uint64_t writtenMs = (m_bridgeFrames - m_bridgeFramesAtKeep) * 1000ULL /
-                                       std::max(1u, m_sinkFormat.m_sampleRate);
             m_bridgeCreditMs = static_cast<unsigned int>(
-                std::min<uint64_t>(writtenMs, static_cast<uint64_t>(std::max<int64_t>(0, playedMs))));
+                (m_bridgeFrames - m_bridgeFramesAtKeep) * 1000ULL /
+                std::max(1u, m_sinkFormat.m_sampleRate));
           }
           StopBridge("startup");
           // TrueHD gets no credit: the cached silence repeats an earlier start's timestamps,
@@ -2669,10 +2664,9 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
     }
     if (m_bridgeCreditMs > 0)
     {
-      // The kept display-switch bridge has carried the receiver on the new mode. The prime
-      // never drops below its minimum, which still covers a decoder that re-locks.
-      codecMs = std::max(std::min(codecMs, AEStartupPrime::MIN_PRIME_MS),
-                         codecMs > m_bridgeCreditMs ? codecMs - m_bridgeCreditMs : 0u);
+      // The kept display-switch bridge has carried the receiver on the new mode, so the prime
+      // writes only the rest of the configured length.
+      codecMs = codecMs > m_bridgeCreditMs ? codecMs - m_bridgeCreditMs : 0u;
       CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms display-switch bridge",
                 codecMs, m_bridgeCreditMs);
       m_bridgeCreditMs = 0;

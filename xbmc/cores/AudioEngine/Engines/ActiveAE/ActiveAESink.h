@@ -217,9 +217,8 @@ protected:
   // set, across the delayed display reset so the receiver sees a bitstream during the wait.
   // It comes from a startup prime cut short by the display loss, or from the first native
   // frame, and is used only for the same stream info. A bridge the reset keeps is credited
-  // against the prime of the restarted startup, up to the silence it wrote and the time it
-  // ran after the reset, but the prime stays at least MIN_PRIME_MS; TrueHD and bridges the
-  // reset didn't keep get no credit. The bridge runs until the reset, at most
+  // against the prime of the restarted startup by the silence it wrote after the reset;
+  // TrueHD and bridges the reset didn't keep get no credit. The bridge runs until the reset, at most
   // max(8 s, videoscreen.delayrefreshchange + 2 s).
   bool StartBridge(unsigned int streamId);
   bool WriteBridgeBurst();
@@ -237,7 +236,6 @@ protected:
   bool m_sinkFallback{false};
   std::chrono::milliseconds m_bridgeCap{8000};
   bool m_bridgeKept{false};
-  std::chrono::steady_clock::time_point m_bridgeKeptAt;
   uint64_t m_bridgeFramesAtKeep{0};
   unsigned int m_bridgeCreditMs{0};
   // Engine stream whose startup the saved silence and frame came from.
