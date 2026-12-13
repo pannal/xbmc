@@ -255,7 +255,7 @@ void aml_dv_display_auto_now();
 void aml_dv_start();
 // Restore the GUI IPT output mode after playback truly ended. All guard
 // checks (DV_MODE_ON, NOT playback-active, no codec pending, dv enabled
-// unless "GUI after SDR playback" returns a bypassed playback to Dolby
+// unless "Menus after non-Dolby Vision playback" returns a bypassed playback to Dolby
 // Vision, not already IPT) run inside the DV-core critical section so the
 // decision and the off->on cycle are atomic vs a concurrent aml_dv_open() —
 // a queued restore that lost the race to a new playback no-ops instead of

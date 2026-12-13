@@ -8796,12 +8796,12 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#60690"
-msgid "GUI after SDR playback"
+msgid "Menus after non-Dolby Vision playback"
 msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#60691"
-msgid "In On mode, choose what the menus do when playback that left Dolby Vision off (for example SDR with VS10 set to bypass) stops. Stay in SDR avoids another display resync; Return to Dolby Vision switches the menus back to Dolby Vision if the display supports it (or Override EDID is on). Applies whenever the menus are restored after such playback, e.g. when it stops or leaves fullscreen."
+msgid "In On mode, chooses what the menus do after a video that played without Dolby Vision processing (for example SDR with VS10 set to bypass, software-decoded video or BT.2020 SDR). \"Stay in SDR\" keeps the menus in SDR instead of switching back to Dolby Vision, avoiding that extra resync. Videos played through Dolby Vision, including SDR or HDR converted by VS10, always return the menus to Dolby Vision. So when SDR bypasses Dolby Vision and every HDR format is played through it, for example on an LLDV projector, the menus stay in the colour space of the last played video, and a display whose HDR mode is set by hand needs no manual switch. With \"Stay in SDR\", HDR10 played natively (VS10 for HDR10 set to bypass) returns the menus to SDR when it stops. \"Return to Dolby Vision\" always switches the menus back to Dolby Vision (needs a Dolby Vision display or Override EDID). On displays that switch into Dolby Vision without resyncing, it only changes whether the menus are shown in SDR or Dolby Vision."
 msgstr ""
 
 #: system/settings/settings.xml
