@@ -40,6 +40,7 @@ namespace AEStartupPrime
 constexpr unsigned int DEFAULT_PRIME_MS = 1500;
 constexpr unsigned int MIN_PRIME_MS = 500;
 constexpr unsigned int MAX_PRIME_MS = 3000;
+constexpr unsigned int PRIME_STEP_MS = 250;
 static_assert(MAX_PRIME_MS <= 3000, "the content must reach the sink within the 5 s startup hold");
 
 constexpr unsigned int ClampPrimeMs(int ms)
@@ -76,6 +77,69 @@ constexpr bool IsPrimeType(CAEStreamInfo::DataType type)
 {
   return type == CAEStreamInfo::STREAM_TYPE_AC3 || type == CAEStreamInfo::STREAM_TYPE_EAC3 ||
          type == CAEStreamInfo::STREAM_TYPE_TRUEHD || IsDtsType(type);
+}
+
+//! Receivers lock onto some formats more slowly than others, so each family can override the
+//! prime length. A DTS-HD or DTS:X stream sent as its core is primed as DTS.
+enum class PrimeFamily
+{
+  NONE,
+  AC3,
+  EAC3,
+  DTS,
+  DTSHD,
+  DTSX,
+  TRUEHD,
+};
+
+inline PrimeFamily FamilyOf(const CAEStreamInfo& info)
+{
+  switch (info.m_type)
+  {
+    case CAEStreamInfo::STREAM_TYPE_AC3:
+      return PrimeFamily::AC3;
+    case CAEStreamInfo::STREAM_TYPE_EAC3:
+      return PrimeFamily::EAC3;
+    case CAEStreamInfo::STREAM_TYPE_DTS_512:
+    case CAEStreamInfo::STREAM_TYPE_DTS_1024:
+    case CAEStreamInfo::STREAM_TYPE_DTS_2048:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
+      return PrimeFamily::DTS;
+    case CAEStreamInfo::STREAM_TYPE_DTSHD:
+    case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+      return info.m_dtsX ? PrimeFamily::DTSX : PrimeFamily::DTSHD;
+    case CAEStreamInfo::STREAM_TYPE_TRUEHD:
+      return PrimeFamily::TRUEHD;
+    default:
+      return PrimeFamily::NONE;
+  }
+}
+
+constexpr std::string_view FamilyName(PrimeFamily family)
+{
+  switch (family)
+  {
+    case PrimeFamily::AC3:
+      return "ac3";
+    case PrimeFamily::EAC3:
+      return "eac3";
+    case PrimeFamily::DTS:
+      return "dts";
+    case PrimeFamily::DTSHD:
+      return "dtshd";
+    case PrimeFamily::DTSX:
+      return "dtsx";
+    case PrimeFamily::TRUEHD:
+      return "truehd";
+    default:
+      return "none";
+  }
+}
+
+//! A family's length (0 means "use the receiver prime length") or else the receiver prime length.
+constexpr unsigned int EffectivePrimeMs(int defaultMs, int familyMs)
+{
+  return ClampPrimeMs(familyMs > 0 ? familyMs : defaultMs);
 }
 
 //! Silent DTS frames that cover primeMs, assuming the shortest core frame of 256 samples.

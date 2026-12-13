@@ -144,6 +144,10 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
   const bool eac3 = m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3;
   m_parser.SetEAC3Track(eac3);
   m_parser.SetEAC3JOC(eac3 && hints.profile == AV_PROFILE_EAC3_DDP_ATMOS);
+  m_parser.SetDTSX(hints.codec == AV_CODEC_ID_DTS &&
+                   (hints.profile == AV_PROFILE_DTS_HD_HRA_X ||
+                    hints.profile == AV_PROFILE_DTS_HD_MA_X ||
+                    hints.profile == AV_PROFILE_DTS_HD_MA_X_IMAX));
   m_parser.SetDefeatAC3DialNorm(m_defeatAC3DialNorm.load());
   m_parser.SetDefeatEAC3AtmosDialNorm(m_defeatEAC3AtmosDialNorm.load());
 

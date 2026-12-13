@@ -905,6 +905,31 @@ void CActiveAESink::DropEarlyFile()
   m_earlyFile.clear();
 }
 
+namespace
+{
+const char* PrimeFamilySetting(AEStartupPrime::PrimeFamily family)
+{
+  using F = AEStartupPrime::PrimeFamily;
+  switch (family)
+  {
+    case F::AC3:
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_AC3;
+    case F::EAC3:
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_EAC3;
+    case F::DTS:
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTS;
+    case F::DTSHD:
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSHD;
+    case F::DTSX:
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSX;
+    case F::TRUEHD:
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_TRUEHD;
+    default:
+      return nullptr;
+  }
+}
+} // namespace
+
 bool CActiveAESink::StartEarlyPrime()
 {
   if (m_earlySilence.empty() || m_sink || m_state != S_TOP_UNCONFIGURED ||
@@ -1363,15 +1388,11 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           if (m_earlyActive &&
               m_sinkFormat.m_streamInfo.m_type != CAEStreamInfo::STREAM_TYPE_TRUEHD)
           {
-            // Credit only what the receiver has heard. Frames still queued in the device
-            // don't count: crediting them shortened the prime and lost more of the opening.
-            const auto playedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      std::chrono::steady_clock::now() - m_earlyStart)
-                                      .count();
-            const uint64_t writtenMs =
-                m_earlyFrames * 1000ULL / std::max(1u, m_sinkFormat.m_sampleRate);
+            // Credit all the silence the early prime wrote. The frames still queued in the
+            // device play out before the prime's, so the receiver hears exactly the configured
+            // length of silence ahead of the content.
             m_earlyCreditMs = static_cast<unsigned int>(
-                std::min<uint64_t>(writtenMs, static_cast<uint64_t>(std::max<int64_t>(0, playedMs))));
+                m_earlyFrames * 1000ULL / std::max(1u, m_sinkFormat.m_sampleRate));
           }
           StopEarlyPrime("startup");
           AEDelayStatus status;
@@ -2212,14 +2233,22 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
     if (AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type))
     {
       const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-      codecMs = AEStartupPrime::ClampPrimeMs(
+      const AEStartupPrime::PrimeFamily family =
+          AEStartupPrime::FamilyOf(m_sinkFormat.m_streamInfo);
+      const char* familySetting = PrimeFamilySetting(family);
+      codecMs = AEStartupPrime::EffectivePrimeMs(
           settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS)
-                   : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS));
+                   : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS),
+          settings && familySetting ? settings->GetInt(familySetting) : 0);
+      CLog::Log(LOGINFO, "ActiveAESink - startup prime length {} ms for {}", codecMs,
+                AEStartupPrime::FamilyName(family));
     }
     if (m_earlyCreditMs > 0)
     {
-      // The early prime has already carried the receiver for this long. The prime never
-      // drops below its minimum, which still covers a decoder that re-locks on the content.
+      // The early prime has already sent this much of the silence, so the prime writes only
+      // the rest. It never drops below its minimum, though: a receiver that re-locks on the
+      // switch from the cached silence to the content's needs that much content-matched
+      // silence, so an early prime that ran close to or past the length adds up to that.
       codecMs = std::max(std::min(codecMs, AEStartupPrime::MIN_PRIME_MS),
                          codecMs > m_earlyCreditMs ? codecMs - m_earlyCreditMs : 0u);
       CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms early prime", codecMs,
