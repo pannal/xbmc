@@ -252,6 +252,48 @@ int main() {
     }
   }
 
+  // Case G: Pannal's 2-frame transient startup burst (0, 10, 11, 3, 4, ...)
+  // confirms on picture 2 but must recover monotonically and re-lock exactly.
+  for (int id : {AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3}) {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = id;
+    decoder.m_repairTimestamps = true;
+    decoder.storage.video_rate = kRate4004;
+    double prevPts = -1.0;
+    for (unsigned i = 0; i < 18; ++i) {
+      const uint64_t raw = (i == 1 || i == 2 ? i + 9ULL : i) * kNominalStep;
+      decoder.incoming.push_back({raw, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0)
+        assert(picture.pts > prevPts);
+      if (i >= 15)
+        assert(std::abs(picture.pts - i * kNominalStep) <= 1.0);
+      prevPts = picture.pts;
+    }
+  }
+
+  // Case H: 4-frame transient startup burst (0, 10, 11, 12, 13, 5, 6, ...)
+  // must also recover monotonically and re-lock exactly.
+  for (int id : {AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3}) {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = id;
+    decoder.m_repairTimestamps = true;
+    decoder.storage.video_rate = kRate4004;
+    double prevPts = -1.0;
+    for (unsigned i = 0; i < 24; ++i) {
+      const uint64_t raw = (i >= 1 && i <= 4 ? i + 9ULL : i) * kNominalStep;
+      decoder.incoming.push_back({raw, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0)
+        assert(picture.pts > prevPts);
+      if (i >= 20)
+        assert(std::abs(picture.pts - i * kNominalStep) <= 1.0);
+      prevPts = picture.pts;
+    }
+  }
+
   std::cout << "PASS " << std::size(formats) << " AML codec IDs, eight rates, startup, "
                "seek, DI, DTS fallback, missing PTS and VC-1 repair/skip/startup cases\n";
 }

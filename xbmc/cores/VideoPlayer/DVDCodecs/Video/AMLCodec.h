@@ -295,6 +295,12 @@ private:
   // re-basing the repaired chain, and the previous candidate's raw decoder PTS.
   uint32_t m_repairStartAnchorRun = 0;
   uint64_t m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+  // True after a startup re-anchor until EXCURSION_RUN_LIMIT in-band pictures
+  // confirm it is permanent; if the decoder returns behind the chain sooner,
+  // recovery advances monotonically in catch-up mode instead of snapping back.
+  bool m_repairStartAnchored = false;
+  bool m_repairCatchup = false;
+  uint32_t m_repairStartVerifyRun = 0;
   // Replace the decoder's timestamps with a clean chain at the nominal rate
   // (coreelec.amlogic.vc1_repair_timestamps) - they are not trustworthy, see
   // OpenDecoder.
