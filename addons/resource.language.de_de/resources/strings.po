@@ -20411,8 +20411,8 @@ msgid "Allow BD-J menus during playback"
 msgstr "BD-J-Menüs während der Wiedergabe erlauben"
 
 msgctxt "#69243"
-msgid "Allow BD-J main and pop-up menus during playback. Some discs may stop responding. Startup menus work with this off."
-msgstr "Erlaubt BD-J-Haupt- und Pop-up-Menüs während der Wiedergabe. Manche Discs reagieren dann nicht mehr. Für das Startmenü ist die Option nicht erforderlich."
+msgid "Lets you open the main menu or pop-up menu during playback on Blu-ray discs that use Java (BD-J). Turn this off if a disc stops responding when you open a menu. This setting does not affect the disc's startup menu."
+msgstr "Ermöglicht bei Blu-rays mit Java-Menüs (BD-J) den Aufruf des Haupt- oder Pop-up-Menüs während der Wiedergabe. Deaktivieren Sie diese Option, wenn eine Disc beim Öffnen eines Menüs nicht mehr reagiert. Das Startmenü der Disc bleibt davon unberührt."
 
 msgctxt "#69244"
 msgid "BD-J menus during playback are disabled. Use the playback controls or restart the disc to open its startup menu."
