@@ -48,6 +48,11 @@ enum class Chroma
   IPT,
   // ICtCp: the composer's output of a Dolby Vision title, by its metadata.
   ICTCP,
+  // The title's own codes, which the core leaves alone while the TV gets them
+  // (xbmc_dv_source_transport): IPT with 2% crosstalk for profile 5, PQ-coded
+  // BT.2020 YCbCr in limited range for the others.
+  TITLE_IPT,
+  TITLE_YCC,
 };
 
 struct Frame

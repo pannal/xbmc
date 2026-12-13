@@ -55,6 +55,7 @@ bool aml_support_dolby_vision(){return supported;}
 void aml_dv_enable_new_backend(){}
 int graphicsStabilityApplies=0;
 void aml_dv_apply_graphics_stability(){++graphicsStabilityApplies;}
+void aml_dv_apply_source_format(){}
 struct DOVIStreamMetadata {int source_max_pq;};
 struct Cache {std::atomic<int> pq{1000};DOVIStreamMetadata GetVideoDoViStreamMetadata(){return {pq};}};
 struct Announcer {void AddAnnouncer(void*){}};

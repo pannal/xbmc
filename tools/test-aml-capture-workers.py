@@ -3,7 +3,9 @@
 
 Checks both public entry points against their serial output, including failures
 at every worker launch and joining before return. FFmpeg scaling and logging are
-stand-ins; video frames use the direct NV12 path. No device or HDR validation.
+stand-ins; video frames use the direct NV12 path. Also checks that one Dolby
+Vision colour gives the same pixel in each format VD1 can hold it in. No device
+validation.
 """
 import argparse
 import os
@@ -160,6 +162,61 @@ void compose(int height, unsigned int cores, int expected)
   }
 }
 
+using Chroma = AML_VIDEO_CAPTURE::Chroma;
+
+std::array<int, 3> decode(Chroma chroma, std::array<uint8_t, 3> codes)
+{
+  AML_VIDEO_CAPTURE::Frame frame;
+  frame.signal = AML_VIDEO_CAPTURE::Signal::DV_TV_LED;
+  frame.chroma = chroma;
+  frame.peakNits = 1000.0f;
+  frame.width = frame.frameWidth = frame.displayWidth = frame.stride = 2;
+  frame.height = frame.frameHeight = frame.displayHeight = 2;
+  frame.nv12 = {codes[0], codes[0], codes[0], codes[0], codes[1], codes[2]};
+  std::vector<uint8_t> bgra(16, 0);
+  assert(AML_CAPTURE_CONVERT::ComposeUnder(frame, bgra.data(), 2, 2, 8));
+  return {bgra[2], bgra[1], bgra[0]};
+}
+
+// One BT.2020 colour a row, PQ-coded as the composer's ICtCp, profile 5's IPT
+// and limited-range YCbCr, chroma at half scale as on VD1; worked out apart from
+// the production matrices. 8-bit chroma at that scale costs up to 12 codes.
+void formats()
+{
+  struct Colour
+  {
+    std::array<uint8_t, 3> ictcp, ipt, ycc;
+  };
+  const Colour colours[] = {
+      {{0, 128, 128}, {0, 128, 128}, {16, 128, 128}}, // 0, 0, 0 cd/m2
+      {{38, 128, 128}, {38, 128, 128}, {49, 128, 128}}, // 1, 1, 1 cd/m2
+      {{91, 128, 128}, {91, 128, 128}, {94, 128, 128}}, // 20, 20, 20 cd/m2
+      {{149, 128, 128}, {149, 128, 128}, {143, 128, 128}}, // 203, 203, 203 cd/m2
+      {{192, 128, 128}, {192, 128, 128}, {181, 128, 128}}, // 1000, 1000, 1000 cd/m2
+      {{129, 126, 149}, {126, 147, 141}, {123, 124, 135}}, // 200, 60, 40 cd/m2
+      {{136, 118, 117}, {133, 110, 137}, {130, 124, 120}}, // 40, 180, 60 cd/m2
+      {{117, 138, 114}, {122, 120, 107}, {112, 137, 125}}, // 30, 50, 220 cd/m2
+      {{137, 116, 133}, {131, 125, 147}, {133, 120, 129}}, // 150, 140, 30 cd/m2
+      {{122, 138, 137}, {125, 144, 118}, {116, 134, 133}}, // 120, 40, 150 cd/m2
+      {{130, 127, 114}, {132, 114, 122}, {125, 131, 120}}, // 30, 130, 140 cd/m2
+      {{57, 126, 134}, {56, 133, 133}, {64, 126, 130}}, // 5, 3, 2 cd/m2
+  };
+  reset(1, 0);
+  for (const Colour& colour : colours)
+  {
+    const auto expected = decode(Chroma::ICTCP, colour.ictcp);
+    for (const auto& actual : {decode(Chroma::TITLE_IPT, colour.ipt), decode(Chroma::TITLE_YCC, colour.ycc)})
+      for (int c = 0; c < 3; ++c)
+        if (std::abs(actual[c] - expected[c]) > 12)
+        {
+          std::fprintf(stderr, "ICtCp %d %d %d: channel %d is %d, not %d\n", colour.ictcp[0],
+                       colour.ictcp[1], colour.ictcp[2], c, actual[c], expected[c]);
+          std::_Exit(1);
+        }
+  }
+  std::puts("Dolby Vision formats: the same colours PASS");
+}
+
 int main()
 {
   std::set_terminate([] {
@@ -179,6 +236,7 @@ int main()
     run(7, 32, 3); // worker count remains capped
   }
   std::puts("ScaleGui and ComposeUnder: serial/parallel pixels, launch failures and joins PASS");
+  formats();
 }
 '''
 

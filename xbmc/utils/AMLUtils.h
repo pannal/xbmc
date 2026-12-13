@@ -125,10 +125,13 @@ bool aml_dv_new_sdr_route_available();
 bool aml_dv_sdr_new_backend_type_ok(int type);
 bool aml_dv_graphics_stability_supported();
 void aml_dv_apply_graphics_stability();
+bool aml_dv_source_format_supported();
+void aml_dv_apply_source_format();
 // Enables automatic eligible routing; caller holds native Setup admission.
 void aml_dv_enable_new_backend();
 // CPU-only GUI accessors; bounded sampling belongs to the admitted AML decoder.
 std::string aml_dv_backend_label();
+std::string aml_dv_source_format_label();
 std::string aml_dv_backend_available_label();
 void aml_dv_backend_invalidate(const std::shared_ptr<const void>& session);
 // Explicit speed-zero pause retains a fresh observation; resume requires sampling.

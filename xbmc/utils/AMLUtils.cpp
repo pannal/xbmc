@@ -784,6 +784,7 @@ struct AMLDVBackendSnapshot
   std::shared_ptr<const void> session;
   int backend;
   int64_t sampled;
+  bool sourceFormat{false};
   bool paused{false};
 };
 static std::shared_ptr<const AMLDVBackendSnapshot> s_dvBackendSnapshot;
@@ -794,13 +795,25 @@ std::string aml_dv_backend_available_label()
   return available < 0 ? "" : available == 1 ? "1" : "0";
 }
 
-std::string aml_dv_backend_label()
+static std::shared_ptr<const AMLDVBackendSnapshot> aml_dv_backend_current()
 {
-  const auto snapshot = std::atomic_load(&s_dvBackendSnapshot);
+  auto snapshot = std::atomic_load(&s_dvBackendSnapshot);
   if (!snapshot || snapshot->session != std::atomic_load(&s_dvPlaybackSession) ||
       (!snapshot->paused && aml_steady_ms() - snapshot->sampled > 1000))
-    return "";
-  return snapshot->backend == 1 ? "dovi5" : "dovi";
+    return nullptr;
+  return snapshot;
+}
+
+std::string aml_dv_backend_label()
+{
+  const auto snapshot = aml_dv_backend_current();
+  return !snapshot ? "" : snapshot->backend == 1 ? "dovi5" : "dovi";
+}
+
+std::string aml_dv_source_format_label()
+{
+  const auto snapshot = aml_dv_backend_current();
+  return !snapshot ? "" : snapshot->sourceFormat ? "1" : "0";
 }
 
 void aml_dv_backend_invalidate(const std::shared_ptr<const void>& session)
@@ -824,7 +837,8 @@ void aml_dv_backend_pause(const std::shared_ptr<const void>& session, bool pause
     std::shared_ptr<const AMLDVBackendSnapshot> desired;
     if (paused && aml_steady_ms() - expected->sampled <= 1000)
       desired = std::make_shared<const AMLDVBackendSnapshot>(
-          AMLDVBackendSnapshot{session, expected->backend, expected->sampled, true});
+          AMLDVBackendSnapshot{session, expected->backend, expected->sampled,
+                               expected->sourceFormat, true});
     if (std::atomic_compare_exchange_weak(&s_dvBackendSnapshot, &expected, desired))
       return;
     // Invalidation/replacement wins over retention; never resurrect its snapshot.
@@ -871,11 +885,14 @@ void aml_dv_backend_sample(const std::shared_ptr<const void>& session,
     aml_dv_backend_invalidate(session);
     return;
   }
-  // A close/reopen can revoke the owner while the sysfs read is in flight.
+  CSysfsPath sourceFormat{"/sys/module/amdolby_vision/parameters/xbmc_dv_source_applied"};
+  const bool isSourceFormat =
+      sourceFormat.Exists() && sourceFormat.Get<std::string>().value_or("N") == "Y";
+  // A close/reopen can revoke the owner while the sysfs reads are in flight.
   // GUI readers independently compare the owner before exposing this snapshot.
   if (session == std::atomic_load(&s_dvPlaybackSession))
     std::atomic_store(&s_dvBackendSnapshot,
-        std::make_shared<const AMLDVBackendSnapshot>(AMLDVBackendSnapshot{session, state->backend, now}));
+        std::make_shared<const AMLDVBackendSnapshot>(AMLDVBackendSnapshot{session, state->backend, now, isSourceFormat}));
 }
 
 // Native Setup holds admission; eligible routes automatically use the new backend.
@@ -952,6 +969,23 @@ void aml_dv_apply_graphics_stability()
   s_dvGraphicsStableAvailable.store(supported, std::memory_order_release);
   if (supported)
     control.Set(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE));
+}
+
+static std::atomic<bool> s_dvSourceFormatAvailable{false};
+
+bool aml_dv_source_format_supported()
+{
+  return s_dvSourceFormatAvailable.load(std::memory_order_acquire);
+}
+
+// Same callers as the graphics stability; the driver picks it up on the next frame.
+void aml_dv_apply_source_format()
+{
+  CSysfsPath control{"/sys/module/amdolby_vision/parameters/xbmc_dv_source_transport"};
+  const bool supported = control.Exists();
+  s_dvSourceFormatAvailable.store(supported, std::memory_order_release);
+  if (supported)
+    control.Set(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_SOURCE_FORMAT) ? 'Y' : 'N');
 }
 
 bool aml_dolby_vision_enabled()
@@ -1111,6 +1145,7 @@ unsigned int aml_dv_on(unsigned int mode, bool force_hdmi, int colour_mode)
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   aml_dv_apply_graphics_stability();
+  aml_dv_apply_source_format();
   aml_dv_apply_l5_sysfs();
   aml_dv_apply_l5_override_sysfs();
   /* No-op unless the auto-letterbox path is actually driving the override. */
@@ -2490,6 +2525,7 @@ void aml_dv_start()
   // aml_dv_off()/aml_dv_on() inside re-acquire s_dvCoreMutex recursively.
   CDVCoreGuard dvlock(__FUNCTION__);
   aml_dv_apply_graphics_stability();
+  aml_dv_apply_source_format();
   _dv_start_locked();
 }
 
