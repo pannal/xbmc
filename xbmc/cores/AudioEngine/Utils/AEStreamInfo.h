@@ -57,6 +57,7 @@ public:
   int m_dialNormOriginal = 0;
   int m_dialNormApplied = 0;
   bool m_hasAtmos = false; // TrueHD Atmos (16-channel presentation)
+  bool m_dtsX = false; // DTS:X, as the demuxer typed the track
   // Encoded elements in the presentation: bed/static channels plus dynamic
   // objects. Both codecs state it - TrueHD as 16ch_channel_count in the major
   // sync, E-AC-3 JOC as object_count in its object metadata - so it means the
@@ -109,6 +110,7 @@ public:
   void SetDefeatDTSDialNorm(bool value) { m_defeatDTSDialNorm = value; }
   //! Begin a new track with the demuxer's DD+ Atmos hint. A seek uses Reset()
   //! alone and keeps any JOC classification already learned for this track.
+  void SetDTSX(bool value) { m_info.m_dtsX = value; }
   void SetEAC3JOC(bool value)
   {
     Reset();

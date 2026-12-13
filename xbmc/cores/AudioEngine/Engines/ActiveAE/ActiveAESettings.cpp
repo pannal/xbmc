@@ -17,6 +17,7 @@
 #include "cores/AudioEngine/Omniphony/OmniphonyHrtf.h"
 #include "cores/AudioEngine/Omniphony/OmniphonyRoom.h"
 #include "cores/AudioEngine/Utils/AEBluetooth.h"
+#include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "dialogs/GUIDialogFileBrowser.h"
 #include "dialogs/GUIDialogOK.h"
 #include "dialogs/GUIDialogTextViewer.h"
@@ -137,6 +138,8 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiodevicespassthrough", SettingOptionsAudioDevicesPassthroughFiller);
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiostreamsilence", SettingOptionsAudioStreamsilenceFiller);
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("bluetoothcodecs", SettingOptionsBluetoothCodecsFiller);
+  settings->GetSettingsManager()->RegisterSettingOptionsFiller(
+      "startupprimelengths", SettingOptionsStartupPrimeLengthsFiller);
 }
 
 CActiveAESettings::~CActiveAESettings()
@@ -149,6 +152,7 @@ CActiveAESettings::~CActiveAESettings()
   settings->GetSettingsManager()->UnregisterSettingOptionsFiller("audiodevicespassthrough");
   settings->GetSettingsManager()->UnregisterSettingOptionsFiller("audiostreamsilence");
   settings->GetSettingsManager()->UnregisterSettingOptionsFiller("bluetoothcodecs");
+  settings->GetSettingsManager()->UnregisterSettingOptionsFiller("startupprimelengths");
   settings->GetSettingsManager()->UnregisterCallback(this);
   m_instance = nullptr;
 }
@@ -393,6 +397,15 @@ void CActiveAESettings::SettingOptionsAudioQualityLevelsFiller(
     list.emplace_back(g_localizeStrings.Get(13509), AE_QUALITY_REALLYHIGH);
   if (m_instance->m_audioEngine.SupportsQualityLevel(AE_QUALITY_GPU))
     list.emplace_back(g_localizeStrings.Get(38010), AE_QUALITY_GPU);
+}
+
+void CActiveAESettings::SettingOptionsStartupPrimeLengthsFiller(
+    const SettingConstPtr& /*setting*/, std::vector<IntegerSettingOption>& list, int& /*current*/, void* /*data*/)
+{
+  list.emplace_back(g_localizeStrings.Get(55024), 0);
+  for (unsigned int ms = AEStartupPrime::MIN_PRIME_MS; ms <= AEStartupPrime::MAX_PRIME_MS;
+       ms += AEStartupPrime::PRIME_STEP_MS)
+    list.emplace_back(StringUtils::Format(g_localizeStrings.Get(14046), ms), static_cast<int>(ms));
 }
 
 void CActiveAESettings::SettingOptionsAudioStreamsilenceFiller(
