@@ -3578,8 +3578,10 @@ void CVideoPlayer::HandlePlaySpeed()
             mode.accurate = false;
             mode.restore = false;
             mode.trickplay = true;
+            // A trickplay seek without sync marks an FF/RW scan step; the seek
+            // handler drops such a step when any newer seek is queued.
             mode.sync = false;
-            m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+            QueueScanSeek(mode);
           }
         }
       }
@@ -4040,6 +4042,18 @@ void CVideoPlayer::FinishSeek(bool trickplay)
   if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
     m_dvd.state = DVDSTATE_SEEK;
   m_processInfo->SetStateSeeking(false);
+}
+
+void CVideoPlayer::QueueScanSeek(const CDVDMsgPlayerSeek::CMode& mode)
+{
+  // A scan step targets the clock from before any queued user seek, so queued
+  // behind that seek it would undo it. QueueTimeSeek and SeekChapter queue
+  // under the same lock, so their seeks are either seen here or queued behind
+  // the step, which the seek handler then drops. Chapter seeks put directly
+  // from OnAction are not serialized with this check.
+  std::unique_lock<CCriticalSection> lock(m_StateSection);
+  if (!GetVideoSeekQueueState().HasQueuedUserSeek())
+    m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
 }
 
 void CVideoPlayer::QueueRewindResync(bool backward)

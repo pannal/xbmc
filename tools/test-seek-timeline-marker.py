@@ -103,7 +103,8 @@ struct CServiceBroker {
         "void CVideoPlayer::ClearRejectedLargeSkip(", "bool CVideoPlayer::SeekTimeRelative(int64_t iTime)",
         "bool CVideoPlayer::SeekTimeRelative(int64_t iTime,",
         queue_state,
-        "void CVideoPlayer::FinishSeek(", "void CVideoPlayer::QueueRewindResync("))
+        "void CVideoPlayer::FinishSeek(", "void CVideoPlayer::QueueRewindResync(",
+        "void CVideoPlayer::QueueScanSeek("))
     # Keep exactly the production locked state/intent publication. Earlier
     # UpdatePlayState providers are replaced by explicit clock samples below.
     update = f.block(parent, "void CVideoPlayer::UpdatePlayState(")
@@ -218,6 +219,7 @@ PARENT_FIELDS = r"""
   void FinishSeek(bool);
   bool QueueTimeSeek(const CDVDMsgPlayerSeek::CMode&,bool=false,std::optional<uint64_t> =std::nullopt);
   std::optional<bool> m_rewindResync;void QueueRewindResync(bool);
+  void QueueScanSeek(const CDVDMsgPlayerSeek::CMode&);
   void ClearRejectedLargeSkip(const CDVDMsg*);
   bool SeekTimeRelative(int64_t);
   bool SeekTimeRelative(int64_t,std::optional<int64_t>,std::optional<uint64_t>);
@@ -439,6 +441,16 @@ int main() {
    m.sync=false;t.player.queue.Put(std::make_shared<CDVDMsgPlayerSeek>(m));t.player.DrainControls();
    assert(t.player.demux.targets==std::vector<double>{500000});
    assert(t.player.queue.GetPacketCount(CDVDMsg::PLAYER_SEEK)==1);}
+  // FF/RW does not queue a scan step from the old clock behind a user seek;
+  // after that seek it would jump straight back. Without one it does.
+  {Trial t;t.player.m_playSpeed=4*DVD_PLAYSPEED_NORMAL;t.player.SeekTime(500000);
+   CDVDMsgPlayerSeek::CMode m;m.time=101000;m.trickplay=true;m.sync=false;t.player.QueueScanSeek(m);
+   assert(t.player.queue.GetPacketCount(CDVDMsg::PLAYER_SEEK)==1);
+   t.player.DrainControls();t.FinishFlush();t.player.DrainControls();
+   assert(t.player.demux.targets==std::vector<double>{500000});}
+  {Trial t;t.player.m_playSpeed=4*DVD_PLAYSPEED_NORMAL;CDVDMsgPlayerSeek::CMode m;m.time=101000;
+   m.trickplay=true;m.sync=false;t.player.QueueScanSeek(m);t.player.DrainControls();
+   assert(t.player.demux.targets==std::vector<double>{101000});}
   // Limits are zero until the first state update; an early seek is not clamped.
   {Trial t;t.player.m_State.timeMin=0;t.player.m_State.timeMax=0;
    t.player.SeekTime(700000);assert(cache.GetSeekTarget()==700000);}

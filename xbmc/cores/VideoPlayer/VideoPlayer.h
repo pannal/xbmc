@@ -536,6 +536,7 @@ protected:
                      bool largeStep = false,
                      std::optional<uint64_t> expectedIntent = std::nullopt);
   void SeekTimeAbsolute(int64_t iTime, std::optional<uint64_t> expectedIntent);
+  void QueueScanSeek(const CDVDMsgPlayerSeek::CMode& mode);
   void QueueRewindResync(bool backward);
   void ClearRejectedLargeSkip(const CDVDMsg* request);
   void ClearSeekTarget();
