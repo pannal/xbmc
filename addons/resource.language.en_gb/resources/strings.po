@@ -25932,6 +25932,54 @@ msgctxt "#55016"
 msgid "How much encoded silence to send before AC3, EAC3, DTS or TrueHD passthrough starts. Receivers that take longer to lock on need more; some need over 2.5 seconds for TrueHD. Playback starts later by the same amount."
 msgstr ""
 
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55017"
+msgid "AC3 prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55018"
+msgid "E-AC3 prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55019"
+msgid "DTS prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55020"
+msgid "DTS-HD MA / HRA prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55021"
+msgid "DTS:X prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55022"
+msgid "TrueHD / Atmos prime length"
+msgstr ""
+
+#. Help text of the per-format startup prime lengths
+#: system/settings/settings.xml
+msgctxt "#55023"
+msgid "Overrides the receiver prime length for this format. Receivers can take longer to lock onto some formats than others: give those more silence and the rest less. The silence sent before playback starts matches the chosen length."
+msgstr ""
+
+#. Option of a per-format startup prime length: use the receiver prime length
+#: system/settings/settings.xml
+msgctxt "#55024"
+msgid "Use receiver prime length"
+msgstr ""
+
 #. "Dolby Vision"
 #: system/settings/settings.xml
 msgctxt "#60001"

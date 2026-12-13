@@ -1006,3 +1006,62 @@ TEST(TestAEStartupPrime, EarlyCacheDropsOldestItemsThenDefaultsForTheByteBudget)
             sorted(AEStartupPrime::EarlyCacheVictims({{1, 50, true}, {9, 50, false}, {2, 20, false}},
                                                      10, 30)));
 }
+
+TEST(TestAEStartupPrime, PerFormatLengthsDefaultToTheReceiverPrimeLength)
+{
+  CXBMCTinyXML2 doc;
+  ASSERT_TRUE(doc.LoadFile(XBMC_REF_FILE_PATH("system/settings/settings.xml")));
+  for (const char* id : {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_AC3,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_EAC3,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTS,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSHD,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSX,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_TRUEHD})
+  {
+    const auto* setting = FindSetting(doc.RootElement(), id);
+    ASSERT_NE(nullptr, setting) << id;
+    EXPECT_STREQ("integer", setting->Attribute("type")) << id;
+    EXPECT_STREQ(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME, setting->Attribute("parent"))
+        << id;
+    EXPECT_STREQ("0", setting->FirstChildElement("default")->GetText()) << id;
+    EXPECT_STREQ("startupprimelengths",
+                 setting->FirstChildElement("constraints")->FirstChildElement("options")->GetText())
+        << id;
+  }
+}
+
+TEST(TestAEStartupPrime, FormatOverridesTheReceiverPrimeLength)
+{
+  EXPECT_EQ(1500u, AEStartupPrime::EffectivePrimeMs(1500, 0));
+  EXPECT_EQ(2000u, AEStartupPrime::EffectivePrimeMs(1500, 2000));
+  EXPECT_EQ(500u, AEStartupPrime::EffectivePrimeMs(1500, 500));
+  EXPECT_EQ(AEStartupPrime::MAX_PRIME_MS, AEStartupPrime::EffectivePrimeMs(1500, 9000));
+  EXPECT_EQ(AEStartupPrime::MIN_PRIME_MS, AEStartupPrime::EffectivePrimeMs(0, 0));
+}
+
+TEST(TestAEStartupPrime, StreamsMapToTheirPrimeFormat)
+{
+  using F = AEStartupPrime::PrimeFamily;
+  const auto family = [](CAEStreamInfo::DataType type, bool dtsX = false)
+  {
+    CAEStreamInfo info;
+    info.m_type = type;
+    info.m_dtsX = dtsX;
+    return AEStartupPrime::FamilyOf(info);
+  };
+  EXPECT_EQ(F::AC3, family(CAEStreamInfo::STREAM_TYPE_AC3));
+  EXPECT_EQ(F::EAC3, family(CAEStreamInfo::STREAM_TYPE_EAC3));
+  for (auto type : {CAEStreamInfo::STREAM_TYPE_DTS_512, CAEStreamInfo::STREAM_TYPE_DTS_1024,
+                    CAEStreamInfo::STREAM_TYPE_DTS_2048, CAEStreamInfo::STREAM_TYPE_DTSHD_CORE})
+  {
+    EXPECT_EQ(F::DTS, family(type)) << static_cast<int>(type);
+    EXPECT_EQ(F::DTS, family(type, true)) << static_cast<int>(type);
+  }
+  EXPECT_EQ(F::DTSHD, family(CAEStreamInfo::STREAM_TYPE_DTSHD));
+  EXPECT_EQ(F::DTSHD, family(CAEStreamInfo::STREAM_TYPE_DTSHD_MA));
+  EXPECT_EQ(F::DTSX, family(CAEStreamInfo::STREAM_TYPE_DTSHD, true));
+  EXPECT_EQ(F::DTSX, family(CAEStreamInfo::STREAM_TYPE_DTSHD_MA, true));
+  EXPECT_EQ(F::TRUEHD, family(CAEStreamInfo::STREAM_TYPE_TRUEHD));
+  EXPECT_EQ(F::NONE, family(CAEStreamInfo::STREAM_TYPE_MLP));
+  EXPECT_EQ(F::NONE, family(CAEStreamInfo::STREAM_TYPE_NULL));
+}

@@ -4111,6 +4111,84 @@
             <formatlabel>14046</formatlabel>
           </control>
         </setting>
+        <setting id="coreelec.audio.startupprimems.ac3" type="integer" parent="coreelec.audio.startupprime" label="55017" help="55023">
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <options>startupprimelengths</options>
+          </constraints>
+          <dependencies>
+            <dependency type="visible">
+              <condition setting="coreelec.audio.startupprime" operator="is">true</condition>
+            </dependency>
+          </dependencies>
+          <control type="spinner" format="string" />
+        </setting>
+        <setting id="coreelec.audio.startupprimems.eac3" type="integer" parent="coreelec.audio.startupprime" label="55018" help="55023">
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <options>startupprimelengths</options>
+          </constraints>
+          <dependencies>
+            <dependency type="visible">
+              <condition setting="coreelec.audio.startupprime" operator="is">true</condition>
+            </dependency>
+          </dependencies>
+          <control type="spinner" format="string" />
+        </setting>
+        <setting id="coreelec.audio.startupprimems.dts" type="integer" parent="coreelec.audio.startupprime" label="55019" help="55023">
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <options>startupprimelengths</options>
+          </constraints>
+          <dependencies>
+            <dependency type="visible">
+              <condition setting="coreelec.audio.startupprime" operator="is">true</condition>
+            </dependency>
+          </dependencies>
+          <control type="spinner" format="string" />
+        </setting>
+        <setting id="coreelec.audio.startupprimems.dtshd" type="integer" parent="coreelec.audio.startupprime" label="55020" help="55023">
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <options>startupprimelengths</options>
+          </constraints>
+          <dependencies>
+            <dependency type="visible">
+              <condition setting="coreelec.audio.startupprime" operator="is">true</condition>
+            </dependency>
+          </dependencies>
+          <control type="spinner" format="string" />
+        </setting>
+        <setting id="coreelec.audio.startupprimems.dtsx" type="integer" parent="coreelec.audio.startupprime" label="55021" help="55023">
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <options>startupprimelengths</options>
+          </constraints>
+          <dependencies>
+            <dependency type="visible">
+              <condition setting="coreelec.audio.startupprime" operator="is">true</condition>
+            </dependency>
+          </dependencies>
+          <control type="spinner" format="string" />
+        </setting>
+        <setting id="coreelec.audio.startupprimems.truehd" type="integer" parent="coreelec.audio.startupprime" label="55022" help="55023">
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <options>startupprimelengths</options>
+          </constraints>
+          <dependencies>
+            <dependency type="visible">
+              <condition setting="coreelec.audio.startupprime" operator="is">true</condition>
+            </dependency>
+          </dependencies>
+          <control type="spinner" format="string" />
+        </setting>
       </group>
       <group id="4" label="39309">
         <requirement>HAS_OMNIPHONY</requirement>
