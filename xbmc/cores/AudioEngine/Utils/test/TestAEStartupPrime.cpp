@@ -625,6 +625,12 @@ public:
     m_startupHoldDeadline = 0;
   }
 
+  void ReachStartupPresentationDeadline()
+  {
+    std::unique_lock<CCriticalSection> lock(m_critSection);
+    m_startupPresentationDeadline = 0;
+  }
+
   bool Paused()
   {
     std::unique_lock<CCriticalSection> lock(m_critSection);
@@ -1093,4 +1099,63 @@ TEST(TestAEStartupPrime, CreditLeavesTheRestOfThePrime)
   EXPECT_EQ(AEStartupPrime::MIN_PRIME_MS, RemainingPrimeMs(1500, 1200, true));
   EXPECT_EQ(AEStartupPrime::MIN_PRIME_MS, RemainingPrimeMs(1500, UINT_MAX, true));
   EXPECT_EQ(0u, RemainingPrimeMs(0, 500, true));
+}
+
+TEST(TestAEStartupPrime, PresentationStaysHeldUntilTheArmedHoldCommits)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  clock.HoldStartupPresentation(10.0);
+  bool paused, held = false;
+  int64_t advances;
+  clock.GetClock(paused, advances, true, nullptr, &held);
+  EXPECT_TRUE(held);
+  EXPECT_TRUE(clock.IsStartupPresentationHeld());
+
+  ASSERT_TRUE(sink.ArmStartupSync());
+  EXPECT_TRUE(clock.IsStartupPresentationHeld());
+  ASSERT_TRUE(sink.SyncStartupClock(1000.0, StartupDelay()));
+  EXPECT_FALSE(clock.IsStartupPresentationHeld());
+  clock.GetClock(paused, advances, true, nullptr, &held);
+  EXPECT_FALSE(held);
+}
+
+TEST(TestAEStartupPrime, PresentationHoldEndsOnReleasePauseCancelOrTimeout)
+{
+  {
+    StartupClock clock;
+    clock.HoldStartupPresentation(10.0);
+    clock.ReleaseStartupPresentation();
+    EXPECT_FALSE(clock.IsStartupPresentationHeld());
+  }
+  {
+    StartupClock clock;
+    clock.HoldStartupPresentation(10.0);
+    clock.Pause(true);
+    EXPECT_FALSE(clock.IsStartupPresentationHeld());
+    clock.HoldStartupPresentation(10.0); // a paused start shows its picture
+    EXPECT_FALSE(clock.IsStartupPresentationHeld());
+  }
+  {
+    StartupClock clock;
+    clock.HoldStartupPresentation(10.0);
+    clock.CancelStartupHold(1); // a stale owner cannot release it
+    EXPECT_TRUE(clock.IsStartupPresentationHeld());
+    clock.CancelStartupHold();
+    EXPECT_FALSE(clock.IsStartupPresentationHeld());
+  }
+  {
+    StartupClock clock;
+    StartupSink sink(&clock);
+    clock.HoldStartupPresentation(10.0);
+    ASSERT_TRUE(sink.ArmStartupSync());
+    sink.CancelStartupSync();
+    EXPECT_FALSE(clock.IsStartupPresentationHeld());
+  }
+  {
+    StartupClock clock;
+    clock.HoldStartupPresentation(10.0);
+    clock.ReachStartupPresentationDeadline();
+    EXPECT_FALSE(clock.IsStartupPresentationHeld());
+  }
 }

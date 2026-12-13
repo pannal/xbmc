@@ -54,6 +54,7 @@ public:
     bool paused{false};
     bool frameAdvance{false};
     int64_t advanceCount{0};
+    bool presentationHeld{false}; // startup prime: keep pictures off screen
     PLAYBACK_DIAGNOSTICS::SyncTrace* trace{nullptr};
     uint64_t clockSerial{0};
   };
@@ -557,6 +558,10 @@ private:
       m_invalidatedAdvanceCount.reset();
     if (m_current && (!timing.paused || !timing.frameAdvance))
       m_current->advanceCount = timing.advanceCount;
+    // During the startup prime even the forced first picture waits, so the
+    // buffering screen stays up; only an explicit WaitIdle() still selects.
+    if (timing.presentationHeld && !m_forceNext)
+      return;
     if (m_queue.empty() || (!m_show && !m_forceNext && !m_queue.front()->force))
       return;
     const auto consumed = m_current ? std::optional<int64_t>{m_current->advanceCount}
