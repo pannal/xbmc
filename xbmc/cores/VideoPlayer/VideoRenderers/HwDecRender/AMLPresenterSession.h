@@ -158,6 +158,18 @@ public:
     };
     hooks.selected = std::move(reportSelection);
     hooks.adjustClock = [this](double value) { m_clock.SetVsyncAdjust(value); };
+    hooks.cadenceChanged = [](int kind)
+    {
+      CLog::Log(LOGDEBUG, "p3i-lipsync: pictures are now {}",
+                kind == 1 ? "fields" : "whole frames");
+    };
+    hooks.liveDropped = [](int dropped, double requested, size_t depth, double nextPts)
+    {
+      CLog::Log(LOGINFO,
+                "p3i-lipsync: dropped {} frame(s) for {:.1f} ms requested (queue {}), next "
+                "pts={:.3f}",
+                dropped, requested / 1000.0, depth, nextPts / DVD_TIME_BASE);
+    };
     queue = std::make_unique<CAMLPresenter>(capacity, std::move(hooks));
     queue->Restore(std::move(current), std::move(queued), previousPts);
     m_toWorker = m_codec->RequestPresentationOwner(queue->Launch());

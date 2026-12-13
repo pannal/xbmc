@@ -6,7 +6,6 @@
 
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "utils/PlaybackDiagnostics.h"
-#include "utils/log.h"
 
 #include <algorithm>
 #include <atomic>
@@ -118,6 +117,8 @@ public:
     std::function<Timing()> timing;
     std::function<void(double)> adjustClock;
     std::function<void(double)> selected;
+    std::function<void(int)> cadenceChanged;
+    std::function<void(int, double, size_t, double)> liveDropped;
   };
 
   CAMLPresenter(size_t capacity, Hooks hooks)
@@ -501,7 +502,8 @@ private:
     if (!first)
     {
       ++m_cadenceGeneration;
-      CLog::Log(LOGDEBUG, "p3i-lipsync: pictures are now {}", kind == 1 ? "fields" : "whole frames");
+      if (m_hooks.cadenceChanged)
+        m_hooks.cadenceChanged(kind);
     }
   }
   void Select(const Timing& timing) // worker, mutex held
@@ -573,12 +575,12 @@ private:
         ++dropped;
         drop -= frame;
       }
-      if (requested > 0)
-        CLog::Log(LOGINFO, "p3i-lipsync: dropped {} frame(s) for {:.1f} ms requested (queue {}), next pts={:.3f}",
-                  dropped, requested / 1000.0, depth, m_queue.front()->pts / DVD_TIME_BASE);
+      if (requested > 0 && m_hooks.liveDropped)
+        m_hooks.liveDropped(dropped, requested, depth, m_queue.front()->pts);
       if (m_current)
         m_retired.push_back(std::move(m_current));
-      double diff = render - next;
+      const double postDropNext = dropped > 0 ? m_queue.front()->pts : next;
+      double diff = render - postDropNext;
       const auto queued = m_queue.size();
       const auto epoch = m_queue.front()->epoch;
       const int skipped = m_skipped;
@@ -598,8 +600,8 @@ private:
           ++m_lostSkipEpisodes;
         }
         m_skipEpisodes.push_back({++m_skipSerial, PLAYBACK_DIAGNOSTICS::NowUs(), epoch,
-                                  queued, m_skipped - skipped, timing, next, render, m_syncOffset,
-                                  m_loopGapUs, m_wakeLateUs});
+                                  queued, m_skipped - skipped, timing, postDropNext, render,
+                                  m_syncOffset, m_loopGapUs, m_wakeLateUs});
       }
       m_late = static_cast<int>(std::max(0.0, diff / duration));
       m_current = std::move(m_queue.front());
