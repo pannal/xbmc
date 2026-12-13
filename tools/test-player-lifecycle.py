@@ -331,6 +331,10 @@ struct Parent {
     void Discontinuity(double v) {value=v;++anchors;}
     void CancelStartupHold() {++startupHoldCancels;}
     void Pause(bool pause) {paused=pause;}
+    bool presentationHeld=false; // the startup prime setting is off in this fixture
+    void HoldStartupPresentation(double) {presentationHeld=true;}
+    void ReleaseStartupPresentation() {presentationHeld=false;}
+    bool IsStartupPresentationHeld() const {return presentationHeld;}
   } m_clock;
   struct Timer {void Set(std::chrono::milliseconds) {} } m_syncTimer;
   struct {bool streamsReady=false; double time_offset=0;} m_State;
@@ -1054,12 +1058,24 @@ int main() {
 '''
 
 
+def strip_presentation_hold(source):
+    """The startup presentation hold only arms with the startup prime setting on, which
+    these fixtures keep off; drop the setting-gated helper and its calls."""
+    hold = 'void HoldStartupPresentation(CDVDClock& clock)\n'
+    if hold in source:
+        start = source.rindex('\n\n', 0, source.index(hold)) + 2
+        source = source[:start] + source[source.index('\n}\n', start) + 3:]
+        source = source.replace('  HoldStartupPresentation(m_clock);\n', '')
+    return source
+
+
 def startup_helpers(root, parent):
     """Real file-local startup restart bookkeeping from VideoPlayer.cpp, when present."""
     if 'constexpr auto STARTUP_REPRIME_WINDOW' not in parent:
         return 'void (*const resetStartupWindow)(const void*)=nullptr;'
     helpers = parent[parent.index('constexpr auto STARTUP_REPRIME_WINDOW'):
                      parent.index('// Requires g_startupReprimeMutex.')]
+    helpers = strip_presentation_hold(helpers)
     # Extracted without the anonymous namespace (no unused-function warnings for helpers
     # a fixture never calls); the clock is each fixture's recording stand-in.
     helpers = helpers.replace('void ReleaseStartupRestartClock(const void* owner, CDVDClock& clock)',
@@ -1079,6 +1095,7 @@ def harness(root=ROOT):
     queue_header = (root / 'xbmc/cores/VideoPlayer/DVDMessageQueue.h').read_text()
     video = (root / 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
     parent = (root / 'xbmc/cores/VideoPlayer/VideoPlayer.cpp').read_text()
+    parent = strip_presentation_hold(parent)
     cache = (root / 'xbmc/cores/DataCacheCore.cpp').read_text()
     cache_header = (root / 'xbmc/cores/DataCacheCore.h').read_text()
     stream = (root / 'xbmc/cores/VideoPlayer/DVDStreamInfo.h').read_text()

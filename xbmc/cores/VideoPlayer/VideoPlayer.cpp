@@ -128,6 +128,16 @@ void ReleaseStartupRestartClock(const void* owner, CDVDClock& clock)
   clock.Pause(false);
 }
 
+// With the startup prime on, keep the buffering screen up instead of a frozen
+// first picture until the startup handoff decides; an armed hold then keeps it
+// up until audio and video start together.
+void HoldStartupPresentation(CDVDClock& clock)
+{
+  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+          CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME))
+    clock.HoldStartupPresentation(10.0);
+}
+
 void ClearStartupReprime(const void* owner)
 {
   std::lock_guard<std::mutex> lock(g_startupReprimeMutex);
@@ -1128,6 +1138,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
   ClearStartupReprime(this);
   ReleaseStartupRestartClock(this, m_clock);
   ResetStartupWindow(this);
+  HoldStartupPresentation(m_clock);
   m_processInfo->SetFullscreen(options.fullscreen);
   FinishActiveAreaProgress();
   m_detectorPlaybackId = aml_dv_detect_set_playback_file(file.GetDynPath(),
@@ -2262,8 +2273,11 @@ void CVideoPlayer::Process()
     if (ParentLifecyclePending())
       continue;
 
-    // update player state
-    UpdatePlayState(200);
+    // update player state; drop the startup buffering screen as soon as the hold ends
+    if (m_State.caching && m_caching == CACHESTATE_DONE && !m_clock.IsStartupPresentationHeld())
+      UpdatePlayState(0);
+    else
+      UpdatePlayState(200);
 
     // make sure we run subtitle process here
     m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset);
@@ -3332,7 +3346,9 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
       }
 
       m_clock.Discontinuity(clock);
-      if (startupHandoff)
+      if (!startupHandoff)
+        m_clock.ReleaseStartupPresentation();
+      else
       {
         // Publish the owner before arming: a display loss racing the arm then still
         // records a re-prime, which is dropped again if the arm fails.
@@ -3359,6 +3375,7 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
           SetCaching(CACHESTATE_DONE);
         else
         {
+          m_clock.ReleaseStartupPresentation();
           ClearStartupReprime(this);
           CLog::Log(LOGDEBUG, "VideoPlayer::Sync - startup hold unavailable");
         }
@@ -4380,6 +4397,7 @@ void CVideoPlayer::CompleteFileReplacement()
   // The replacement file starts like a fresh open: its first sync runs the startup handoff.
   m_startupSyncPending = true;
   ResetStartupWindow(this);
+  HoldStartupPresentation(m_clock);
 
   Prepare();
 }
@@ -6588,6 +6606,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, std::funct
     // sync runs the startup handoff (and its prime) again.
     g_startupRestartFlush = nullptr;
     m_startupSyncPending = true;
+    HoldStartupPresentation(m_clock);
     CLog::Log(LOGINFO, "CVideoPlayer::FlushBuffers - restarting startup handoff after display reset");
   }
   CLog::Log(LOGDEBUG, "CVideoPlayer::FlushBuffers - flushing buffers");
@@ -8035,7 +8054,9 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     state.timeMax = state.timeMax - static_cast<double>(m_Edl.GetTotalCutTime());
   }
 
-  if (m_caching > CACHESTATE_DONE && m_caching < CACHESTATE_PLAY)
+  // The startup prime keeps pictures off screen; show it as buffering.
+  if ((m_caching > CACHESTATE_DONE && m_caching < CACHESTATE_PLAY) ||
+      m_clock.IsStartupPresentationHeld())
     state.caching = true;
   else
     state.caching = false;

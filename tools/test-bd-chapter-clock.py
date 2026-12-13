@@ -178,7 +178,7 @@ struct Messenger {
   int Put(std::shared_ptr<CDVDMsgPlayerSeekChapter> m){if(!accept)return MSGQ_NOT_INITIALIZED;requests.push_back(m->GetChapter());++queued;return MSGQ_OK;}
   int GetPacketCount(int){return queued;}
 };
-struct Clock {double pts=0,absolute=1;double GetClock(bool){return pts;}double GetAbsoluteClock(){return absolute;}};
+struct Clock {double pts=0,absolute=1;double GetClock(bool){return pts;}double GetAbsoluteClock(){return absolute;}bool IsStartupPresentationHeld(){return false;}void ReleaseStartupPresentation(){}};
 struct Stream {double dts=DVD_NOPTS_VALUE,startpts=DVD_NOPTS_VALUE;int id=-1,dispTime=0,syncState=IDVDStreamPlayer::SYNC_INSYNC;};
 struct ProcessInfo {double publishedTime=0;void SetStateRealtime(bool){} void SetPlayTimes(time_t,double time,double,double){publishedTime=time;}};
 struct Edl {bool cuts=false;int64_t cut=0;bool HasCuts(){return cuts;}int64_t GetTimeWithoutCuts(double v){return v-cut;}int64_t GetTotalCutTime(){return cut;}};
