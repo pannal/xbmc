@@ -1134,6 +1134,12 @@ void CGUIBaseContainer::UpdateHoldGlide(unsigned int currentTime)
       m_scroller.EndTrack();
     return;
   }
+  // A list that lost the focus to another control stops at once, as the ticks do.
+  if (!HasFocus())
+  {
+    EndHoldGlide();
+    return;
+  }
   // The key was let go, its next repeat is overdue, or late (many TVs send no release after a
   // hold): slow down to a stop on a whole item. A late repeat that comes after all glides on.
   const unsigned int sinceGrant = currentTime - m_glide.lastGrant;
