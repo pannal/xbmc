@@ -16,6 +16,7 @@
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 
+#include <array>
 #include <atomic>
 #include <list>
 #include <memory>
@@ -159,7 +160,7 @@ struct MsgStreamSample
 struct MsgStreamResume
 {
   CActiveAEStream* stream;
-  bool trueHDSeek;
+  AEStreamResume reason;
 };
 
 struct MsgStreamParameter
@@ -307,7 +308,7 @@ protected:
   float GetMaxDelay() { return m_stats.GetMaxDelay(); }
   void FlushStream(CActiveAEStream *stream);
   void PauseStream(CActiveAEStream* stream);
-  void ResumeStream(CActiveAEStream* stream, bool trueHDSeek);
+  void ResumeStream(CActiveAEStream* stream, AEStreamResume reason);
   void StopSound(CActiveAESound *sound);
   void SetStreamAmplification(CActiveAEStream *stream, float amplify);
   void SetStreamReplaygain(CActiveAEStream *stream, float rgain);
@@ -349,7 +350,8 @@ protected:
 
   bool RunStages();
   bool HasWork();
-  CSampleBuffer* SyncStream(CActiveAEStream* stream, CSampleBuffer** seekPause = nullptr);
+  CSampleBuffer* SyncStream(CActiveAEStream* stream,
+                            std::array<CSampleBuffer*, 2>* extraPauses = nullptr);
 
   void ResampleSounds();
   bool ResampleSound(CActiveAESound *sound);

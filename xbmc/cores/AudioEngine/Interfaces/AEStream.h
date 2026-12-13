@@ -17,6 +17,13 @@ extern "C" {
 
 class IAudioCallback;
 
+enum class AEStreamResume
+{
+  NORMAL,
+  TRUEHD_SEEK,
+  TRUEHD_START
+};
+
 /**
  * Callback interface for VideoPlayer clock needed by AE for sync
  */
@@ -127,9 +134,9 @@ public:
 
   /**
    * Resumes the stream after pausing
-   * @param trueHDSeek The player is resuming buffered TrueHD MAT after a playing seek.
+   * @param reason One-shot hint for initial synchronization of buffered TrueHD MAT.
    */
-  virtual void Resume(bool trueHDSeek = false) = 0;
+  virtual void Resume(AEStreamResume reason = AEStreamResume::NORMAL) = 0;
 
   /**
    * Start draining the stream

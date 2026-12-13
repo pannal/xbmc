@@ -77,14 +77,20 @@ public:
   void Reset();
   void Queue(double pts) {m_currentPts=pts; m_dataSize=128;}
 };
+@RESUME@
 struct Sink {
-  double delay=309333.333333; int flushes=0, resumes=0, seekResumes=0;
+  double delay=309333.333333; int flushes=0, resumes=0, seekResumes=0, starts=0;
   double cacheTime=0.32;
   double GetCacheTime() const {return cacheTime;}
   void Pause() {}
   double GetDelay() const {return delay;}
   void Flush() {++flushes;}
-  void Resume(bool trueHDSeek=false) {++resumes; seekResumes+=trueHDSeek;}
+  void Resume(AEStreamResume reason=AEStreamResume::NORMAL) {
+    ++resumes;
+    seekResumes+=reason==AEStreamResume::TRUEHD_SEEK;
+    starts+=reason==AEStreamResume::TRUEHD_START;
+  }
+  void Resume(bool seek) {++resumes; seekResumes+=seek;} // historical --baseline
 };
 struct CDVDMsgDouble {double m_value; explicit CDVDMsgDouble(double pts):m_value(pts){}};
 struct CDVDMsgBool {bool m_value;};
@@ -99,6 +105,25 @@ public:
   Sink m_audioSink;
   Queue m_messageQueue;
   Timer m_syncTimer;
+  struct ReferenceClock {
+    bool running=true;
+    double rate=23.976;
+    bool GetClockInfo(int&,double&,double& refresh) {refresh=rate; return running;}
+  } reference, *m_pClock=&reference;
+  struct {
+    double fps=23.976;
+    bool live=false;
+    double GetVideoFps() const {return fps;}
+    bool IsRealtimeStream() const {return live;}
+  } m_processInfo;
+  bool IsTrueHDStartupLead(double pts,double delay) const;
+  enum {SYNC_DISCON,SYNC_RESAMPLE};
+  int m_synctype=SYNC_DISCON;
+  bool m_trueHDStartPending=false, m_lavFullSyncEnabled=true;
+  void OpenTrueHD() {
+    m_streaminfo.codec=AV_CODEC_ID_TRUEHD;
+    @START_HINT@
+  }
   int m_syncState=IDVDStreamPlayer::SYNC_STARTING, m_speed=DVD_PLAYSPEED_NORMAL;
   double m_audioClock=0, m_pcmOutputClock=LOCAL_NOPTS;
   bool m_paused=false, m_lavStylePcmSyncEnabled=false, m_pcmResyncTimestamp=false;
@@ -201,6 +226,86 @@ void formatClocks() {
   }
 }
 
+void truehdStart() {
+  // Captured resync clock and sink delay, in microseconds. The last MAT
+  // packet in the initial queue ends at 320 ms. Replay its actual PTS.
+  struct Capture {double clock, delay; bool eligible;};
+  const Capture cases[] = {
+    {-58281,155000,true}, {-58281,80000,true}, {-99989,152000,true}, {-99989,144000,true},
+    {-99989,380000,false}, {-99989,393000,false}, {-99989,385000,false}, {-99989,384000,false},
+    {-99989,382000,false}, {-99989,320000,false}, {-99989,158000,true}, {-99989,157000,true},
+    {-100000,220000,false}, {-100000,219999,true}, {0,120000,false}, {1,80000,false},
+    {-100001,80000,false}, {-99989,0,false}
+  };
+  auto prepare=[](Player& p) {
+    p.m_streaminfo.codec=AV_CODEC_ID_TRUEHD;
+    auto& c=p.Codec();
+    c.m_format.m_streamInfo.m_type=CAEStreamInfo::STREAM_TYPE_TRUEHD;
+    c.m_packerMAT=std::make_unique<Packer>();
+    DVDAudioFrame frame;
+    for(int i=0;i<16;++i) {
+      c.Queue(i*20000);
+      c.GetData(frame);
+      near(frame.pts,i*20000,"initial MAT timeline");
+    }
+    p.m_audioClock=frame.pts+frame.duration;
+    p.m_hasAudioTimestamp=true;
+    p.m_syncState=IDVDStreamPlayer::SYNC_WAITSYNC;
+    p.m_audioSink.delay=152000;
+  };
+  for (auto test : cases) {
+    Player p;
+    p.OpenTrueHD();
+    prepare(p);
+    p.m_audioSink.delay=test.delay;
+    p.Resync(test.clock);
+    check(p.m_audioSink.starts==test.eligible && !p.m_audioSink.seekResumes,"TrueHD startup admission");
+    check(!p.m_trueHDStartPending && p.m_audioSink.resumes==1,"start marker consumed");
+    near(p.m_audioClock,test.clock+test.delay,"player clock changed");
+    if (test.eligible) {
+      auto& c=p.Codec();
+      near(c.m_internalClock,test.clock+test.delay,"startup must keep ordinary RESYNC seed");
+      DVDAudioFrame frame;
+      for(int i=16;i<1516;++i) {
+        c.Queue(i*20000);
+        c.GetData(frame);
+        near(frame.pts,i*20000,"startup jitter recovery or steady MAT PTS changed");
+      }
+    }
+    p.m_audioClock=320000;
+    p.m_syncState=IDVDStreamPlayer::SYNC_WAITSYNC;
+    p.m_audioSink.delay=152000;
+    p.Resync(-99989);
+    check(p.m_audioSink.starts==test.eligible,"repeated resync adjusted twice");
+  }
+  enum Control {SEEK,FLUSH,PAUSED,DISPLAY_LOST,FAST,NO_CLOCK,HIGH_RATE,OTHER_FPS,RESAMPLE,LIVE,
+                NO_LAV,NO_MAT,NO_CACHE,NO_PTS,EARLY,OTHER_CODEC,LATE};
+  for (auto control : {SEEK,FLUSH,PAUSED,DISPLAY_LOST,FAST,NO_CLOCK,HIGH_RATE,OTHER_FPS,RESAMPLE,LIVE,
+                       NO_LAV,NO_MAT,NO_CACHE,NO_PTS,EARLY,OTHER_CODEC,LATE}) {
+    Player p;
+    p.OpenTrueHD();
+    if (control==SEEK || control==FLUSH) p.Flush(true,control==SEEK);
+    prepare(p);
+    if (control==PAUSED) p.m_speed=DVD_PLAYSPEED_PAUSE;
+    if (control==DISPLAY_LOST) p.m_paused=true;
+    if (control==FAST) p.m_speed=2*DVD_PLAYSPEED_NORMAL;
+    if (control==NO_CLOCK) p.reference.running=false;
+    if (control==HIGH_RATE) p.reference.rate=60;
+    if (control==OTHER_FPS) p.m_processInfo.fps=25;
+    if (control==RESAMPLE) p.m_synctype=Player::SYNC_RESAMPLE;
+    if (control==LIVE) p.m_processInfo.live=true;
+    if (control==NO_LAV) p.Codec().m_lavStyleSyncEnabled=false;
+    if (control==NO_MAT) p.Codec().m_packerMAT.reset();
+    if (control==NO_CACHE) p.m_audioSink.cacheTime=0;
+    if (control==NO_PTS) p.m_hasAudioTimestamp=false;
+    if (control==EARLY) p.m_syncState=IDVDStreamPlayer::SYNC_STARTING;
+    if (control==OTHER_CODEC) p.m_streaminfo.codec=AV_CODEC_ID_DTS;
+    if (control==LATE) p.m_audioClock=500001;
+    p.Resync(-99989);
+    check(!p.m_audioSink.starts && !p.m_trueHDStartPending,"ineligible start marked");
+    check(p.m_audioSink.seekResumes==(control==SEEK),"seek to start changed");
+  }
+}
 void truehdSeek() {
   // First major unit PTS, shared clock and observed sink delay, in microseconds.
   struct Seek {double major, clock, delay;};
@@ -386,7 +491,8 @@ int main() {
     near(other.m_internalClock,clock.value+sink.delay,"non-DTS recreation seed retained");
   }
   truehdSeek();
-  std::cout<<"PASS: PCM and passthrough clocks, TrueHD seek and steady timing, DTS buffered/initial/seek/recreation timestamps, both threshold sides, "
+  truehdStart();
+  std::cout<<"PASS: PCM and passthrough clocks, TrueHD startup, seek and steady timing, DTS buffered/initial/seek/recreation timestamps, both threshold sides, "
               "missing PTS, discontinuity recovery, non-DTS and sink guards\n";
 }
 '''
@@ -400,10 +506,14 @@ def main():
     audio = (ROOT / PLAYER).read_text()
     if args.baseline:
         audio = subprocess.check_output(['git', 'show', args.baseline + ':' + PLAYER], cwd=ROOT, text=True)
+    opened = extract(audio, "void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints")
+    start_hint = next((line for line in opened.splitlines() if 'm_trueHDStartPending =' in line), '')
     codec = (ROOT / CODEC).read_text()
     stream = ROOT / 'xbmc/cores/AudioEngine/Utils/AEStreamInfo'
     info = extract(stream.with_suffix('.h').read_text(), 'class CAEStreamInfo\n') + ';\n'
     info += extract(stream.with_suffix('.cpp').read_text(), 'double CAEStreamInfo::GetDuration()')
+    resume = extract((ROOT / "xbmc/cores/AudioEngine/Interfaces/AEStream.h").read_text(),
+                     "enum class AEStreamResume") + ";"
     header = (ROOT / PLAYER).with_suffix('.h').read_text()
     policy = header[header.index('static constexpr size_t PCM_JITTER_WINDOW_SIZE'):
                     header.index('m_pcmJitterTracker;') + len('m_pcmJitterTracker;')]
@@ -437,10 +547,15 @@ def main():
             'CDVDAudioCodecPassthrough* passthroughCodec,int codecId) {\n'
             'struct {int codec;} hints{codecId}; (void)hints;\n' + recreate + '\n}\n')
 
+    if 'bool CVideoPlayerAudio::IsTrueHDStartupLead(' in audio:
+        body += extract(audio, 'bool CVideoPlayerAudio::IsTrueHDStartupLead(').replace(
+            'CVideoPlayerAudio::', 'Player::') + '\n'
+
     def run(actual, reject=False):
         with tempfile.TemporaryDirectory(prefix='dts-resync-') as temp:
             cpp, binary = Path(temp) / 'test.cpp', Path(temp) / 'test'
-            cpp.write_text(PREFIX.replace('@STREAM_INFO@', info).replace('@PCM_POLICY@', policy) +
+            cpp.write_text(PREFIX.replace('@RESUME@', resume).replace('@START_HINT@', start_hint)
+                           .replace('@STREAM_INFO@', info).replace('@PCM_POLICY@', policy) +
                            methods + actual + TESTS)
             subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
                             '-g', '-O1', '-fno-pie', '-no-pie', '-fsanitize=address,undefined',
@@ -461,7 +576,10 @@ def main():
         guard = '&& !trueHDSeek'
         assert body.count(guard) == 1
         run(body.replace(guard, ''), reject=True)
-        run(body.replace('Resume(trueHDSeek &&', 'Resume(false &&'), reject=True)
+        run(body.replace('if (trueHDSeek &&', 'if (false &&'), reject=True)
+        run(body.replace('> DVD_MSEC_TO_TIME(200)', '> DVD_MSEC_TO_TIME(0)'), reject=True)
+        run(body.replace('reason = AEStreamResume::TRUEHD_START;', 'reason = AEStreamResume::NORMAL;'),
+            reject=True)
         for name, target in [('resync rewrites DTS', resync), ('recreation pre-seeds DTS', recreate)]:
             guard = ' && m_streaminfo.codec != AV_CODEC_ID_DTS' if target == resync else ' && hints.codec != AV_CODEC_ID_DTS'
             assert target.count(guard) == 1, name

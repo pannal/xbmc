@@ -718,7 +718,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           if (stream->m_paused)
           {
             stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
-            stream->m_trueHDSeek = resume.trueHDSeek;
+            stream->m_resumeReason = resume.reason;
           }
           stream->m_paused = false;
           streaming = true;
@@ -981,7 +981,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           auto* stream = resume.stream;
           stream->m_paused = false;
           stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
-          stream->m_trueHDSeek = resume.trueHDSeek;
+          stream->m_resumeReason = resume.reason;
           m_state = AE_TOP_CONFIGURED_PLAY;
           m_extTimeout = 0ms;
           return;
@@ -1603,7 +1603,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
   stream->m_streamPort->Purge();
   stream->m_bufferedTime = 0.0;
   stream->m_paused = false;
-  stream->m_trueHDSeek = false;
+  stream->m_resumeReason = AEStreamResume::NORMAL;
   stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
   stream->m_syncError.Flush();
   stream->ResetFreeBuffers();
@@ -2464,18 +2464,22 @@ bool CActiveAE::RunStages()
         if (!(*it)->m_processingBuffers->m_outputSamples.empty() && !(*it)->m_paused)
         {
           (*it)->m_started = true;
-          CSampleBuffer* seekPause = nullptr;
-          buffer = SyncStream(*it, &seekPause);
+          std::array<CSampleBuffer*, 2> extraPauses{};
+          buffer = SyncStream(*it, &extraPauses);
           m_stats.UpdateStream(*it);
           if (!buffer)
           {
             buffer = (*it)->m_processingBuffers->m_outputSamples.front();
             (*it)->m_processingBuffers->m_outputSamples.pop_front();
           }
-          m_stats.AddSamples(seekPause ? 2 : 1, m_streams);
+          const int count = 1 + (extraPauses[0] != nullptr) + (extraPauses[1] != nullptr);
+          m_stats.AddSamples(count, m_streams);
           m_sinkBuffers->m_inputSamples.push_back(buffer);
-          if (seekPause)
-            m_sinkBuffers->m_inputSamples.push_back(seekPause);
+          for (auto* pause : extraPauses)
+          {
+            if (pause)
+              m_sinkBuffers->m_inputSamples.push_back(pause);
+          }
         }
       }
     }
@@ -2517,7 +2521,8 @@ bool CActiveAE::HasWork()
   return false;
 }
 
-CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream, CSampleBuffer** seekPause)
+CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
+                                     std::array<CSampleBuffer*, 2>* extraPauses)
 {
   CSampleBuffer *ret = NULL;
 
@@ -2555,6 +2560,12 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream, CSampleBuffer** se
                                           ? 100ms
                                           : stream->GetErrorInterval();
   bool newerror = stream->m_syncError.Get(error, timeout);
+
+  // If acquisition outlived its first average, the remaining error no
+  // longer belongs to the startup measurement. Never retry the pair.
+  if (newerror && stream->m_syncState == CAESyncInfo::SYNC_ADJUST &&
+      stream->m_resumeReason == AEStreamResume::TRUEHD_START)
+    stream->m_resumeReason = AEStreamResume::NORMAL;
 
   if (newerror && fabs(error) > threshold && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC)
   {
@@ -2677,24 +2688,36 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream, CSampleBuffer** se
 
     if (fabs(error) < 30)
     {
-      // LAV Full can advance the clock by a frame above +20 ms. Queue at
-      // most one extra MAT pause with the last startup pause. Re-entering
-      // SYNC_ADJUST could pick up another average and extend the delay.
-      if (stream->m_trueHDSeek && isTrueHDPassthrough && !stream->m_resampleMode && ret &&
-          stream->m_format.m_streamInfo.GetDuration() == 20 && error > 20 &&
-          stream->m_lastSyncError <= threshold && seekPause)
+      // Finish acquisition in this iteration. Extending SYNC_ADJUST risks
+      // picking up a new average or inserting silence after content starts.
+      if (stream->m_resumeReason != AEStreamResume::NORMAL && extraPauses && ret &&
+          isTrueHDPassthrough && !stream->m_resampleMode &&
+          stream->m_format.m_streamInfo.GetDuration() == 20 && error > 20)
       {
-        if (auto* pause = m_silenceBuffers->GetFreeBuffer())
+        // Clean switches can still have 23 ms left here. Reserve the player's
+        // 5 ms settling tolerance above its +20 ms gate for starts only.
+        // Leave the second mute window alone for errors above 2 * threshold.
+        const bool start = stream->m_resumeReason == AEStreamResume::TRUEHD_START && error > 25 &&
+                           stream->m_lastSyncError > threshold &&
+                           stream->m_lastSyncError <= threshold * 2;
+        const bool seek = stream->m_resumeReason == AEStreamResume::TRUEHD_SEEK &&
+                          stream->m_lastSyncError <= threshold;
+        const size_t count = start ? 2 : (seek ? 1 : 0);
+        if (count && m_silenceBuffers->m_freeSamples.size() >= count)
         {
-          pause->pkt->nb_samples = 0;
-          pause->pkt->pause_burst_ms = 20;
-          *seekPause = pause;
-          error -= pause->pkt->pause_burst_ms * syncErrorScale;
-          CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - added 20 ms TrueHD seek pause, "
-                              "residual {:.3f} ms", error);
+          for (size_t i = 0; i < count; ++i)
+          {
+            auto* pause = m_silenceBuffers->GetFreeBuffer();
+            pause->pkt->nb_samples = 0;
+            pause->pkt->pause_burst_ms = 20;
+            (*extraPauses)[i] = pause;
+            error -= pause->pkt->pause_burst_ms * syncErrorScale;
+          }
+          CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - added {} ms TrueHD {} pause, "
+                              "residual {:.3f} ms", count * 20, start ? "startup" : "seek", error);
         }
       }
-      stream->m_trueHDSeek = false;
+      stream->m_resumeReason = AEStreamResume::NORMAL;
 
       if (stream->m_lastSyncError > threshold * 2)
       {
@@ -3710,9 +3733,9 @@ void CActiveAE::PauseStream(CActiveAEStream* stream)
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::PAUSESTREAM, &stream, sizeof(stream));
 }
 
-void CActiveAE::ResumeStream(CActiveAEStream* stream, bool trueHDSeek)
+void CActiveAE::ResumeStream(CActiveAEStream* stream, AEStreamResume reason)
 {
-  MsgStreamResume resume{stream, trueHDSeek};
+  MsgStreamResume resume{stream, reason};
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::RESUMESTREAM, &resume, sizeof(resume));
 }
 

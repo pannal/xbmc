@@ -391,6 +391,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
   m_audioClock = 0;
   m_hasAudioTimestamp = false;
   m_seekResyncPending = false;
+  m_trueHDStartPending = m_streaminfo.codec == AV_CODEC_ID_TRUEHD && m_lavFullSyncEnabled;
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
   m_avrStartResyncDone = false;
   m_anchorTrimFromReset = false;
@@ -654,17 +655,23 @@ void CVideoPlayerAudio::Process()
 
       double delay = m_audioSink.GetDelay();
       const bool flushSink = pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE;
-      const bool bufferedSeek = m_seekResyncPending && !flushSink && m_hasAudioTimestamp &&
-                                m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
-                                m_streaminfo.codec == AV_CODEC_ID_TRUEHD &&
-                                m_audioSink.GetCacheTime() > 0;
       const bool passthrough = m_pAudioCodec && m_pAudioCodec->NeedPassthrough();
       auto* passthroughCodec = passthrough
                                    ? dynamic_cast<CDVDAudioCodecPassthrough*>(m_pAudioCodec.get())
                                    : nullptr;
-      const bool trueHDSeek = bufferedSeek && passthroughCodec &&
-                              passthroughCodec->IsLavStyleSyncEnabled() &&
-                              passthroughCodec->HasTrueHDMatClock();
+      const bool bufferedMAT = (m_seekResyncPending || m_trueHDStartPending) && !flushSink &&
+                               m_hasAudioTimestamp && m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
+                               m_streaminfo.codec == AV_CODEC_ID_TRUEHD && passthroughCodec &&
+                               passthroughCodec->IsLavStyleSyncEnabled() &&
+                               passthroughCodec->HasTrueHDMatClock() && m_audioSink.GetCacheTime() > 0;
+      const bool trueHDSeek = bufferedMAT && m_seekResyncPending;
+      AEStreamResume reason = AEStreamResume::NORMAL;
+      if (trueHDSeek && m_speed == DVD_PLAYSPEED_NORMAL)
+        reason = AEStreamResume::TRUEHD_SEEK;
+      else if (bufferedMAT && m_trueHDStartPending && IsTrueHDStartupLead(pts, delay))
+        reason = AEStreamResume::TRUEHD_START;
+
+      m_trueHDStartPending = false;
       m_seekResyncPending = false;
       if (flushSink)
       {
@@ -673,7 +680,7 @@ void CVideoPlayerAudio::Process()
       m_audioClock = pts + delay;
       // Not while the display is lost: GENERAL_PAUSE resumes it when it returns.
       if (m_speed != DVD_PLAYSPEED_PAUSE && !m_paused)
-        m_audioSink.Resume(trueHDSeek && m_speed == DVD_PLAYSPEED_NORMAL);
+        m_audioSink.Resume(reason);
       m_syncState = IDVDStreamPlayer::SYNC_INSYNC;
       m_syncTimer.Set(3000ms);
 
@@ -717,6 +724,7 @@ void CVideoPlayerAudio::Process()
       m_audioClock = 0;
       m_hasAudioTimestamp = false;
       m_seekResyncPending = false;
+      m_trueHDStartPending = false;
       audioframe.nb_frames = 0;
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
 
@@ -735,6 +743,7 @@ void CVideoPlayerAudio::Process()
       m_syncEpoch = flush->epoch;
       const bool sync = flush->m_value;
       m_seekResyncPending = sync && flush->isSeek;
+      m_trueHDStartPending = false;
       m_audioSink.Flush();
       m_stalled = true;
       m_audioClock = 0;
@@ -851,6 +860,7 @@ void CVideoPlayerAudio::Process()
           audioframe.nb_frames = 0;
         }
         m_hasAudioTimestamp = false;
+        m_trueHDStartPending = false;
         m_syncState = IDVDStreamPlayer::SYNC_STARTING;
         continue;
       }
@@ -922,6 +932,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
         {
           m_audioSink.AbortAddPackets();
           m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_RESYNC));
+          m_trueHDStartPending = false;
           m_syncState = IDVDStreamPlayer::SYNC_STARTING;
           advancedSettings->SetResetSync(false);
         }
@@ -1528,6 +1539,27 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
   return true;
 }
 
+bool CVideoPlayerAudio::IsTrueHDStartupLead(double pts, double delay) const
+{
+  if (m_paused || m_speed != DVD_PLAYSPEED_NORMAL || m_synctype != SYNC_DISCON ||
+      m_processInfo.IsRealtimeStream())
+    return false;
+
+  // Only the initial preroll near zero. A sink reopen can leave the coordinated
+  // clock far behind the buffered MAT timeline. Require more than twice the
+  // TrueHD jitter tolerance before asking AE to check the residual.
+  const double lead = m_audioClock - (pts + delay);
+  if (!(pts >= -DVD_MSEC_TO_TIME(100) && pts <= 0 && delay > 0 && m_audioClock > 0 &&
+        m_audioClock <= DVD_MSEC_TO_TIME(500) && lead > DVD_MSEC_TO_TIME(200)))
+    return false;
+
+  // Two 20 ms MAT periods approximate a single clock step only at film rate.
+  int missed;
+  double speed, refresh;
+  return m_pClock->GetClockInfo(missed, speed, refresh) && std::abs(refresh - 24.0) < 0.1 &&
+         std::abs(m_processInfo.GetVideoFps() - 24.0f) < 0.1f;
+}
+
 void CVideoPlayerAudio::SetSyncType(bool passthrough)
 {
   if (passthrough && m_synctype == SYNC_RESAMPLE)
@@ -1763,6 +1795,7 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   m_pAudioCodec = std::move(codec);
   m_hasAudioTimestamp = false;
   m_seekResyncPending = false;
+  m_trueHDStartPending = false;
   m_dataCacheCore.SetAudioDialNorm();
 
   // LAV: Set up sync on the new codec if it's passthrough
