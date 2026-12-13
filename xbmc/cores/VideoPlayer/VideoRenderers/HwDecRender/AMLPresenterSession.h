@@ -143,7 +143,7 @@ public:
       {
         timing.latency += queue->LiveShift();
         if (!timing.paused)
-          ScheduleLagMeasure(timing.speed);
+          ScheduleLagMeasure(timing.speed, timing.clock);
       }
       double speed, refresh;
       int missed;
@@ -305,6 +305,9 @@ private:
   static constexpr double LAG_HOLD_MAX_MS = 25; // above this, a held direction is retried
   static constexpr double LAG_MIN_CORRECTION_MS = -150;
   static constexpr double LAG_MAX_CORRECTION_MS = 300;
+  // ErrorAdjust steps the clock by a whole refresh or frame (20-40 ms); normal
+  // tick-to-tick jitter is well under a millisecond.
+  static constexpr double CLOCK_STEP_THRESHOLD_US = 10000;
   std::atomic_bool m_realtime{false};
   // Applied live shift is owned by CAMLPresenter::LiveShift().
   std::atomic_bool m_lagRunning{false}, m_lagStop{false}, m_lagApplied{false}, m_lagReset{false};
@@ -315,6 +318,8 @@ private:
   std::thread m_lagThread;
   SteadyClock::time_point m_lagNext{}; // worker-owned
   uint64_t m_seenCadence{0};           // worker-owned
+  double m_lastClock{0};               // worker-owned, clock at the previous tick
+  SteadyClock::time_point m_lastClockAt{}; // worker-owned
   std::atomic<int> m_lagFollowUp{-1};  // seconds to the next measurement, from the helper
   // Helper-owned, under m_lagMutex: the last step (signed), checked by the next
   // measurement, failed steps in one direction, and the view and picture
@@ -323,13 +328,25 @@ private:
   int m_lagFailedSteps{0}, m_lagFailedSign{0};
   uint64_t m_lagContextView{0}, m_lagContextCadence{0};
 
-  void ScheduleLagMeasure(double speed) // presenter worker
+public:
+  // How far the clock moved beyond the time that passed (DVD time units), or 0
+  // when the previous sample is unknown or too old to compare (pause, stall).
+  static double ClockStep(double lastClock, double clock, double elapsedUs, double speed)
+  {
+    if (elapsedUs <= 0 || elapsedUs > 1000000)
+      return 0;
+    return clock - (lastClock + elapsedUs * speed);
+  }
+
+private:
+  void ScheduleLagMeasure(double speed, double clock) // presenter worker
   {
     const auto now = SteadyClock::now();
     if (m_lagReset.exchange(false))
     {
       m_lagNext = {};
       m_seenCadence = queue->CadenceGeneration();
+      m_lastClockAt = {};
     }
     if (m_lagNext == SteadyClock::time_point{})
       m_lagNext = now + std::chrono::seconds(8);
@@ -343,7 +360,21 @@ private:
     const uint64_t cadence = queue->CadenceGeneration();
     const bool cadenceChanged = cadence != m_seenCadence;
     m_seenCadence = cadence;
-    if ((viewChanged || cadenceChanged) && m_fullscreen && m_lagApplied)
+    // To keep audio in sync, Kodi steps the clock by a refresh (ErrorAdjust)
+    // when audio drifts too far; the picture does not move with it, so the
+    // display lag jumps by the step. Re-measure soon instead of up to 30 s later.
+    const double step =
+        m_lastClockAt == SteadyClock::time_point{}
+            ? 0
+            : ClockStep(m_lastClock, clock,
+                        std::chrono::duration<double, std::micro>(now - m_lastClockAt).count(),
+                        speed);
+    m_lastClock = clock;
+    m_lastClockAt = now;
+    const bool clockStepped = std::abs(step) > CLOCK_STEP_THRESHOLD_US;
+    if (clockStepped)
+      CLog::Log(LOGDEBUG, "p3i-lipsync: clock stepped {:+.1f} ms", step / 1000.0);
+    if ((viewChanged || cadenceChanged || clockStepped) && m_fullscreen && m_lagApplied)
       m_lagNext = std::min(m_lagNext, now + std::chrono::seconds(4));
     if (m_lagRunning || now < m_lagNext)
       return;
