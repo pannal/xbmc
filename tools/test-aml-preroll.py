@@ -48,6 +48,7 @@ PREFIX = r'''
 #include <deque>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
@@ -131,6 +132,16 @@ public:
   uint32_t m_bufferIndex = 0;
   std::array<uint64_t, 8> m_outPtsRing{};
   size_t m_outPtsRingPos = 0, m_outPtsRingCount = 0, m_repairExcursionRun = 0;
+  uint32_t m_repairStartPictures = 0, m_repairStartAnchorRun = 0;
+  uint64_t m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+  struct Vc1SkipSlot { uint64_t pts; uint64_t index; bool reordered; };
+  std::mutex m_vc1SkipMutex;
+  std::deque<Vc1SkipSlot> m_vc1SkipSlots;
+  void ClearVc1SkipSlots()
+  {
+    std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
+    m_vc1SkipSlots.clear();
+  }
   // Decoder-owned target; device and hold calls below are recording stubs.
   double m_prerollTarget = DVD_NOPTS_VALUE;
   std::chrono::system_clock::time_point m_tp_last_frame = std::chrono::system_clock::now();

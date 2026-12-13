@@ -95,6 +95,10 @@ struct CAMLCodec {
   double m_felInputDts=1;
   std::vector<int> m_reorderQueue{1};
   int m_repairExcursionRun=1, m_outPtsRingPos=1, m_outPtsRingCount=1, m_state=1;
+  uint32_t m_repairStartPictures=1, m_repairStartAnchorRun=1;
+  uint64_t m_repairStartAnchorPts=1;
+  int vc1SkipClears=0;
+  void ClearVc1SkipSlots() { ++vc1SkipClears; }
   bool m_stream_eof=true, m_buffer_level_ready=true, m_no_data_since_reset=false;
   bool m_resetHoldsVideo=true, m_inputEnded=false;
   struct {int frames=1;} m_stillFrameDrain;
@@ -124,6 +128,10 @@ int main() {
   sdr.m_hints.colorSpace = AVCOL_SPC_BT709;
   sdr.ResetInternal();
   assert(liveStarts == 0);
+  assert(sdr.m_repairStartPictures == 0);
+  assert(sdr.m_repairStartAnchorRun == 0);
+  assert(sdr.m_repairStartAnchorPts == static_cast<uint64_t>(DVD_NOPTS_VALUE));
+  assert(sdr.vc1SkipClears == 1);
   sdr.m_hints.colorRange = AVCOL_RANGE_MPEG;
   sdr.priv.liveBorderToken = 1;
   sdr.ResetInternal();

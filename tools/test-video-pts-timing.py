@@ -113,8 +113,147 @@ int main() {
       near(picture.iDuration,40000);
     }
   }
+  // VC-1 / WMV3 startup re-anchor and skipped-frame regressions.
+  constexpr uint64_t kRate4004 = 4004;
+  constexpr double kFrameDur = static_cast<double>(kRate4004) * DVD_TIME_BASE / UNIT_FREQ;
+  constexpr uint64_t kNominalStep = 41708ULL;
+
+  // Case A: Single bad startup lookup (pannal's reproducer) must stay monotonic.
+  for (int id : {AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3}) {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = id;
+    decoder.m_repairTimestamps = true;
+    decoder.storage.video_rate = kRate4004;
+    double prevPts = -1.0;
+    for (unsigned i = 0; i < 18; ++i) {
+      const uint64_t raw = (i == 1 ? 10ULL : i) * kNominalStep;
+      decoder.incoming.push_back({raw, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0)
+        assert(picture.pts > prevPts);
+      near(picture.pts, i * static_cast<double>(static_cast<uint64_t>(kFrameDur)));
+      prevPts = picture.pts;
+    }
+  }
+
+  // Case B: Two unrelated wild startup spikes must not trigger a false re-anchor.
+  for (int id : {AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3}) {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = id;
+    decoder.m_repairTimestamps = true;
+    decoder.storage.video_rate = kRate4004;
+    double prevPts = -1.0;
+    for (unsigned i = 0; i < 18; ++i) {
+      const uint64_t raw = (i == 1 ? 10ULL : (i == 2 ? 25ULL : i)) * kNominalStep;
+      decoder.incoming.push_back({raw, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0)
+        assert(picture.pts > prevPts);
+      prevPts = picture.pts;
+    }
+  }
+
+  // Case C: Sustained startup loss without skips confirms and re-anchors on picture 2.
+  for (int id : {AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3}) {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = id;
+    decoder.m_repairTimestamps = true;
+    decoder.storage.video_rate = kRate4004;
+    double prevPts = -1.0;
+    for (unsigned i = 0; i < 12; ++i) {
+      const uint64_t raw = (i == 0 ? 0ULL : (9ULL + i)) * kNominalStep;
+      decoder.incoming.push_back({raw, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0)
+        assert(picture.pts > prevPts);
+      if (i == 0)
+        near(picture.pts, 0.0);
+      else if (i == 1)
+        near(picture.pts, static_cast<double>(static_cast<uint64_t>(kFrameDur)));
+      else if (i == 2)
+        near(picture.pts, 11.0 * kNominalStep);
+      else
+        assert(std::abs((picture.pts - prevPts) - static_cast<uint64_t>(kFrameDur)) <= 1.0);
+      prevPts = picture.pts;
+    }
+  }
+
+  // Case D: Sustained startup loss with alternating skips (Valentine's Day / AHX pattern).
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.storage.video_rate = kRate4004;
+    uint64_t idx = 0;
+    for (uint64_t f = 1; f <= 23; f += 2)
+      decoder.m_vc1SkipSlots.push_back({f * kNominalStep, idx++, false});
+    for (uint64_t f = 26; f <= 50; f += 2)
+      decoder.m_vc1SkipSlots.push_back({f * kNominalStep, idx++, false});
+    const uint64_t rawSeq[] = {0, 25, 27, 29, 28, 31, 33, 35, 37, 39};
+    double prevPts = -1.0;
+    for (size_t i = 0; i < std::size(rawSeq); ++i) {
+      decoder.incoming.push_back({rawSeq[i] * kNominalStep, static_cast<uint32_t>(i), false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0)
+        assert(picture.pts > prevPts);
+      if (i == 2)
+        near(picture.pts, 27.0 * kNominalStep);
+      else if (i >= 3)
+        assert(std::abs((picture.pts - prevPts) - 2.0 * static_cast<uint64_t>(kFrameDur)) <= 1.0);
+      prevPts = picture.pts;
+    }
+  }
+
+  // Case E: Alternating picture/skip replay keeps exact 83.416 ms spacing (including jitter).
+  for (bool jitter : {false, true}) {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.storage.video_rate = kRate4004;
+    for (uint64_t f = 1; f <= 39; f += 2)
+      decoder.m_vc1SkipSlots.push_back({f * kNominalStep, f, false});
+    double prevPts = -1.0;
+    for (unsigned i = 0; i <= 20; ++i) {
+      uint64_t frame = 2ULL * i;
+      if (jitter && i > 0)
+        frame = (i % 2 == 1) ? frame + 1 : frame - 1;
+      decoder.incoming.push_back({frame * kNominalStep, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0) {
+        const double gap = picture.pts - prevPts;
+        assert(std::abs(gap - 2.0 * static_cast<uint64_t>(kFrameDur)) <= 1.0);
+      }
+      prevPts = picture.pts;
+    }
+  }
+
+  // Case F: Skip-explained large startup step (Three Kings pattern) stays on the skip path.
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.storage.video_rate = kRate4004;
+    for (uint64_t f = 1; f <= 23; ++f)
+      decoder.m_vc1SkipSlots.push_back({f * kNominalStep, f, false});
+    for (uint64_t f = 25; f <= 47; ++f)
+      decoder.m_vc1SkipSlots.push_back({f * kNominalStep, f, false});
+    const uint64_t rawSeq[] = {0, 24, 48};
+    for (size_t i = 0; i < std::size(rawSeq); ++i) {
+      decoder.incoming.push_back({rawSeq[i] * kNominalStep, static_cast<uint32_t>(i), false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      const double expected = static_cast<double>(static_cast<uint64_t>(i * 24.0 * kFrameDur));
+      assert(std::abs(picture.pts - expected) <= 1.0);
+    }
+  }
+
   std::cout << "PASS " << std::size(formats) << " AML codec IDs, eight rates, startup, "
-               "seek, DI, DTS fallback, missing PTS and VC-1 repair\n";
+               "seek, DI, DTS fallback, missing PTS and VC-1 repair/skip/startup cases\n";
 }
 """
 
