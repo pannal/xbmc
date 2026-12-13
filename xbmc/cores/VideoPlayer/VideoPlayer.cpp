@@ -3032,6 +3032,13 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
       {
         clock = m_CurrentAudio.starttime - m_CurrentAudio.cachetime;
 
+        // Live streams start with the reserve upstream keeps: the whole sink cache
+        // plus 400 ms. Without it the live audio queue runs dry shortly after a
+        // tune, the realtime speed adjust drops the clock 5% for 10-16 s and, with
+        // no resampling, ActiveAE corrects audio by 100+ ms every ~2 s.
+        if (m_pInputStream->IsRealtime())
+          clock = m_CurrentAudio.starttime - m_CurrentAudio.cachetotal - DVD_MSEC_TO_TIME(400);
+
         if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && (m_CurrentVideo.packets > 0))
         {
           const double videoClock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
@@ -7619,6 +7626,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     state.cantempo = false;
 
     m_processInfo->SetStateRealtime(realtime);
+    m_renderManager.SetRealtimeStream(realtime);
   }
 
   if (chaptersFromClock)

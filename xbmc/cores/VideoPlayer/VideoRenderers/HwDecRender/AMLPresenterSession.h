@@ -10,6 +10,18 @@
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#include <pthread.h>
+#include <sched.h>
+
 inline bool IsAMLTimedText(const OVERLAY::CRenderer::SElement& item)
 {
   return item.overlay_dvd && !item.overlay_dvd->IsDiscMenuOverlay() &&
@@ -124,6 +136,12 @@ public:
       timing.clock = m_clock.GetClock(timing.paused, timing.advanceCount);
       timing.speed = m_clock.GetClockSpeed();
       timing.frameAdvance = frameAdvance && frameAdvance();
+      if (m_realtime)
+      {
+        timing.latency += m_lagCorrection.load();
+        if (!timing.paused)
+          ScheduleLagMeasure(timing.speed);
+      }
       double speed, refresh;
       int missed;
       const bool running = m_clock.GetClockInfo(missed, speed, refresh);
@@ -140,6 +158,18 @@ public:
     };
     hooks.selected = std::move(reportSelection);
     hooks.adjustClock = [this](double value) { m_clock.SetVsyncAdjust(value); };
+    hooks.cadenceChanged = [](int kind)
+    {
+      CLog::Log(LOGDEBUG, "p3i-lipsync: pictures are now {}",
+                kind == 1 ? "fields" : "whole frames");
+    };
+    hooks.liveDropped = [](int dropped, double requested, size_t depth, double nextPts)
+    {
+      CLog::Log(LOGINFO,
+                "p3i-lipsync: dropped {} frame(s) for {:.1f} ms requested (queue {}), next "
+                "pts={:.3f}",
+                dropped, requested / 1000.0, depth, nextPts / DVD_TIME_BASE);
+    };
     queue = std::make_unique<CAMLPresenter>(capacity, std::move(hooks));
     queue->Restore(std::move(current), std::move(queued), previousPts);
     m_toWorker = m_codec->RequestPresentationOwner(queue->Launch());
@@ -157,7 +187,8 @@ public:
   {
     if (m_stopped)
       return true;
-    queue->Stop();
+    queue->Stop(); // worker joined: no new measurement can start
+    JoinLagMeasure();
     if (m_toMain)
     {
       if (!m_codec->AcceptPresentationOwner(m_toMain, true))
@@ -167,6 +198,38 @@ public:
       return false;
     m_stopped = true;
     return true;
+  }
+  void SetRealtime(bool realtime)
+  {
+    if (m_realtime.exchange(realtime) == realtime)
+      return;
+    // Live state changed (new session, or timeshift moved more than 10 s from
+    // the live edge and back). The kernel delay may differ and a stored
+    // correction would come back without its matching frame drops, so start
+    // afresh: no correction, no pending drop, first measurement 8 s from now.
+    std::lock_guard<std::mutex> lock(m_lagMutex);
+    ++m_lagGeneration;
+    m_lagCorrection = 0;
+    m_lagApplied = false;
+    m_lagReset = true;
+    m_lagFollowUp = -1;
+    m_lagStep = 0;
+    m_lagFailedSteps = 0;
+    queue->RequestDrop(0);
+    CLog::Log(LOGINFO, "p3i-lipsync: stream {} live, correction reset",
+              realtime ? "is" : "is no longer");
+  }
+  void SetFullscreen(bool fullscreen)
+  {
+    if (m_fullscreen.exchange(fullscreen) == fullscreen)
+      return;
+    // Windowed video (TV guide preview, menus) is scaled by the kernel path and
+    // shows a different delay. Never measure or correct while windowed, and
+    // re-measure soon after fullscreen returns.
+    ++m_viewGeneration;
+    m_viewChanged = true;
+    if (m_realtime)
+      CLog::Log(LOGINFO, "p3i-lipsync: video {} fullscreen", fullscreen ? "is" : "is no longer");
   }
   void SetTiming(double refresh, double fps, double latency)
   {
@@ -218,4 +281,250 @@ private:
   bool m_stopped{false};
   std::mutex m_mutex;
   double m_refresh{60}, m_fps{0}, m_latency{0};
+
+  // Live TV display-lag correction. The presenter hands a frame to the AML video
+  // path when clock + latency reaches its pts; the kernel path (ppmgr/
+  // deinterlace/amvideo, freerun) then shows it a further 0-90 ms later, varying
+  // per tune and fixed for the session. Measure when amvideo actually shows each
+  // pts, compare with when the stock latency intends it to be shown, and present
+  // that much earlier. A latency increase only reaches the screen once the
+  // presenter is back on schedule, and it skips only frames more than 62 ms
+  // late, so the matching whole frames are dropped at the same time.
+  using SteadyClock = std::chrono::steady_clock;
+  static constexpr double LAG_UPDATE_THRESHOLD_MS = 10;
+  static constexpr double LAG_HOLD_MAX_MS = 25; // above this, a held direction is retried
+  static constexpr double LAG_MIN_CORRECTION_MS = -150;
+  static constexpr double LAG_MAX_CORRECTION_MS = 300;
+  std::atomic_bool m_realtime{false};
+  std::atomic<double> m_lagCorrection{0}; // DVD time units
+  std::atomic_bool m_lagRunning{false}, m_lagStop{false}, m_lagApplied{false}, m_lagReset{false};
+  std::atomic<uint64_t> m_lagGeneration{0};
+  std::atomic_bool m_fullscreen{true}, m_viewChanged{false};
+  std::atomic<uint64_t> m_viewGeneration{0};
+  std::mutex m_lagMutex; // live-state reset vs applying a measurement
+  std::thread m_lagThread;
+  SteadyClock::time_point m_lagNext{}; // worker-owned
+  uint64_t m_seenCadence{0};           // worker-owned
+  std::atomic<int> m_lagFollowUp{-1};  // seconds to the next measurement, from the helper
+  // Helper-owned, under m_lagMutex: the last step (signed), checked by the next
+  // measurement, failed steps in one direction, and the view and picture
+  // cadence they were made in.
+  double m_lagStep{0};
+  int m_lagFailedSteps{0}, m_lagFailedSign{0};
+  uint64_t m_lagContextView{0}, m_lagContextCadence{0};
+
+  void ScheduleLagMeasure(double speed) // presenter worker
+  {
+    const auto now = SteadyClock::now();
+    if (m_lagReset.exchange(false))
+    {
+      m_lagNext = {};
+      m_seenCadence = queue->CadenceGeneration();
+    }
+    if (m_lagNext == SteadyClock::time_point{})
+      m_lagNext = now + std::chrono::seconds(8);
+    const int followUp = m_lagFollowUp.exchange(-1);
+    if (followUp >= 0)
+      m_lagNext = now + std::chrono::seconds(followUp);
+    // The kernel delay differs between fields and whole frames, and broadcasts
+    // switch mid-programme; it can also change with the view. Re-measure soon
+    // after either, once the first correction is in.
+    const bool viewChanged = m_viewChanged.exchange(false);
+    const uint64_t cadence = queue->CadenceGeneration();
+    const bool cadenceChanged = cadence != m_seenCadence;
+    m_seenCadence = cadence;
+    if ((viewChanged || cadenceChanged) && m_fullscreen && m_lagApplied)
+      m_lagNext = std::min(m_lagNext, now + std::chrono::seconds(4));
+    if (m_lagRunning || now < m_lagNext)
+      return;
+    if (!m_fullscreen)
+    {
+      m_lagNext = now + std::chrono::seconds(2); // never measure windowed video
+      return;
+    }
+    if (std::abs(speed - 1.0) > 0.01)
+    {
+      m_lagNext = now + std::chrono::seconds(2); // never measure while the clock is adjusted
+      return;
+    }
+    if (m_lagThread.joinable())
+      m_lagThread.join();
+    m_lagRunning = true;
+    m_lagNext = now + std::chrono::seconds(30);
+    m_lagThread = std::thread([this] { MeasureLag(); });
+  }
+
+  void JoinLagMeasure()
+  {
+    m_lagStop = true;
+    if (m_lagThread.joinable())
+      m_lagThread.join();
+  }
+
+  static bool ReadDisplayedVpts(uint32_t& vpts)
+  {
+    FILE* f = std::fopen("/sys/class/video/vframe_states", "r");
+    if (!f)
+      return false;
+    char buf[1024];
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = 0;
+    const char* p = std::strstr(buf, "cur vpts=");
+    if (!p)
+      return false;
+    vpts = static_cast<uint32_t>(std::strtoul(p + 9, nullptr, 10));
+    return true;
+  }
+
+  void MeasureLag() // helper thread, about 2 s
+  {
+    const uint64_t generation = m_lagGeneration;
+    const uint64_t view = m_viewGeneration;
+    const uint64_t cadence = queue->CadenceGeneration();
+    int followUp = 30; // seconds to the next measurement
+    // Keep off CPU2 (presenter) and CPU3 (xhci IRQ): use the other A73 cores.
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(4, &set);
+    CPU_SET(5, &set);
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+
+    // vpts is the presented pts in 90 kHz, 32-bit.
+    constexpr double wrapUs = 4294967296.0 * DVD_TIME_BASE / 90000.0;
+    std::vector<double> lags;
+    uint32_t last = 0;
+    bool haveLast = false;
+    const auto end = SteadyClock::now() + std::chrono::milliseconds(2000);
+    bool valid = true;
+    while (!m_lagStop && SteadyClock::now() < end)
+    {
+      uint32_t vpts;
+      if (ReadDisplayedVpts(vpts))
+      {
+        const double clock = m_clock.GetClock();
+        if (std::abs(m_clock.GetClockSpeed() - 1.0) > 0.01 || !m_fullscreen ||
+            view != m_viewGeneration || cadence != queue->CadenceGeneration())
+        {
+          valid = false;
+          break;
+        }
+        if (haveLast && vpts != last)
+        {
+          // A transition is the first moment this pts is on screen.
+          double lag = clock - static_cast<double>(vpts) * DVD_TIME_BASE / 90000.0;
+          lag -= std::round(lag / wrapUs) * wrapUs;
+          lags.push_back(lag);
+        }
+        last = vpts;
+        haveLast = true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (valid && !m_lagStop && lags.size() >= 20)
+    {
+      std::sort(lags.begin(), lags.end());
+      const double median = lags[lags.size() / 2];
+      const double iqr = lags[lags.size() * 3 / 4] - lags[lags.size() / 4];
+      double stockLatency;
+      {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        stockLatency = m_latency; // latency tweaks and the user audio offset
+      }
+      // Intended: pts on screen at clock + stock latency, i.e. lag = -stockLatency.
+      const double error = median + stockLatency;
+      std::lock_guard<std::mutex> lock(m_lagMutex);
+      if (view != m_viewGeneration || !m_fullscreen)
+      {
+        CLog::Log(LOGINFO, "p3i-lipsync: measurement discarded, view changed during it");
+        m_lagRunning = false;
+        return;
+      }
+      if (generation != m_lagGeneration)
+      {
+        CLog::Log(LOGINFO, "p3i-lipsync: measurement discarded, live state changed during it");
+        m_lagRunning = false;
+        return;
+      }
+      if (cadence != queue->CadenceGeneration())
+      {
+        CLog::Log(LOGINFO, "p3i-lipsync: measurement discarded, pictures switched between fields and frames");
+        m_lagFollowUp = 4;
+        m_lagRunning = false;
+        return;
+      }
+      if (view != m_lagContextView || cadence != m_lagContextCadence)
+      {
+        m_lagContextView = view;
+        m_lagContextCadence = cadence;
+        m_lagStep = 0;
+        m_lagFailedSteps = 0;
+      }
+      const double before = m_lagCorrection.load();
+      const bool usable = std::abs(median) < DVD_MSEC_TO_TIME(500) && iqr < DVD_MSEC_TO_TIME(15);
+      double after = before;
+      const char* note = "";
+      if (!usable)
+        followUp = 5;
+      else if (m_lagStep != 0 && (m_lagStep > 0 ? error > m_lagStep / 2 : error < m_lagStep / 2))
+      {
+        // The last step did not reach the screen (a step smaller than the frame
+        // rounding can move nothing): undo it rather than stack latency the
+        // picture never follows.
+        after = std::clamp(before - m_lagStep, DVD_MSEC_TO_TIME(LAG_MIN_CORRECTION_MS),
+                           DVD_MSEC_TO_TIME(LAG_MAX_CORRECTION_MS));
+        m_lagCorrection = after;
+        const int sign = m_lagStep > 0 ? 1 : -1;
+        m_lagFailedSteps = sign == m_lagFailedSign ? m_lagFailedSteps + 1 : 1;
+        m_lagFailedSign = sign;
+        m_lagStep = 0;
+        followUp = 5;
+        note = ", last step did not reach the screen, undone";
+      }
+      else
+      {
+        if (m_lagStep > 0)
+          m_lagFailedSteps = 0; // it landed
+        m_lagStep = 0;
+        bool apply = !m_lagApplied || std::abs(error) >= DVD_MSEC_TO_TIME(LAG_UPDATE_THRESHOLD_MS);
+        // Hold only sub-frame errors: a step that small may never reach the screen.
+        // A larger error (the kernel delay moved again) is always corrected.
+        if (apply && m_lagFailedSteps >= 2 && (error > 0 ? 1 : -1) == m_lagFailedSign &&
+            std::abs(error) < DVD_MSEC_TO_TIME(LAG_HOLD_MAX_MS))
+        {
+          apply = false;
+          note = ", holding: two steps this way did not reach the screen";
+        }
+        if (apply)
+        {
+          after = std::clamp(before + error, DVD_MSEC_TO_TIME(LAG_MIN_CORRECTION_MS),
+                             DVD_MSEC_TO_TIME(LAG_MAX_CORRECTION_MS));
+          m_lagCorrection = after;
+          m_lagApplied = true;
+          if (after > before)
+            queue->RequestDrop(after - before);
+          if (after != before)
+          {
+            m_lagStep = after - before;
+            followUp = 3; // check it landed
+          }
+        }
+      }
+      CLog::Log(LOGINFO,
+                "p3i-lipsync: display lag {:.1f} ms vs intended {:.1f} ms (n={} iqr={:.1f} ms), "
+                "correction {:.1f} -> {:.1f} ms{}",
+                median / 1000.0, -stockLatency / 1000.0, lags.size(), iqr / 1000.0,
+                before / 1000.0, after / 1000.0, note);
+      m_lagFollowUp = followUp;
+    }
+    else if (!m_lagStop)
+    {
+      CLog::Log(LOGDEBUG, "p3i-lipsync: measurement skipped (valid={} samples={})", valid,
+                lags.size());
+      std::lock_guard<std::mutex> lock(m_lagMutex);
+      if (generation == m_lagGeneration)
+        m_lagFollowUp = 5;
+    }
+    m_lagRunning = false;
+  }
 };

@@ -65,6 +65,7 @@ PRELUDE = r'''
 #include "cores/VideoPlayer/DVDCodecs/Video/AMLSession.h"
 #include "utils/AMLFrameL5.h"
 #include <cassert>
+#include <cstring>
 #include <future>
 #include <string>
 #include <iostream>

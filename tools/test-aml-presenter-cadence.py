@@ -302,6 +302,155 @@ void step_credits()
  assert(q.m_current==next&&next->advanceCount==21);
  q.TakeFrames();
 }
+
+
+void live_drop_recomputes_lateness()
+{
+  auto makeQueue = [](int& droppedOut, double& nextOut, size_t& depthOut)
+  {
+    CAMLPresenter::Hooks hooks;
+    hooks.adjustClock = [](double) {};
+    hooks.liveDropped = [&](int dropped, double, size_t depth, double nextPts)
+    {
+      droppedOut = dropped;
+      depthOut = depth;
+      nextOut = nextPts;
+    };
+    auto q = std::make_unique<CAMLPresenter>(16, std::move(hooks));
+    q->m_show = true;
+    for (int i = 0; i < 9; ++i)
+    {
+      auto f = std::make_shared<Frame>();
+      f->pts = i * 20000.0;
+      f->epoch = 1;
+      f->method = CAMLPresenter::Method::SINGLE;
+      f->force = false;
+      q->m_queue.push_back(std::move(f));
+    }
+    return q;
+  };
+
+  // Pannal's exact 4 cases: 40, 60, 80, 100 ms corrections on a 50 Hz queue.
+  for (double corr : {40000.0, 60000.0, 80000.0, 100000.0})
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    q->RequestDrop(corr);
+    CAMLPresenter::Timing timing{};
+    timing.refresh = 50.0;
+    timing.clock = 0.0;
+    timing.latency = corr;
+    timing.speed = 1.0;
+    timing.sync = false;
+    q->Select(timing);
+    assert(q->m_current && q->m_current->pts == corr);
+    assert(dropped == static_cast<int>(corr / 20000.0));
+    assert(depth == 9);
+    assert(nextPts == corr);
+    assert(q->m_skipped == 0);
+    assert(q->m_late == 0);
+    assert(q->m_skipEpisodes.empty());
+  }
+
+  // 62 ms ShouldSkip boundary after an 80 ms live drop: 60 ms residual does
+  // not trigger an extra skip.
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    q->RequestDrop(80000.0);
+    CAMLPresenter::Timing timing{};
+    timing.refresh = 50.0;
+    timing.clock = 60000.0;
+    timing.latency = 80000.0;
+    timing.speed = 1.0;
+    timing.sync = false;
+    q->Select(timing);
+    assert(q->m_current && q->m_current->pts == 80000.0);
+    assert(dropped == 4);
+    assert(q->m_skipped == 0);
+    assert(q->m_skipEpisodes.empty());
+    assert(q->m_late == 3);
+  }
+
+  // 70 ms residual after an 80 ms live drop skips post-drop 80 ms, selects
+  // 100 ms, and records post-drop queue diagnostics (pts=80 ms, queued=5).
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    q->RequestDrop(80000.0);
+    CAMLPresenter::Timing timing{};
+    timing.refresh = 50.0;
+    timing.clock = 70000.0;
+    timing.latency = 80000.0;
+    timing.speed = 1.0;
+    timing.sync = false;
+    q->Select(timing);
+    assert(q->m_current && q->m_current->pts == 100000.0);
+    assert(dropped == 4);
+    assert(q->m_skipped == 1);
+    assert(q->m_late == 2);
+    assert(q->m_skipEpisodes.size() == 1);
+    const auto& ep = q->m_skipEpisodes.back();
+    assert(ep.pts == 80000.0);
+    assert(ep.queued == 5);
+    assert(ep.count == 1);
+    assert(ep.render == 150000.0);
+  }
+
+  // A paused forward step must neither trigger nor consume a pending live drop.
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    auto held = std::move(q->m_queue.front());
+    q->m_queue.pop_front();
+    held->presented = true;
+    held->advanceCount = 0;
+    q->m_current = std::move(held);
+    q->RequestDrop(80000.0);
+
+    CAMLPresenter::Timing paused{};
+    paused.refresh = 50.0;
+    paused.clock = 20000.0;
+    paused.latency = 80000.0;
+    paused.speed = 1.0;
+    paused.sync = false;
+    paused.paused = true;
+    paused.frameAdvance = true;
+    paused.advanceCount = 1;
+    q->Select(paused);
+    assert(q->m_current && q->m_current->pts == 20000.0);
+    assert(q->m_current->advanceCount == 1);
+    assert(dropped == -1);
+    assert(q->m_skipped == 0);
+
+    // Resuming consumes the preserved drop request cleanly.
+    CAMLPresenter::Timing resumed{};
+    resumed.refresh = 50.0;
+    resumed.clock = 40000.0;
+    resumed.latency = 80000.0;
+    resumed.speed = 1.0;
+    resumed.sync = false;
+    resumed.paused = false;
+    resumed.frameAdvance = false;
+    resumed.advanceCount = 1;
+    q->Select(resumed);
+    assert(q->m_current && q->m_current->pts == 120000.0);
+    assert(dropped == 4);
+    assert(depth == 7);
+    assert(nextPts == 120000.0);
+    assert(q->m_skipped == 0);
+    assert(q->m_late == 0);
+  }
+}
+
 int main(){
   PLAYBACK_DIAGNOSTICS::SetEnabled(true);
  paused_selection();
@@ -318,7 +467,8 @@ int main(){
  bounded_events();
  queued_text_wakes_gui_before_onset();
  gui_refresh_selection();
- std::cout<<"PASS cadence/reset/refresh/stall recovery and bounded skip events\n";
+ live_drop_recomputes_lateness();
+ std::cout<<"PASS cadence/reset/refresh/stall recovery, bounded skip events and live-drop lateness\n";
 }
 '''
 

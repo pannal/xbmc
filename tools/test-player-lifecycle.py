@@ -67,6 +67,7 @@ constexpr int VideoPlayer_AUDIO=1, VideoPlayer_VIDEO=2, TMSG_SWITCHTOFULLSCREEN=
 constexpr double DVD_TIME_BASE=1000000;
 constexpr double DVD_TIME_TO_MSEC(double pts) {return pts/1000;}
 constexpr double DVD_SEC_TO_TIME(double value) { return value*DVD_TIME_BASE; }
+constexpr double DVD_MSEC_TO_TIME(double value) { return value*1000; }
 struct CLog { template<class... T> static void Log(T&&...) {} };
 namespace PLAYBACK_DIAGNOSTICS { inline int64_t NowUs() { return 0; } }
 struct Event { void Set() {} void Reset() {} bool Wait(std::chrono::milliseconds) { return false; } };
@@ -745,7 +746,8 @@ static void stale_and_clock_policy() {
     }
     parent.SynchronizeStreams(false);
     if(scenario==0)assert(parent.m_clock.value==14800000);
-    if(scenario==1 || scenario==2)assert(parent.m_clock.value==9900000); // live policy / >2s pullback cap
+    if(scenario==1)assert(parent.m_clock.value==9400000); // live policy: cachetotal + 400 ms reserve
+    if(scenario==2)assert(parent.m_clock.value==9900000); // >2s pullback cap
     if(scenario==3)assert(parent.m_clock.value==77 && parent.m_clock.anchors==0);
     if(scenario==4)assert(parent.m_clock.value==0 && parent.m_clock.anchors==1);
     if(scenario==5) {

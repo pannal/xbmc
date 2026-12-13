@@ -146,6 +146,7 @@ struct Graphics:std::recursive_mutex {
   void SetTransferPQ(bool value){pq=value;}
   int GetStereoMode()const{return stereo;}
   float GetFPS()const{return 1000;}
+  bool IsFullScreenVideo()const{return true;}
 };
 struct CWinSystemBase {
   enum class NativeGuiWaitResult{READY,PENDING,FAILED};
@@ -210,6 +211,7 @@ public:
   VideoPicture m_picture;
   int m_QueueSize=8,m_QueueSkip=0,m_presentsource=0,m_presentsourcePast=-1;
   bool m_presentstarted=false;
+  bool m_realtimeStream=false;
   double m_presentpts=0;
   float m_fps=25;
   int m_latencyTweak=0,m_audioLatencyTweak=0,m_videoDelay=0,m_lateframes=0;
