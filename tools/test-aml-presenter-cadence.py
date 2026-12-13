@@ -337,14 +337,15 @@ void live_drop_recomputes_lateness()
     double nextPts = -1;
     size_t depth = 0;
     auto q = makeQueue(dropped, nextPts, depth);
-    q->RequestDrop(corr);
+    q->RequestShift(corr, -150000.0, 300000.0);
     CAMLPresenter::Timing timing{};
     timing.refresh = 50.0;
     timing.clock = 0.0;
-    timing.latency = corr;
+    timing.latency = q->LiveShift();
     timing.speed = 1.0;
     timing.sync = false;
     q->Select(timing);
+    assert(q->LiveShift() == corr);
     assert(q->m_current && q->m_current->pts == corr);
     assert(dropped == static_cast<int>(corr / 20000.0));
     assert(depth == 9);
@@ -354,6 +355,50 @@ void live_drop_recomputes_lateness()
     assert(q->m_skipEpisodes.empty());
   }
 
+  // Queue-capped drop only advances LiveShift() by frames actually removed.
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    while (q->m_queue.size() > 4)
+      q->m_queue.pop_back(); // only 2 frames can be dropped (keeps >= 2)
+    q->RequestShift(80000.0, -150000.0, 300000.0);
+    CAMLPresenter::Timing timing{};
+    timing.refresh = 50.0;
+    timing.clock = 0.0;
+    timing.latency = q->LiveShift();
+    timing.speed = 1.0;
+    timing.sync = false;
+    q->Select(timing);
+    assert(dropped == 2);
+    assert(q->LiveShift() == 40000.0);
+    assert(q->m_current && q->m_current->pts == 40000.0);
+    assert(q->m_skipped == 0);
+    assert(q->m_late == 0);
+  }
+
+  // Forced frame mid-queue stops a multi-frame live drop before discarding it.
+  {
+    int dropped = -1;
+    double nextPts = -1;
+    size_t depth = 0;
+    auto q = makeQueue(dropped, nextPts, depth);
+    q->m_queue[2]->force = true; // pts == 40000
+    q->RequestShift(80000.0, -150000.0, 300000.0);
+    CAMLPresenter::Timing timing{};
+    timing.refresh = 50.0;
+    timing.clock = 0.0;
+    timing.latency = q->LiveShift();
+    timing.speed = 1.0;
+    timing.sync = false;
+    q->Select(timing);
+    assert(dropped == 2);
+    assert(q->LiveShift() == 40000.0);
+    assert(q->m_current && q->m_current->pts == 40000.0);
+    assert(q->m_skipped == 0);
+  }
+
   // 62 ms ShouldSkip boundary after an 80 ms live drop: 60 ms residual does
   // not trigger an extra skip.
   {
@@ -361,14 +406,15 @@ void live_drop_recomputes_lateness()
     double nextPts = -1;
     size_t depth = 0;
     auto q = makeQueue(dropped, nextPts, depth);
-    q->RequestDrop(80000.0);
+    q->RequestShift(80000.0, -150000.0, 300000.0);
     CAMLPresenter::Timing timing{};
     timing.refresh = 50.0;
     timing.clock = 60000.0;
-    timing.latency = 80000.0;
+    timing.latency = q->LiveShift();
     timing.speed = 1.0;
     timing.sync = false;
     q->Select(timing);
+    assert(q->LiveShift() == 80000.0);
     assert(q->m_current && q->m_current->pts == 80000.0);
     assert(dropped == 4);
     assert(q->m_skipped == 0);
@@ -383,14 +429,15 @@ void live_drop_recomputes_lateness()
     double nextPts = -1;
     size_t depth = 0;
     auto q = makeQueue(dropped, nextPts, depth);
-    q->RequestDrop(80000.0);
+    q->RequestShift(80000.0, -150000.0, 300000.0);
     CAMLPresenter::Timing timing{};
     timing.refresh = 50.0;
     timing.clock = 70000.0;
-    timing.latency = 80000.0;
+    timing.latency = q->LiveShift();
     timing.speed = 1.0;
     timing.sync = false;
     q->Select(timing);
+    assert(q->LiveShift() == 80000.0);
     assert(q->m_current && q->m_current->pts == 100000.0);
     assert(dropped == 4);
     assert(q->m_skipped == 1);
@@ -401,6 +448,7 @@ void live_drop_recomputes_lateness()
     assert(ep.queued == 5);
     assert(ep.count == 1);
     assert(ep.render == 150000.0);
+    assert(ep.timing.latency == 80000.0);
   }
 
   // A paused forward step must neither trigger nor consume a pending live drop.
@@ -414,12 +462,12 @@ void live_drop_recomputes_lateness()
     held->presented = true;
     held->advanceCount = 0;
     q->m_current = std::move(held);
-    q->RequestDrop(80000.0);
+    q->RequestShift(80000.0, -150000.0, 300000.0);
 
     CAMLPresenter::Timing paused{};
     paused.refresh = 50.0;
     paused.clock = 20000.0;
-    paused.latency = 80000.0;
+    paused.latency = q->LiveShift();
     paused.speed = 1.0;
     paused.sync = false;
     paused.paused = true;
@@ -429,25 +477,382 @@ void live_drop_recomputes_lateness()
     assert(q->m_current && q->m_current->pts == 20000.0);
     assert(q->m_current->advanceCount == 1);
     assert(dropped == -1);
+    assert(q->LiveShift() == 0.0);
     assert(q->m_skipped == 0);
 
     // Resuming consumes the preserved drop request cleanly.
     CAMLPresenter::Timing resumed{};
     resumed.refresh = 50.0;
     resumed.clock = 40000.0;
-    resumed.latency = 80000.0;
+    resumed.latency = q->LiveShift();
     resumed.speed = 1.0;
     resumed.sync = false;
     resumed.paused = false;
     resumed.frameAdvance = false;
     resumed.advanceCount = 1;
     q->Select(resumed);
+    assert(q->LiveShift() == 80000.0);
     assert(q->m_current && q->m_current->pts == 120000.0);
     assert(dropped == 4);
     assert(depth == 7);
     assert(nextPts == 120000.0);
     assert(q->m_skipped == 0);
     assert(q->m_late == 0);
+  }
+}
+
+void live_hold_delays_cleanly()
+{
+  auto makeQueue = [](int& holdsOut, double& lastShiftOut)
+  {
+    CAMLPresenter::Hooks hooks;
+    hooks.adjustClock = [](double) {};
+    hooks.liveHeld = [&](double, double newShift, size_t, double)
+    {
+      ++holdsOut;
+      lastShiftOut = newShift;
+    };
+    auto q = std::make_unique<CAMLPresenter>(16, std::move(hooks));
+    q->m_show = true;
+    for (int i = 0; i < 8; ++i)
+    {
+      auto f = std::make_shared<Frame>();
+      f->pts = i * 20000.0;
+      f->epoch = 1;
+      f->method = CAMLPresenter::Method::SINGLE;
+      f->force = false;
+      q->m_queue.push_back(std::move(f));
+    }
+    auto cur = std::move(q->m_queue.front());
+    q->m_queue.pop_front();
+    cur->presented = true;
+    cur->advanceCount = 0;
+    q->m_current = std::move(cur);
+    return q;
+  };
+
+  // Small decrease (-17 ms at 50 Hz) holds 1 refresh even when lateness is +30 ms.
+  {
+    int holds = 0;
+    double lastShift = 0;
+    auto q = makeQueue(holds, lastShift);
+    q->m_syncOffset = 5000.0;
+    q->RequestShift(-17000.0, -150000.0, 300000.0);
+    CAMLPresenter::Timing t{};
+    t.refresh = 50.0;
+    t.clock = 50000.0; // 30 ms late relative to queue front (20 ms)
+    t.latency = q->LiveShift();
+    t.speed = 1.0;
+    t.sync = true;
+    q->Select(t);
+    assert(holds == 1);
+    assert(lastShift == -20000.0);
+    assert(q->LiveShift() == -20000.0);
+    assert(q->m_current && q->m_current->pts == 0.0);
+    assert(q->m_syncOffset == 5000.0); // untouched by hold
+    // Next tick: clock +20 ms, latency = -20 ms -> advances cleanly once.
+    t.clock = 70000.0;
+    t.latency = q->LiveShift();
+    q->Select(t);
+    assert(holds == 1);
+    assert(q->m_current && q->m_current->pts == 20000.0);
+  }
+
+  // Multi-refresh decrease (-37 ms at 50 Hz) holds 2 refreshes across 2 ticks.
+  {
+    int holds = 0;
+    double lastShift = 0;
+    auto q = makeQueue(holds, lastShift);
+    q->RequestShift(-37000.0, -150000.0, 300000.0);
+    CAMLPresenter::Timing t{};
+    t.refresh = 50.0;
+    t.clock = 20000.0;
+    t.latency = q->LiveShift();
+    t.speed = 1.0;
+    t.sync = false;
+    q->Select(t);
+    assert(holds == 1 && q->LiveShift() == -20000.0 && q->m_current->pts == 0.0);
+    t.clock = 40000.0;
+    t.latency = q->LiveShift();
+    q->Select(t);
+    assert(holds == 2 && q->LiveShift() == -40000.0 && q->m_current->pts == 0.0);
+    t.clock = 60000.0;
+    t.latency = q->LiveShift();
+    q->Select(t);
+    assert(holds == 2 && q->m_current->pts == 20000.0);
+  }
+
+  // Sub-half-refresh decrease (-7 ms at 50 Hz) holds 0 refreshes and clears.
+  {
+    int holds = 0;
+    double lastShift = 0;
+    auto q = makeQueue(holds, lastShift);
+    q->RequestShift(-7000.0, -150000.0, 300000.0);
+    CAMLPresenter::Timing t{};
+    t.refresh = 50.0;
+    t.clock = 20000.0;
+    t.latency = q->LiveShift();
+    t.speed = 1.0;
+    t.sync = false;
+    q->Select(t);
+    assert(holds == 0 && q->LiveShift() == 0.0 && q->m_current->pts == 20000.0);
+  }
+
+  // 25 fps whole frames at 50 Hz: positive shift fires during CanCombine
+  // (+40 ms drop), then negative shift holds 1 refresh (-20 ms) -> +20 ms net.
+  {
+    int holds = 0;
+    double lastShift = 0;
+    auto q = makeQueue(holds, lastShift);
+    q->m_queue.clear();
+    q->m_current->pts = 0.0;
+    for (int i = 1; i <= 6; ++i)
+    {
+      auto f = std::make_shared<Frame>();
+      f->pts = i * 40000.0;
+      f->epoch = 1;
+      f->method = CAMLPresenter::Method::SINGLE;
+      f->force = false;
+      q->m_queue.push_back(std::move(f));
+    }
+    q->RequestShift(20600.0, -150000.0, 300000.0);
+    CAMLPresenter::Timing t{};
+    t.refresh = 50.0;
+    t.clock = 30000.0; // -10 ms relative to next (40 ms): CanCombine window
+    t.latency = q->LiveShift();
+    t.speed = 1.0;
+    t.sync = false;
+    q->Select(t);
+    assert(q->LiveShift() == 40000.0);
+    assert(q->m_past && q->m_past->pts == 0.0);
+    assert(q->m_current && q->m_current->pts == 80000.0);
+    assert(q->m_renderPts == 80000.0 - 10000.0 - 40000.0);
+    assert(q->m_skipped == 0 && q->m_late == 0);
+    // Now follow up with -19.4 ms hold -> 1 refresh -> +20 ms net shift.
+    q->RequestShift(-19400.0, -150000.0, 300000.0);
+    t.clock = 50000.0;
+    t.latency = q->LiveShift();
+    q->Select(t);
+    assert(holds == 1 && q->LiveShift() == 20000.0);
+  }
+
+  // CanCombine sub-frame positive request (+15 ms on 40 ms whole frames):
+  // keeps m_past, drops 0, preserves -duration/2 in m_renderPts.
+  {
+    int holds = 0;
+    double lastShift = 0;
+    auto q = makeQueue(holds, lastShift);
+    q->m_queue.clear();
+    q->m_current->pts = 0.0;
+    for (int i = 1; i <= 6; ++i)
+    {
+      auto f = std::make_shared<Frame>();
+      f->pts = i * 40000.0;
+      f->epoch = 1;
+      f->method = CAMLPresenter::Method::SINGLE;
+      f->force = false;
+      q->m_queue.push_back(std::move(f));
+    }
+    q->RequestShift(15000.0, -150000.0, 300000.0);
+    CAMLPresenter::Timing t{};
+    t.refresh = 50.0;
+    t.clock = 30000.0; // CanCombine window
+    t.latency = q->LiveShift();
+    t.speed = 1.0;
+    t.sync = false;
+    q->Select(t);
+    assert(q->LiveShift() == 0.0);
+    assert(q->m_past && q->m_past->pts == 0.0);
+    assert(q->m_current && q->m_current->pts == 40000.0);
+    assert(q->m_renderPts == 40000.0 - 10000.0);
+  }
+
+  // Clamp bounds: drop capped at maxShift, hold capped at minShift.
+  {
+    int holds = 0;
+    double lastShift = 0;
+    auto q = makeQueue(holds, lastShift);
+    q->RequestShift(100000.0, -20000.0, 40000.0);
+    CAMLPresenter::Timing t{};
+    t.refresh = 50.0;
+    t.clock = 20000.0;
+    t.latency = q->LiveShift();
+    t.speed = 1.0;
+    t.sync = false;
+    q->Select(t);
+    assert(q->LiveShift() == 40000.0);
+    q->ResetLiveShift();
+    assert(q->LiveShift() == 0.0);
+    q->RequestShift(-60000.0, -20000.0, 40000.0);
+    t.clock = 80000.0;
+    t.latency = q->LiveShift();
+    q->Select(t);
+    assert(holds == 1 && q->LiveShift() == -20000.0);
+    // Next tick: remaining -40 ms is clamped by minShift, advances normally.
+    t.clock = 100000.0;
+    t.latency = q->LiveShift();
+    const double beforePts = q->m_current->pts;
+    q->Select(t);
+    assert(holds == 1 && q->LiveShift() == -20000.0 && q->m_current->pts > beforePts);
+  }
+
+  // CancelQueued() clears pending shift request without wiping LiveShift();
+  // ResetLiveShift() clears both.
+  {
+    int holds = 0;
+    double lastShift = 0;
+    auto q = makeQueue(holds, lastShift);
+    q->RequestShift(40000.0, -150000.0, 300000.0);
+    CAMLPresenter::Timing t{};
+    t.refresh = 50.0;
+    t.clock = 20000.0;
+    t.latency = q->LiveShift();
+    t.speed = 1.0;
+    t.sync = false;
+    q->Select(t);
+    assert(q->LiveShift() == 40000.0);
+    q->RequestShift(40000.0, -150000.0, 300000.0);
+    q->CancelQueued();
+    assert(q->LiveShift() == 40000.0);
+    for (int i = 0; i < 6; ++i)
+    {
+      auto f = std::make_shared<Frame>();
+      f->pts = 100000.0 + i * 20000.0;
+      f->epoch = 2;
+      f->method = CAMLPresenter::Method::SINGLE;
+      f->force = false;
+      q->m_queue.push_back(std::move(f));
+    }
+    t.clock = 60000.0;
+    t.latency = q->LiveShift();
+    q->Select(t);
+    assert(q->LiveShift() == 40000.0); // cancelled request did not fire
+    q->ResetLiveShift();
+    assert(q->LiveShift() == 0.0);
+  }
+
+  // Multi-tick timing.sync == true invariance through both a drop and a hold,
+  // plus SyncTrace accuracy on the drop tick.
+  {
+    double lastAdjust = 123456.0;
+    CAMLPresenter::Hooks hooks;
+    hooks.adjustClock = [&](double v) { lastAdjust = v; };
+    auto q = std::make_unique<CAMLPresenter>(16, std::move(hooks));
+    q->m_show = true;
+    auto trace = std::make_unique<PLAYBACK_DIAGNOSTICS::SyncTrace>();
+    const double period = 20000.0;
+    double clock = 0.0;
+    int nextIdx = 0;
+    auto refill = [&]()
+    {
+      while (q->m_queue.size() < 8)
+      {
+        auto f = std::make_shared<Frame>();
+        f->pts = nextIdx++ * period;
+        f->epoch = 1;
+        f->method = CAMLPresenter::Method::SINGLE;
+        f->force = false;
+        q->m_queue.push_back(std::move(f));
+      }
+    };
+    for (int i = 0; i < 35; ++i)
+    {
+      refill();
+      CAMLPresenter::Timing t{};
+      t.refresh = 50.0;
+      t.clock = clock;
+      t.latency = q->LiveShift();
+      t.speed = 1.0;
+      t.sync = true;
+      q->Select(t);
+      q->m_retired.clear();
+      clock += period;
+    }
+    const double settledOffset = q->m_syncOffset;
+    const double settledAdjust = lastAdjust;
+    // Apply +40 ms drop with trace attached.
+    refill();
+    q->RequestShift(40000.0, -150000.0, 300000.0);
+    {
+      CAMLPresenter::Timing t{};
+      t.refresh = 50.0;
+      t.clock = clock;
+      t.latency = q->LiveShift();
+      t.speed = 1.0;
+      t.sync = true;
+      t.trace = trace.get();
+      t.clockSerial = 42;
+      q->Select(t);
+      q->m_retired.clear();
+      assert(q->LiveShift() == 40000.0);
+      assert(trace->video.Count() == 1);
+      trace->video.Visit([&](const auto& v)
+      {
+        assert(v.latency == 40000.0);
+        assert(v.head == q->m_current->pts);
+        assert(std::abs(v.lateness - (t.clock + 40000.0 + period / 2 - settledOffset - v.head)) < 1e-6);
+      });
+      clock += period;
+    }
+    for (int i = 0; i < 35; ++i)
+    {
+      refill();
+      CAMLPresenter::Timing t{};
+      t.refresh = 50.0;
+      t.clock = clock;
+      t.latency = q->LiveShift();
+      t.speed = 1.0;
+      t.sync = true;
+      q->Select(t);
+      q->m_retired.clear();
+      clock += period;
+    }
+    assert(q->m_syncOffset == settledOffset);
+    assert(lastAdjust == settledAdjust);
+    // Apply -20 ms hold and run 35 more ticks.
+    refill();
+    q->RequestShift(-20000.0, -150000.0, 300000.0);
+    for (int i = 0; i < 36; ++i)
+    {
+      refill();
+      CAMLPresenter::Timing t{};
+      t.refresh = 50.0;
+      t.clock = clock;
+      t.latency = q->LiveShift();
+      t.speed = 1.0;
+      t.sync = true;
+      q->Select(t);
+      q->m_retired.clear();
+      clock += period;
+    }
+    assert(q->LiveShift() == 20000.0);
+    assert(q->m_syncOffset == settledOffset);
+    assert(lastAdjust == settledAdjust);
+  }
+
+  // Paused forward step does not trigger or consume a pending hold.
+  {
+    int holds = 0;
+    double lastShift = 0;
+    auto q = makeQueue(holds, lastShift);
+    q->RequestShift(-20000.0, -150000.0, 300000.0);
+    CAMLPresenter::Timing paused{};
+    paused.refresh = 50.0;
+    paused.clock = 20000.0;
+    paused.latency = q->LiveShift();
+    paused.speed = 1.0;
+    paused.sync = false;
+    paused.paused = true;
+    paused.frameAdvance = true;
+    paused.advanceCount = 1;
+    q->Select(paused);
+    assert(holds == 0 && q->LiveShift() == 0.0 && q->m_current->pts == 20000.0);
+    CAMLPresenter::Timing resumed = paused;
+    resumed.paused = false;
+    resumed.frameAdvance = false;
+    resumed.clock = 40000.0;
+    q->Select(resumed);
+    assert(holds == 1 && q->LiveShift() == -20000.0 && q->m_current->pts == 20000.0);
   }
 }
 
@@ -503,6 +908,7 @@ int main(){
  queued_text_wakes_gui_before_onset();
  gui_refresh_selection();
  live_drop_recomputes_lateness();
+ live_hold_delays_cleanly();
  std::cout<<"PASS cadence/reset/refresh/stall recovery, bounded skip events and live-drop lateness\n";
 }
 '''

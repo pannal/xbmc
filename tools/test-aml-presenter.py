@@ -153,6 +153,7 @@ struct CDVDClock {
   }
   bool GetClockInfo(int& missed,double& speed,double& refresh) {missed=0;speed=1;refresh=1000;return false;}
   void SetVsyncAdjust(double) {}
+  double GetVsyncAdjust() const {return 0;}
   PLAYBACK_DIAGNOSTICS::ClockHistory::Report GetDiagnosticEvents(uint64_t) {return {};}
 };
 '''
