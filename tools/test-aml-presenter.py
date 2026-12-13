@@ -22,6 +22,8 @@ def main():
         'void CAMLVideoBuffer::Commit(', 'bool CAMLVideoBuffer::Submit(', 'void CAMLVideoBuffer::ApplyGeometry(',
         'bool CAMLVideoBuffer::Poll(', 'bool CAMLVideoBuffer::Drop()'])
     code = PRELUDE + extract(header, 'class CAMLVideoBuffer :') + ';\n' + methods
+    if 'bool DropInOrder();' in header:
+        code += '\n// No pool here; the production poolless branch of DropInOrder() is a plain Drop().\nbool CAMLVideoBuffer::DropInOrder() {return Drop();}\n'
     code += PICTURE + extract(adapter, 'inline bool IsAMLTimedTextBatch(') + '\n'
     code += extract(adapter, 'class CAMLPresenterSession\n') + ';\n'
     rm = (base / 'VideoRenderers/RenderManager.cpp').read_text()

@@ -22,6 +22,7 @@ def harness():
     header = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h').read_text()
     source = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp').read_text()
     base = (ROOT / 'xbmc/cores/VideoPlayer/Buffers/VideoBuffer.cpp').read_text()
+    order = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLReturnOrder.h').read_text().replace('#pragma once', '')
     classes = '\n'.join(function(header, signature).replace('private:', 'public:') + ';'
                         for signature in ['class CAMLVideoBuffer :', 'class CAMLVideoBufferPool :'])
     methods = '\n'.join(function(source, signature) for signature in [
@@ -31,13 +32,17 @@ def harness():
         'void CAMLVideoBuffer::ApplyGeometry(', 'bool CAMLVideoBuffer::Poll(', 'bool CAMLVideoBuffer::Drop()',
         'void CAMLVideoBufferPool::Return(', 'void CAMLVideoBufferPool::QueueReturns(',
         'bool CAMLVideoBufferPool::HasPendingReturns()',
+        'bool CAMLVideoBuffer::DropInOrder()', 'bool CAMLVideoBuffer::IsInvalidated() const',
+        'bool CAMLVideoBufferPool::DropInOrder(',
+        'std::vector<AML_RETURN_ORDER::Candidate> CAMLVideoBufferPool::PendingCandidates()',
+        'void CAMLVideoBufferPool::DrainPendingLocked(',
         'void CAMLVideoBufferPool::ProcessPendingReturns()',
         'void CAMLVideoBufferPool::ProcessReturns()'])
     methods += '\n' + '\n'.join(function(base, signature) for signature in [
         'CVideoBuffer::CVideoBuffer(int', 'void CVideoBuffer::Acquire()',
         'void CVideoBuffer::Acquire(std::shared_ptr', 'void CVideoBuffer::Release()'])
     wrapper = function(source, 'CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(')
-    return PRELUDE + classes + STATICS + methods + WRAPPER + wrapper + TESTS
+    return PRELUDE + order + classes + STATICS + methods + WRAPPER + wrapper + TESTS
 
 
 def run(source, header, negative=None):

@@ -55,6 +55,8 @@ def main(negative_controls=False):
                       'void CAMLVideoBuffer::ApplyGeometry(', 'bool CAMLVideoBuffer::Poll(',
                       'bool CAMLVideoBuffer::Drop()']:
         code += function(buffer_source, signature) + '\n'
+    if 'bool DropInOrder();' in buffer_header:
+        code += '\n// No pool here; the production poolless branch of DropInOrder() is a plain Drop().\nbool CAMLVideoBuffer::DropInOrder() {return Drop();}\n'
     picture = fixture['PICTURE'].replace('int iFlags{0};', 'int iFlags{0}; std::string stereoMode;')
     picture = picture.replace('void CopyRef(', 'void SetParams(const VideoPicture& other) {pts=other.pts; stereoMode=other.stereoMode;}\n  void CopyRef(')
     picture = picture.replace('using OverlayBatch=std::vector<int>;', '''using OverlayBatch=std::vector<int>;
