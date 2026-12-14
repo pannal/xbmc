@@ -2527,6 +2527,11 @@ bool CAMLCodec::OpenDecoderInternal()
                                                 hints.extradata.GetSize())
                        : -1;
   ClearVc1SkipSlots();
+  m_vc1HasPts = false;
+  m_vc1DtsOnly = false;
+  m_vc1DtsShifted = 0;
+  m_vc1DtsAlignFrames = 0;
+  m_vc1DtsLeadCount = 0;
   if (m_repairTimestamps)
     CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder - VC-1 skipped frames: {}",
               m_vc1Interlace < 0 ? "no Advanced Profile sequence header yet, not tracked"
@@ -3078,6 +3083,9 @@ void CAMLCodec::ResetInternal()
   m_repairStartBehind = false;
   m_repairCatchup = false;
   m_repairStartVerifyRun = 0;
+  m_vc1DtsShifted = 0;
+  m_vc1DtsAlignFrames = 0;
+  m_vc1DtsLeadCount = 0;
   ClearVc1SkipSlots();
   m_outPtsRingPos = 0;
   m_outPtsRingCount = 0;
@@ -3378,6 +3386,18 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
   }
   m_inputPending = false;
   m_wrFailActive = false;
+  if (m_repairTimestamps && vc1Picture != Vc1Picture::SKIPPED)
+  {
+    if (!m_hints.ptsinvalid && pts != DVD_NOPTS_VALUE)
+    {
+      m_vc1HasPts = true;
+      m_vc1DtsOnly = false;
+    }
+    else if (!m_vc1HasPts && dts != DVD_NOPTS_VALUE)
+    {
+      m_vc1DtsOnly = true;
+    }
+  }
   if (m_repairTimestamps && m_vc1Interlace >= 0)
     NoteVc1Input(static_cast<int>(vc1Picture), dts, pts);
   if (timedFEL && !continuousFEL)
@@ -4176,6 +4196,9 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       }
       else if (startReanchor)
       {
+        m_vc1DtsShifted = 0;
+        m_vc1DtsAlignFrames = 0;
+        m_vc1DtsLeadCount = 0;
         // Keep the decoder's value: the chain re-bases on it.
         CLog::Log(LOGDEBUG, LOGVIDEO,
                   "CAMLCodec::GetPicture: VC-1 start re-anchored on a {:.1f}-frame step to pts "
@@ -4195,6 +4218,46 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
           (behind || m_repairExcursionRun <= EXCURSION_RUN_LIMIT))
       {
         m_cur_pts = m_last_pts + rate_duration;
+        // DTS-only containers (e.g. VC-1 MKV) anchor on frame 0's DTS, which
+        // sits 1-3 frames ahead of display time on I/P frames while B-frames
+        // carry exact display time. Shift once onto the confirmed B-frame lead.
+        constexpr uint32_t DTS_ALIGN_WINDOW = 16;
+        if (m_vc1DtsOnly && !behind && m_vc1DtsAlignFrames < DTS_ALIGN_WINDOW)
+        {
+          m_vc1DtsAlignFrames++;
+          const double lead =
+              raw_pts > m_cur_pts ? static_cast<double>(raw_pts - m_cur_pts) : 0.0;
+          if (lead >= 0.5 * rate_duration && lead < TRUE_REORDER_FRAMES * rate_duration &&
+              static_cast<double>(m_vc1DtsShifted) + lead < TRUE_REORDER_FRAMES * rate_duration)
+          {
+            bool matched = false;
+            uint64_t shift = 0;
+            for (uint32_t i = 0; i < m_vc1DtsLeadCount; ++i)
+            {
+              if (std::abs(lead - static_cast<double>(m_vc1DtsLeads[i])) <= 0.25 * rate_duration)
+              {
+                shift = (m_vc1DtsLeads[i] + static_cast<uint64_t>(lead)) / 2;
+                matched = true;
+                break;
+              }
+            }
+            if (matched)
+            {
+              m_cur_pts += shift;
+              m_vc1DtsShifted += shift;
+              m_vc1DtsLeadCount = 0;
+              m_repairExcursionRun = 0;
+              CLog::Log(LOGDEBUG, LOGVIDEO,
+                        "CAMLCodec::GetPicture: VC-1 DTS anchor aligned +{:.1f}ms at pts {:.3f}",
+                        static_cast<double>(shift) / 1000.0,
+                        static_cast<double>(m_cur_pts) / DVD_TIME_BASE);
+            }
+            else if (m_vc1DtsLeadCount < m_vc1DtsLeads.size())
+            {
+              m_vc1DtsLeads[m_vc1DtsLeadCount++] = static_cast<uint64_t>(lead);
+            }
+          }
+        }
       }
       else
       {
@@ -4206,6 +4269,9 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         m_repairStartBehind = false;
         m_repairCatchup = false;
         m_repairStartVerifyRun = 0;
+        m_vc1DtsShifted = 0;
+        m_vc1DtsAlignFrames = 0;
+        m_vc1DtsLeadCount = 0;
       }
       }
       videoPicture.iDuration = rate_duration;

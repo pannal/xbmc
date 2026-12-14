@@ -355,6 +355,177 @@ int main() {
     }
   }
 
+  // Case K: DTS-only VC-1 MKV (Valentine's Day 5:15 pattern: 1-B-frame +83.4ms DTS lead).
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.m_vc1DtsOnly = true;
+    decoder.storage.video_rate = kRate4004;
+    const uint64_t base = 314689000ULL;
+    const uint64_t raw[] = {
+        base,
+        base + 3 * kNominalStep,
+        base + 2 * kNominalStep,
+        base + 5 * kNominalStep,
+        base + 4 * kNominalStep,
+        base + 7 * kNominalStep,
+    };
+    const uint64_t exp[] = {
+        base,
+        base + kNominalStep,
+        base + 2 * kNominalStep,
+        base + 5 * kNominalStep, // aligned +2 frames on 2nd B-frame lead match
+        base + 6 * kNominalStep,
+        base + 7 * kNominalStep,
+    };
+    for (unsigned i = 0; i < 6; ++i) {
+      decoder.incoming.push_back({raw[i], i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      assert(std::abs(picture.pts - exp[i]) < 5.0);
+    }
+    assert(decoder.m_vc1DtsShifted > 0);
+  }
+
+  // Case L: DTS-only 2-B-frame (+125ms) & clamped-start (+104ms) patterns.
+  {
+    CAMLCodec ahx;
+    ahx.m_hints.codec = AV_CODEC_ID_VC1;
+    ahx.m_repairTimestamps = true;
+    ahx.m_vc1DtsOnly = true;
+    ahx.storage.video_rate = kRate4004;
+    const uint64_t b = 314064000ULL;
+    const uint64_t raw[] = {b, b + 4 * kNominalStep, b + 3 * kNominalStep, b + 6 * kNominalStep};
+    for (unsigned i = 0; i < 4; ++i) {
+      ahx.incoming.push_back({raw[i], i, false});
+      VideoPicture picture;
+      assert(ahx.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i == 3)
+        assert(std::abs(picture.pts - (b + 6 * kNominalStep)) < 5.0);
+    }
+    assert(ahx.m_vc1DtsShifted > 0);
+
+    CAMLCodec cad;
+    cad.m_hints.codec = AV_CODEC_ID_VC1;
+    cad.m_repairTimestamps = true;
+    cad.m_vc1DtsOnly = true;
+    cad.storage.video_rate = kRate4004;
+    const uint64_t craw[] = {0ULL, 146000ULL, 188000ULL};
+    for (unsigned i = 0; i < 3; ++i) {
+      cad.incoming.push_back({craw[i], i, false});
+      VideoPicture picture;
+      assert(cad.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i == 2)
+        assert(std::abs(picture.pts - 188000.0) < 500.0);
+    }
+    assert(cad.m_vc1DtsShifted > 0);
+  }
+
+  // Case M: Negative controls - stray spike and PTS-bearing Blu-ray stream must NOT shift.
+  {
+    CAMLCodec spike;
+    spike.m_hints.codec = AV_CODEC_ID_VC1;
+    spike.m_repairTimestamps = true;
+    spike.m_vc1DtsOnly = true;
+    spike.storage.video_rate = kRate4004;
+    const uint64_t sraw[] = {1000000ULL, 1000000ULL + 3 * kNominalStep,
+                             1000000ULL + 2 * kNominalStep, 1000000ULL + 3 * kNominalStep};
+    for (unsigned i = 0; i < 4; ++i) {
+      spike.incoming.push_back({sraw[i], i, false});
+      VideoPicture picture;
+      assert(spike.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      near(picture.pts, 1000000ULL + i * kNominalStep);
+    }
+    assert(spike.m_vc1DtsShifted == 0);
+
+    CAMLCodec bd;
+    bd.m_hints.codec = AV_CODEC_ID_VC1;
+    bd.m_repairTimestamps = true;
+    bd.m_vc1DtsOnly = false;
+    bd.storage.video_rate = kRate4004;
+    const uint64_t braw[] = {1000000ULL, 1000000ULL + 3 * kNominalStep,
+                             1000000ULL + 2 * kNominalStep, 1000000ULL + 5 * kNominalStep};
+    for (unsigned i = 0; i < 4; ++i) {
+      bd.incoming.push_back({braw[i], i, false});
+      VideoPicture picture;
+      assert(bd.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      near(picture.pts, 1000000ULL + i * kNominalStep);
+    }
+    assert(bd.m_vc1DtsShifted == 0);
+  }
+
+  // Case N: DTS-only MKV with interleaved skips (The Hangover 0s pattern).
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.m_vc1DtsOnly = true;
+    decoder.storage.video_rate = kRate4004;
+    // Skips sit on exact display grid at slots 6 (0.250s) and 8 (0.334s).
+    decoder.m_vc1SkipSlots.push_back({209000ULL, 10, false});
+    decoder.m_vc1SkipSlots.push_back({292000ULL, 11, false});
+    const uint64_t raw[] = {0ULL, 83000ULL, 42000ULL, 167000ULL, 250000ULL, 334000ULL, 125000ULL};
+    const uint64_t exp[] = {0ULL, 41708ULL, 83416ULL, 166708ULL, 250124ULL, 333540ULL, 375248ULL};
+    for (unsigned i = 0; i < 7; ++i) {
+      decoder.incoming.push_back({raw[i], i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      assert(std::abs(picture.pts - exp[i]) < 500.0);
+    }
+    assert(decoder.m_vc1DtsShifted > 0);
+  }
+
+  // Case O: 3-frame-reorder (+125ms) pattern (Valentine's Day / Boat That Rocked seg1).
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.m_vc1DtsOnly = true;
+    decoder.storage.video_rate = kRate4004;
+    const uint64_t raw[] = {
+        320195000ULL, 320362000ULL, 320320000ULL, 320445000ULL,
+        320403000ULL, 320529000ULL, 320487000ULL, 320612000ULL,
+    };
+    const uint64_t exp[] = {
+        320195000ULL, 320236708ULL, 320278416ULL, 320445125ULL,
+        320486833ULL, 320528541ULL, 320570249ULL, 320611957ULL,
+    };
+    for (unsigned i = 0; i < 8; ++i) {
+      decoder.incoming.push_back({raw[i], i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      assert(std::abs(picture.pts - exp[i]) < 2000.0);
+    }
+    assert(decoder.m_vc1DtsShifted >= 120000ULL && decoder.m_vc1DtsShifted <= 130000ULL);
+  }
+
+  // Case P: P-frames (+42ms) precede B-frames (+125ms) -> cumulative shift reaches +125ms.
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.m_vc1DtsOnly = true;
+    decoder.storage.video_rate = kRate4004;
+    const uint64_t b = 100000000ULL;
+    const uint64_t raw[] = {
+        b,
+        b + 2 * kNominalStep,
+        b + 3 * kNominalStep,
+        b + 6 * kNominalStep,
+        b + 7 * kNominalStep,
+        b + 8 * kNominalStep,
+    };
+    for (unsigned i = 0; i < 6; ++i) {
+      decoder.incoming.push_back({raw[i], i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i == 5)
+        assert(std::abs(picture.pts - (b + 8 * kNominalStep)) < 1000.0);
+    }
+    assert(decoder.m_vc1DtsShifted >= 120000ULL && decoder.m_vc1DtsShifted <= 130000ULL);
+  }
+
   std::cout << "PASS " << std::size(formats) << " AML codec IDs, eight rates, startup, "
                "seek, DI, DTS fallback, missing PTS and VC-1 repair/skip/startup cases\n";
 }
