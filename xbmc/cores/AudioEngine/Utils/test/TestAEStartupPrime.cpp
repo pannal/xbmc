@@ -598,6 +598,21 @@ TEST(TestAEStartupPrime, AccumulatedFramesAreConsumedWithoutWriting)
   EXPECT_EQ(2u, sink.calls);
 }
 
+TEST(TestAEStartupPrime, WriteCanRaiseTheBurstCap)
+{
+  // A sink that recovered from running dry drops the credit: the prime's full length is written.
+  FakeSink sink;
+  uint64_t maxFrames = 1536;
+  sink.afterWrite = [&maxFrames] { maxFrames = 3 * 1536; };
+  const bool cancelled = false;
+  const auto result = AEStartupPrime::WritePrimeBursts(
+      6, maxFrames, [&cancelled] { return cancelled; }, [](size_t) { return 1536u; },
+      [&sink](unsigned int offset, unsigned int n) { return sink.Write(offset, n); });
+  EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop);
+  EXPECT_EQ(3u, result.bursts);
+  EXPECT_EQ(3u * 1536u, result.sinkFrames);
+}
+
 namespace
 {
 class StartupClock : public CDVDClock
@@ -1064,4 +1079,18 @@ TEST(TestAEStartupPrime, StreamsMapToTheirPrimeFormat)
   EXPECT_EQ(F::TRUEHD, family(CAEStreamInfo::STREAM_TYPE_TRUEHD));
   EXPECT_EQ(F::NONE, family(CAEStreamInfo::STREAM_TYPE_MLP));
   EXPECT_EQ(F::NONE, family(CAEStreamInfo::STREAM_TYPE_NULL));
+}
+
+TEST(TestAEStartupPrime, CreditLeavesTheRestOfThePrime)
+{
+  using AEStartupPrime::RemainingPrimeMs;
+  EXPECT_EQ(1500u, RemainingPrimeMs(1500, 0, false));
+  EXPECT_EQ(300u, RemainingPrimeMs(1500, 1200, false));
+  EXPECT_EQ(0u, RemainingPrimeMs(1500, 1500, false));
+  EXPECT_EQ(0u, RemainingPrimeMs(1500, 4000, false));
+  EXPECT_EQ(0u, RemainingPrimeMs(1500, UINT_MAX, false));
+  EXPECT_EQ(900u, RemainingPrimeMs(1500, 600, true));
+  EXPECT_EQ(AEStartupPrime::MIN_PRIME_MS, RemainingPrimeMs(1500, 1200, true));
+  EXPECT_EQ(AEStartupPrime::MIN_PRIME_MS, RemainingPrimeMs(1500, UINT_MAX, true));
+  EXPECT_EQ(0u, RemainingPrimeMs(0, 500, true));
 }

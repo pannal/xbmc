@@ -50,6 +50,14 @@ constexpr unsigned int ClampPrimeMs(int ms)
                                                : static_cast<unsigned int>(ms);
 }
 
+//! The prime left after a credit for silence already sent ahead of it, never below zero. With
+//! keepMinimum the prime still writes up to MIN_PRIME_MS of the content's own silence.
+constexpr unsigned int RemainingPrimeMs(unsigned int primeMs, unsigned int creditMs, bool keepMinimum)
+{
+  const unsigned int rest = primeMs > creditMs ? primeMs - creditMs : 0u;
+  return keepMinimum ? std::max(rest, std::min(primeMs, MIN_PRIME_MS)) : rest;
+}
+
 constexpr bool IsPrimeCodec(AVCodecID codec)
 {
   return codec == AV_CODEC_ID_AC3 || codec == AV_CODEC_ID_EAC3 || codec == AV_CODEC_ID_DTS ||
@@ -256,6 +264,8 @@ struct PrimeResult
 /*!
  * \brief Writes whole IEC bursts of encoded silence, at most maxFrames sink frames.
  *
+ * maxFrames is read before every burst, so the write callback may raise it.
+ *
  * Cancellation is only checked between bursts: a started burst is finished, because
  * content after a partial burst is misframed.
  *
@@ -266,7 +276,7 @@ struct PrimeResult
  */
 template<typename Cancelled, typename Prepare, typename Write>
 PrimeResult WritePrimeBursts(
-    size_t count, uint64_t maxFrames, Cancelled&& cancelled, Prepare&& prepare, Write&& write)
+    size_t count, const uint64_t& maxFrames, Cancelled&& cancelled, Prepare&& prepare, Write&& write)
 {
   PrimeResult result;
   for (size_t i = 0; i < count; ++i)

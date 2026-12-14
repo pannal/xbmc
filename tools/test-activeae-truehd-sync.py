@@ -85,6 +85,7 @@ struct CAEStreamInfo {
   enum Type {STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
   Type m_type = STREAM_TYPE_TRUEHD;
   double duration = 20;
+  bool m_dtsX = false;
   double GetDuration() const {return duration;}
 };
 struct Format {CAEStreamInfo m_streamInfo; int m_frames = 960;};
