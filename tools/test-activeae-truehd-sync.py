@@ -344,6 +344,44 @@ struct Replay {
     step();
   }
 };
+// Start and seek adjustments are single-use. After acquisition, neither later SyncStream calls,
+// a reacquisition without a resume message (ReleasePausedSinkSamples, epoch fallback) nor an
+// ordinary flushed or held pause/resume may reuse the reason for extra pauses.
+void staleReason() {
+  using Reason=AEStreamResume;
+  struct Case {Reason reason; double initial; int pause, extra;};
+  for (auto c : {Case{Reason::TRUEHD_START,155,280,40}, Case{Reason::TRUEHD_SEEK,41,40,20}})
+  for (bool idle : {false,true}) for (int next : {0,1,2}) {
+    Replay r;
+    r.resume(c.reason,idle);
+    r.acquire(c.initial);
+    r.settle();
+    assert(r.pauseMs==c.pause+c.extra && !r.droppedMs);
+    for (int i=0;i<3;++i) {
+      r.nextWindow();
+      assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC);
+      assert(r.pauseMs==c.pause+c.extra && !r.droppedMs && "stale reason: repeated in sync");
+    }
+    const int before=r.pauseMs;
+    if (next==0) {
+      r.stream.m_syncState=CAESyncInfo::SYNC_START;
+    } else if (next==1) {
+      r.resume(Reason::NORMAL,idle);
+    } else {
+      r.stream.m_paused=true;
+      r.engine.m_trueHDPauseHeld=true;
+      r.dispatchResume(idle,Reason::NORMAL);
+      assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC);
+      r.nextWindow();
+      assert(r.pauseMs==before && "stale reason: held resume");
+      r.stream.m_syncState=CAESyncInfo::SYNC_START;
+    }
+    r.acquire(c.initial);
+    r.settle();
+    assert(r.pauseMs-before==c.pause && "stale reason: reacquisition reused start/seek pauses");
+    assert(r.stream.m_resumeReason==Reason::NORMAL);
+  }
+}
 void startupAdjustment() {
   using Reason=AEStreamResume;
   // Initial scaled error, original startup silence and later scaled error.
@@ -653,6 +691,7 @@ int main(int argc, char**) {
     traced.sample();
     assert(trace.audio.Count()==count);
   }
+  staleReason();
   startupAdjustment();
   seekAdjustment();
   // Negative error must use the same units; both signs retain packet granularity.
@@ -798,7 +837,7 @@ int main(int argc, char**) {
         "@SEND_PAUSED@", send_paused).replace("@RESUME_SYNC@", resume_sync)
 
 
-def run(source, directory, name, original=False, fail=False):
+def run(source, directory, name, original=False, fail=False, expect=None):
     cpp, binary = directory / (name + ".cpp"), directory / name
     cpp.write_text(source)
     subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
@@ -810,6 +849,7 @@ def run(source, directory, name, original=False, fail=False):
     if fail:
         assert result.returncode != 0, name + " unexpectedly passed"
         assert "expected " in result.stderr or "Assertion" in result.stderr, result.stderr
+        assert expect is None or expect in result.stderr, result.stderr
         print(name + ": rejected")
     else:
         print(result.stdout, end="")
@@ -846,9 +886,13 @@ def main():
                 "undamped-sampling": engine.replace("error *= TRUEHD_SYNC_ERROR_SCALE;", "error *= 1.0;"),
                 "relaxed-residual": engine.replace("if (fabs(error) < 30)", "if (fabs(error) < 120)"),
                 "wrong-local-residual": engine.replace("error -= correction;", "error -= ret->pkt->pause_burst_ms;"),
-                "missing-seek": engine.replace("stream->m_resumeReason = resume.reason;",
-                                               "stream->m_resumeReason = AEStreamResume::NORMAL;"),
+                "missing-seek": engine.replace("stream->m_resumeReason = reason;",
+                                               "(void)reason; stream->m_resumeReason = AEStreamResume::NORMAL;"),
                 "repeat-seek-pause": engine.replace("stream->m_resumeReason = AEStreamResume::NORMAL;", "(void)0;"),
+                "stale-reason-after-acquisition": engine.replace(
+                    "      stream->m_resumeReason = AEStreamResume::NORMAL;\n\n"
+                    "      if (stream->m_lastSyncError > threshold * 2)",
+                    "      if (stream->m_lastSyncError > threshold * 2)"),
                 "uncounted-pause": engine.replace("(extraPauses[1] != nullptr)", "0"),
                 "stale-start": engine.replace("if (newerror && stream->m_syncState == CAESyncInfo::SYNC_ADJUST &&",
                                               "if (false && stream->m_syncState == CAESyncInfo::SYNC_ADJUST &&"),
@@ -865,7 +909,8 @@ def main():
             }
             for name, mutant in mutations.items():
                 assert mutant != engine, name + " did not change production"
-                run(harness(mutant), directory, name, fail=True)
+                run(harness(mutant), directory, name, fail=True,
+                    expect="stale reason" if name.startswith("stale-reason") else None)
 
 
 if __name__ == "__main__":

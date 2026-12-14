@@ -181,7 +181,7 @@ def main():
             ("write-before-barrier", "if (m_sinkFlushPending)\n    return false;",
              "if (false && m_sinkFlushPending)\n    return false;"),
             ("reset-before-ack", "m_extError = true;\n    return false;",
-             "m_stats.Reset(m_sinkFormat.m_sampleRate,m_mode==MODE_PCM);m_extError = true;\n    return false;"),
+             "m_stats.Flush();m_extError = true;\n    return false;"),
             ("late-sample-return-leak", "buffer->Return();", "(void)buffer;"),
         ):
             assert old in source, label

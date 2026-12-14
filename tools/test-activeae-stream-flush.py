@@ -33,8 +33,11 @@ def harness(engine, sink):
           void Flush(){++flushes;error=0;}
           double GetLastError(int64_t& time){time=0;return error;}
         }m_syncError;""")
-    source = source.replace("struct CActiveAEStream {\n", """struct CActiveAEStream {
-  bool m_trueHDSeek=true;
+    reason = paused.block((AE.parents[1] / "Interfaces/AEStream.h").read_text(),
+                          "enum class AEStreamResume")
+    source = source.replace("struct CActiveAEStream {\n", reason + """;
+struct CActiveAEStream {
+  AEStreamResume m_resumeReason{AEStreamResume::TRUEHD_SEEK};
   double m_lastPts=100,m_lastPtsJump=200,m_resampleIntegral=30;
   std::chrono::milliseconds m_errorInterval{7};
   struct Port{int purges=0;void Purge(){++purges;}}port;
@@ -69,7 +72,7 @@ int main(){
     for(int i=0;i<7;++i)assert(samples[i].returns==1);
     assert(samples[7].returns==(shared?0:1));
     assert(stream.port.purges==1&&stream.freeResets==1&&stream.m_limiter.resets==1);
-    assert(stream.m_bufferedTime==0&&!stream.m_paused&&!stream.m_trueHDSeek);
+    assert(stream.m_bufferedTime==0&&!stream.m_paused&&stream.m_resumeReason==AEStreamResume::NORMAL);
     assert(stream.m_syncState==CAESyncInfo::SYNC_START);
     assert(stream.m_syncError.error==0&&stream.m_syncError.flushes==1);
     assert(stream.m_lastPts==0&&stream.m_lastPtsJump==0);

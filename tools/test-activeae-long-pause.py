@@ -161,8 +161,10 @@ struct CActiveAESink {
 @SET_PAUSED@
 @STATES@
 struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC};};
+@REASON@;
 struct CActiveAEStream {
-  bool m_paused=false,m_drain=false,m_trueHDSeek=false;
+  bool m_paused=false,m_drain=false;
+  AEStreamResume m_resumeReason{AEStreamResume::NORMAL};
   CAESyncInfo::AESyncState m_syncState=CAESyncInfo::SYNC_INSYNC;
 };
 struct CActiveAE {
@@ -184,10 +186,10 @@ struct CActiveAE {
   void FlushEngine(){}
   // SPreservePausedPackets is a no-op here, so there is never preserved audio to release.
   void ReleasePausedSinkSamples(){}
-  void SResumeStream(CActiveAEStream* stream,bool){stream->m_paused=false;}
+  void SResumeStream(CActiveAEStream* stream,AEStreamResume){stream->m_paused=false;}
   void Pause(CActiveAEStream* stream) {bool streaming;@PAUSE@}
   void ResumeIdle(CActiveAEStream* stream) {
-    bool streaming;struct {bool trueHDSeek=false;} resume;@RESUME@}
+    bool streaming;struct {AEStreamResume reason=AEStreamResume::NORMAL;} resume;@RESUME@}
   void FreeStream() {m_streams.clear();@FREE@}
 };
 static bool configured(const CActiveAESink& sink) {
@@ -299,7 +301,9 @@ int main(){
         "@STATES@", block(sink, "void CActiveAESink::StateMachine(")).replace(
         "@TIMER@", block(sink, "void CActiveAESink::SetSilenceTimer(")).replace(
         "@SET_PAUSED@", block(sink, "void CActiveAESink::SetPaused(")).replace(
-        "@PAUSE@", pause).replace("@RESUME@", resume).replace("@FREE@", free)
+        "@PAUSE@", pause).replace("@RESUME@", resume).replace("@FREE@", free).replace(
+        "@REASON@", block((AE.parents[1] / "Interfaces/AEStream.h").read_text(),
+                          "enum class AEStreamResume"))
 
 
 def with_queued_audio(source, sink):

@@ -89,7 +89,7 @@ int main(){
     // Dropped RAW payload contributes zero, but physical sink delay survives.
     stats.m_bufferedSamples=0;stream.m_bufferedTime=0;stats.UpdateStream(&stream);
     stats.GetDelay(status,&stream);assert(std::abs(status.delay-.140)<.000001);
-    stats.Reset(192000,false); // acknowledged FLUSH clears counts and old measured delay
+    stats.Flush(); // acknowledged FLUSH clears counts and old measured delay
     stats.GetDelay(status,&stream);assert(std::abs(status.delay-.017)<.000001);
   }
   // Representative PCM path retains sample/rate durations through all six queues.

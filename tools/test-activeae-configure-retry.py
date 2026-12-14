@@ -155,7 +155,7 @@ struct Control {
 };
 struct Stats {
   int resets=0;
-  void Reset(int,bool){++resets;}
+  void Flush(){++resets;}
   template<class T> void AddSamples(int,T&){}
   double GetMaxDelay(){return 0;}
 };

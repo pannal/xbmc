@@ -182,7 +182,8 @@ struct CEngineStats {
   int64_t m_errorTime=0;
  };
  std::vector<Stream> m_streamStats{Stream{}};
- void Reset(unsigned int,bool);
+ void Flush();
+ void ResetCounters();
  void UpdateStream(CActiveAEStream*);
  void GetDelay(AEDelayStatus&,CActiveAEStream*);
  void AddSamples(int,const std::list<CActiveAEStream*>&);
@@ -190,7 +191,7 @@ struct CEngineStats {
 @STATS@
 struct Stats:CEngineStats {
   int resets = 0, updates = 0;
-  void Reset(unsigned int rate, bool pcm) {++resets;CEngineStats::Reset(rate,pcm);}
+  void Flush() {++resets;CEngineStats::Flush();}
   void UpdateStream(CActiveAEStream* s) {++updates;CEngineStats::UpdateStream(s);}
 };
 struct CActiveAE {
@@ -364,7 +365,7 @@ int main() {
         "@DELAY@", block(stream_source, "float CActiveAEStreamBuffers::GetDelay(")).replace(
         "@STREAM_FLUSH@", block(stream_source, "void CActiveAEStreamBuffers::Flush(")).replace(
         "@STATS@", "\n".join(block(engine, signature) for signature in (
-            "void CEngineStats::Reset(", "void CEngineStats::UpdateStream(", "void CEngineStats::AddSamples(",
+            "void CEngineStats::ResetCounters(", "void CEngineStats::Flush(", "void CEngineStats::UpdateStream(", "void CEngineStats::AddSamples(",
             "void CEngineStats::GetDelay(AEDelayStatus& status, CActiveAEStream *stream)"))).replace(
         "@CONFIGURE_GUARD@", configure_guard).replace("@STAGES_GUARD@", stages_guard).replace(
         "@EPOCH_GUARD@", epoch_guard)

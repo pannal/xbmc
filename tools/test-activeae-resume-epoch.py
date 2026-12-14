@@ -29,7 +29,9 @@ def harness(engine):
     end = engine.index("        case CActiveAEControlProtocol::KEEPCONFIG:")
     gain = ("void CActiveAE::HandleGain(int signal, Message* msg)\n{\n  switch (signal)\n  {\n" +
             engine[start:end] + "        default:\n          return;\n  }\n}\n")
-    return PREFIX + methods + gain + TESTS
+    reason = paused.block((AE.parents[1] / "Interfaces/AEStream.h").read_text(),
+                          "enum class AEStreamResume")
+    return PREFIX.replace("@REASON@", reason) + methods + gain + TESTS
 
 
 PREFIX = r'''
@@ -108,12 +110,14 @@ struct SinkBuffers {
     for (auto* q : {&m_inputSamples, &m_outputSamples}) {for (auto* b : *q) b->Return(); q->clear();}
   }
 };
+@REASON@;
 struct CActiveAEStream {
   struct Clock {double value = 1000; double GetClock() const {return value;}} clock;
   Clock* m_pClock = &clock;
   struct Buffers {std::deque<CSampleBuffer*> m_outputSamples;} buffers;
   Buffers* m_processingBuffers = &buffers;
-  bool m_paused = true, m_trueHDSeek = false;
+  bool m_paused = true;
+  AEStreamResume m_resumeReason{AEStreamResume::NORMAL};
   CAESyncInfo::AESyncState m_syncState = CAESyncInfo::SYNC_INSYNC;
   struct {int flushes = 0; void Flush(std::chrono::milliseconds) {++flushes;}} m_syncError;
   std::chrono::milliseconds GetErrorInterval() const {return 1000ms;}
@@ -133,7 +137,7 @@ struct Stats {
   }
   void AddSamples(int samples, const std::list<CActiveAEStream*>&) {added += samples;}
   void UpdateStream(CActiveAEStream*) {++updates;}
-  void Reset(unsigned int, bool) {++resets;}
+  void Flush() {++resets;}
 };
 struct CSinkDataProtocol {enum {SAMPLE, RETURNSAMPLE, PAUSEDSAMPLE, ACC};};
 struct CSinkControlProtocol {enum {FLUSH, VOLUME, ACC};};
@@ -195,7 +199,7 @@ struct CActiveAE {
   void AbandonPausePreservation();
   void SendPausedSinkSamples();
   bool RunResumeEpoch();
-  void SResumeStream(CActiveAEStream* stream, bool trueHDSeek = false);
+  void SResumeStream(CActiveAEStream* stream, AEStreamResume reason = AEStreamResume::NORMAL);
   bool FlushEngine();
   void HandleGain(int signal, Message* msg);
 };

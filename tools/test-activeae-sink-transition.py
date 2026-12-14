@@ -38,7 +38,7 @@ def harness():
         block(header, "class CEngineStats\n") + ";",
         stats,
         SINK,
-        block(engine, "void CActiveAE::FlushEngine()"),
+        block(engine, "bool CActiveAE::FlushEngine()"),
         block(engine, "bool CActiveAE::InitSink()"),
         TEST,
     ])
@@ -48,6 +48,7 @@ STUBS = r"""
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <functional>
 #include <list>
@@ -95,6 +96,10 @@ SINK = r"""
 struct CSinkControlProtocol {
   enum { FLUSH, CONFIGURE, SETNOISETYPE, SETSILENCETIMEOUT, ACC, ERR };
 };
+struct CSinkDataProtocol {
+  enum { RETURNSAMPLE, PAUSEDSAMPLE, ACC };
+};
+struct CSampleBuffer { void Return() {} };
 struct Message {
   int signal;
   uint8_t* data;
@@ -123,12 +128,18 @@ struct CActiveAE {
   enum Mode { MODE_PCM, MODE_RAW, MODE_TRANSCODE } m_mode = MODE_PCM;
   struct Buffer { void Flush() {} } *m_sinkBuffers = nullptr, *m_vizBuffers = nullptr;
   struct { std::string device, passthroughdevice; bool streamNoise; int silenceTimeoutMinutes; } m_settings;
-  struct { Port m_controlPort; bool NeedIecPack() { return true; } } m_sink;
+  struct {
+    Port m_controlPort;
+    // No sink returns are pending during the handshake.
+    struct { bool ReceiveInMessage(Message**) { return false; } } m_dataPort;
+    bool NeedIecPack() { return true; }
+  } m_sink;
   struct { void Reset() {} } m_inMsgEvent;
-  bool m_sinkHasVolume = false, m_extError = false;
+  bool m_sinkHasVolume = false, m_extError = false, m_sinkFlushPending = false;
+  void ReleasePausedSinkSamples() {}
   AEAudioFormat m_sinkRequestFormat, m_sinkFormat;
   CEngineStats m_stats;
-  void FlushEngine();
+  bool FlushEngine();
   bool InitSink();
 };
 """
@@ -174,7 +185,7 @@ int main() {
     port.sink.format.m_streamInfo.m_sampleRate = 48000;
     port.sink.latency = .012f;
     port.sink.cacheTotal = .050f;
-    ae.FlushEngine();
+    assert(ae.FlushEngine() && !ae.m_sinkFlushPending);
     assert(ae.InitSink() == (result == Port::OK));
     if (result != Port::OK) {
       previousLatency = 0;
@@ -187,7 +198,7 @@ int main() {
     near(stats.GetMaxDelay(), .65);
     stats.AddSamples(samples, {});
     check(seconds, previousLatency);
-    ae.FlushEngine();
+    assert(ae.FlushEngine() && !ae.m_sinkFlushPending);
     check(0, previousLatency);
     stats.AddSamples(samples, {});
     check(seconds, previousLatency);
