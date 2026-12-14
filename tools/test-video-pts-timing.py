@@ -336,6 +336,25 @@ int main() {
     }
   }
 
+  // Case F: Blu-ray M2TS VC-1 (interleaved B, skip, B, skip with 11.65s/600s shifted start).
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.storage.video_rate = kRate4004;
+    // Interleaved 12fps cadence: frames at 0, 2, 4, 6 with skips at 1, 3, 5.
+    for (uint64_t s : {1ULL, 3ULL, 5ULL})
+      decoder.m_vc1SkipSlots.push_back({s * kNominalStep, s, false});
+    const std::array<uint64_t, 4> expected = {0, 2 * kNominalStep, 4 * kNominalStep, 6 * kNominalStep};
+    for (unsigned i = 0; i < 4; ++i) {
+      decoder.incoming.push_back({expected[i], i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      near(picture.pts, expected[i]);
+      near(picture.iDuration, kFrameDur);
+    }
+  }
+
   std::cout << "PASS " << std::size(formats) << " AML codec IDs, eight rates, startup, "
                "seek, DI, DTS fallback, missing PTS and VC-1 repair/skip/startup cases\n";
 }

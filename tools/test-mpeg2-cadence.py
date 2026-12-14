@@ -33,6 +33,7 @@ def source_mode():
     return r'''
 struct Picture {MPEG2OutputMode mpeg2OutputMode=MPEG2OutputMode::UNKNOWN;};
 constexpr int AV_CODEC_ID_MPEG1VIDEO=1,AV_CODEC_ID_MPEG2VIDEO=2,AV_CODEC_ID_H264=3;
+constexpr int AV_CODEC_ID_VC1 = 99;
 struct Codec {
  bool m_pHardware=false,m_interlaced=false,m_pFilterGraph=true;std::string m_filters;
  struct Hints {int codec=AV_CODEC_ID_MPEG2VIDEO;} m_hints;
@@ -226,6 +227,13 @@ void demuxTests(){
  stream.avg_frame_rate={24000,1001};stream.r_frame_rate={60000,1001};stream.par.framerate={0,0};
  policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
  stream.par.framerate={30000,1001};stream.r_frame_rate={60000,0};policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
+ // Progressive VC-1 Blu-ray with PULLDOWN=1 reports r_frame_rate=48000/1001.
+ stream.par.codec_id=AV_CODEC_ID_VC1;stream.par.field_order=AV_FIELD_PROGRESSIVE;
+ stream.avg_frame_rate={24000,1001};stream.r_frame_rate={48000,1001};stream.par.framerate={0,0};
+ policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
+ // Same progressive VC-1 stream before avg_frame_rate is populated.
+ stream.avg_frame_rate={0,0};stream.r_frame_rate={48000,1001};
+ policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
 }
 '''
 
