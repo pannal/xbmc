@@ -187,7 +187,7 @@ constexpr int VideoPlayer_VIDEO=2, CODEC_INTERLACED=1;
 namespace MathUtils {bool FloatEquals(double a,double b,double t){return std::abs(a-b)<t;}}
 namespace PLAYBACK_DIAGNOSTICS {bool Enabled(){return false;}int64_t NowUs(){return 0;}}
 enum class EINTERLACEMETHOD {VS_INTERLACEMETHOD_NONE};
-struct SStartMsg {std::shared_ptr<const void> subtitleProbeSource;uint64_t epoch=0;int player=0;double cachetime=0,cachetotal=0,timestamp=0;};
+struct SStartMsg {bool lateVideoPts=false;std::shared_ptr<const void> subtitleProbeSource;uint64_t epoch=0;int player=0;double cachetime=0,cachetotal=0,timestamp=0;};
 struct CDVDMsg {enum {PLAYER_AVCHANGE,PLAYER_STARTED};explicit CDVDMsg(int){}virtual ~CDVDMsg()=default;};
 template<class T>struct CDVDMsgType:CDVDMsg {T value;CDVDMsgType(int t,T v):CDVDMsg(t),value(v){}};
 struct CSysfsPath {
@@ -208,6 +208,7 @@ struct CRenderManager {
 };
 struct CVideoPlayerVideo:IDVDStreamPlayer {
   enum EOutputState {OUTPUT_NORMAL,OUTPUT_AGAIN,OUTPUT_ABORT,OUTPUT_DROPPED};
+  bool m_waitForDiscPts=false;
   bool m_bAbortOutput=false,m_bFpsInvalid=false,m_stalled=false;
   double m_fFrameRate=24000./1001.;int m_speed=1000;
   uint64_t m_syncEpoch=7;ESyncState m_syncState=SYNC_STARTING;
@@ -239,7 +240,7 @@ struct CVideoPlayerVideo:IDVDStreamPlayer {
   struct Clock {void UpdateFramerate(double){}double GetClock(double& t,bool){t=0;return 3633254000.;}}clock;
   Clock* m_pClock=&clock;
   struct {struct Counter{void Add(int64_t){}}capacity,publish;int capacityRejected=0;}m_diagnostics;
-  struct Parent {double timestamp=0;int starts=0;void Put(std::shared_ptr<CDVDMsg> msg){if(auto p=std::dynamic_pointer_cast<CDVDMsgType<SStartMsg>>(msg)){++starts;timestamp=p->value.timestamp;assert(p->value.epoch==7);}}}m_messageParent;
+  struct Parent {bool late=false;double timestamp=0;int starts=0;void Put(std::shared_ptr<CDVDMsg> msg){if(auto p=std::dynamic_pointer_cast<CDVDMsgType<SStartMsg>>(msg)){++starts;late=p->value.lateVideoPts;timestamp=p->value.timestamp;assert(p->value.epoch==7);}}}m_messageParent;
   CRenderManager m_renderManager;
   void CalcFrameRate(){}int ProcessOverlays(const VideoPicture*,double){return 0;}
   void UpdateSubtitleProbe(const VideoPicture&){}
@@ -355,6 +356,26 @@ int main(int argc, char**)
     activeAreaPending=false;activeAreaHeld=false;
     using Status=CRenderLifecycle::Status;
     const auto previousErrors=errors;
+    {
+      CVideoPlayerVideo disc;
+      double frametime=0;
+      disc.m_syncState=IDVDStreamPlayer::SYNC_INSYNC;
+      disc.m_waitForDiscPts=true;
+      disc.m_picture.pts=0;
+      assert(disc.OutputFrame(frametime,{41708,false}));
+      assert(!disc.m_messageParent.starts && disc.m_waitForDiscPts);
+      disc.m_picture.pts=600000000;
+      disc.m_renderManager.status=Status::PENDING;
+      assert(disc.OutputFrame(frametime,{600041708,true}));
+      assert(!disc.m_messageParent.starts && disc.m_waitForDiscPts);
+      disc.m_renderManager.status=Status::COMPLETED;
+      assert(disc.OutputFrame(frametime,disc.m_retryOutput.value()));
+      assert(disc.m_messageParent.starts==1 && disc.m_messageParent.late);
+      assert(disc.m_messageParent.timestamp==600041708 && !disc.m_waitForDiscPts);
+      assert(disc.m_syncState==IDVDStreamPlayer::SYNC_INSYNC);
+      assert(disc.OutputFrame(frametime,{600083416,true}));
+      assert(disc.m_messageParent.starts==1);
+    }
     {
       CVideoPlayerVideo replacement;
       double frametime=0;

@@ -67,7 +67,7 @@ struct CServiceBroker {
     void SetStateSeeking(bool active) {CServiceBroker::GetDataCacheCore().m_stateInfo.m_stateSeeking=active;}
     void SeekFinished(int64_t) {}
     double""")
-    source = replace(source, "  struct Input {bool realtime=false; bool IsRealtime() const {return realtime;} } input;\n  Input* m_pInputStream=&input;",
+    source = replace(source, "  struct Input {bool realtime=false,bluray=false; bool IsRealtime() const {return realtime;} bool IsStreamType(int) const {return bluray;} } input;\n  Input* m_pInputStream=&input;",
                      "  std::shared_ptr<CDVDInputStream> m_pInputStream=std::make_shared<CDVDInputStream>();")
     source = replace(source, "  struct Demux {int speed=0; void SetSpeed(int v) {speed=v;} } demux;\n  Demux* m_pDemuxer=&demux; bool m_pSubtitleDemuxer=false;",
                      DEMUX)

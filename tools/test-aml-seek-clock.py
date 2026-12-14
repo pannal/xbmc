@@ -126,13 +126,12 @@ def main():
            'PLAYBACK_DIAGNOSTICS::ClockHistory::Report CDVDClock::GetDiagnosticEvents(']
     methods='\n'.join(extract(src,n) for n in names)
     video=(ROOT/'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
-    for name in ['resync','reset-complete','flush-complete','waitsync']:
+    for name in ['resync','reset-complete','flush-complete']:
         assert video.count('LogSyncTransition("'+name+'"')==1
-    waiting=extract(video, 'if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&\n'
-                          '      output == OUTPUT_NORMAL')
+    waiting=extract(video, 'bool CVideoPlayerVideo::OutputFrame(')
     assert (waiting.index('m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;')
             < waiting.index('msg.timestamp = timing.hasTimestamp')
-            < waiting.index('LogSyncTransition("waitsync"')
+            < waiting.index('LogSyncTransition(lateVideoPts ? "late-disc-pts" : "waitsync"')
             < waiting.index('m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>'))
     helper=extract(video,'void CVideoPlayerVideo::LogSyncTransition(')
     code=HARNESS.replace('@CLOCK@',methods).replace('@VIDEO@',helper)

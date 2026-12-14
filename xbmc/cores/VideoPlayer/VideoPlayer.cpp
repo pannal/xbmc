@@ -3016,6 +3016,7 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
     // starts, then anchor exactly as before.
     bool deferNoPts = (m_CurrentAudio.starttime == DVD_NOPTS_VALUE &&
                        m_CurrentVideo.starttime == DVD_NOPTS_VALUE);
+    bool provisionalDiscClock = false;
     if (deferNoPts)
     {
       if (m_syncStartPtsWait == std::chrono::steady_clock::time_point{})
@@ -3026,6 +3027,8 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
         CLog::Log(LOGWARNING, "VideoPlayer::Sync - no valid start pts after 2000ms, "
                               "anchoring clock anyway");
         deferNoPts = false;
+        provisionalDiscClock = m_CurrentVideo.id >= 0 &&
+                               m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY);
       }
     }
     else
@@ -3150,7 +3153,9 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
       m_videoRecoveryStartTime = DVD_NOPTS_VALUE;
       m_CurrentVideo.avsync = CCurrentStream::AV_SYNC_NONE;
       m_VideoPlayerVideo->SendMessage(
-          std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
+          std::make_shared<CDVDMsgDouble>(
+              provisionalDiscClock ? CDVDMsg::VIDEO_RESYNC_NO_PTS : CDVDMsg::GENERAL_RESYNC, clock),
+          1);
 
       // Only send RESYNC to audio if video PTS is valid (LAV sync fix)
       // This prevents audio from syncing to garbage during video startup
@@ -4850,6 +4855,32 @@ void CVideoPlayer::HandleMessages()
       if ((msg.player == VideoPlayer_AUDIO && msg.epoch != m_VideoPlayerAudio->GetSyncEpoch()) ||
           (msg.player == VideoPlayer_VIDEO && msg.epoch != m_VideoPlayerVideo->GetSyncEpoch()))
         continue; // A report from before the current flush/stream retirement.
+      if (msg.lateVideoPts)
+      {
+        // A disc still can release the startup wait at zero before its first
+        // video picture arrives. A distant future PTS then pins every capture
+        // buffer. Use the normal video-only anchor once, unless audio or a
+        // replacement stream has already established the timeline.
+        if (msg.player == VideoPlayer_VIDEO && m_CurrentVideo.id >= 0 &&
+            msg.subtitleProbeSource == m_CurrentVideo.hint.subtitleProbeSource &&
+            m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+            m_CurrentVideo.starttime == DVD_NOPTS_VALUE && msg.timestamp != DVD_NOPTS_VALUE &&
+            m_CurrentAudio.starttime == DVD_NOPTS_VALUE && !ParentLifecyclePending() &&
+            !m_bAbortRequest && !m_bStop)
+        {
+          m_CurrentVideo.starttime = msg.timestamp;
+          const double clock = m_playSpeed == DVD_PLAYSPEED_PAUSE
+                                   ? msg.timestamp
+                                   : msg.timestamp - msg.cachetotal;
+          if (clock - m_clock.GetClock() > DVD_TIME_BASE)
+          {
+            CLog::Log(LOGINFO, "VideoPlayer::Sync - late Blu-ray start PTS, anchoring at {:.3f}s",
+                      clock / DVD_TIME_BASE);
+            m_clock.Discontinuity(clock);
+          }
+        }
+        continue;
+      }
       if (msg.player == VideoPlayer_AUDIO)
       {
         m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_WAITSYNC;

@@ -305,6 +305,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
   m_packets.clear();
   m_decoderFlushRecovery.Reset();
   m_pendingNoOutputRecovery.reset();
+  m_waitForDiscPts = false;
   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
   m_renderManager.ShowVideo(false);
 }
@@ -593,8 +594,9 @@ void CVideoPlayerVideo::Process()
         SendMessage(pMsg, 1); /* push back as prio message, to process other prio messages */
       m_droppingStats.Reset();
     }
-    else if (pMsg->IsType(CDVDMsg::GENERAL_RESYNC))
+    else if (pMsg->IsType(CDVDMsg::GENERAL_RESYNC) || pMsg->IsType(CDVDMsg::VIDEO_RESYNC_NO_PTS))
     {
+      m_waitForDiscPts = pMsg->IsType(CDVDMsg::VIDEO_RESYNC_NO_PTS);
       pts = std::static_pointer_cast<CDVDMsgDouble>(pMsg)->m_value;
 
       m_syncState = IDVDStreamPlayer::SYNC_INSYNC;
@@ -647,6 +649,7 @@ void CVideoPlayerVideo::Process()
       ResetMPEG2Cadence();
       frametime = DVD_TIME_BASE / m_fFrameRate;
       m_droppingStats.Reset();
+      m_waitForDiscPts = false;
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
       m_renderManager.ShowVideo(false);
       LogSyncTransition("reset-complete", DVD_NOPTS_VALUE);
@@ -664,6 +667,7 @@ void CVideoPlayerVideo::Process()
       m_inputEnded = false;
       m_messageQueue.Flush(CDVDMsg::VIDEO_DRAIN);
       m_syncEpoch = std::static_pointer_cast<CDVDMsgStreamFlush>(pMsg)->epoch;
+      m_waitForDiscPts = false;
       bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
       if (m_pVideoCodec && !continuingReset)
       {
@@ -1381,12 +1385,19 @@ bool CVideoPlayerVideo::OutputFrame(double& frametime, OutputTiming timing)
   }
 
   // A tail picture can also complete on a renderer retry during that drain.
-  if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&
+  const bool lateVideoPts = m_waitForDiscPts && timing.hasTimestamp &&
+                            m_syncState == IDVDStreamPlayer::SYNC_INSYNC;
+  if ((m_syncState == IDVDStreamPlayer::SYNC_STARTING || lateVideoPts) &&
       output == OUTPUT_NORMAL && m_drain.kind != DrainKind::STREAM_CHANGE &&
       !(m_picture.iFlags & DVP_FLAG_DROPPED))
   {
-    m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
+    // A provisional resync already released playback. Do not wait for a
+    // second resync or let a stale report block a replacement stream.
+    m_waitForDiscPts = false;
+    if (!lateVideoPts)
+      m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
     SStartMsg msg;
+    msg.lateVideoPts = lateVideoPts;
     msg.epoch = m_syncEpoch;
     msg.player = VideoPlayer_VIDEO;
     msg.subtitleProbeSource = m_hints.subtitleProbeSource;
@@ -1436,7 +1447,7 @@ bool CVideoPlayerVideo::OutputFrame(double& frametime, OutputTiming timing)
     msg.timestamp = timing.hasTimestamp
                         ? timing.pts + m_renderManager.GetDelay() * 1000 + diCompensation
                         : DVD_NOPTS_VALUE;
-    LogSyncTransition("waitsync", msg.timestamp);
+    LogSyncTransition(lateVideoPts ? "late-disc-pts" : "waitsync", msg.timestamp);
     m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
   }
 

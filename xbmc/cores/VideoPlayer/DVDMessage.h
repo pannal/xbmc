@@ -65,6 +65,7 @@ public:
     // video related messages
     VIDEO_SET_ASPECT,               // set aspectratio of video
     VIDEO_DRAIN,                    // wait for decoder to output last frame (bool: the input ended)
+    VIDEO_RESYNC_NO_PTS,            // provisional Blu-ray clock, report the first timestamped picture
 
     // subtitle related messages
     SUBTITLE_CLUTCHANGE,

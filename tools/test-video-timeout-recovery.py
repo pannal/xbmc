@@ -32,10 +32,11 @@ struct CCurrentStream {''')
 source = source.replace('struct {std::shared_ptr<const void> subtitleProbeSource;} hint;',
                         'struct {std::shared_ptr<const void> subtitleProbeSource;unsigned flags=0;} hint;')
 source = source.replace('struct ProcessInfo { double', 'struct ProcessInfo {float speed=1; float GetNewSpeed() const {return speed;} double')
-source = source.replace('struct Input {bool realtime=false; bool IsRealtime() const {return realtime;} } input;\n  Input* m_pInputStream=&input;', '''
+source = source.replace('struct Input {bool realtime=false,bluray=false; bool IsRealtime() const {return realtime;} bool IsStreamType(int) const {return bluray;} } input;\n  Input* m_pInputStream=&input;', '''
 struct Input: CDVDInputStream::IMenus {
   bool realtime=false, timeSearch=true, posTime=false;
   bool IsRealtime() const {return realtime;}
+  bool IsStreamType(int) const {return false;}
   bool IsTimeSearchAllowed() const override {return timeSearch;}
   void* GetIPosTime() const {return posTime ? (void*)this : nullptr;}
 };

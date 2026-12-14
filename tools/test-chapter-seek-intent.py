@@ -283,7 +283,7 @@ struct CDVDInputStream {
 ''', 1)
     source = source.replace('struct ProcessInfo { double MinTempoPlatform()',
                             'struct ProcessInfo { std::vector<int> seekOffsets; void SeekFinished(int offset) {seekOffsets.push_back(offset);} double MinTempoPlatform()', 1)
-    source = source.replace('struct Input {bool realtime=false; bool IsRealtime() const {return realtime;} } input;',
+    source = source.replace('struct Input {bool realtime=false,bluray=false; bool IsRealtime() const {return realtime;} bool IsStreamType(int) const {return bluray;} } input;',
                             'struct Input {bool realtime=false,bluray=false; bool IsStreamType(int) const {return bluray;} CDVDInputStream::IChapter* chapter=nullptr; CDVDInputStream::IChapter* GetIChapter() {return chapter;} bool IsRealtime() const {return realtime;} } input;', 1)
     source = source.replace('struct Demux {int speed=0; void SetSpeed(int v) {speed=v;} } demux;', r'''
   struct Demux {
