@@ -190,6 +190,8 @@ struct PrimeResult
 /*!
  * \brief Writes whole IEC bursts of encoded silence, at most maxFrames sink frames.
  *
+ * maxFrames is read before every burst, so the write callback may raise it.
+ *
  * Cancellation is only checked between bursts: a started burst is finished, because
  * content after a partial burst is misframed.
  *
@@ -200,7 +202,7 @@ struct PrimeResult
  */
 template<typename Cancelled, typename Prepare, typename Write>
 PrimeResult WritePrimeBursts(
-    size_t count, uint64_t maxFrames, Cancelled&& cancelled, Prepare&& prepare, Write&& write)
+    size_t count, const uint64_t& maxFrames, Cancelled&& cancelled, Prepare&& prepare, Write&& write)
 {
   PrimeResult result;
   for (size_t i = 0; i < count; ++i)

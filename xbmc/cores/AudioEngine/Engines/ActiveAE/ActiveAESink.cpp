@@ -788,12 +788,35 @@ bool CActiveAESink::WriteBridgeBurst()
     Endian_Swap16_buf(reinterpret_cast<uint16_t*>(packed), reinterpret_cast<uint16_t*>(packed),
                       bytes / 2);
   const unsigned int total = bytes / m_sinkFormat.m_frameSize;
+  if (m_bridgeKept && m_bridgeFrames > m_bridgeFramesAtKeep)
+  {
+    AEDelayStatus status;
+    m_sink->GetDelay(status);
+    if (status.delay <= 0)
+    {
+      // The device ran dry and restarts with this burst, so the receiver may have lost the
+      // stream: only the silence written from here on counts against the prime.
+      CLog::Log(LOGWARNING, "ActiveAESink - display-switch bridge ran dry, credit restarts");
+      m_bridgeFramesAtKeep = m_bridgeFrames;
+    }
+  }
   unsigned int offset = 0;
+  unsigned int credited = 0;
+  bool ranDry = false;
   int retry = 0;
   while (offset < total)
   {
     const unsigned int n = std::min(total - offset, m_sinkFormat.m_frames);
     const unsigned int w = m_sink->AddPackets(&packed, n, offset);
+    if (w < n)
+    {
+      // A short write means the sink recovered the device from an underrun, so nothing
+      // written before it is known to have reached the receiver.
+      ranDry = true;
+      credited = 0;
+    }
+    else
+      credited += w;
     if (w > n || (w == 0 && ++retry > 4))
     {
       CLog::Log(LOGERROR, "ActiveAESink - display-switch bridge write failed");
@@ -812,6 +835,12 @@ bool CActiveAESink::WriteBridgeBurst()
   }
   m_packer->Reset();
   m_bridgeFrames += total;
+  if (ranDry && m_bridgeKept)
+  {
+    if (m_bridgeFrames - credited > m_bridgeFramesAtKeep)
+      CLog::Log(LOGWARNING, "ActiveAESink - display-switch bridge ran dry during a burst, credit restarts");
+    m_bridgeFramesAtKeep = m_bridgeFrames - credited;
+  }
   return true;
 }
 
@@ -2008,13 +2037,32 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     }
     if (m_bridgeCreditMs > 0)
     {
+      AEDelayStatus status;
+      m_sink->GetDelay(status);
+      if (status.delay <= 0)
+      {
+        // The device ran dry between the handoff and this prime: the credited silence is gone.
+        CLog::Log(LOGWARNING,
+                  "ActiveAESink - display-switch bridge ran dry before the prime, {} ms credit dropped",
+                  m_bridgeCreditMs);
+        m_bridgeCreditMs = 0;
+      }
+    }
+    unsigned int primeMs = codecMs;
+    if (m_bridgeCreditMs > 0)
+    {
       // The kept display-switch bridge has carried the receiver on the new mode, so the prime
       // writes only the rest of the configured length.
-      codecMs = codecMs > m_bridgeCreditMs ? codecMs - m_bridgeCreditMs : 0u;
+      primeMs = codecMs > m_bridgeCreditMs ? codecMs - m_bridgeCreditMs : 0u;
       CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms display-switch bridge",
-                codecMs, m_bridgeCreditMs);
+                primeMs, m_bridgeCreditMs);
       m_bridgeCreditMs = 0;
     }
+    // The silence covers the full length: the device can still run dry while it is prepared,
+    // and then the credit is dropped. TrueHD silence is retimed to end at the content, so it
+    // only covers what is written.
+    if (primeMs == 0 || m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+      codecMs = primeMs;
     const unsigned int contentRate = m_sinkFormat.m_streamInfo.m_sampleRate;
     std::vector<std::vector<uint8_t>> silence;
     std::string source;
@@ -2075,6 +2123,19 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
                 m_startupRequest.epoch, source);
     if (!silence.empty())
     {
+      const uint64_t fullFrames = AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, codecMs);
+      uint64_t maxFrames = AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, primeMs);
+      if (maxFrames < fullFrames)
+      {
+        AEDelayStatus status;
+        m_sink->GetDelay(status);
+        if (status.delay <= 0)
+        {
+          CLog::Log(LOGWARNING, "ActiveAESink - display-switch bridge ran dry while the prime was "
+                                "prepared, credit dropped");
+          maxFrames = fullFrames;
+        }
+      }
       auto prepareBurst = [this, &silence](size_t i) -> unsigned int
       {
         m_packer->Reset();
@@ -2091,7 +2152,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
                             bytes / 2);
         return bytes / m_sinkFormat.m_frameSize;
       };
-      auto writeBurst = [this](unsigned int offset, unsigned int remaining) -> unsigned int
+      auto writeBurst = [this, &maxFrames, fullFrames](unsigned int offset, unsigned int remaining) -> unsigned int
       {
         uint8_t* packed = m_packer->GetBuffer();
         const unsigned int n = std::min(remaining, m_sinkFormat.m_frames);
@@ -2100,6 +2161,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
           const unsigned int w = m_sink->AddPackets(&packed, n, offset);
           if (w > n)
             return 0;
+          if (w < n && maxFrames < fullFrames)
+          {
+            // A short write means the device ran dry and was recovered: the credited silence
+            // is gone, so the prime writes its full length.
+            CLog::Log(LOGWARNING, "ActiveAESink - device ran dry during the startup prime, "
+                                  "credit dropped");
+            maxFrames = fullFrames;
+          }
           if (w > 0 || retry >= 4)
             return w;
           CThread::Sleep(
@@ -2107,7 +2176,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
         }
       };
       const auto result = AEStartupPrime::WritePrimeBursts(
-          silence.size(), AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, codecMs), primeCancelled,
+          silence.size(), maxFrames, primeCancelled,
           prepareBurst, writeBurst);
       size_t bytes = 0;
       for (size_t i = 0; i < result.codecFrames; ++i)

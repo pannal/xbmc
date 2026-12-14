@@ -598,6 +598,21 @@ TEST(TestAEStartupPrime, AccumulatedFramesAreConsumedWithoutWriting)
   EXPECT_EQ(2u, sink.calls);
 }
 
+TEST(TestAEStartupPrime, WriteCanRaiseTheBurstCap)
+{
+  // A sink that recovered from running dry drops the credit: the prime's full length is written.
+  FakeSink sink;
+  uint64_t maxFrames = 1536;
+  sink.afterWrite = [&maxFrames] { maxFrames = 3 * 1536; };
+  const bool cancelled = false;
+  const auto result = AEStartupPrime::WritePrimeBursts(
+      6, maxFrames, [&cancelled] { return cancelled; }, [](size_t) { return 1536u; },
+      [&sink](unsigned int offset, unsigned int n) { return sink.Write(offset, n); });
+  EXPECT_EQ(AEStartupPrime::PrimeStop::Complete, result.stop);
+  EXPECT_EQ(3u, result.bursts);
+  EXPECT_EQ(3u * 1536u, result.sinkFrames);
+}
+
 namespace
 {
 class StartupClock : public CDVDClock
