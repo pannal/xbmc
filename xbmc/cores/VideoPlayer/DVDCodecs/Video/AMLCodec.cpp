@@ -672,7 +672,10 @@ static int write_header(am_private_t *para, am_packet_t *pkt)
         if (para->video_format == VFORMAT_VC1 && para->video_codec_type == VIDEO_DEC_FORMAT_WVC1) {
             if ((pkt->data) && (pkt->data_size >= 4)
               && (pkt->data[0] == 0) && (pkt->data[1] == 0)
-              && (pkt->data[2] == 1) && (pkt->data[3] == 0xd || pkt->data[3] == 0xf)) {
+              && (pkt->data[2] == 1)
+              && (pkt->data[3] == 0x0c || pkt->data[3] == 0x0d ||
+                  pkt->data[3] == 0x0e || pkt->data[3] == 0x0f ||
+                  (pkt->data[3] >= 0x1b && pkt->data[3] <= 0x1f))) {
                 return PLAYER_SUCCESS;
             }
         }

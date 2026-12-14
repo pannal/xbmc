@@ -2116,7 +2116,8 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         // parser, so r_frame_rate reports field rate (48000/1001 or 48/1) even
         // when field_order is progressive and avg_frame_rate is not yet populated.
         if (pStream->codecpar->codec_id == AV_CODEC_ID_VC1 &&
-            pStream->codecpar->field_order == AV_FIELD_PROGRESSIVE &&
+            (pStream->codecpar->field_order == AV_FIELD_PROGRESSIVE ||
+             pStream->codecpar->field_order == AV_FIELD_UNKNOWN) &&
             (!pStream->avg_frame_rate.den || !pStream->avg_frame_rate.num) &&
             st->iFpsRate > 0 && st->iFpsScale > 0 &&
             fps > 47.5f && fps < 48.5f)

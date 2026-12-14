@@ -234,6 +234,9 @@ void demuxTests(){
  // Same progressive VC-1 stream before avg_frame_rate is populated.
  stream.avg_frame_rate={0,0};stream.r_frame_rate={48000,1001};
  policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
+ // Same VC-1 stream with AV_FIELD_UNKNOWN and avg_frame_rate=0/0.
+ stream.par.field_order=AV_FIELD_UNKNOWN;
+ policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
 }
 '''
 
