@@ -401,6 +401,16 @@ bool aml_is_vesa_resolution(int width, int height);
 bool aml_probe_resolutions(std::vector<RESOLUTION_INFO> &resolutions);
 bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name, bool force_mode_switch);
 bool aml_display_mode_changing(const RESOLUTION_INFO &res);
+// Black output from the player's configure up to a mode set the refresh
+// change delay covers: begin when that mode change is coming, take hands the
+// mute to the delay, end/expire release it when no delayed mode set came.
+void aml_refresh_preblack_begin();
+std::shared_ptr<const void> aml_refresh_preblack_take();
+void aml_refresh_preblack_end(const char* reason);
+void aml_refresh_preblack_expire();
+// Home window property refreshchangedelay = 1 while the output is held black
+// for a refresh change, so a skin can wait for the picture (codec logos).
+void aml_publish_refresh_delay(bool active);
 void aml_handle_scale(const RESOLUTION_INFO &res);
 // Playback properties used to decide whether to suspend the native GUI on kernel 4.9.
 void aml_native_gui_set_video(bool above1080p, bool fel);
