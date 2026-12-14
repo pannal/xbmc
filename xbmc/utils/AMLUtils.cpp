@@ -2092,6 +2092,20 @@ void aml_dv_open(StreamHdrType hdrType, unsigned int bitDepth, AVColorPrimaries 
   aml_dv_dump_state("dv_open/post");
 }
 
+void aml_dv_clear_source_native(const std::shared_ptr<const void>& session)
+{
+  if (!session)
+    return;
+
+  CDVCoreGuard dvlock(__FUNCTION__);
+  if (session != std::atomic_load(&s_dvPlaybackSession))
+    return;
+  CSysfsPath native_source{"/sys/module/amdolby_vision/parameters/xbmc_dv_source_native"};
+  if (native_source.Exists())
+    native_source.Set(0u);
+  CLog::Log(LOGINFO, "AMLUtils::{} - HDR10+ conversion replaces the title's Dolby Vision", __FUNCTION__);
+}
+
 void aml_dv_close()
 {
   // Stop the auto-letterbox watcher unconditionally, before the DV_MODE_ON
