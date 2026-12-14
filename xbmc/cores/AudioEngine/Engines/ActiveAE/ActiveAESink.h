@@ -68,6 +68,7 @@ struct StartupRequest
   unsigned int streamId;
   double pts;
   uint64_t earlyGen; //!< early prime key generation when the stream was created
+  bool dtsX{false}; //!< DTS:X, which a sink kept from an earlier stream may not know
 };
 
 struct StartupCommit
@@ -214,8 +215,9 @@ protected:
   // Early prime: codec silence saved by an earlier start carries the passthrough sink from
   // play press until the player configures the stream. A stream with the same codec, rate,
   // channels, DTS period, E-AC-3 repeat and byte order keeps the sink; any other reopens
-  // it. The silence it wrote is credited against the startup prime, which writes only the
-  // rest of the configured length, possibly none; TrueHD gets no credit.
+  // it. The silence it wrote since the device last ran dry is credited against the startup
+  // prime, which writes only the rest of the configured length, possibly none; after a library
+  // default's silence it still writes its minimum. TrueHD gets no credit.
   bool StartEarlyPrime();
   bool WriteEarlyBurst();
   void StopEarlyPrime(const char* reason);

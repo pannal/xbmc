@@ -3064,7 +3064,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream, CSampleBuffer** se
       const auto* first = stream->m_processingBuffers->m_outputSamples.front();
       const double pts = first->timestamp -
           static_cast<double>(first->pkt_start_offset) * 1000 / first->pkt->config.sample_rate;
-      const StartupRequest request{++m_startupEpoch, stream->m_id, pts, stream->m_earlyGen};
+      const StartupRequest request{++m_startupEpoch, stream->m_id, pts, stream->m_earlyGen,
+                                   stream->m_format.m_streamInfo.m_dtsX};
       const bool received = m_sink.m_controlPort.SendOutMessageSync(
           CSinkControlProtocol::STARTUPDELAY, &reply, 2s, &request, sizeof(request));
       bool ready = false;

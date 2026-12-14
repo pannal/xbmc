@@ -88,7 +88,7 @@ struct CAEStreamInfo {
   enum {STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
   int m_type=STREAM_TYPE_TRUEHD;
   unsigned int m_sampleRate=48000, m_channels=8;
-  bool m_hasAtmos=false;
+  bool m_hasAtmos=false, m_dtsX=false;
   unsigned int GetDuration() const {return 20;}
 };
 struct Format {
