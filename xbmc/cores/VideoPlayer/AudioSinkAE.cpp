@@ -232,9 +232,11 @@ double CAudioSinkAE::GetDelay()
 
 void CAudioSinkAE::Flush()
 {
-  m_bAbort = true;
-
   std::unique_lock<CCriticalSection> lock(m_critSection);
+  // Flush runs on the audio thread, the only caller of AddPackets, so no write is
+  // waiting to be woken. A wake left set would be taken by the first write after the
+  // flush, which would then add nothing. Drop any pending one instead.
+  m_bAbort = false;
   if (m_pAudioStream)
   {
     m_pAudioStream->Flush();
