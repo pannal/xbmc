@@ -100,6 +100,8 @@ struct CAMLCodec {
   bool m_repairStartAnchored=true, m_repairCatchup=true;
   bool m_repairStartBehind=true;
   uint32_t m_repairStartVerifyRun=1;
+  uint64_t m_vc1DtsShifted=1;
+  uint32_t m_vc1DtsAlignFrames=1, m_vc1DtsLeadCount=1;
   int vc1SkipClears=0;
   void ClearVc1SkipSlots() { ++vc1SkipClears; }
   bool m_stream_eof=true, m_buffer_level_ready=true, m_no_data_since_reset=false;

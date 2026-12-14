@@ -306,6 +306,12 @@ private:
   // (coreelec.amlogic.vc1_repair_timestamps) - they are not trustworthy, see
   // OpenDecoder.
   bool m_repairTimestamps = false;
+  bool m_vc1HasPts = false;
+  bool m_vc1DtsOnly = false;
+  uint64_t m_vc1DtsShifted = 0;
+  uint32_t m_vc1DtsAlignFrames = 0;
+  std::array<uint64_t, 16> m_vc1DtsLeads{};
+  uint32_t m_vc1DtsLeadCount = 0;
   // VC-1 skipped frames (PTYPE 1111) fed to the decoder and not yet passed by
   // the output. amvdec_vc1 emits no picture for a skipped frame, so its slot
   // must be left empty in the rebuilt chain, and the chain steps over it
