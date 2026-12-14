@@ -4047,13 +4047,19 @@ void CVideoPlayer::FinishSeek(bool trickplay)
 void CVideoPlayer::QueueScanSeek(const CDVDMsgPlayerSeek::CMode& mode)
 {
   // A scan step targets the clock from before any queued user seek, so queued
-  // behind that seek it would undo it. QueueTimeSeek and SeekChapter queue
-  // under the same lock, so their seeks are either seen here or queued behind
-  // the step, which the seek handler then drops. Chapter seeks put directly
-  // from OnAction are not serialized with this check.
+  // behind that seek it would undo it. User time and chapter seeks queue under
+  // the same lock, so they are either seen here or queued behind the step,
+  // which the seek handler then drops.
   std::unique_lock<CCriticalSection> lock(m_StateSection);
   if (!GetVideoSeekQueueState().HasQueuedUserSeek())
     m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+}
+
+void CVideoPlayer::QueueChapterSeek(int chapter)
+{
+  // Serialized with QueueScanSeek; see there.
+  std::unique_lock<CCriticalSection> lock(m_StateSection);
+  m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(chapter));
 }
 
 void CVideoPlayer::QueueRewindResync(bool backward)
@@ -7260,7 +7266,7 @@ bool CVideoPlayer::OnAction(const CAction &action)
     case ACTION_NEXT_ITEM:
       if (GetChapter() > 0 && GetChapter() < GetChapterCount())
       {
-        m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(GetChapter() + 1));
+        QueueChapterSeek(GetChapter() + 1);
         m_processInfo->SeekFinished(0);
         return true;
       }
@@ -7271,7 +7277,7 @@ bool CVideoPlayer::OnAction(const CAction &action)
     case ACTION_PREV_ITEM:
       if (GetChapter() > 0)
       {
-        m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(GetPreviousChapter()));
+        QueueChapterSeek(GetPreviousChapter());
         m_processInfo->SeekFinished(0);
         return true;
       }
