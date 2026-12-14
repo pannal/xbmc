@@ -30,6 +30,7 @@
 #include "utils/AMLUtils.h"
 #endif
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 
@@ -2689,7 +2690,23 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
       CLog::Log(LOGDEBUG, LOGAUDIO, "ActiveAE::SyncStream - skip frames:{:d} error {:.0f}ms", framesToSkip, error);
     }
 
-    if (fabs(error) < 30)
+    // A fixed 30 ms gate ends acquisition up to 30 ms out, on the side the
+    // start came from (audio early when playback starts, late after a seek
+    // while paused). SYNC_INSYNC only re-acquires beyond 100 ms, and without
+    // resampling nothing trims the rest, so the offset lasts the whole session.
+    // Passthrough corrects in pause bursts sized in whole milliseconds and in
+    // frame skips triggered past half a frame, so finish within half a frame.
+    // PCM corrects to the sample, so finish within 5 ms unless resampling takes
+    // over. TrueHD keeps its tuned gate and startup pauses below, and
+    // transcoding keeps the 30 ms gate.
+    double acquiredThreshold = 30.0;
+    if (m_mode == MODE_RAW && !isTrueHDPassthrough)
+      acquiredThreshold =
+          std::min(30.0, stream->m_format.m_streamInfo.GetDuration() / 2 + 0.5);
+    else if (m_mode == MODE_PCM && !stream->m_resampleMode)
+      acquiredThreshold = 5.0;
+
+    if (fabs(error) < acquiredThreshold)
     {
       // Finish acquisition in this iteration. Extending SYNC_ADJUST risks
       // picking up a new average or inserting silence after content starts.
@@ -2737,7 +2754,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
         stream->m_resampleIntegral = 0;
         stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
         CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - average error {:f} below threshold of {:f}",
-                  error, 30.0);
+                  error, acquiredThreshold);
       }
     }
 
