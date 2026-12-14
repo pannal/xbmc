@@ -1004,12 +1004,37 @@ bool CActiveAESink::WriteEarlyBurst()
     Endian_Swap16_buf(reinterpret_cast<uint16_t*>(packed), reinterpret_cast<uint16_t*>(packed),
                       bytes / 2);
   const unsigned int total = bytes / m_sinkFormat.m_frameSize;
+  if (m_earlyFrames > 0)
+  {
+    AEDelayStatus status;
+    m_sink->GetDelay(status);
+    if (status.delay <= 0)
+    {
+      // The device ran dry and restarts with this burst, so the receiver may have lost the
+      // stream: only the silence written from here on counts against the prime.
+      CLog::Log(LOGWARNING, "ActiveAESink - early prime ran dry after {} ms, credit restarts",
+                m_earlyFrames * 1000 / std::max(1u, m_sinkFormat.m_sampleRate));
+      m_earlyFrames = 0;
+    }
+  }
   unsigned int offset = 0;
+  unsigned int credited = 0;
   int retry = 0;
   while (offset < total)
   {
     const unsigned int n = std::min(total - offset, m_sinkFormat.m_frames);
     const unsigned int w = m_sink->AddPackets(&packed, n, offset);
+    if (w < n)
+    {
+      // A short write means the sink recovered the device from an underrun, so nothing
+      // written before it is known to have reached the receiver.
+      if (m_earlyFrames > 0 || credited > 0)
+        CLog::Log(LOGWARNING, "ActiveAESink - early prime ran dry during a burst, credit restarts");
+      m_earlyFrames = 0;
+      credited = 0;
+    }
+    else
+      credited += w;
     if (w > n || (w == 0 && ++retry > 4))
     {
       CLog::Log(LOGERROR, "ActiveAESink - early prime write failed");
@@ -1028,7 +1053,7 @@ bool CActiveAESink::WriteEarlyBurst()
   }
   m_packer->Reset();
   m_queuedAudio.OnSilenceWrite();
-  m_earlyFrames += total;
+  m_earlyFrames += credited;
   return true;
 }
 
@@ -1467,6 +1492,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             m_startupHold = true;
             g_startupPrimePending = true;
             m_startupRequest = *reinterpret_cast<const StartupRequest*>(msg->data);
+            // The format comparison ignores DTS:X, so a sink kept from another stream can
+            // carry the other stream's flag; the prime length follows this stream's.
+            m_sinkFormat.m_streamInfo.m_dtsX = m_startupRequest.dtsX;
             m_startupDeadline.Set(2s);
             m_state = S_TOP_CONFIGURED_PRIMED;
             m_extTimeout = m_startupDeadline.GetTimeLeft();
@@ -2260,18 +2288,39 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
     }
     if (m_earlyCreditMs > 0)
     {
+      AEDelayStatus status;
+      m_sink->GetDelay(status);
+      if (status.delay <= 0)
+      {
+        // The device ran dry between the handoff and this prime: the credited silence is gone.
+        CLog::Log(LOGWARNING, "ActiveAESink - early prime ran dry before the prime, {} ms credit dropped",
+                  m_earlyCreditMs);
+        m_earlyCreditMs = 0;
+      }
+    }
+    unsigned int primeMs = codecMs;
+    if (m_earlyCreditMs > 0)
+    {
       // Every frame the early prime wrote plays before the prime's: the frames still queued in
       // the device play out first. So the prime writes only the rest of the configured length,
-      // and the receiver hears exactly that much silence ahead of the content.
-      codecMs = codecMs > m_earlyCreditMs ? codecMs - m_earlyCreditMs : 0u;
-      CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms early prime", codecMs,
-                m_earlyCreditMs);
+      // and the receiver hears exactly that much silence ahead of the content. Silence from
+      // another file (a library default) can differ from the content in bitrate or layout, so
+      // the prime then still writes its minimum in the content's own format.
+      const bool ownSilence = GetEarlyCacheState() == EarlyCache::FRESH;
+      primeMs = AEStartupPrime::RemainingPrimeMs(codecMs, m_earlyCreditMs, !ownSilence);
+      CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms early prime{}", primeMs,
+                m_earlyCreditMs, ownSilence ? "" : " of other silence");
       m_earlyCreditMs = 0;
     }
+    // The silence covers the full length: the device can still run dry while it is prepared,
+    // and then the credit is dropped. TrueHD silence is retimed to end at the content, so it
+    // only covers what is written.
+    if (m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+      codecMs = primeMs;
     // The early prime cache is refreshed from this prime's silence, unless the early prime
     // already played this item's current file; a type with no prime of its own still makes
     // a second of silence for it.
-    unsigned int genMs = codecMs;
+    unsigned int genMs = primeMs > 0 ? codecMs : 0;
     if (genMs == 0 && GetEarlyCacheState() == EarlyCache::SAVE)
       genMs = 1000;
     const unsigned int contentRate = m_sinkFormat.m_streamInfo.m_sampleRate;
@@ -2329,11 +2378,24 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
     const double encodeMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - codecStart)
             .count();
-    if (codecMs > 0 && silence.empty())
+    if (primeMs > 0 && silence.empty())
       CLog::Log(LOGWARNING, "ActiveAESink - startup codec silence epoch={} unavailable source={}",
                 m_startupRequest.epoch, source);
-    if (!silence.empty() && codecMs > 0)
+    if (!silence.empty() && primeMs > 0)
     {
+      const uint64_t fullFrames = AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, codecMs);
+      uint64_t maxFrames = AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, primeMs);
+      if (maxFrames < fullFrames)
+      {
+        AEDelayStatus status;
+        m_sink->GetDelay(status);
+        if (status.delay <= 0)
+        {
+          CLog::Log(LOGWARNING, "ActiveAESink - early prime ran dry while the prime was prepared, "
+                                "credit dropped");
+          maxFrames = fullFrames;
+        }
+      }
       auto prepareBurst = [this, &silence](size_t i) -> unsigned int
       {
         m_packer->Reset();
@@ -2350,7 +2412,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
                             bytes / 2);
         return bytes / m_sinkFormat.m_frameSize;
       };
-      auto writeBurst = [this](unsigned int offset, unsigned int remaining) -> unsigned int
+      auto writeBurst = [this, &maxFrames, fullFrames](unsigned int offset, unsigned int remaining) -> unsigned int
       {
         uint8_t* packed = m_packer->GetBuffer();
         const unsigned int n = std::min(remaining, m_sinkFormat.m_frames);
@@ -2359,6 +2421,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
           const unsigned int w = m_sink->AddPackets(&packed, n, offset);
           if (w > n)
             return 0;
+          if (w < n && maxFrames < fullFrames)
+          {
+            // A short write means the device ran dry and was recovered: the credited silence
+            // is gone, so the prime writes its full length.
+            CLog::Log(LOGWARNING, "ActiveAESink - device ran dry during the startup prime, "
+                                  "credit dropped");
+            maxFrames = fullFrames;
+          }
           if (w > 0 || retry >= 4)
             return w;
           CThread::Sleep(
@@ -2366,7 +2436,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
         }
       };
       const auto result = AEStartupPrime::WritePrimeBursts(
-          silence.size(), AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, codecMs), primeCancelled,
+          silence.size(), maxFrames, primeCancelled,
           prepareBurst, writeBurst);
       size_t bytes = 0;
       for (size_t i = 0; i < result.codecFrames; ++i)
