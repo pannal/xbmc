@@ -80,6 +80,7 @@ struct SStartMsg
   double cachetotal;
   // Video: the active-area selection of the stream whose picture started.
   std::shared_ptr<const void> subtitleProbeSource;
+  bool lateVideoPts{false};
 };
 
 struct SStateMsg

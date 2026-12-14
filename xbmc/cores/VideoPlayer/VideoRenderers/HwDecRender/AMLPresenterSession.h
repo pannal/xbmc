@@ -142,9 +142,9 @@ public:
       timing.frameAdvance = frameAdvance && frameAdvance();
       if (m_realtime)
       {
-        timing.latency += m_lagCorrection.load();
+        timing.latency += queue->LiveShift();
         if (!timing.paused)
-          ScheduleLagMeasure(timing.speed);
+          ScheduleLagMeasure(timing.speed, timing.clock);
       }
       double speed, refresh;
       int missed;
@@ -173,6 +173,13 @@ public:
                 "p3i-lipsync: dropped {} frame(s) for {:.1f} ms requested (queue {}), next "
                 "pts={:.3f}",
                 dropped, requested / 1000.0, depth, nextPts / DVD_TIME_BASE);
+    };
+    hooks.liveHeld = [](double heldUs, double newShiftUs, size_t depth, double nextPts)
+    {
+      CLog::Log(LOGINFO,
+                "p3i-lipsync: held 1 refresh ({:.1f} ms), shift now {:.1f} ms (queue {}), next "
+                "pts={:.3f}",
+                heldUs / 1000.0, newShiftUs / 1000.0, depth, nextPts / DVD_TIME_BASE);
     };
     queue = std::make_unique<CAMLPresenter>(capacity, std::move(hooks));
     queue->Restore(std::move(current), std::move(queued), previousPts);
@@ -213,13 +220,13 @@ public:
     // afresh: no correction, no pending drop, first measurement 8 s from now.
     std::lock_guard<std::mutex> lock(m_lagMutex);
     ++m_lagGeneration;
-    m_lagCorrection = 0;
     m_lagApplied = false;
     m_lagReset = true;
     m_lagFollowUp = -1;
     m_lagStep = 0;
+    m_lagStepBase = 0;
     m_lagFailedSteps = 0;
-    queue->RequestDrop(0);
+    queue->ResetLiveShift();
     CLog::Log(LOGINFO, "p3i-lipsync: stream {} live, correction reset",
               realtime ? "is" : "is no longer");
   }
@@ -296,11 +303,15 @@ private:
   // late, so the matching whole frames are dropped at the same time.
   using SteadyClock = std::chrono::steady_clock;
   static constexpr double LAG_UPDATE_THRESHOLD_MS = 10;
+  static constexpr double LAG_QUANTUM_MARGIN_MS = 1.5; // measurement noise allowance
   static constexpr double LAG_HOLD_MAX_MS = 25; // above this, a held direction is retried
   static constexpr double LAG_MIN_CORRECTION_MS = -150;
   static constexpr double LAG_MAX_CORRECTION_MS = 300;
+  // ErrorAdjust steps the clock by a whole refresh or frame (20-40 ms); normal
+  // tick-to-tick jitter is well under a millisecond.
+  static constexpr double CLOCK_STEP_THRESHOLD_US = 10000;
   std::atomic_bool m_realtime{false};
-  std::atomic<double> m_lagCorrection{0}; // DVD time units
+  // Applied live shift is owned by CAMLPresenter::LiveShift().
   std::atomic_bool m_lagRunning{false}, m_lagStop{false}, m_lagApplied{false}, m_lagReset{false};
   std::atomic<uint64_t> m_lagGeneration{0};
   std::atomic_bool m_fullscreen{true}, m_viewChanged{false};
@@ -309,21 +320,45 @@ private:
   std::thread m_lagThread;
   SteadyClock::time_point m_lagNext{}; // worker-owned
   uint64_t m_seenCadence{0};           // worker-owned
+  double m_lastClock{0};               // worker-owned, clock at the previous tick
+  SteadyClock::time_point m_lastClockAt{}; // worker-owned
   std::atomic<int> m_lagFollowUp{-1};  // seconds to the next measurement, from the helper
   // Helper-owned, under m_lagMutex: the last step (signed), checked by the next
   // measurement, failed steps in one direction, and the view and picture
   // cadence they were made in.
-  double m_lagStep{0};
+  double m_lagStep{0}, m_lagStepBase{0};
   int m_lagFailedSteps{0}, m_lagFailedSign{0};
   uint64_t m_lagContextView{0}, m_lagContextCadence{0};
 
-  void ScheduleLagMeasure(double speed) // presenter worker
+public:
+  // Error (ms) worth correcting once a correction is in. Steps are whole display
+  // refreshes, so an error of half a refresh or less cannot be improved: a step
+  // would land as far out on the other side and the next check would step back
+  // (+10.5 -> -9.5 -> +10.5 ms at 50 Hz, a visible hold or drop every 5 s).
+  static double UpdateThresholdMs(double refreshHz)
+  {
+    const double half = refreshHz > 0 ? 500.0 / refreshHz : 0;
+    return std::max(LAG_UPDATE_THRESHOLD_MS, half + LAG_QUANTUM_MARGIN_MS);
+  }
+
+  // How far the clock moved beyond the time that passed (DVD time units), or 0
+  // when the previous sample is unknown or too old to compare (pause, stall).
+  static double ClockStep(double lastClock, double clock, double elapsedUs, double speed)
+  {
+    if (elapsedUs <= 0 || elapsedUs > 1000000)
+      return 0;
+    return clock - (lastClock + elapsedUs * speed);
+  }
+
+private:
+  void ScheduleLagMeasure(double speed, double clock) // presenter worker
   {
     const auto now = SteadyClock::now();
     if (m_lagReset.exchange(false))
     {
       m_lagNext = {};
       m_seenCadence = queue->CadenceGeneration();
+      m_lastClockAt = {};
     }
     if (m_lagNext == SteadyClock::time_point{})
       m_lagNext = now + std::chrono::seconds(8);
@@ -337,7 +372,21 @@ private:
     const uint64_t cadence = queue->CadenceGeneration();
     const bool cadenceChanged = cadence != m_seenCadence;
     m_seenCadence = cadence;
-    if ((viewChanged || cadenceChanged) && m_fullscreen && m_lagApplied)
+    // To keep audio in sync, Kodi steps the clock by a refresh (ErrorAdjust)
+    // when audio drifts too far; the picture does not move with it, so the
+    // display lag jumps by the step. Re-measure soon instead of up to 30 s later.
+    const double step =
+        m_lastClockAt == SteadyClock::time_point{}
+            ? 0
+            : ClockStep(m_lastClock, clock,
+                        std::chrono::duration<double, std::micro>(now - m_lastClockAt).count(),
+                        speed);
+    m_lastClock = clock;
+    m_lastClockAt = now;
+    const bool clockStepped = std::abs(step) > CLOCK_STEP_THRESHOLD_US;
+    if (clockStepped)
+      CLog::Log(LOGDEBUG, "p3i-lipsync: clock stepped {:+.1f} ms", step / 1000.0);
+    if ((viewChanged || cadenceChanged || clockStepped) && m_fullscreen && m_lagApplied)
       m_lagNext = std::min(m_lagNext, now + std::chrono::seconds(4));
     if (m_lagRunning || now < m_lagNext)
       return;
@@ -406,7 +455,9 @@ private:
       uint32_t vpts;
       if (ReadDisplayedVpts(vpts))
       {
-        const double clock = m_clock.GetClock();
+        // ActiveAE syncs audio to GetClock() + GetVsyncAdjust(); include it so
+        // the random vsync phase cancels out instead of biasing live sync early.
+        const double clock = m_clock.GetClock() + m_clock.GetVsyncAdjust();
         if (std::abs(m_clock.GetClockSpeed() - 1.0) > 0.01 || !m_fullscreen ||
             view != m_viewGeneration || cadence != queue->CadenceGeneration())
         {
@@ -430,10 +481,11 @@ private:
       std::sort(lags.begin(), lags.end());
       const double median = lags[lags.size() / 2];
       const double iqr = lags[lags.size() * 3 / 4] - lags[lags.size() / 4];
-      double stockLatency;
+      double stockLatency, refresh;
       {
         std::lock_guard<std::mutex> lock(m_mutex);
         stockLatency = m_latency; // latency tweaks and the user audio offset
+        refresh = m_refresh;
       }
       // Intended: pts on screen at clock + stock latency, i.e. lag = -stockLatency.
       const double error = median + stockLatency;
@@ -462,35 +514,55 @@ private:
         m_lagContextView = view;
         m_lagContextCadence = cadence;
         m_lagStep = 0;
+        m_lagStepBase = 0;
         m_lagFailedSteps = 0;
       }
-      const double before = m_lagCorrection.load();
+      const double minShift = DVD_MSEC_TO_TIME(LAG_MIN_CORRECTION_MS);
+      const double maxShift = DVD_MSEC_TO_TIME(LAG_MAX_CORRECTION_MS);
+      const double before = queue->LiveShift();
+      const double actualStep = m_lagStep != 0 ? before - m_lagStepBase : 0;
+      const double expectedResidual = m_lagStep - actualStep;
+      const double residualDelta = error - expectedResidual;
       const bool usable = std::abs(median) < DVD_MSEC_TO_TIME(500) && iqr < DVD_MSEC_TO_TIME(15);
-      double after = before;
+      double requested = 0;
       const char* note = "";
       if (!usable)
         followUp = 5;
-      else if (m_lagStep != 0 && (m_lagStep > 0 ? error > m_lagStep / 2 : error < m_lagStep / 2))
+      else if (m_lagStep != 0 && actualStep == 0)
       {
-        // The last step did not reach the screen (a step smaller than the frame
-        // rounding can move nothing): undo it rather than stack latency the
-        // picture never follows.
-        after = std::clamp(before - m_lagStep, DVD_MSEC_TO_TIME(LAG_MIN_CORRECTION_MS),
-                           DVD_MSEC_TO_TIME(LAG_MAX_CORRECTION_MS));
-        m_lagCorrection = after;
+        // Requested shift was below a frame/refresh quantum or queue-blocked,
+        // so LiveShift() did not move: count it as a failed step in that
+        // direction (nothing to undo) so we don't retry every 3 s forever.
         const int sign = m_lagStep > 0 ? 1 : -1;
         m_lagFailedSteps = sign == m_lagFailedSign ? m_lagFailedSteps + 1 : 1;
         m_lagFailedSign = sign;
         m_lagStep = 0;
+        m_lagStepBase = before;
+        followUp = 5;
+        note = ", last step was not applied";
+      }
+      else if (actualStep != 0 &&
+               (actualStep > 0 ? residualDelta > actualStep / 2 : residualDelta < actualStep / 2))
+      {
+        // The last step that actually dropped/held did not reach the screen:
+        // request the exact inverse shift so presenter state stays exact.
+        requested = -actualStep;
+        queue->RequestShift(requested, minShift, maxShift);
+        const int sign = actualStep > 0 ? 1 : -1;
+        m_lagFailedSteps = sign == m_lagFailedSign ? m_lagFailedSteps + 1 : 1;
+        m_lagFailedSign = sign;
+        m_lagStep = 0;
+        m_lagStepBase = before;
         followUp = 5;
         note = ", last step did not reach the screen, undone";
       }
       else
       {
-        if (m_lagStep > 0)
+        if (actualStep != 0)
           m_lagFailedSteps = 0; // it landed
         m_lagStep = 0;
-        bool apply = !m_lagApplied || std::abs(error) >= DVD_MSEC_TO_TIME(LAG_UPDATE_THRESHOLD_MS);
+        m_lagStepBase = before;
+        bool apply = !m_lagApplied || std::abs(error) > DVD_MSEC_TO_TIME(UpdateThresholdMs(refresh));
         // Hold only sub-frame errors: a step that small may never reach the screen.
         // A larger error (the kernel delay moved again) is always corrected.
         if (apply && m_lagFailedSteps >= 2 && (error > 0 ? 1 : -1) == m_lagFailedSign &&
@@ -501,24 +573,23 @@ private:
         }
         if (apply)
         {
-          after = std::clamp(before + error, DVD_MSEC_TO_TIME(LAG_MIN_CORRECTION_MS),
-                             DVD_MSEC_TO_TIME(LAG_MAX_CORRECTION_MS));
-          m_lagCorrection = after;
+          const double target = std::clamp(before + error, minShift, maxShift);
+          requested = target - before;
           m_lagApplied = true;
-          if (after > before)
-            queue->RequestDrop(after - before);
-          if (after != before)
+          if (requested != 0)
           {
-            m_lagStep = after - before;
+            queue->RequestShift(requested, minShift, maxShift);
+            m_lagStepBase = before;
+            m_lagStep = requested;
             followUp = 3; // check it landed
           }
         }
       }
       CLog::Log(LOGINFO,
                 "p3i-lipsync: display lag {:.1f} ms vs intended {:.1f} ms (n={} iqr={:.1f} ms), "
-                "correction {:.1f} -> {:.1f} ms{}",
+                "shift {:.1f} ms, requesting {:+.1f} ms{}",
                 median / 1000.0, -stockLatency / 1000.0, lags.size(), iqr / 1000.0,
-                before / 1000.0, after / 1000.0, note);
+                before / 1000.0, requested / 1000.0, note);
       m_lagFollowUp = followUp;
     }
     else if (!m_lagStop)

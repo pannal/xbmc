@@ -78,7 +78,7 @@ namespace PLAYBACK_DIAGNOSTICS { inline int64_t NowUs() { return 0; } }
 struct Event { void Set() {} void Reset() {} bool Wait(std::chrono::milliseconds) { return false; } };
 struct CDVDMsg {
   enum Message { DEMUXER_PACKET, GENERAL_RESYNC, GENERAL_PAUSE, GENERAL_RESET,
-    GENERAL_FLUSH, GENERAL_SYNCHRONIZE, GENERAL_STREAMCHANGE, VIDEO_DRAIN,
+    GENERAL_FLUSH, GENERAL_SYNCHRONIZE, GENERAL_STREAMCHANGE, VIDEO_DRAIN, VIDEO_RESYNC_NO_PTS,
     PLAYER_STARTED, PLAYER_REQUEST_STATE, PLAYER_REPORT_STATE,
     PLAYER_ABORT, PLAYER_SEEK, PLAYER_VIDEO_RECOVERY, PLAYER_VIDEO_RECOVERY_SEEK, GENERAL_EOF, NONE };
   explicit CDVDMsg(Message type): type(type) {}
@@ -171,6 +171,7 @@ struct CVideoPlayerVideo {
     struct Counter { void Add(int64_t) {} } lifecycle, input;
     uint64_t modes=0, messagesTimedOut=0, inputEmpty=0;
   } m_diagnostics;
+  bool m_waitForDiscPts=false;
   void LogSyncTransition(const char*, double) {}
   std::atomic<uint64_t> m_syncRequest{0}; uint64_t m_syncEpoch=0;
   uint64_t GetSyncEpoch() const { return m_syncRequest.load(); }
@@ -201,6 +202,7 @@ struct CVideoPlayerVideo {
   // This fixture models non-MPEG playback; cadence has its own regression suite.
   void ResetMPEG2Cadence() {}
   void Step() {
+    [[maybe_unused]] int vfmtCheckCount=0;
     [[maybe_unused]] double pts=17;
     [[maybe_unused]] double frametime=DVD_TIME_BASE/m_fFrameRate;
     for(int once=0; once<1; ++once) {
@@ -215,7 +217,7 @@ struct CVideoPlayerVideo {
       if(pMsg->IsType(CDVDMsg::GENERAL_RESET)) { @RESET@ }
       else if(pMsg->IsType(CDVDMsg::GENERAL_FLUSH)) { @FLUSH_HANDLER@ }
       else if(pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE)) { @REQUEST_STATE@ }
-      else if(pMsg->IsType(CDVDMsg::GENERAL_RESYNC)) ++resyncs;
+      @RESYNC_HANDLER@
       else if(pMsg->IsType(CDVDMsg::GENERAL_PAUSE)) ++pauses;
       else if(pMsg->IsType(CDVDMsg::GENERAL_SYNCHRONIZE)) ++synchronizes;
       else if(pMsg->IsType(CDVDMsg::DEMUXER_PACKET)) {
@@ -230,7 +232,8 @@ struct CVideoPlayerVideo {
   std::optional<uint64_t> m_pendingNoOutputRecovery;
   uint64_t m_pendingNoOutputEpoch=0; bool m_bStop=false;
   int m_speed=DVD_PLAYSPEED_NORMAL; bool m_paused=false;
-  struct {float GetNewSpeed() const {return speed;} float speed=1;bool advance=false;bool IsFrameAdvance() const{return advance;}} m_processInfo;
+  struct {float GetNewSpeed() const {return speed;} float speed=1;bool advance=false;bool IsFrameAdvance() const{return advance;}
+          bool IsVideoHwDecoder() const {return true;}} m_processInfo;
   std::function<void()> beforeDispatch;
   void SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg,int priority=0){@SEND_BACK@}
   void PublishNoOutputRecovery();
@@ -292,6 +295,7 @@ struct CCurrentStream {
 struct IPlayerCallback { int starts=0; void OnAVStarted(int) {++starts;} };
 using CFileItem=int;
 struct Parent {
+  static constexpr int DVDSTREAM_TYPE_BLURAY=1;
   explicit Parent(CVideoPlayerVideo& video):m_VideoPlayerVideo(&video) {}
   struct Audio {
     uint64_t epoch=0; bool accepts=true; int level=20;
@@ -312,7 +316,7 @@ struct Parent {
   CCurrentStream m_CurrentAudio,m_CurrentVideo,m_CurrentSubtitle,m_CurrentTeletext,m_CurrentRadioRDS,m_CurrentAudioID3;
   Audio* m_VideoPlayerAudio=&audio;
   ProcessInfo* m_processInfo=&info;
-  struct Input {bool realtime=false; bool IsRealtime() const {return realtime;} } input;
+  struct Input {bool realtime=false,bluray=false; bool IsRealtime() const {return realtime;} bool IsStreamType(int) const {return bluray;} } input;
   Input* m_pInputStream=&input;
   struct Demux {int speed=0; void SetSpeed(int v) {speed=v;} } demux;
   Demux* m_pDemuxer=&demux; bool m_pSubtitleDemuxer=false;
@@ -482,7 +486,7 @@ static void continuation() {
   assert(video.IsFlushPending() && buffer.releases==0 && video.m_packets.size()==2);
   assert(video.m_renderManager.discards==0 && video.frameRateResets==0);
   video.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(7),10);
-  video.SendMessage(message(CDVDMsg::GENERAL_RESYNC),1);
+  video.SendMessage(std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC,0.),1);
   video.SendMessage(message(CDVDMsg::GENERAL_PAUSE),1);
   video.SendMessage(message(CDVDMsg::GENERAL_SYNCHRONIZE),1);
   video.Step(); video.Step(); video.Step();
@@ -739,6 +743,46 @@ static void replacement_hdr() {
     parent.m_rendererRetirement->status = CRenderLifecycle::Status::CANCELLED;
     assert(!parent.ContinueParentLifecycle() && parent.replacements == 1);
     assert(v.hdrType == next && v.doviStreamInfo.dovi.dv_profile == profile);
+  }
+}
+static void late_disc_clock() {
+  for(int scenario=0;scenario<8;++scenario) {
+    CVideoPlayerVideo video; Parent parent(video);
+    parent.input.bluray=scenario!=1;
+    parent.m_CurrentAudio.id=-1;
+    parent.m_CurrentVideo.packets=8;
+    start(parent,VideoPlayer_VIDEO,video.GetSyncEpoch(),DVD_NOPTS_VALUE);
+    parent.HandleMessages();
+    parent.SynchronizeStreams(false); assert(!parent.m_clock.anchors);
+    parent.m_syncStartPtsWait=std::chrono::steady_clock::now()-3s;
+    parent.SynchronizeStreams(false);
+    assert(parent.m_clock.anchors==1 && parent.m_clock.value==0);
+    if(scenario==1) {
+      assert(video.m_messageQueue.GetPacketCount(CDVDMsg::GENERAL_RESYNC)==1);
+      video.m_waitForDiscPts=true;
+      video.Step();
+      assert(!video.m_waitForDiscPts);
+      continue;
+    }
+    assert(video.m_messageQueue.GetPacketCount(CDVDMsg::VIDEO_RESYNC_NO_PTS)==1);
+    video.Step();
+    assert(video.m_waitForDiscPts && video.m_syncState==IDVDStreamPlayer::SYNC_INSYNC);
+    SStartMsg picture{};
+    picture.lateVideoPts=true; picture.player=VideoPlayer_VIDEO;
+    picture.epoch=video.GetSyncEpoch(); picture.timestamp=600041708; picture.cachetotal=100000;
+    if(scenario==2) ++picture.epoch;
+    if(scenario==3) parent.m_CurrentAudio.starttime=900000;
+    if(scenario==4) picture.subtitleProbeSource=std::make_shared<int>(1);
+    if(scenario==5) picture.timestamp=41708;
+    if(scenario==6) parent.m_playSpeed=DVD_PLAYSPEED_PAUSE;
+    if(scenario==7) parent.m_bAbortRequest=true;
+    for(int repeat=0;repeat<2;++repeat) {
+      parent.queue.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED,picture));
+      parent.HandleMessages(); parent.SynchronizeStreams(false);
+      assert(parent.m_clock.anchors==(scenario==0||scenario==6?2:1));
+      assert(parent.m_clock.value==(scenario==0?599941708:scenario==6?600041708:0));
+      assert(parent.m_callback.starts==1 && parent.m_CurrentVideo.syncState==IDVDStreamPlayer::SYNC_INSYNC);
+    }
   }
 }
 static void stale_and_clock_policy() {
@@ -1002,7 +1046,7 @@ void paused_input() {
 int main() {
   paused_input(); startup_timeout_wait(); timeout_recovery(); subtitle_geometry_intent();
   audio_seek_eof(); queues(); continuation(); multiple_flushes(); failed_lifecycle();
-  cancelled_session(); parent_wait(); nested_and_renderer(); replacement_hdr(); stale_and_clock_policy();
+  cancelled_session(); parent_wait(); nested_and_renderer(); replacement_hdr(); stale_and_clock_policy(); late_disc_clock();
   replacement_waits_for_new_video();
   audio_resync_after_startup_eof(false);
   audio_resync_after_startup_eof(true);
@@ -1104,6 +1148,7 @@ def harness(root=ROOT):
         '@FLUSH_MESSAGE@': block(messages, 'class CDVDMsgVideoFlush') + ';',
         '@IS_PENDING@': body(video, 'bool CVideoPlayerVideo::IsFlushPending() const'),
         '@SELECTION@': selection,
+        '@RESYNC_HANDLER@': block(video, 'else if (pMsg->IsType(CDVDMsg::GENERAL_RESYNC)').replace('{', '{ ++resyncs;', 1),
         '@PRIORITY@': video[video.index('    if (m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC)', video.index('void CVideoPlayerVideo::Process()')):video.index('    const auto lifecycleStart =')],
         '@CAN_OUTPUT@': body(video,'bool CVideoPlayerVideo::CanOutputPicture() const'),
         '@PAUSE_ADMISSION@': block(body(video,'else if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))'),'if (!CanOutputPicture())'),
@@ -1181,6 +1226,7 @@ def main():
             mutants.update({
                 'accept-stale-start': ('msg.epoch != m_VideoPlayerVideo->GetSyncEpoch()', 'false'),
                 'skip-renderer-retirement': ('status == CRenderLifecycle::Status::PENDING || status == CRenderLifecycle::Status::EXECUTING', 'false'),
+                'ignore-late-disc-pts': ('if (clock - m_clock.GetClock() > DVD_TIME_BASE)', 'if (false)'),
                 'anchor-while-pending': ('!m_pInputStream || ParentLifecyclePending() ||', '!m_pInputStream ||'),
                 'lose-current-start': ('if (m_pendingFlush->streams)\n      SetCaching', 'm_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_STARTING;\n    if (m_pendingFlush->streams)\n      SetCaching'),
             })

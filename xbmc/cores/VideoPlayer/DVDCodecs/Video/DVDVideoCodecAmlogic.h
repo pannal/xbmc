@@ -18,6 +18,7 @@
 #include "utils/BitstreamConverter.h"
 
 #include <atomic>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,8 +31,6 @@ class CBitstreamParser;
 class CBitstreamConverter;
 
 class CDVDVideoCodecAmlogic;
-
-typedef std::tuple<uint8_t*, uint32_t, bool, double> DLDemuxPacket; // data, size, isEL, pts
 
 class CAMLVideoBuffer : public CVideoBuffer
 {
@@ -170,6 +169,8 @@ private:
     uint8_t* data;
     uint32_t size;
     bool dualLayer;
+    double dts;
+    double pts;
   };
   std::optional<PendingInput> m_pendingInput;
   bool m_inputPauseAllowed{false};
@@ -183,8 +184,20 @@ private:
   std::shared_ptr<CAMLVideoBufferPool> m_videoBufferPool;
   static std::atomic<bool> m_InstanceGuard;
 
-  std::list<DLDemuxPacket> m_packages;
-  int m_el_starvation_count = 0;
+  struct LayerPacket
+  {
+    uint8_t* data;
+    uint32_t size;
+    bool enhancement;
+    double pairDts;
+    double dts;
+    double pts;
+    double pairPts{DVD_NOPTS_VALUE};
+  };
+  std::list<LayerPacket> m_packages;
+  size_t m_packagesBytes{0};
+  void PopLayer();
+  bool ConvertLayers(const DemuxPacket& packet, double& dts, double& pts);
 
   std::atomic<StreamHdrType> m_originalSourceHdrType{StreamHdrType::HDR_TYPE_NONE};
   std::atomic<int> m_appendCMv40ModeSetting{static_cast<int>(DOVICMv40Mode::CMV40_NONE)};

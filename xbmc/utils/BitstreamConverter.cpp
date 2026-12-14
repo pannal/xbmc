@@ -495,7 +495,8 @@ inline void PopulateDoviRpuInfo(DoviRpuOpaque* opaque,
     DOVIStreamInfo doviStreamInfo;
     const DoviRpuDataHeader* header = dovi_rpu_get_header(opaque);
     doviElType = DOVIELType::TYPE_NONE;
-    aml_dv_send_profile(header->guessed_profile);
+    if (header)
+      aml_dv_send_profile(header->guessed_profile);
 
     if (header && ((header->guessed_profile == 4) || (header->guessed_profile == 7)) &&
         header->el_type)
@@ -1593,7 +1594,9 @@ void CBitstreamConverter::ProcessDoViRpuWrap(uint8_t *nal_buf, int32_t nal_size,
   poutbuf_size = static_cast<uint32_t>(int_poutbuf_size);
 }
 
-void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uint8_t **poutbuf, int *poutbuf_size, double pts) {
+void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uint8_t **poutbuf,
+                                        int *poutbuf_size, double pts, bool missingEl)
+{
 
 #ifdef HAVE_LIBDOVI
   const DoviData* rpuData = nullptr;
@@ -1601,7 +1604,8 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
   bool appended = false;
 
   // Cache: if input NAL matches previous frame, skip all parsing
-  if (!m_first_frame && CachedRpuInputMatches(m_cached_dovi_rpu_in_nal, nal_buf, nal_size))
+  if (!m_first_frame && missingEl == m_cachedMissingEl &&
+      CachedRpuInputMatches(m_cached_dovi_rpu_in_nal, nal_buf, nal_size))
   {
     m_cached_dovi_frame_metadata.pts = pts;
     m_dataCacheCore.SetVideoDoViFrameMetadata(m_cached_dovi_frame_metadata);
@@ -1612,6 +1616,7 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
   else
   {
     m_cached_dovi_rpu_in_nal.assign(nal_buf, nal_buf + nal_size);
+    m_cachedMissingEl = missingEl;
 
     // Single parse
     DoviRpuOpaque* opaque = dovi_parse_unspec62_nalu(nal_buf, nal_size);
@@ -1727,6 +1732,25 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
         CLog::Log(LOGINFO, "CBitstreamConverter::ProcessDoViRpu - CMv4.0 stripped to CMv2.9");
     }
 
+    // Repair only this picture's composer metadata. Keep the source hints and
+    // decoder in FEL stream mode so a later EL is always usable. Do this after
+    // CM edits and metadata publication, reusing the already parsed RPU.
+    if (missingEl && header && header->guessed_profile == 7 && header->el_type &&
+        StringUtils::EqualsNoCase(header->el_type, "FEL"))
+    {
+      if (dovi_convert_rpu_with_mode(opaque, DOVIMode::MODE_TOMEL) >= 0)
+        rpuData = dovi_write_unspec62_nalu(opaque);
+      if (rpuData)
+      {
+        nal_buf = const_cast<uint8_t*>(rpuData->data);
+        nal_size = static_cast<int32_t>(rpuData->len);
+        if (m_first_frame)
+          CLog::Log(LOGINFO, "DV Profile 7 FEL without EL, repairing picture metadata as MEL");
+      }
+      else
+        m_cached_dovi_rpu_in_nal.clear();
+    }
+
     if (header) dovi_rpu_free_header(header);
     if (vdrDmData) dovi_rpu_free_vdr_dm_data(vdrDmData);
     if (opaque) dovi_rpu_free(opaque);
@@ -1770,7 +1794,56 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
 #endif
 }
 
-bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **poutbuf, int *poutbuf_size, double pts) 
+// Inspect only length fields and HEVC headers in the current demux packet.
+// Neither the container EL flag nor the position of the RPU proves EL presence.
+// Require one base-layer picture and one RPU. Any EL permanently vetoes repair.
+static bool PictureWithoutEl(const uint8_t* data, int size, int lengthSize)
+{
+  if (lengthSize < 1 || lengthSize > 4)
+    return false;
+
+  bool picture = false;
+  bool rpu = false;
+  // Bound work even for pathological packets containing thousands of tiny NALs.
+  for (int count = 0; size > 0 && count < 128; ++count)
+  {
+    if (size < lengthSize)
+      return false;
+    uint32_t length = 0;
+    for (int i = 0; i < lengthSize; ++i)
+      length = (length << 8) | *data++;
+    size -= lengthSize;
+    if (length < 3 || length > static_cast<uint32_t>(size))
+      return false;
+
+    const uint8_t type = (data[0] >> 1) & 0x3f;
+    if (type == HEVC_NAL_UNSPEC63)
+      return false;
+    // Reject forbidden bits, nonzero layer IDs and invalid temporal IDs.
+    if ((data[0] & 0x81) || (data[1] & 0xf8) || !(data[1] & 7))
+      return false;
+    if (type == HEVC_NAL_UNSPEC62)
+    {
+      if (rpu)
+        return false;
+      rpu = true;
+    }
+    else if (type <= HEVC_NAL_RASL_R || (type >= HEVC_NAL_BLA_W_LP && type <= HEVC_NAL_CRA_NUT))
+    {
+      const bool firstSlice = (data[2] & 0x80) != 0;
+      if (firstSlice == picture) // missing first slice or a second picture
+        return false;
+      picture = true;
+    }
+    else if (type < HEVC_NAL_VPS || type > HEVC_NAL_SEI_SUFFIX)
+      return false;
+    data += length;
+    size -= length;
+  }
+  return size == 0 && picture && rpu;
+}
+
+bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **poutbuf, int *poutbuf_size, double pts)
 {
   // based on h264_mp4toannexb_bsf.c (ffmpeg)
   // which is Copyright (c) 2007 Benoit Fouet <benoit.fouet@free.fr>
@@ -1862,12 +1935,20 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
         case HEVC_NAL_UNSPEC62: // DoVi RPU
           if (!m_removeDovi && !convert_hdr10plus_meta)
           {
-            ProcessDoViRpu(buf, nal_size, poutbuf, poutbuf_size, pts);
+            // EL before the RPU already disabled this check. Also look for EL
+            // after the RPU before changing any bytes of the current picture.
+            const bool missingEl =
+                m_repairMissingEl && !au_has_rpu && !m_is_dt_dl &&
+                m_convert_dovi == DOVIMode::MODE_NONE &&
+                m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
+                PictureWithoutEl(pData, iSize, m_sps_pps_context.length_size);
+            ProcessDoViRpu(buf, nal_size, poutbuf, poutbuf_size, pts, missingEl);
             au_has_rpu = true;
           }
           break;
 
         case HEVC_NAL_UNSPEC63: // DoVi EL
+          m_repairMissingEl = false;
           if (!m_removeDovi && !convert_hdr10plus_meta && (m_convert_dovi == DOVIMode::MODE_NONE))
             BitstreamAllocAndCopy(poutbuf, poutbuf_size, NULL, 0, buf, nal_size, unit_type);
           break;

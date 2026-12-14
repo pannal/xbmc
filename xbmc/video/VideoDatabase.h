@@ -1238,7 +1238,7 @@ private:
   /*! \brief Whether a table has a column, which another build may have added.
    \param table the table to look in
    \param column the column name
-   \return true only if the column can be read; false also when there is no open database
+   \return true if the schema lists the column, false if it is missing or the lookup fails
    */
   bool HasColumn(const std::string& table, const std::string& column);
 

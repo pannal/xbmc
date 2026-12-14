@@ -192,6 +192,7 @@ protected:
   std::atomic_bool m_rewindStalled;
   bool m_paused;
   IDVDStreamPlayer::ESyncState m_syncState;
+  bool m_waitForDiscPts{false};
   std::atomic_bool m_bAbortOutput;
   // Debounce for the corrupt-splice recovery reseek (DVP_FLAG_STREAM_CORRUPTION)
   std::chrono::steady_clock::time_point m_lastCorruptionRecovery{};

@@ -871,6 +871,9 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
                         __MODULE_NAME__, __FUNCTION__, convertDovi);
               m_bitstream->SetConvertDovi(convertDovi);
             }
+            else if (!m_hints.is_dual_track && m_hints.dovi.bl_present_flag &&
+                     m_hints.dovi.rpu_present_flag)
+              m_bitstream->SetMissingElRepair(true);
           }
         }
 
@@ -1015,6 +1018,98 @@ void CDVDVideoCodecAmlogic::Close(void)
   m_opened = false;
 }
 
+void CDVDVideoCodecAmlogic::PopLayer()
+{
+  const auto& layer = m_packages.front();
+  m_packagesBytes -= layer.size;
+  KODI::MEMORY::AlignedFree(layer.data);
+  m_packages.pop_front();
+}
+
+bool CDVDVideoCodecAmlogic::ConvertLayers(const DemuxPacket& packet, double& dts, double& pts)
+{
+  // Both layers carry the same decode timestamp. Presentation order can
+  // reverse several times within a GOP, so never order the queue by PTS.
+  constexpr double tolerance = DVD_MSEC_TO_TIME(10);
+  constexpr double staleLead = 2 * DVD_TIME_BASE;
+  const double pairDts = packet.dvPairDts;
+  while (!m_packages.empty() && m_packages.front().enhancement != packet.isELPackage)
+  {
+    const auto& queued = m_packages.front();
+    if (pairDts != DVD_NOPTS_VALUE && queued.pairDts != DVD_NOPTS_VALUE &&
+        std::abs(pairDts - queued.pairDts) > tolerance)
+    {
+      CLog::Log(LOGDEBUG, LOGVIDEO, "DV layer mismatch: queued {} DTS {:.3f}, incoming {} DTS {:.3f}",
+                queued.enhancement ? "EL" : "BL", queued.pairDts / DVD_TIME_BASE,
+                packet.isELPackage ? "EL" : "BL", pairDts / DVD_TIME_BASE);
+      // A queue seconds ahead can belong to a previous playitem whose
+      // timeline restarted. Don't let it block the incoming IDR indefinitely.
+      if (pairDts < queued.pairDts && queued.pairDts - pairDts <= staleLead)
+        return false; // The incoming packet predates the waiting layer.
+      PopLayer();
+      continue;
+    }
+
+    // FFmpeg can repeat DTS across the first pictures after a seek. Use
+    // PTS equality to resolve ties only when the partner is already buffered.
+    // Never wait for more data or compare the player's corrected timestamps.
+    if (m_packages.size() > 1 && pairDts != DVD_NOPTS_VALUE &&
+        packet.dvPairPts != DVD_NOPTS_VALUE && queued.pairPts != packet.dvPairPts)
+    {
+      for (auto it = m_packages.begin(); it != m_packages.end(); ++it)
+      {
+        if (it->pairDts == DVD_NOPTS_VALUE || std::abs(it->pairDts - pairDts) > tolerance)
+          break;
+        if (it->pairPts == packet.dvPairPts)
+        {
+          while (m_packages.begin() != it)
+            PopLayer();
+          break;
+        }
+      }
+    }
+
+    // Without a decode timestamp retain arrival order. Always use the BL
+    // timeline for both the RPU trailer and the native packet, even when
+    // continuity handling deliberately removed its timestamps.
+    const auto& partner = m_packages.front();
+    if (packet.isELPackage)
+    {
+      pts = partner.pts;
+      dts = partner.dts;
+    }
+    const bool converted = packet.isELPackage
+                               ? m_bitstream->Convert(partner.data, partner.size, packet.pData,
+                                                      packet.iSize, pts)
+                               : m_bitstream->Convert(packet.pData, packet.iSize, partner.data,
+                                                      partner.size, pts);
+    // Conversion consumes both access units. Never shift the next pair if
+    // a malformed unit is rejected or the decoder is waiting for an IDR.
+    if (!converted)
+      PopLayer();
+    return converted;
+  }
+
+  // M2TS interleaving can deliver bursts of either layer. Bound both the
+  // payload and node count if a track stops or is incorrectly identified.
+  constexpr size_t maxBytes = 64 * 1024 * 1024;
+  constexpr size_t maxPackets = 512;
+  if (packet.iSize <= 0 || static_cast<size_t>(packet.iSize) > maxBytes)
+    return false;
+  const auto size = static_cast<uint32_t>(packet.iSize);
+  while (m_packagesBytes + size > maxBytes || m_packages.size() >= maxPackets)
+    PopLayer();
+  auto* copy = static_cast<uint8_t*>(
+      KODI::MEMORY::AlignedMalloc(size + AV_INPUT_BUFFER_PADDING_SIZE, 16));
+  if (!copy)
+    return false;
+  memcpy(copy, packet.pData, size);
+  memset(copy + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+  m_packages.push_back({copy, size, packet.isELPackage, pairDts, dts, pts, packet.dvPairPts});
+  m_packagesBytes += size;
+  return false;
+}
+
 bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 {
   if (!ContinueLifecycle())
@@ -1046,67 +1141,37 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
   uint8_t *pData(packet.pData);
   uint32_t iSize(packet.iSize);
+  double dts = packet.dts;
+  double pts = packet.pts;
   bool dual_layer_converted = false;
   if (pData)
   {
     if (m_bitstream)
     {
+      if (packet.isDualStream)
+        m_bitstream->SetMissingElRepair(false);
       if (packet.isDualStream && aml_dolby_vision_enabled())
       {
-        CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: {} package with dts: {:.3f}, pts: {:.3f} and size {} arrived, list {} empty", __FUNCTION__,
-          packet.isELPackage ? "EL" : "BL", packet.dts/DVD_TIME_BASE, packet.pts/DVD_TIME_BASE, iSize, m_packages.empty() ? "is" : "is not");
-
-        if (!m_packages.empty())
-        {
-          // convert bl and el package to single package
-          DLDemuxPacket dual_layer_packet = m_packages.front();
-          uint8_t *pDataBackup = std::get<0>(dual_layer_packet);
-          uint32_t iSizeBackup = std::get<1>(dual_layer_packet);
-          bool isELPackageBackup = std::get<2>(dual_layer_packet);
-          double ptsBackup = std::get<3>(dual_layer_packet);
-
-          if (isELPackageBackup != packet.isELPackage)
-          {
-            if (packet.isELPackage)
-            {
-              CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: found DT-DL BL package with dts: {:.3f}, pts: {:.3f} and size {} in list", __FUNCTION__,
-                packet.dts/DVD_TIME_BASE, packet.pts/DVD_TIME_BASE, iSizeBackup);
-              dual_layer_converted = m_bitstream->Convert(pDataBackup, iSizeBackup, pData, iSize, packet.pts);
-            }
-            else
-            {
-              CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: found DT-DL EL package with dts: {:.3f}, pts: {:.3f} and size {} in list", __FUNCTION__,
-                packet.dts/DVD_TIME_BASE, packet.pts/DVD_TIME_BASE, iSizeBackup);
-              dual_layer_converted = m_bitstream->Convert(pData, iSize, pDataBackup, iSizeBackup, packet.pts);
-            }
-            m_el_starvation_count = 0;
-          }
-        }
-
-        if (!dual_layer_converted)
-        {
-          // backup package and don't send to decoder yet
-          uint8_t *pDataBackup = static_cast<uint8_t*>(KODI::MEMORY::AlignedMalloc(packet.iSize + AV_INPUT_BUFFER_PADDING_SIZE, 16));
-          memcpy(pDataBackup, packet.pData, packet.iSize);
-          m_packages.push_back(std::make_tuple(pDataBackup, iSize, packet.isELPackage, packet.pts));
-          CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: did add {} package with dts: {:.3f}, pts: {:.3f} and size {} in list", __FUNCTION__,
-            packet.isELPackage ? "EL" : "BL", packet.dts/DVD_TIME_BASE, packet.pts/DVD_TIME_BASE, packet.iSize);
-
+        if (!ConvertLayers(packet, dts, pts))
           return true;
-        }
+        dual_layer_converted = true;
       }
       else
       {
         // Block Addition FEL: EL may be in AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL side data
         bool ba_el_found = false;
-        if (m_hints.dovi_el_type == DOVIELType::TYPE_FEL && aml_dolby_vision_enabled() &&
-            packet.pSideData && packet.iSideDataElems > 0)
+        if (packet.pSideData && packet.iSideDataElems > 0)
         {
           const auto* sd = static_cast<const AVPacketSideData*>(packet.pSideData);
           for (int i = 0; i < packet.iSideDataElems; i++)
           {
             if (sd[i].type == AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL && sd[i].size > 8)
             {
+              // Side data can carry EL before the first RPU identifies the stream as FEL.
+              m_bitstream->SetMissingElRepair(false);
+              if (m_hints.dovi_el_type != DOVIELType::TYPE_FEL || !aml_dolby_vision_enabled())
+                break;
+
               uint8_t* el_data = sd[i].data + 8; // skip 8-byte BlockAddID prefix
               int el_size = static_cast<int>(sd[i].size) - 8;
 
@@ -1126,6 +1191,8 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
       if (!m_bitstream->CanStartDecode())
       {
+        if (dual_layer_converted)
+          PopLayer();
         CLog::Log(LOGDEBUG, "CDVDVideoCodecAmlogic::{}: waiting for keyframe (bitstream)", __FUNCTION__);
         return true;
       }
@@ -1142,10 +1209,10 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       else
         m_has_keyframe = true;
     }
-    FrameRateTracking(pData, iSize, packet.dts, packet.pts);
+    FrameRateTracking(pData, iSize, dts, pts);
   }
 
-  m_pendingInput = PendingInput{&packet, pData, iSize, dual_layer_converted};
+  m_pendingInput = PendingInput{&packet, pData, iSize, dual_layer_converted, dts, pts};
   return AddPreparedInput(packet);
 }
 
@@ -1167,7 +1234,9 @@ bool CDVDVideoCodecAmlogic::AddPreparedInput(const DemuxPacket& packet)
   const bool opening = pending.data && !m_opened;
   if (opening)
   {
-    if (packet.pts == DVD_NOPTS_VALUE)
+    // Continuity checks can suppress just the first BL timestamp. Preserve
+    // any stream-level invalid flag, but allow later pairs to supply PTS.
+    if (!pending.dualLayer && pending.pts == DVD_NOPTS_VALUE)
       m_hints.ptsinvalid = true;
 
     // False also means admission is pending. ContinueLifecycle reports any
@@ -1182,14 +1251,11 @@ bool CDVDVideoCodecAmlogic::AddPreparedInput(const DemuxPacket& packet)
     m_opened = true;
   }
 
-  const bool added = m_Codec->AddData(pending.data, pending.size, packet.dts,
-                                    m_hints.ptsinvalid ? DVD_NOPTS_VALUE : packet.pts,
+  const bool added = m_Codec->AddData(pending.data, pending.size, pending.dts,
+                                    m_hints.ptsinvalid ? DVD_NOPTS_VALUE : pending.pts,
                                     m_inputPauseAllowed);
   if (added && pending.dualLayer)
-  {
-    KODI::MEMORY::AlignedFree(std::get<0>(m_packages.front()));
-    m_packages.pop_front();
-  }
+    PopLayer();
   // Normal rejection/recovery retains its existing retry policy. Only a pause
   // continuation pins the original conversion and the native packet cursor.
   if (added || !m_Codec->HasPendingInput())
@@ -1248,13 +1314,7 @@ void CDVDVideoCodecAmlogic::FinishReset()
 {
   m_pendingInput.reset();
   while (!m_packages.empty())
-  {
-    DLDemuxPacket dual_layer_packet= m_packages.front();
-    uint8_t *pDataBackup = std::get<0>(dual_layer_packet);
-    KODI::MEMORY::AlignedFree(pDataBackup);
-    m_packages.pop_front();
-  }
-  m_el_starvation_count = 0;
+    PopLayer();
 
   m_mpeg2_sequence_pts = 0;
   m_has_keyframe = false;
@@ -1348,23 +1408,16 @@ void CDVDVideoCodecAmlogic::SetCodecControl(int flags)
     {
       while (!m_packages.empty())
       {
-        DLDemuxPacket pkg = m_packages.front();
-        uint8_t* pData = std::get<0>(pkg);
-        uint32_t iSize = std::get<1>(pkg);
-        bool isEL = std::get<2>(pkg);
-        double pts = std::get<3>(pkg);
-        m_packages.pop_front();
-
-        if (!isEL && m_bitstream->Convert(pData, iSize, pts))
+        const auto& layer = m_packages.front();
+        if (!layer.enhancement && m_bitstream->Convert(layer.data, layer.size, layer.pts))
         {
           CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: drain flush orphaned BL pts:{:.3f}",
-                    __FUNCTION__, pts / DVD_TIME_BASE);
+                    __FUNCTION__, layer.pts / DVD_TIME_BASE);
           m_Codec->AddData(m_bitstream->GetConvertBuffer(), m_bitstream->GetConvertSize(),
-                           DVD_NOPTS_VALUE, m_hints.ptsinvalid ? DVD_NOPTS_VALUE : pts);
+                           DVD_NOPTS_VALUE, m_hints.ptsinvalid ? DVD_NOPTS_VALUE : layer.pts);
         }
-        KODI::MEMORY::AlignedFree(pData);
+        PopLayer();
       }
-      m_el_starvation_count = 0;
       // BL-only data was flushed — signal EOF approach so stream mode switches
       // to poll behavior for a smooth EL-absent transition.
       m_Codec->SetStreamEOF(true);

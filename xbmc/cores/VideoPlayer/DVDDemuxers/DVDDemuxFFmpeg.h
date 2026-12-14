@@ -206,7 +206,6 @@ protected:
   bool m_seekRejectedWithoutChange = false;
   double m_startTime = 0;
   int m_dvElStream = -1;
-  bool m_dv_dual_stream_started = false;
   int m_dv_preferred_video_stream = -1;
 
 public:

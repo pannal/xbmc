@@ -194,16 +194,21 @@ def main():
 constexpr int LOGINFO=1, LOGDEBUG=2, HEVC_NAL_UNSPEC62=62;
 #define __MODULE_NAME__ "host"
 struct CLog { template<class... T> static void Log(T...) {} };
-enum DOVIMode {MODE_NONE=0};
+enum DOVIMode {MODE_NONE=0,MODE_TOMEL=1};
 enum DOVIELType {TYPE_NONE=0,TYPE_FEL=1};
 ''' + enums + constants + function(pq, 'int max_pq_to_nits(') + r'''
-struct DoviRpuDataHeader {};
+struct DoviRpuDataHeader {int guessed_profile=7; const char* el_type="FEL";};
+namespace StringUtils {bool EqualsNoCase(const char* a,const char* b) {return std::string(a)==b;}}
 struct Level1 { uint16_t max_pq=3079; };
 struct DoviVdrDmData {
   uint16_t source_max_pq=3079;
   struct {void* level254=nullptr; struct {size_t len=1;} level2; Level1* level1=nullptr;} dm_data;
 };
 struct DoviRpuOpaque {DoviRpuDataHeader header; DoviVdrDmData dm; Level1 level1; std::vector<uint8_t> bytes;};
+bool melFailure=false,writeFailure=false;
+int dovi_convert_rpu_with_mode(DoviRpuOpaque* p,DOVIMode mode) {
+ assert(mode==MODE_TOMEL);if(melFailure)return -1;p->bytes[6]=2;return 0;
+}
 struct DoviData {const uint8_t* data; size_t len;};
 int parses=0, additions=0, removals=0;
 bool parseFailure=false, headerFailure=false, dataFailure=false, appendFailure=false;
@@ -219,6 +224,7 @@ const DoviVdrDmData* dovi_rpu_get_vdr_dm_data(DoviRpuOpaque* p) {return dataFail
 int dovi_rpu_add_cmv40_safe_default_metadata(DoviRpuOpaque* p) {++additions;if(appendFailure)return -1;p->bytes[5]=1;return 1;}
 int dovi_rpu_remove_cmv40_metadata(DoviRpuOpaque* p) {++removals;p->bytes[5]=0;return 0;}
 const DoviData* dovi_write_unspec62_nalu(DoviRpuOpaque* p) {
+  if(writeFailure)return nullptr;
   auto* b=new uint8_t[p->bytes.size()];std::copy(p->bytes.begin(),p->bytes.end(),b);return new DoviData{b,p->bytes.size()};
 }
 void dovi_data_free(const DoviData* p) {delete[] p->data;delete p;}
@@ -246,7 +252,8 @@ struct CBitstreamConverter {
  uint16_t m_l5_override_top=0,m_l5_override_bottom=0,m_l5_override_left=0,m_l5_override_right=0;
  Hints m_hints;Cache m_dataCacheCore;DOVIFrameMetadata m_cached_dovi_frame_metadata;
  std::vector<uint8_t> m_cached_dovi_rpu_in_nal,m_cached_dovi_rpu_out_nal;
- void ProcessDoViRpu(uint8_t*,int32_t,uint8_t**,int*,double);
+ bool m_cachedMissingEl=false;
+ void ProcessDoViRpu(uint8_t*,int32_t,uint8_t**,int*,double,bool=false);
  void SetLevel5Override(bool,uint16_t,uint16_t,uint16_t,uint16_t) {}
  static void BitstreamAllocAndCopy(uint8_t** out,int* size,const uint8_t*,uint32_t,const uint8_t* input,uint32_t len,uint8_t) {
   *out=static_cast<uint8_t*>(std::malloc(len));assert(*out);*size=len;std::copy(input,input+len,*out);
@@ -293,8 +300,8 @@ struct CDVDVideoCodecAmlogic {
 std::vector<uint8_t> rpu(int source,int frame=3079,bool l2=true,bool native=false,bool l1=true) {
  return {static_cast<uint8_t>(source>>8),static_cast<uint8_t>(source),static_cast<uint8_t>(frame>>8),static_cast<uint8_t>(frame),static_cast<uint8_t>(l2),static_cast<uint8_t>(native),static_cast<uint8_t>(l1)};
 }
-std::vector<uint8_t> convert(CBitstreamConverter& c,std::vector<uint8_t> in) {
- uint8_t* out=nullptr;int size=0;c.ProcessDoViRpu(in.data(),in.size(),&out,&size,1.0);
+std::vector<uint8_t> convert(CBitstreamConverter& c,std::vector<uint8_t> in,bool missingEl=false) {
+ uint8_t* out=nullptr;int size=0;c.ProcessDoViRpu(in.data(),in.size(),&out,&size,1.0,missingEl);
  std::vector<uint8_t> result(out,out+size);std::free(out);assert(result.size()==in.size());return result;
 }
 void expect(CBitstreamConverter& c,const std::vector<uint8_t>& in,bool metadata) {assert(convert(c,in)[5]==metadata);}
@@ -302,6 +309,21 @@ void changed(CDVDVideoCodecAmlogic& codec,const char* id,int value) {
  component.settings->values[id]=value;codec.OnSettingChanged(std::make_shared<CSetting>(CSetting{id}));codec.ApplyDynamicDoViSettings();
 }
 int main() {
+ // Identical RPU bytes can require opposite outputs. Never poison the native
+ // cache after a missing EL, or cache a failed conversion as a success.
+ {
+  CBitstreamConverter c;
+  auto in=rpu(3079);
+  melFailure=true;assert(convert(c,in,true)==in);melFailure=false;
+  writeFailure=true;assert(convert(c,in,true)==in);writeFailure=false;
+  assert(convert(c,in,true)[6]==2);
+  int parsed=parses;
+  assert(convert(c,in,true)[6]==2 && parses==parsed);
+  assert(convert(c,in)==in && parses==parsed+1 && c.m_convert_dovi==MODE_NONE);
+  c.SetAppendCMv40(CMV40_ALWAYS);
+  auto repaired=convert(c,in,true);
+  assert(repaired[5] && repaired[6]==2);
+ }
  static_assert(CMV40_NONE==0 && CMV40_NO_L2==1 && CMV40_ALWAYS==2 && CMV40_SMART==3 && CMV40_SOURCE_AUTO==4);
  CBitstreamConverter c;c.SetAppendCMv40(CMV40_SOURCE_AUTO);c.SetSmartBypassDisplayNits(1000);
  for(int trigger=0;trigger<=4;++trigger) {

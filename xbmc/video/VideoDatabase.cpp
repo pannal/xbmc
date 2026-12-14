@@ -173,13 +173,23 @@ bool CVideoDatabase::HasColumn(const std::string& table, const std::string& colu
     if (nullptr == m_pDB || nullptr == m_pDS)
       return false;
 
-    m_pDS->query(PrepareSQL("SELECT %s FROM %s LIMIT 1", column.c_str(), table.c_str()));
+    // Selecting a missing column logs an SQL error even if we catch the exception.
+    // SqliteDataset::query() requires a SELECT, so use the table-valued form of PRAGMA table_info.
+    const std::string sql =
+        m_sqlite ? PrepareSQL("SELECT 1 FROM pragma_table_info('%s') "
+                              "WHERE lower(name) = lower('%s')",
+                              table.c_str(), column.c_str())
+                 : PrepareSQL("SELECT 1 FROM information_schema.columns "
+                              "WHERE table_schema = DATABASE() AND table_name = '%s' "
+                              "AND lower(column_name) = lower('%s')",
+                              table.c_str(), column.c_str());
+    m_pDS->query(sql);
+    const bool found = m_pDS->num_rows() > 0;
     m_pDS->close();
-    return true;
+    return found;
   }
   catch (...)
   {
-    // asking for a column that is not there is how the absence is detected
     return false;
   }
 }

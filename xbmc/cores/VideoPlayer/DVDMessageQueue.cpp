@@ -209,6 +209,7 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
                  item.message->IsType(CDVDMsg::PLAYER_REPORT_STATE) ||
                  item.message->IsType(CDVDMsg::PLAYER_ABORT);
         return item.message->IsType(CDVDMsg::GENERAL_RESYNC) ||
+               item.message->IsType(CDVDMsg::VIDEO_RESYNC_NO_PTS) ||
                item.message->IsType(CDVDMsg::GENERAL_PAUSE);
       };
       msgs = &m_prioMessages;

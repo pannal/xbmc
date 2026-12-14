@@ -32,6 +32,7 @@ For example, adapt the paths below to the host before running.
 {
   "active-area-l5-override": ["--kernel-source", "../linux-amlogic-local/drivers/amlogic/media/enhancement/amdolby_vision/amdolby_vision.c"],
   "dv-bypass-stop": ["--kernel-source", "../linux-amlogic-local"],
+  "dv-missing-el": ["--include", "/host/include", "--library", "/host/lib/libdovi.a", "--samples", "/src/dovi_tool/assets/tests"],
   "hdr10-metadata-limits": ["--kernel-root", "../linux-amlogic-local"],
   "avi-seek-rejection": ["--ffmpeg-source", "/src/ffmpeg"],
   "bd-menu-navigation": ["--libbluray-include", "/deps/include"],
@@ -49,6 +50,11 @@ matching development libraries and the host build of CE libass. Set
 `FFMPEG_INCLUDE` for nonstandard host headers and `PM4K_ROOT` for a local
 PM4K checkout outside the usual sibling directories. The stop test reads
 historical Git objects locally. The HTTP interruption test requires loopback.
+
+The default `dv-missing-el` run checks HEVC packet handling with a stub RPU
+writer. Supply all three arguments above for real libdovi parsing, conversion
+and serialization. Use a host build of the CE version of libdovi and its
+matching test samples. The include directory must contain `libdovi/rpu_parser.h`.
 
 For the exact *9* reproduction pass the MKV and SRT first in the
 `subtitle-real-video` array followed by `--ffmpeg-include`, `--ass-include`

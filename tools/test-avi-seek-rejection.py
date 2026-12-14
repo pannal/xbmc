@@ -34,8 +34,8 @@ PREFIX = r'''
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <utility>
 #include <string>
+#include <utility>
 #include <vector>
 using namespace std::chrono_literals;
 using CCriticalSection=std::recursive_mutex;
@@ -204,9 +204,10 @@ struct CVideoPlayer{
  CacheInfo GetCachingTimes(){return {cacheValid};}bool IsInMenuInternal(){return false;}
  bool WaitForActiveAreaDetection(){return false;}
  void SetCaching(ECacheState);void FinishSeek(bool);void Handle(Msg msg);
+ std::optional<bool> m_rewindResync;
+ std::vector<bool> resyncRequests;
+ void QueueRewindResync(bool backward){resyncRequests.push_back(backward);}
  void ClearRejectedLargeSkip(const Msg*) {}
- // Optional per-branch player state; harmless when the scraped seek path omits it.
- std::optional<bool> m_rewindResync;int rewindResyncs=0;void QueueRewindResync(bool){++rewindResyncs;}
  void RecallSubtitlesAfterSeek(double,double){++recalls;}
  void SetPlaySpeed(int s){++speedChanges;m_playSpeed=s;}
  // Downstream flush is a recording deferred adapter; its full lifecycle has its own suite.
@@ -250,6 +251,17 @@ void unchangedPlayer(){
    assert(p.m_chapterSeekTarget==3&&!p.complete&&!p.process.seeking&&p.process.finishes==2*(repeat+1));
   }
  }
+ // Returning from FF/RW can defer the clock resync to the user seek.
+ // An unchanged rejection must requeue it exactly once in the original direction.
+ for(bool backward:{false,true}){
+  Fixture f;CVideoPlayer p;p.m_pDemuxer=&f.demux;p.m_pInputStream=f.input;
+  p.m_rewindResync=backward;
+  p.Handle({});
+  assert(f.demux.WasSeekRejectedWithoutChange()&&!p.flushes&&!p.m_rewindResync);
+  assert(p.resyncRequests==std::vector<bool>{backward} && "restore deferred resync on rejection");
+  p.Handle({});
+  assert(p.resyncRequests.size()==1);
+ }
  // Trickplay does not enter/restore caching; completion only clears seeking.
  Fixture f;CVideoPlayer p;p.m_pDemuxer=&f.demux;p.m_pInputStream=f.input;
  Msg msg;msg.trick=true;p.Handle(msg);
@@ -263,11 +275,13 @@ void adjacent(){
  for(double target:{5000.0,50.0}){
   Fixture f;f.index[0].flags=AVINDEX_KEYFRAME;f.index[1].flags=AVINDEX_KEYFRAME;
   CVideoPlayer p;p.m_pDemuxer=&f.demux;p.m_pInputStream=f.input;
+  p.m_rewindResync=true;
   Msg msg;msg.target=target;p.Handle(msg);
   assert(!f.demux.WasSeekRejectedWithoutChange()&&p.flushes==1&&p.queued.empty());
   assert(p.flushAccurate&&p.flushSync&&p.m_State.dts==target*1000&&p.m_State.lastSeek==6000000);
   assert(p.process.seeking&&p.process.finishes==1&&p.recalls==0&&!p.m_subtitleSeekNewRun);
   p.Complete();assert(!p.process.seeking&&p.process.finishes==2&&p.recalls==1&&p.m_subtitleSeekNewRun);
+  assert(!p.m_rewindResync&&p.resyncRequests.empty());
  }
  // Do not claim unchanged after an actual FFmpeg I/O rejection mutates AVI offsets.
  {
@@ -456,6 +470,10 @@ def main():
         assert execute in source
         run(source.replace(execute, '', 1), tmp, 'rejected-recovery-not-counted', 'recovery',
             'rejected recovery counts against the budget')
+        requeue = 'QueueRewindResync(*owedResync);'
+        assert requeue in source
+        run(source.replace(requeue, 'QueueRewindResync(!*owedResync);', 1),
+            tmp, 'reversed-resync', 'player', 'restore deferred resync on rejection')
         if args.original_root:
             old = harness(args.original_root, args.ffmpeg_source)
             run(old, tmp, 'original-demux', 'demux', 'early indexed-key gap must be rejected unchanged')
