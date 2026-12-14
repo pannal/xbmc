@@ -799,12 +799,35 @@ bool CActiveAESink::WriteBridgeBurst()
     Endian_Swap16_buf(reinterpret_cast<uint16_t*>(packed), reinterpret_cast<uint16_t*>(packed),
                       bytes / 2);
   const unsigned int total = bytes / m_sinkFormat.m_frameSize;
+  if (m_bridgeKept && m_bridgeFrames > m_bridgeFramesAtKeep)
+  {
+    AEDelayStatus status;
+    m_sink->GetDelay(status);
+    if (status.delay <= 0)
+    {
+      // The device ran dry and restarts with this burst, so the receiver may have lost the
+      // stream: only the silence written from here on counts against the prime.
+      CLog::Log(LOGWARNING, "ActiveAESink - display-switch bridge ran dry, credit restarts");
+      m_bridgeFramesAtKeep = m_bridgeFrames;
+    }
+  }
   unsigned int offset = 0;
+  unsigned int credited = 0;
+  bool ranDry = false;
   int retry = 0;
   while (offset < total)
   {
     const unsigned int n = std::min(total - offset, m_sinkFormat.m_frames);
     const unsigned int w = m_sink->AddPackets(&packed, n, offset);
+    if (w < n)
+    {
+      // A short write means the sink recovered the device from an underrun, so nothing
+      // written before it is known to have reached the receiver.
+      ranDry = true;
+      credited = 0;
+    }
+    else
+      credited += w;
     if (w > n || (w == 0 && ++retry > 4))
     {
       CLog::Log(LOGERROR, "ActiveAESink - display-switch bridge write failed");
@@ -824,6 +847,12 @@ bool CActiveAESink::WriteBridgeBurst()
   m_packer->Reset();
   m_queuedAudio.OnSilenceWrite();
   m_bridgeFrames += total;
+  if (ranDry && m_bridgeKept)
+  {
+    if (m_bridgeFrames - credited > m_bridgeFramesAtKeep)
+      CLog::Log(LOGWARNING, "ActiveAESink - display-switch bridge ran dry during a burst, credit restarts");
+    m_bridgeFramesAtKeep = m_bridgeFrames - credited;
+  }
   return true;
 }
 
@@ -2664,11 +2693,25 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
     }
     if (m_bridgeCreditMs > 0)
     {
+      AEDelayStatus status;
+      m_sink->GetDelay(status);
+      if (status.delay <= 0)
+      {
+        // The device ran dry between the handoff and this prime: the credited silence is gone.
+        CLog::Log(LOGWARNING,
+                  "ActiveAESink - display-switch bridge ran dry before the prime, {} ms credit dropped",
+                  m_bridgeCreditMs);
+        m_bridgeCreditMs = 0;
+      }
+    }
+    unsigned int primeMs = codecMs;
+    if (m_bridgeCreditMs > 0)
+    {
       // The kept display-switch bridge has carried the receiver on the new mode, so the prime
       // writes only the rest of the configured length.
-      codecMs = codecMs > m_bridgeCreditMs ? codecMs - m_bridgeCreditMs : 0u;
+      primeMs = codecMs > m_bridgeCreditMs ? codecMs - m_bridgeCreditMs : 0u;
       CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms display-switch bridge",
-                codecMs, m_bridgeCreditMs);
+                primeMs, m_bridgeCreditMs);
       m_bridgeCreditMs = 0;
     }
     if (m_earlyCreditMs > 0)
@@ -2683,7 +2726,6 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
         m_earlyCreditMs = 0;
       }
     }
-    unsigned int primeMs = codecMs;
     if (m_earlyCreditMs > 0)
     {
       // Every frame the early prime wrote plays before the prime's: the frames still queued in
@@ -2692,7 +2734,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
       // another file (a library default) can differ from the content in bitrate or layout, so
       // the prime then still writes its minimum in the content's own format.
       const bool ownSilence = GetEarlyCacheState() == EarlyCache::FRESH;
-      primeMs = AEStartupPrime::RemainingPrimeMs(codecMs, m_earlyCreditMs, !ownSilence);
+      primeMs = AEStartupPrime::RemainingPrimeMs(primeMs, m_earlyCreditMs, !ownSilence);
       CLog::Log(LOGINFO, "ActiveAESink - startup prime {} ms after a {} ms early prime{}", primeMs,
                 m_earlyCreditMs, ownSilence ? "" : " of other silence");
       m_earlyCreditMs = 0;
@@ -2776,7 +2818,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
         m_sink->GetDelay(status);
         if (status.delay <= 0)
         {
-          CLog::Log(LOGWARNING, "ActiveAESink - early prime ran dry while the prime was prepared, "
+          CLog::Log(LOGWARNING, "ActiveAESink - startup prime credit ran dry while the prime was prepared, "
                                 "credit dropped");
           maxFrames = fullFrames;
         }
