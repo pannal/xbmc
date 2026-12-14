@@ -52,6 +52,10 @@ extern "C"
     bool isDualStream;
     //! @brief Indicate package is from a Dolby Vision enhancement layer.
     bool isELPackage;
+    // Layer identity after demux seam correction, before the player may
+    // blank or shift only the base layer during continuity checks.
+    double dvPairDts{DVD_NOPTS_VALUE};
+    double dvPairPts{DVD_NOPTS_VALUE};
     /// @brief The 3D MVC subtitle plane
     int subtitlePlane;
   };

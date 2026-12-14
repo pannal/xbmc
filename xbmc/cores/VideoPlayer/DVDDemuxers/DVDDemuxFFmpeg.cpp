@@ -1364,13 +1364,13 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
     {
       const bool base = pPacket->iStreamId == 0;
       const bool enhancement = pPacket->iStreamId == m_dvElStream;
-      if (enhancement && !m_dv_dual_stream_started)
+      // An enhancement access unit can precede its base IDR on disc.
+      // Let the decoder match it or discard it by timestamp.
+      if (base || enhancement)
       {
-        CDVDDemuxUtils::FreeDemuxPacket(pPacket);
-        return CDVDDemuxUtils::AllocateDemuxPacket(0);
+        pPacket->dvPairDts = pPacket->dts;
+        pPacket->dvPairPts = pPacket->pts;
       }
-      if (base)
-        m_dv_dual_stream_started = true;
       pPacket->isDualStream = base || enhancement;
       pPacket->isELPackage = enhancement;
     }
@@ -1861,7 +1861,6 @@ static const AVDOVIDecoderConfigurationRecord* GetDoviConfig(const AVStream* str
 // Resolve against registered streams so either registration order works.
 void CDVDDemuxFFmpeg::UpdateDolbyVisionPair()
 {
-  const int previous = m_dvElStream;
   m_dvElStream = -1;
   auto* base = dynamic_cast<CDemuxStreamVideo*>(GetStream(0));
   if (base && base->codec == AV_CODEC_ID_HEVC && m_pFormatContext->nb_streams &&
@@ -1903,8 +1902,6 @@ void CDVDDemuxFFmpeg::UpdateDolbyVisionPair()
       }
     }
   }
-  if (previous != m_dvElStream)
-    m_dv_dual_stream_started = false;
 }
 
 // Decide which video stream to prefer when a file carries more than one.
@@ -1988,7 +1985,6 @@ void CDVDDemuxFFmpeg::DisposeStreams()
     delete it->second;
   m_streams.clear();
   m_dvElStream = -1;
-  m_dv_dual_stream_started = false;
   m_parsers.clear();
 }
 

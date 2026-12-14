@@ -37,7 +37,7 @@ def harness():
         'int CAMLCodec::PollFrame(', 'void CAMLCodec::SetPollDevice(',
         'void CAMLCodec::SetSpeed(', 'void CAMLCodec::SetSpeedInternal('])
     methods += '\n' + '\n'.join(function(wrapper, signature) for signature in [
-        'void CDVDVideoCodecAmlogic::Close(', 'void CDVDVideoCodecAmlogic::Reset(',
+        'void CDVDVideoCodecAmlogic::PopLayer()', 'void CDVDVideoCodecAmlogic::Close(', 'void CDVDVideoCodecAmlogic::Reset(',
         'bool CDVDVideoCodecAmlogic::LifecyclePending()',
         'bool CDVDVideoCodecAmlogic::LifecycleFailed()',
         'bool CDVDVideoCodecAmlogic::ContinueLifecycle()', 'void CDVDVideoCodecAmlogic::FinishReset()',
@@ -53,6 +53,8 @@ def harness():
     transition = function(aml, 'struct AMLDVOutputTransition') + ';\n'
     transition += 'static std::shared_ptr<AMLDVOutputTransition> s_dvOutputTransition;\n'
     prelude = prelude.replace('@DV_CANCEL@', transition + function(aml, 'void aml_dv_cancel_deferred_session('))
+    owner = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h').read_text()
+    prelude = prelude.replace('@LAYER@', function(owner, 'struct LayerPacket') + ';')
     return prelude + methods + TESTS
 
 
@@ -227,8 +229,8 @@ struct CBitstreamConverter {
 };
 void aml_set_chroma_loc_type(int) {}
 enum class Vc1Picture { UNKNOWN, I, P, B, BI, SKIPPED, FIELD };
-static int vc1_sequence_interlace(const uint8_t*, size_t, size_t) { return -1; }
-static Vc1Picture vc1_picture_type(const uint8_t*, size_t, int) { return Vc1Picture::UNKNOWN; }
+[[maybe_unused]] static int vc1_sequence_interlace(const uint8_t*, size_t, size_t) { return -1; }
+[[maybe_unused]] static Vc1Picture vc1_picture_type(const uint8_t*, size_t, int) { return Vc1Picture::UNKNOWN; }
 @DV_CANCEL@
 class CAMLCodec {
 public:
@@ -333,7 +335,7 @@ int freed=0;
 namespace KODI {namespace MEMORY {
 void AlignedFree(uint8_t* data) {++freed; delete[] data;}
 }}
-using DLDemuxPacket=std::tuple<uint8_t*,uint32_t,bool,double>;
+
 class CDVDVideoCodecAmlogic {
 public:
   std::shared_ptr<CAMLCodec> m_Codec{std::make_shared<CAMLCodec>()};
@@ -345,8 +347,9 @@ public:
   struct {int iFlags{1};} m_videobuffer;
   int *m_mpeg2_sequence{nullptr},*m_h264_sequence{nullptr},*m_bitparser{nullptr};
   bool m_opened{true};
-  std::list<DLDemuxPacket> m_packages;
-  int m_el_starvation_count{3},m_mpeg2_sequence_pts{100};
+  @LAYER@
+  std::list<LayerPacket> m_packages; size_t m_packagesBytes=0; void PopLayer();
+  int m_mpeg2_sequence_pts{100};
   bool m_has_keyframe{true};
   std::unique_ptr<Bitstream> m_bitstream{std::make_unique<Bitstream>()};
   void Close(); void Reset(); void ResetDecoder(bool holdVideo); bool LifecyclePending() const; bool LifecycleFailed() const;
@@ -414,7 +417,7 @@ void DecoderDisplayAdmission() {
 
   CDVDVideoCodecAmlogic wrapper;
   assert(wrapper.m_Codec->OpenDecoder());
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,false,1.0);
+  wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,1.0}); ++wrapper.m_packagesBytes;
   const int initialFreed=freed;
   display=CAMLSession::FenceDisplay();
   wrapper.Reset(); // Reset may overtake a fenced but unstarted display request.
@@ -589,7 +592,7 @@ void WrapperFailure(bool delayed) {
   wrapper.m_Codec->openSucceeds=false;
   cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
   const int initialFreed=freed;
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,false,1.0);
+  wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,1.0}); ++wrapper.m_packagesBytes;
   if(delayed) {
     {
       auto permit=wrapper.m_Codec->m_session.Acquire(wrapper.m_Codec->m_session.Epoch());
@@ -625,7 +628,7 @@ void CloseDeferredCleanup(bool failed) {
   wrapper.m_h264_sequence=new int(2);
   wrapper.m_bitparser=new int(3);
   cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,false,1.0);
+  wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,1.0}); ++wrapper.m_packagesBytes;
   const int initialFreed=freed;
   if(failed) {
     wrapper.m_Codec->openSucceeds=false;
@@ -682,8 +685,8 @@ void WrapperCleanup(bool reopen) {
   cpu=reopen ? AML_G12B+1 : AML_G12B;
   wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
   const int initialFreed=freed;
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,false,1.0);
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,true,1.0);
+  wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,1.0}); ++wrapper.m_packagesBytes;
+  wrapper.m_packages.push_back({new uint8_t[1],1,true,0,0,1.0}); ++wrapper.m_packagesBytes;
   {
     auto permit=wrapper.m_Codec->m_session.Acquire(wrapper.m_Codec->m_session.Epoch());
     wrapper.Reset();
@@ -695,7 +698,7 @@ void WrapperCleanup(bool reopen) {
   assert(wrapper.ContinueLifecycle() && !wrapper.LifecyclePending());
   assert(wrapper.m_packages.empty() && freed==initialFreed+2);
   assert(!wrapper.m_has_keyframe && wrapper.m_bitstream->resets==1);
-  assert(wrapper.m_el_starvation_count==0 && wrapper.m_mpeg2_sequence_pts==0);
+  assert(wrapper.m_packagesBytes==0 && wrapper.m_mpeg2_sequence_pts==0);
   assert(wrapper.ContinueLifecycle() && wrapper.m_bitstream->resets==1);
   assert(wrapper.m_Codec->trace==(reopen ? std::vector<std::string>{"close","open"}
                                        : std::vector<std::string>{"reset"}));

@@ -30,7 +30,7 @@ void firstPacket(bool defer, bool success) {
  CDVDVideoCodecAmlogic wrapper;
  wrapper.m_opened=false;
  wrapper.dual=true;
- wrapper.m_packages.emplace_back(new uint8_t[1],1,false,42);
+ wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,42}); ++wrapper.m_packagesBytes;
  auto codec=wrapper.m_Codec;
  codec->openSucceeds=success;
  uint8_t bytes[]{1,2,3}; DemuxPacket packet{bytes,3,42,43};
@@ -66,7 +66,8 @@ void partial(bool dual, bool twice) {
  clean(); CDVDVideoCodecAmlogic wrapper;assert(wrapper.m_Codec->OpenDecoder());
  wrapper.m_Codec->trace.clear();wrapper.m_inputPauseAllowed=true;
  uint8_t bytes[]{1,2,3,4,5,6}; DemuxPacket packet{bytes,6,42,43};
- if(dual)wrapper.m_packages.emplace_back(new uint8_t[1],1,false,42);
+ if(dual)wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,42});
+ wrapper.m_packagesBytes=wrapper.m_packages.size();
  wrapper.dual=dual;
  deviceWrite=[&](uint8_t* p,int){
    if(calls==1)return accept(p,2);
@@ -196,7 +197,7 @@ def harness(baseline=False):
     source=source.replace('int codec{AV_CODEC_ID_H264};} m_hints;',
                           'int codec{AV_CODEC_ID_H264};bool ptsinvalid=false;int fpsrate=24,fpsscale=1;} m_hints;')
     source=source.replace('std::optional<int> m_pendingInput;',r'''
- struct PendingInput{const DemuxPacket* packet;uint8_t* data;uint32_t size;bool dualLayer;};
+ struct PendingInput{const DemuxPacket* packet;uint8_t* data;uint32_t size;bool dualLayer;double dts,pts;};
  std::optional<PendingInput> m_pendingInput;bool m_inputPauseAllowed=false,dual=false;
  bool AddPreparedInput(const DemuxPacket&);
  bool Feed(const DemuxPacket&);
@@ -227,7 +228,7 @@ bool CDVDVideoCodecAmlogic::Feed(const DemuxPacket& packet){
  if(conversions>1)for(auto& byte:converted)byte=0xee;
  auto* pData=converted.data();
  auto iSize=packet.iSize;
- bool dual_layer_converted=dual;
+ bool dual_layer_converted=dual; double dts=packet.dts,pts=packet.pts;
  @SUBMIT@
 }
 '''.replace('@PREFIX@',prefix).replace('@SUBMIT@',wrapper[wrapper.index('  m_pendingInput = PendingInput{'):wrapper.index('\n}',wrapper.index('  m_pendingInput = PendingInput{'))])
