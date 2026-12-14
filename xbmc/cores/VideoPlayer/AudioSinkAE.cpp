@@ -357,6 +357,14 @@ double CAudioSinkAE::GetClock()
     return 0.0;
 }
 
+double CAudioSinkAE::GetPlaySpeed()
+{
+  if (m_pClock)
+    return m_pClock->GetPlaySpeed();
+  else
+    return 1.0;
+}
+
 double CAudioSinkAE::GetClockSpeed()
 {
   if (m_pClock)

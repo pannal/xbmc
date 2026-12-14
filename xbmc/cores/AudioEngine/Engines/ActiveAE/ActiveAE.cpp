@@ -2917,14 +2917,16 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
   // the error grew ~150 ms/s at 1.15x, crossed the threshold each second, and
   // the SYNC_ADJUST pass skipped it - an audible hiccup once a second. Use the
   // tempo ratio wherever 1.0 was used. Quantized to 0.01 so that clock-speed
-  // noise cannot rebuild the atempo filter, and 1.0 within 2% of normal so the
-  // ordinary DISCON clock trim does not leak into the audio path.
+  // noise cannot rebuild the atempo filter. The speed comes from GetPlaySpeed,
+  // the speed the player asked for, not GetClockSpeed: that one also carries
+  // the DISCON clock trim, so a threshold was needed to keep the trim out and
+  // it hid small deliberate tempos (1.01x, 0.99x). 0.01 is the finest tempo
+  // JSON-RPC can ask for, so it survives the quantization.
   double baseRR = 1.0;
   if (!stream->m_resampleMode)
   {
-    const double clockspeed = stream->m_pClock->GetClockSpeed();
-    const double q = std::round(clockspeed * 100.0) / 100.0;
-    if (q > 0.5 && q < 2.0 && std::fabs(q - 1.0) > 0.02)
+    const double q = std::round(stream->m_pClock->GetPlaySpeed() * 100.0) / 100.0;
+    if (q > 0.5 && q < 2.0)
       baseRR = 1.0 / q;
   }
 

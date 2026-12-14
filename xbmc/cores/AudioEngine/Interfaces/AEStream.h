@@ -37,6 +37,7 @@ public:
   virtual ~IAEClockCallback() = default;
   virtual double GetClock() = 0;
   virtual double GetClockSpeed() { return 1.0; }
+  virtual double GetPlaySpeed() { return 1.0; } // as set by the player (tempo), without sync trim
   PLAYBACK_DIAGNOSTICS::SyncTrace* GetSyncTrace() const { return m_syncTrace; }
 
 protected:
