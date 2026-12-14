@@ -140,7 +140,11 @@ public:
   bool m_vc1HasPts = false, m_vc1DtsOnly = false;
   uint64_t m_vc1DtsShifted = 0;
   uint32_t m_vc1DtsAlignFrames = 0, m_vc1DtsLeadCount = 0;
-  std::array<uint64_t, 16> m_vc1DtsLeads{};
+  struct Vc1DtsLead { uint64_t lead = 0; uint32_t frame = 0; };
+  std::array<Vc1DtsLead, 16> m_vc1DtsLeads{};
+  bool m_vc1DtsVerifyPending = false;
+  uint32_t m_vc1DtsVerifyFrames = 0;
+  bool m_vc1DtsRecovering = false;
   struct Vc1SkipSlot { uint64_t pts; uint64_t index; bool reordered; };
   std::mutex m_vc1SkipMutex;
   std::deque<Vc1SkipSlot> m_vc1SkipSlots;
