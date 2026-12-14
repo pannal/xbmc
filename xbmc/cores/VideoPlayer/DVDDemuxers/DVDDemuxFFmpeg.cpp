@@ -2148,7 +2148,9 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
 
           st->bInterlaced = true;
         }
-        else if (fps > 24.5f && pStream->codecpar->field_order != AV_FIELD_PROGRESSIVE &&
+        else if ((!(pStream->codecpar->codec_id == AV_CODEC_ID_VC1 ||
+                    pStream->codecpar->codec_id == AV_CODEC_ID_WMV3) ||
+                  (fps > 24.5f && pStream->codecpar->field_order != AV_FIELD_PROGRESSIVE)) &&
                  r_frame_rate.den && r_frame_rate.num &&
                  std::abs(static_cast<float>(r_frame_rate.num) / static_cast<float>(r_frame_rate.den) - 2.0f * fps) < 0.01f)
         {

@@ -308,6 +308,7 @@ private:
   bool m_repairTimestamps = false;
   bool m_vc1RestoreForceFrameint = false;
   int m_vc1PrevForceFrameint = 0;
+  void RestoreVc1ForceFrameint();
   // VC-1 skipped frames (PTYPE 1111) fed to the decoder and not yet passed by
   // the output. amvdec_vc1 emits no picture for a skipped frame, so its slot
   // must be left empty in the rebuilt chain, and the chain steps over it

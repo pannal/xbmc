@@ -2358,7 +2358,10 @@ bool CAMLCodec::OpenDecoderInternal()
   // Recalculate from source (fpsscale * 2) to avoid rounding error from
   // doubling the already-rounded field rate.  Gate on hints.interlaced to
   // avoid halving genuine progressive content (720p50, 1080p50, etc.).
-  if ((hints.interlaced || (hints.codecOptions & CODEC_INTERLACED) == CODEC_INTERLACED) && am_private->video_rate <= 1920)
+  const bool isVc1Codec = (hints.codec == AV_CODEC_ID_VC1 || hints.codec == AV_CODEC_ID_WMV3);
+  if ((hints.interlaced ||
+       (isVc1Codec && (hints.codecOptions & CODEC_INTERLACED) == CODEC_INTERLACED)) &&
+      am_private->video_rate <= 1920)
   {
     CLog::Log(LOGDEBUG, "CAMLCodec::OpenDecoder video_rate exception");
     am_private->video_rate = VideoRateFromHints(hints.fpsrate, hints.fpsscale, 2);
@@ -2450,6 +2453,17 @@ bool CAMLCodec::OpenDecoderInternal()
   const bool isInterlaced = (m_hints.codecOptions & CODEC_INTERLACED) == CODEC_INTERLACED;
   const bool repairWanted = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
       CSettings::SETTING_COREELEC_AMLOGIC_VC1_REPAIR_TIMESTAMPS);
+
+  struct ForceFrameintGuard
+  {
+    CAMLCodec* codec;
+    bool armed = true;
+    ~ForceFrameintGuard()
+    {
+      if (armed)
+        codec->RestoreVc1ForceFrameint();
+    }
+  } forceFrameintGuard{this};
 
   bool decoderEmitsFrames = false;
   m_vc1RestoreForceFrameint = false;
@@ -2817,12 +2831,12 @@ bool CAMLCodec::OpenDecoderInternal()
 
   CSysfsPath("/sys/class/video/freerun_mode", 1);
 
+  forceFrameintGuard.armed = false;
   m_opened = true;
   // vcodec is open, update speed if it was
   // changed before VideoPlayer called OpenDecoder.
   SetSpeedInternal(m_speed);
   SetPollDevice(am_private->vcodec.cntl_handle);
-
   {
     std::lock_guard<std::mutex> lock(m_presentationMutex);
     ++m_presentationGeneration;
@@ -2914,11 +2928,7 @@ void CAMLCodec::CloseDecoderInternal()
   // Reset VC1 deinterlace workaround
   if (am_private->video_format == VFORMAT_VC1 && aml_get_cpufamily_id() <= AML_SC2)
     CSysfsPath("/sys/class/deinterlace/di0/debug", "di_debug_flag0x0");
-  if (m_vc1RestoreForceFrameint)
-  {
-    CSysfsPath("/sys/module/amvdec_vc1/parameters/force_frameint", m_vc1PrevForceFrameint);
-    m_vc1RestoreForceFrameint = false;
-  }
+  RestoreVc1ForceFrameint();
 
   am_packet_release(&am_private->am_pkt);
   am_private->extradata = {};
@@ -3535,6 +3545,15 @@ void CAMLCodec::ClearVc1SkipSlots()
   m_vc1SkipSlots.clear();
   m_vc1InputIndex = 0;
   m_vc1LastReorderIndex = UINT64_MAX;
+}
+
+void CAMLCodec::RestoreVc1ForceFrameint()
+{
+  if (m_vc1RestoreForceFrameint)
+  {
+    CSysfsPath("/sys/module/amvdec_vc1/parameters/force_frameint", m_vc1PrevForceFrameint);
+    m_vc1RestoreForceFrameint = false;
+  }
 }
 
 // Called once per VC-1 packet the decoder accepted, in decode order.
