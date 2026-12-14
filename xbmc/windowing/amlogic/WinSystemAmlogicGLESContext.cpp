@@ -705,6 +705,7 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
     RefreshHDRCapabilities();
   PollDisplayRecovery();
 
+  aml_refresh_preblack_expire();
   if (m_delayDispReset && m_dispResetTimer.IsTimePast())
   {
     SetDelayDispReset(false);

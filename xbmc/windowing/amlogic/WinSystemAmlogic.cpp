@@ -139,15 +139,26 @@ bool CWinSystemAmlogic::RetireNativeTransactions()
 void CWinSystemAmlogic::SetDelayDispReset(bool active)
 {
   m_delayDispReset = active;
-  if (active && !m_delayMuteOwner)
+  if (active)
   {
-    m_delayMuteOwner = aml_video_mute_controller().Acquire();
-    CLog::Log(LOGINFO, "CWinSystemAmlogic: refresh change delay - video output black");
+    // The player may have blacked the output already at its configure.
+    auto early = aml_refresh_preblack_take();
+    if (!m_delayMuteOwner)
+    {
+      const bool kept = early != nullptr;
+      m_delayMuteOwner = kept ? std::move(early) : aml_video_mute_controller().Acquire();
+      CLog::Log(LOGINFO, "CWinSystemAmlogic: refresh change delay - video output black{}",
+                kept ? " (kept from the player's configure)" : "");
+    }
+    else if (early)
+      aml_video_mute_controller().Release(early);
+    aml_publish_refresh_delay(true);
   }
-  else if (!active && m_delayMuteOwner)
+  else if (m_delayMuteOwner)
   {
     aml_video_mute_controller().Release(std::exchange(m_delayMuteOwner, {}));
     CLog::Log(LOGINFO, "CWinSystemAmlogic: refresh change delay - video output released");
+    aml_publish_refresh_delay(false);
   }
 }
 
