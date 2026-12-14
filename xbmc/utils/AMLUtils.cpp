@@ -7298,6 +7298,12 @@ void refresh_preblack_release(RefreshPreBlack& state, const char* reason)
 
 void aml_publish_refresh_delay(bool active)
 {
+  // The skin only holds its codec logos back (they would run under the black)
+  // when the user chose a display-ready source: with None, the logos start with
+  // the video as they always did.
+  if (active && CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+                    "videoscreen.displayreadysource") == 0)
+    return;
   auto& state = refresh_preblack();
   {
     std::lock_guard<std::mutex> lock(state.mutex);
@@ -7324,6 +7330,36 @@ void aml_refresh_preblack_begin()
   }
   CLog::Log(LOGINFO, "AMLUtils: refresh change delay - video output black before the mode change");
   aml_publish_refresh_delay(true);
+}
+
+namespace
+{
+enum class DisplayReady
+{
+  IDLE,
+  ARMED,
+  SIGNALLED,
+};
+std::atomic<DisplayReady> g_displayReady{DisplayReady::IDLE};
+} // namespace
+
+void aml_display_ready_arm(bool armed)
+{
+  g_displayReady = armed ? DisplayReady::ARMED : DisplayReady::IDLE;
+}
+
+bool aml_display_ready_signal()
+{
+  DisplayReady expected = DisplayReady::ARMED;
+  const bool taken = g_displayReady.compare_exchange_strong(expected, DisplayReady::SIGNALLED);
+  CLog::Log(LOGINFO, "aml_display_ready_signal: {}",
+            taken ? "ends the refresh change delay" : "no delay waiting for it, ignored");
+  return taken;
+}
+
+bool aml_display_ready_signalled()
+{
+  return g_displayReady.load() == DisplayReady::SIGNALLED;
 }
 
 std::shared_ptr<const void> aml_refresh_preblack_take()

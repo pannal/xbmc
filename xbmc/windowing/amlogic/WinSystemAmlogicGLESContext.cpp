@@ -706,10 +706,15 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
   PollDisplayRecovery();
 
   aml_refresh_preblack_expire();
-  if (m_delayDispReset && m_dispResetTimer.IsTimePast())
+  if (m_delayDispReset && DelayDispResetDone())
   {
+    const bool early = !m_dispResetTimer.IsTimePast();
+    if (early)
+      CLog::Log(LOGINFO, "CWinSystemAmlogic: refresh change delay - display ready, {} ms early",
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    m_dispResetTimer.GetTimeLeft()).count());
     SetDelayDispReset(false);
-    ObserveEndDisplay("delay-expired", true);
+    ObserveEndDisplay(early ? "display-ready" : "delay-expired", true);
     std::unique_lock<CCriticalSection> lock(m_resourceSection);
     // tell any shared resources
     for (std::vector<IDispResource *>::iterator i = m_resources.begin(); i != m_resources.end(); ++i)

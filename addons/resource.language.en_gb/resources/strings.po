@@ -28375,3 +28375,36 @@ msgstr ""
 msgctxt "#69396"
 msgid "When subtitles are on, prefer forced tracks in the selected language. If several match, prefer the one marked as default. If none match, Kodi uses the usual selection rules. A saved choice for the video takes priority."
 msgstr ""
+
+#. Label for videoscreen.displayreadysource
+#: system/settings/settings.xml
+msgctxt "#69401"
+msgid "End the delay when the display is ready"
+msgstr ""
+
+#. Help for videoscreen.displayreadysource
+#: system/settings/settings.xml
+msgctxt "#69402"
+msgid "After a refresh rate change, start playback as soon as the display chain shows the picture again instead of waiting for the whole delay. Epson projector: the box asks an Epson projector on the network (ESC/VP21, TCP port 3629) and goes on when it shows the picture again. External: something else tells the box, with the JSON-RPC method Application.DisplayReady (home automation, a script, a video processor). The delay above always stays the longest wait. None: always wait the whole delay."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#69403"
+msgid "Epson projector"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#69404"
+msgid "External (JSON-RPC)"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#69405"
+msgid "Epson projector IP address"
+msgstr ""
+
+#. Help for videoscreen.displayreadyhost
+#: system/settings/settings.xml
+msgctxt "#69406"
+msgid "IP address of an Epson projector controllable on the network (ESC/VP21, TCP port 3629)."
+msgstr ""

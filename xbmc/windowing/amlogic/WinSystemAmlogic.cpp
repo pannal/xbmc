@@ -52,6 +52,13 @@
 
 #include "system_egl.h"
 
+namespace
+{
+// videoscreen.displayreadysource
+constexpr int DISPLAY_READY_EPSON = 1;
+constexpr int DISPLAY_READY_EXTERNAL = 2;
+} // namespace
+
 using namespace KODI;
 
 CWinSystemAmlogic::CWinSystemAmlogic()
@@ -139,6 +146,19 @@ bool CWinSystemAmlogic::RetireNativeTransactions()
 void CWinSystemAmlogic::SetDelayDispReset(bool active)
 {
   m_delayDispReset = active;
+  // A new mode change restarts the wait: the display resyncs once more.
+  m_displayReadyProbe.reset();
+  aml_display_ready_arm(false);
+  if (active)
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    const int source = settings->GetInt("videoscreen.displayreadysource");
+    const std::string host = settings->GetString("videoscreen.displayreadyhost");
+    if (source == DISPLAY_READY_EPSON && !host.empty())
+      m_displayReadyProbe = std::make_unique<CAMLDisplayReadyProbe>(host);
+    else if (source == DISPLAY_READY_EXTERNAL)
+      aml_display_ready_arm(true);
+  }
   if (active)
   {
     // The player may have blacked the output already at its configure.
@@ -160,6 +180,15 @@ void CWinSystemAmlogic::SetDelayDispReset(bool active)
     CLog::Log(LOGINFO, "CWinSystemAmlogic: refresh change delay - video output released");
     aml_publish_refresh_delay(false);
   }
+}
+
+bool CWinSystemAmlogic::DelayDispResetDone() const
+{
+  if (m_dispResetTimer.IsTimePast())
+    return true;
+  if (m_displayReadyProbe && m_displayReadyProbe->IsReady())
+    return true;
+  return aml_display_ready_signalled();
 }
 
 bool CWinSystemAmlogic::DestroyWindowSystem()
