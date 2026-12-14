@@ -139,6 +139,7 @@ public:
   void TrackPcm(DVDAudioFrame& audioframe);
   void Advance(DVDAudioFrame& audioframe,int framesOutput);
   auto& Codec() {return *static_cast<CDVDAudioCodecPassthrough*>(m_pAudioCodec.get());}
+  DVDAudioFrame m_pendingFrame{}; // partly written frame retained across messages
   void Resync(double coordinated);
   void AssignMissingPts(DVDAudioFrame& audioframe);
 };
@@ -478,6 +479,15 @@ int main() {
   check(paused.m_audioSink.resumes==0,"paused sink resumed");
   Player forward; forward.Resync(10000000);
   check(forward.m_audioSink.flushes==1,"forward sink flush removed");
+  // A flushing RESYNC drops the partly written frame; one that keeps the sink keeps it.
+  Player partial; partial.m_pendingFrame.nb_frames=1536; partial.m_pendingFrame.framesOut=512;
+  partial.Resync(10000000);
+  check(partial.m_audioSink.flushes==1 && partial.m_pendingFrame.nb_frames==0 &&
+        partial.m_pendingFrame.framesOut==0,"DTS flushing RESYNC kept the flushed frame");
+  Player kept; kept.m_pendingFrame.nb_frames=1536; kept.m_pendingFrame.framesOut=512;
+  kept.Resync(0);
+  check(kept.m_audioSink.flushes==0 && kept.m_pendingFrame.nb_frames==1536 &&
+        kept.m_pendingFrame.framesOut==512,"DTS non-flushing RESYNC dropped the pending frame");
   // The companion codec-recreation gate must not pre-seed fresh DTS labels.
   Sink sink; Clock clock; clock.value=500000;
   CDVDAudioCodecPassthrough recreated;
@@ -542,7 +552,8 @@ def main():
             'void Player::Flush(bool sync,bool seek) { DVDAudioFrame audioframe;\n'
             'auto pMsg=std::make_shared<CDVDMsgStreamFlush>(); pMsg->epoch=m_syncEpoch+1;\n'
             'pMsg->m_value=sync; pMsg->isSeek=seek;\n' + flush + '\n}\n'
-            'void Player::Resync(double coordinated) {auto pMsg=std::make_shared<CDVDMsgDouble>(coordinated);\n' + resync + '\n}\n'
+            'void Player::Resync(double coordinated) {auto pMsg=std::make_shared<CDVDMsgDouble>(coordinated);\n'
+            '[[maybe_unused]] DVDAudioFrame& audioframe=m_pendingFrame;\n' + resync + '\n}\n'
             'void Recreate(bool enableLavFull,int m_syncState,Clock* m_pClock,Sink& m_audioSink,\n'
             'CDVDAudioCodecPassthrough* passthroughCodec,int codecId) {\n'
             'struct {int codec;} hints{codecId}; (void)hints;\n' + recreate + '\n}\n')
