@@ -417,6 +417,13 @@ void aml_refresh_preblack_expire();
 // Home window property refreshchangedelay = 1 while the output is held black
 // for a refresh change, so a skin can wait for the picture (codec logos).
 void aml_publish_refresh_delay(bool active);
+// videoscreen.displayreadysource = External: a JSON-RPC Application.DisplayReady
+// call ends the refresh change delay. The window system arms it while a delay
+// waits for that call, so a call at any other time does nothing. signal returns
+// whether a waiting delay took the call.
+void aml_display_ready_arm(bool armed);
+bool aml_display_ready_signal();
+bool aml_display_ready_signalled();
 void aml_handle_scale(const RESOLUTION_INFO &res);
 // Playback properties used to decide whether to suspend the native GUI on kernel 4.9.
 void aml_native_gui_set_video(bool above1080p, bool fel);
