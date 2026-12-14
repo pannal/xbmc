@@ -31,6 +31,7 @@
 #include "settings/lib/Setting.h"
 #include "guilib/DispResource.h"
 #include "utils/AMLUtils.h"
+#include "utils/AMLVideoMute.h"
 #include "utils/PlaybackDiagnostics.h"
 #include "utils/PlaybackEndDiagnostics.h"
 #include "utils/log.h"
@@ -131,10 +132,26 @@ bool CWinSystemAmlogic::RetireNativeTransactions()
   return settings && background;
 }
 
+void CWinSystemAmlogic::SetDelayDispReset(bool active)
+{
+  m_delayDispReset = active;
+  if (active && !m_delayMuteOwner)
+  {
+    m_delayMuteOwner = aml_video_mute_controller().Acquire();
+    CLog::Log(LOGINFO, "CWinSystemAmlogic: refresh change delay - video output black");
+  }
+  else if (!active && m_delayMuteOwner)
+  {
+    aml_video_mute_controller().Release(std::exchange(m_delayMuteOwner, {}));
+    CLog::Log(LOGINFO, "CWinSystemAmlogic: refresh change delay - video output released");
+  }
+}
+
 bool CWinSystemAmlogic::DestroyWindowSystem()
 {
   if (!RetireNativeTransactions())
     return false;
+  SetDelayDispReset(false);
   m_dolbyVisionAML.reset();
   return true;
 }
@@ -157,7 +174,7 @@ bool CWinSystemAmlogic::CreateNativeWindow(const std::string& name,
   int delay = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt("videoscreen.delayrefreshchange");
   if (delay > 0 && aml_display_mode_changing(res))
   {
-    m_delayDispReset = true;
+    SetDelayDispReset(true);
     m_dispResetTimer.Set(std::chrono::milliseconds(static_cast<unsigned int>(delay * 100)));
   }
 
@@ -196,7 +213,7 @@ bool CWinSystemAmlogic::CreateNativeWindow(const std::string& name,
   m_force_mode_switch = false;
   if (!resolutionSet)
   {
-    m_delayDispReset = false;
+    SetDelayDispReset(false);
     aml_hdr10plus_vsif_hold(false);
     return false;
   }
