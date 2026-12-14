@@ -74,6 +74,7 @@ struct Dataset {
   sqlite3* db = nullptr;
   sqlite3_stmt* stmt = nullptr;
   int result = SQLITE_DONE;
+  int prepareErrors = 0;
   Dataset() { assert(sqlite3_open(":memory:", &db) == SQLITE_OK); }
   ~Dataset() { close(); sqlite3_close(db); }
   void exec(const std::string& sql) {
@@ -83,7 +84,10 @@ struct Dataset {
   void query(const std::string& sql) {
     close();
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
+    {
+      ++prepareErrors;
       throw std::runtime_error(sqlite3_errmsg(db));
+    }
     result = sqlite3_step(stmt);
     assert(result == SQLITE_ROW || result == SQLITE_DONE);
   }
@@ -101,6 +105,7 @@ struct Dataset {
   }
 };
 struct CVideoDatabase {
+  bool m_sqlite = true;
   Dataset dataset;
   Dataset* m_pDS = &dataset;
   SqliteDatabase sqlite;
@@ -126,6 +131,14 @@ CASES = r'''
 int main() {
   CVideoDatabase db;
   db.Create();
+
+  // A missing optional column must not cause an SQL error, even one HasColumn catches.
+  db.dataset.exec("CREATE TABLE streamdetails (strAudioCodec text)");
+  assert(!db.HasColumn("streamdetails", "strAudioProfile"));
+  assert(db.dataset.prepareErrors == 0);
+  db.dataset.exec("ALTER TABLE streamdetails ADD straudioprofile text");
+  assert(db.HasColumn("streamdetails", "strAudioProfile"));
+
   CVideoSettings chosen{}, loaded{};
   chosen.m_SubtitleStream = 1;
   chosen.m_SubtitleOn = true;
@@ -205,6 +218,7 @@ int main() {
     db.dataset.close();
   }
   assert(!db.GetVideoSettings(9, loaded));
+  assert(db.dataset.prepareErrors == 0);
   std::puts("SQLite subtitle identity: forced/full replay, migration, partial schema, reset and numeric override passed");
 }
 '''
