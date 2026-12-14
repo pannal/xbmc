@@ -217,7 +217,8 @@ protected:
   // set, across the delayed display reset so the receiver sees a bitstream during the wait.
   // It comes from a startup prime cut short by the display loss, or from the first native
   // frame, and is used only for the same stream info. A bridge the reset keeps is credited
-  // against the prime of the restarted startup by the silence it wrote after the reset;
+  // against the prime of the restarted startup by the silence it wrote after the reset, from
+  // the last time the device ran dry;
   // TrueHD and bridges the reset didn't keep get no credit. The bridge runs until the reset, at most
   // max(8 s, videoscreen.delayrefreshchange + 2 s).
   bool StartBridge(unsigned int streamId);
