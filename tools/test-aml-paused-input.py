@@ -142,6 +142,47 @@ void landing(bool advance) {
  assert(codec.AddData(data,1,0,0,advance)); // landing: allowInputPause=false
  assert(delivered==std::vector<uint8_t>({3}) && !codec.LifecyclePending());
 }
+void vc1WrapperPtsInvalidMatchesDecoderFeed() {
+ clean();CDVDVideoCodecAmlogic wrapper;
+ wrapper.m_opened=false;
+ wrapper.m_Codec->m_processInfo.speed=1;
+ wrapper.m_Codec->m_repairTimestamps=true;
+ wrapper.m_Codec->m_vc1Interlace=0;
+ uint8_t coded[]{0x00,0x00,0x01,0x0D,0x7A,0x00,0x11,0x22};
+ // Matroska VC-1 pattern: packet 0 lacks PTS so wrapper latches ptsinvalid,
+ // while later B-frame packets carry FFmpeg-synthesised pts == dts. AddData
+ // feeds DTS-only to the decoder and m_vc1DtsOnly must stay true.
+ DemuxPacket p0{coded,sizeof(coded),1000000.0,DVD_NOPTS_VALUE};
+ assert(wrapper.Feed(p0));
+ wrapper.m_Codec->m_hints.ptsinvalid=wrapper.m_hints.ptsinvalid;
+ assert(wrapper.m_hints.ptsinvalid && wrapper.m_Codec->m_vc1DtsOnly && !wrapper.m_Codec->m_vc1HasPts);
+ assert((wrapper.m_Codec->m_state & STATE_HASPTS) == 0);
+ DemuxPacket p1{coded,sizeof(coded),1041708.0,1041708.0};
+ assert(wrapper.Feed(p1));
+ assert(wrapper.m_Codec->m_vc1DtsOnly && !wrapper.m_Codec->m_vc1HasPts);
+ assert((wrapper.m_Codec->m_state & STATE_HASPTS) == 0);
+
+ // Explicit-PTS stream (ptsinvalid == false) post-reset mixed input: missing PTS
+ // on the first post-reset packet followed by explicit PTS switches to HasPts.
+ clean();CDVDVideoCodecAmlogic explicitWrapper;
+ explicitWrapper.m_opened=false;
+ explicitWrapper.m_Codec->m_processInfo.speed=1;
+ explicitWrapper.m_Codec->m_repairTimestamps=true;
+ explicitWrapper.m_Codec->m_vc1Interlace=0;
+ DemuxPacket e0{coded,sizeof(coded),1000000.0,1000000.0};
+ assert(explicitWrapper.Feed(e0));
+ assert(!explicitWrapper.m_hints.ptsinvalid && explicitWrapper.m_Codec->m_vc1HasPts);
+ explicitWrapper.m_Codec->m_vc1HasPts=false;
+ explicitWrapper.m_Codec->m_vc1DtsOnly=false;
+ explicitWrapper.m_Codec->m_state=0;
+ DemuxPacket e1{coded,sizeof(coded),2000000.0,DVD_NOPTS_VALUE};
+ assert(explicitWrapper.Feed(e1));
+ assert(explicitWrapper.m_Codec->m_vc1DtsOnly && !explicitWrapper.m_Codec->m_vc1HasPts);
+ DemuxPacket e2{coded,sizeof(coded),2041708.0,2083416.0};
+ assert(explicitWrapper.Feed(e2));
+ assert(explicitWrapper.m_Codec->m_vc1HasPts && !explicitWrapper.m_Codec->m_vc1DtsOnly);
+ assert((explicitWrapper.m_Codec->m_state & STATE_HASPTS) != 0);
+}
 void wrongIdentity() {
  clean();CDVDVideoCodecAmlogic wrapper;assert(wrapper.m_Codec->OpenDecoder());
  wrapper.m_inputPauseAllowed=true;wrapper.m_Codec->m_processInfo.speed=0;
@@ -167,7 +208,7 @@ void admission() {
 int main(){
  for(bool defer:{false,true})for(bool success:{false,true})firstPacket(defer,success);
  partial(false,false);partial(true,false);partial(true,true);
- cancel(false);cancel(true);hardError();wrongIdentity();landing(false);landing(true);admission();
+ cancel(false);cancel(true);hardError();vc1WrapperPtsInvalidMatchesDecoderFeed();wrongIdentity();landing(false);landing(true);admission();
  boundary(false,false,false);boundary(true,false,false);boundary(false,true,false);
  boundary(true,true,false);boundary(false,false,true);
  puts("PASS paused input: exact partial bytes/PTS/header, conversion pinning, dual-layer pop, seek/stop cancellation, write100 completion/pause/abort, startup/seek/frame advance and unpaused recovery");

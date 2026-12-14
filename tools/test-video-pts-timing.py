@@ -507,6 +507,106 @@ int main() {
     assert(decoder.m_vc1DtsShifted >= 120000ULL && decoder.m_vc1DtsShifted <= 130000ULL);
   }
 
+  // Case Q: Separated outliers (pannal 80-picture replay, spikes at 2 and 14) must not shift.
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.m_vc1DtsOnly = true;
+    decoder.storage.video_rate = kRate4004;
+    double prevPts = 0.0;
+    for (unsigned i = 0; i < 80; ++i) {
+      const uint64_t raw = 1000000ULL + i * 41708ULL + ((i == 2 || i == 14) ? 83416ULL : 0ULL);
+      decoder.incoming.push_back({raw, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0)
+        assert(picture.pts - prevPts <= 41709.0);
+      prevPts = picture.pts;
+      if (i == 79)
+        assert(std::abs(picture.pts - (1000000ULL + 79ULL * 41708ULL)) < 100.0);
+    }
+    assert(decoder.m_vc1DtsShifted == 0);
+  }
+
+  // Case R: Consecutive outliers (pannal 80-picture replay, spikes at 3 and 4) recover monotonically.
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.m_vc1DtsOnly = true;
+    decoder.storage.video_rate = kRate4004;
+    double prevPts = 0.0;
+    for (unsigned i = 0; i < 80; ++i) {
+      const uint64_t raw = 1000000ULL + i * 41708ULL + ((i == 3 || i == 4) ? 83416ULL : 0ULL);
+      decoder.incoming.push_back({raw, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0)
+        assert(picture.pts > prevPts);
+      prevPts = picture.pts;
+      if (i == 79)
+        assert(std::abs(picture.pts - (1000000ULL + 79ULL * 41708ULL)) < 100.0);
+    }
+    assert(!decoder.m_vc1DtsRecovering);
+  }
+
+  // Case S: 20 leading skips consume the 16-picture startup window (pannal replay).
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.m_vc1DtsOnly = true;
+    decoder.storage.video_rate = kRate4004;
+    uint64_t t = 1000000ULL;
+    decoder.incoming.push_back({t, 0, false});
+    for (unsigned i = 1; i <= 25; ++i) {
+      if (i <= 20) {
+        t += kNominalStep;
+        decoder.m_vc1SkipSlots.push_back({t, i, false});
+        t += kNominalStep;
+        decoder.incoming.push_back({t, i, false});
+      } else {
+        t += kNominalStep;
+        const uint64_t raw = t + ((i == 21 || i == 23) ? 2 * kNominalStep : 0ULL);
+        decoder.incoming.push_back({raw, i, false});
+      }
+    }
+    for (unsigned i = 0; i <= 25; ++i) {
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+    }
+    assert(decoder.m_vc1DtsShifted == 0);
+  }
+
+  // Case T: Three Kings s0 pattern (shift +1 B-frame confirmation then 17 P-frames) stays confirmed.
+  {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = true;
+    decoder.m_vc1DtsOnly = true;
+    decoder.storage.video_rate = kRate4004;
+    const uint64_t base = 2002000ULL;
+    const uint64_t head[] = {
+        base, base + kNominalStep,
+        base + 3 * kNominalStep, base + 2 * kNominalStep,
+        base + 5 * kNominalStep, base + 4 * kNominalStep,
+        base + 6 * kNominalStep,
+    };
+    for (unsigned i = 0; i < 7; ++i) {
+      decoder.incoming.push_back({head[i], i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+    }
+    for (unsigned i = 7; i < 25; ++i) {
+      decoder.incoming.push_back({base + (i - 1) * kNominalStep, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+    }
+    assert(!decoder.m_vc1DtsRecovering);
+    assert(decoder.m_vc1DtsShifted > 0);
+  }
+
   std::cout << "PASS " << std::size(formats) << " AML codec IDs, eight rates, startup, "
                "seek, DI, DTS fallback, missing PTS and VC-1 repair/skip/startup cases\n";
 }
