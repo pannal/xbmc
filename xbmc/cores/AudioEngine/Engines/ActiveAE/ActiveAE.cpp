@@ -1182,7 +1182,15 @@ AEAudioFormat CActiveAE::GetInputFormat(AEAudioFormat *desiredFmt)
   if (m_streams.empty())
   {
     inputFormat.m_dataFormat    = AE_FMT_FLOAT;
+#if defined(HAS_LIBAMCODEC)
+    // Idle PCM (GUI sounds, keep-alive silence) at 48 kHz: after a passthrough
+    // stream stops, a 48 kHz family -> 44.1 kHz switch leaves the audio FIFO of
+    // some HDMI receivers (Amlogic T7-class hdmirx) overflowing until the
+    // receiver resets its whole input, which blanks the picture.
+    inputFormat.m_sampleRate    = 48000;
+#else
     inputFormat.m_sampleRate    = 44100;
+#endif
     inputFormat.m_channelLayout = AE_CH_LAYOUT_2_0;
     inputFormat.m_frames        = 0;
     inputFormat.m_frameSize     = 0;
