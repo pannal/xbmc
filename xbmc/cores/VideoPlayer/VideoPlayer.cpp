@@ -92,6 +92,13 @@ using namespace std::chrono_literals;
       return (lh) > (rh); \
   } while(0)
 
+static const std::string& GetPreferredSubtitleLanguage(const std::string& setting)
+{
+  // Only "User interface language" requests the UI fallback. Original and
+  // forced-only still use the preferred or playing audio language.
+  return g_langInfo.GetSubtitleLanguage(StringUtils::EqualsNoCase(setting, "default"));
+}
+
 class PredicateSubtitleFilter
 {
 private:
@@ -122,7 +129,7 @@ public:
     m_isPrefForced = StringUtils::EqualsNoCase(subLangSetting, "forced_only");
     m_isPrefHearingImp = settings->GetBool(CSettings::SETTING_ACCESSIBILITY_SUBHEARING);
 
-    m_subLang = g_langInfo.GetSubtitleLanguage(false);
+    m_subLang = GetPreferredSubtitleLanguage(subLangSetting);
     if (m_subLang.empty()) // No language set (due to none, original, forced_only settings)
     {
       m_subLang = g_langInfo.GetAudioLanguage(false);
@@ -277,7 +284,7 @@ public:
  *
  *        "Original" preserves container-default selection. Other language preferences
  *        use the default flag to choose between matching tracks. After saved and
- *        external-track preferences, an explicit language can prefer forced
+ *        external-track preferences, the selected language can prefer forced
  *        subtitles while still allowing regular tracks as a fallback.
  */
 class PredicateSubtitlePriority
@@ -304,8 +311,8 @@ public:
     m_isPrefForced = StringUtils::EqualsNoCase(subLangSetting, "forced_only");
     m_isPrefHearingImp = settings->GetBool(CSettings::SETTING_ACCESSIBILITY_SUBHEARING);
 
-    m_subLang = g_langInfo.GetSubtitleLanguage(false);
-    // Apply the opt-in only to an explicit language, before the audio fallback.
+    m_subLang = GetPreferredSubtitleLanguage(subLangSetting);
+    // Apply the opt-in to a named language or the UI language before audio fallback.
     // Keep forced_only separate because it also excludes regular tracks.
     const bool preferForcedInLanguage =
         !m_subLang.empty() && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_PREFERFORCEDSUBTITLES);

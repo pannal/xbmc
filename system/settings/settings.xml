@@ -679,7 +679,6 @@
               <and>
                 <condition setting="locale.subtitlelanguage" operator="!is">none</condition>
                 <condition setting="locale.subtitlelanguage" operator="!is">original</condition>
-                <condition setting="locale.subtitlelanguage" operator="!is">default</condition>
                 <condition setting="locale.subtitlelanguage" operator="!is">forced_only</condition>
                 <condition setting="accessibility.subhearing" operator="is">false</condition>
               </and>

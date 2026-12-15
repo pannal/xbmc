@@ -41,9 +41,11 @@ def main():
     assert toggle.find("control").get("type") == "toggle"
     conditions = toggle.findall("./dependencies/dependency[@type='enable']/and/condition")
     assert {c.text for c in conditions if c.get("setting") == "locale.subtitlelanguage"
-            and c.get("operator") == "!is"} == {"none", "original", "default", "forced_only"}
+            and c.get("operator") == "!is"} == {"none", "original", "forced_only"}
     assert any(c.get("setting") == "accessibility.subhearing" and c.get("operator") == "is"
                and c.text == "false" for c in conditions)
+    subtitle_language = declaration(read("xbmc/LangInfo.cpp"),
+                                    "const std::string& CLangInfo::GetSubtitleLanguage(")
     player = read("xbmc/cores/VideoPlayer/VideoPlayer.cpp")
     player_h = read("xbmc/cores/VideoPlayer/VideoPlayer.h")
     download = declaration(read("xbmc/cores/IPlayer.h"), "struct SubtitleDownload") + ";\n"
@@ -142,15 +144,14 @@ struct URIUtils {
     return path.substr(path.find_last_of("/\\") + 1);
   }
 };
-struct LangInfo {
-  std::string audio, subtitle;
+struct CLangInfo {
+  std::string audio, m_subtitleLanguage, m_languageCodeGeneral = "eng";
   std::string GetAudioLanguage(bool fallback) const {
-    return audio.empty() && fallback ? "eng" : audio;
+    return audio.empty() && fallback ? m_languageCodeGeneral : audio;
   }
-  std::string GetSubtitleLanguage(bool fallback) const {
-    return subtitle.empty() && fallback ? "eng" : subtitle;
-  }
+  const std::string& GetSubtitleLanguage(bool allowFallback) const;
 } g_langInfo;
+''' + subtitle_language + r'''
 struct LangCodeExpander {
   // Tests supply canonical ISO codes; identical empty codes also compare equal.
   bool CompareISO639Codes(const std::string& a, const std::string& b) const {
@@ -361,8 +362,8 @@ SelectionStream sub(int id, std::string language, int flags = FLAG_NONE,
 void configure(const std::string& preference, const std::string& audio, bool hearing) {
   component.settings->preference = preference;
   component.settings->hearing = hearing;
-  g_langInfo.subtitle = preference == "eng" || preference == "jpn" || preference == "chi"
-                            ? preference : "";
+  g_langInfo.m_subtitleLanguage = preference == "eng" || preference == "jpn" || preference == "chi"
+                                    ? preference : "";
   g_langInfo.audio = audio;
 }
 void check(const std::string& label, const std::string& preference, const std::string& played,
@@ -412,8 +413,21 @@ void checkForcedPreference() {
     check("off retains automatic forced selection", "chi", played, false,
           {forcedDefault, full}, 0, true);
   }
-  check("default language keeps regular priority", "default", "chi", true,
-        {forcedDefault, full}, 1, true);
+  // "default" follows the interface even when neither audio language matches it.
+  g_langInfo.m_languageCodeGeneral = "chi";
+  component.settings->preferForced = false;
+  check("UI language prefers full by default", "default", "jpn", true,
+        {forcedDefault, full, english}, 1, true, false, -1, "eng");
+  component.settings->preferForced = true;
+  check("UI language prefers forced default", "default", "jpn", true,
+        {forced, forcedDefault, full, english}, 0, true, false, -1, "eng");
+  check("UI language falls back to full", "default", "jpn", true,
+        {full, sub(5, "jpn", FLAG_FORCED)}, 1, true);
+  check("saved full beats UI forced preference", "default", "jpn", true,
+        {forcedDefault, full}, 1, true, false, 1);
+  g_langInfo.m_languageCodeGeneral = "eng";
+  check("UI language follows interface change", "default", "chi", true,
+        {forcedDefault, full, english, sub(5, "eng", FLAG_FORCED)}, 5, true);
   check("none still rejects forced", "none", "chi", true, {forcedDefault}, 0, false);
   check("forced only still rejects full", "forced_only", "chi", true, {full}, 1, false);
   check("original retains forced priority", "original", "chi", true,
@@ -432,7 +446,7 @@ void checkOrdering() {
     for (int flags : flagSets)
       for (int source : {STREAM_SOURCE_DEMUX, STREAM_SOURCE_TEXT, STREAM_SOURCE_VIDEOMUX})
         streams.push_back(sub(static_cast<int>(streams.size()), lang, flags, source));
-  for (const auto& preference : {"original", "eng", "forced_only", "none"})
+  for (const auto& preference : {"original", "eng", "default", "forced_only", "none"})
     for (bool on : {false, true})
       for (bool hearing : {false, true})
         for (int saved : {-1, 0}) {
