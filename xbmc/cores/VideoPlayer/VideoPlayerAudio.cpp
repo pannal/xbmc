@@ -676,6 +676,11 @@ void CVideoPlayerAudio::Process()
       if (flushSink)
       {
         m_audioSink.Flush();
+        // the rest of a partly written frame belongs to the flushed audio: resubmitted
+        // through pendingOutput it would put old audio after the resync and advance the
+        // clock reset below by its length
+        audioframe.nb_frames = 0;
+        audioframe.framesOut = 0;
       }
       m_audioClock = pts + delay;
       // Not while the display is lost: GENERAL_PAUSE resumes it when it returns.
