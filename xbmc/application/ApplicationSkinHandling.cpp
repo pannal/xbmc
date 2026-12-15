@@ -115,6 +115,11 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
       currentFocusedControlID = pWindow->GetFocusedControlID();
   }
 
+  // The old skin's delayed save must not race the final save in UnloadSkin()
+  // or the new skin reading the same file. Keep the profile switch save policy.
+  if (g_SkinInfo)
+    g_SkinInfo->StopSettingsTimer();
+
   UnloadSkin();
 
   skin->Start();
