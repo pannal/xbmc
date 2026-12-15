@@ -46,7 +46,7 @@ struct Hint { bool is_dual_track = false; };
 struct CCurrentStream {
   int id = -1; int64_t demuxerId = 0; int source = 0; StreamType type;
   double dts = DVD_NOPTS_VALUE, dur = DVD_NOPTS_VALUE; int dispTime = 0;
-  bool replaying = false, dtsFromPts = false;
+  bool replaying = false, dtsFromPts = false; double replayDts = DVD_NOPTS_VALUE, maxPts = DVD_NOPTS_VALUE, replayMaxPts = DVD_NOPTS_VALUE; bool replayPasses = false;
   IDVDStreamPlayer::ESyncState syncState = IDVDStreamPlayer::SYNC_INSYNC;
   double startpts = DVD_NOPTS_VALUE; Hint hint;
   explicit CCurrentStream(StreamType t) : type(t) {}
@@ -148,7 +148,7 @@ int main() {
   {
     std::puts("pannal: forced replay without dts (replaying=true, current.dts=1000000)");
     Fixture fx;
-    fx.p.m_CurrentVideo.replaying = true; fx.p.m_CurrentVideo.dts = 1000000; fx.p.m_CurrentVideo.dtsFromPts = true;
+    fx.p.m_CurrentVideo.replaying = true; fx.p.m_CurrentVideo.dts = fx.p.m_CurrentVideo.replayDts = 1000000; fx.p.m_CurrentVideo.replayMaxPts = 1080000; fx.p.m_CurrentVideo.dtsFromPts = true;
     fx.delivered = {"I0", "P3", "B1"};
     std::string d; auto again = fx.Replay({V("I0", 960000, N), V("P3", 1080000, N), V("B1", 1000000, N), V("B2", 1040000, N)}, d);
     std::printf("    replay: %s\n", d.c_str());
@@ -158,13 +158,13 @@ int main() {
   {
     std::puts("pannal: forced replay, the fallback seek ends without a flush");
     Fixture fx;
-    fx.p.m_CurrentVideo.replaying = true; fx.p.m_CurrentVideo.dts = 1000000; fx.p.m_CurrentVideo.dtsFromPts = true;
+    fx.p.m_CurrentVideo.replaying = true; fx.p.m_CurrentVideo.dts = fx.p.m_CurrentVideo.replayDts = 1000000; fx.p.m_CurrentVideo.replayMaxPts = 1080000; fx.p.m_CurrentVideo.dtsFromPts = true;
     fx.delivered = {"I0", "P3", "B1"};
     std::string d; auto again = fx.Replay({V("I0", 960000, N), V("P3", 1080000, N), V("B1", 1000000, N), V("B2", 1040000, N)}, d, false);
     std::printf("    replay: %s\n", d.c_str());
     check(fx.p.syncSeeks == 1, "one seek, not repeated");
     check(d.find("B2:deliver") != std::string::npos, "playback goes on, new packet delivered");
-    check(Join(again) == "P3,B1", "repeats no more than before the fix (again: " + Join(again) + ")");
+    check(Join(again) == "P3", "only the packet that can't be told apart repeats (again: " + Join(again) + ")");
   }
   {
     std::puts("dts disappears during the reread");
@@ -182,11 +182,86 @@ int main() {
     fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
     check(fx.p.RereadSubtitleData(), "reread starts with real dts");
     std::string d; auto again = fx.Replay({A("a980", 980000), V("X", N, N), A("a1000", 1000000), V("P3", 1080000, 960000),
-                                           A("a1100", 1100000), A("a1120", 1120000)}, d, false);
+                                           A("a1100", 1100000), V("B2", 1040000, 1040000), A("a1120", 1120000)}, d, false);
     std::printf("    replay: %s\n", d.c_str());
-    check(fx.p.syncSeeks == 1, "one seek, not repeated");
-    check(Join(again) == "P3", "audio still filtered, video repeats as before the fix (again: " + Join(again) + ")");
-    check(d.find("a1120:deliver") != std::string::npos, "new audio delivered");
+    check(fx.p.syncSeeks == 1, "exactly one seek queued");
+    check(d.find("P3:drop") != std::string::npos, "P3 dropped, the original video cutoff is kept");
+    check(again.empty(), "no packet delivered twice (again: " + Join(again) + ")");
+    auto count = [&](const std::string& n) { int c = 0; for (auto& x : fx.delivered) c += x == n; return c; };
+    check(count("B2") == 1 && count("a1120") == 1, "B2 and a1120 delivered once");
+    check(!fx.p.m_CurrentVideo.replaying && !fx.p.m_CurrentAudio.replaying, "replay ended at new data");
+  }
+  {
+    std::puts("audio without timestamps during the reread, the seek is rejected without a flush");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    DemuxPacket untimed = A("aX", N, false);
+    std::string d; auto again = fx.Replay({A("a980", 980000), untimed, A("a1000", 1000000), V("P3", 1080000, 960000),
+                                           A("a1100", 1100000), V("B2", 1040000, 1040000), A("a1120", 1120000)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(fx.p.syncSeeks == 1, "exactly one seek queued");
+    check(d.find("a1000:drop") != std::string::npos && d.find("a1100:drop") != std::string::npos,
+          "older audio dropped, the original audio cutoff is kept");
+    check(again.empty(), "no packet delivered twice (again: " + Join(again) + ")");
+    check(d.find("a1120:deliver") != std::string::npos && d.find("B2:deliver") != std::string::npos, "new data delivered");
+  }
+  {
+    std::puts("untimed audio while video only drops: video keeps the full queue bypass");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; fx.Replay({A("a980", 980000), A("aX", N, false), V("I0", 960000, 920000)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(fx.p.m_CurrentAudio.replayPasses && !fx.p.m_CurrentVideo.replayPasses, "only audio lets packets through");
+  }
+  {
+    std::puts("audio without dts past the cutoff is new, no seek");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; auto again = fx.Replay({A("a1100", 1100000, false), A("a1120", 1120000, false)}, d);
+    std::printf("    replay: %s\n", d.c_str());
+    check(again.empty() && fx.p.syncSeeks == 0, "old audio dropped, no seek");
+    check(d.find("a1120:deliver") != std::string::npos && !fx.p.m_CurrentAudio.replaying, "new audio ends the replay");
+  }
+  {
+    std::puts("replayed video without dts far past the cutoff (long reorder delay)");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 900000)); fx.Deliver(V("P9", 2200000, 940000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; auto again = fx.Replay({V("P9", 2200000, N), V("B1", 1000000, 1000000), V("B2", 1040000, 1040000)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(fx.p.syncSeeks == 1, "can't be told apart, seek queued");
+    check(d.find("B1:drop") != std::string::npos && Join(again) == "P9", "older packets still dropped (again: " + Join(again) + ")");
+    check(d.find("B2:deliver") != std::string::npos, "new video delivered");
+  }
+  {
+    std::puts("dts stays lost after the rejected seek, then the timestamps reset");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; fx.Replay({V("X", N, N), V("P3", 1080000, N), V("B1", 1000000, N), V("B2", 1040000, N)}, d, false);
+    check(fx.p.m_CurrentVideo.replaying && fx.p.m_CurrentVideo.replayPasses, "still filtering, queue wait applies");
+    fx.Replay({V("P6", 1200000, N), V("R0", 40000, 0), V("R1", 80000, 40000)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(fx.p.syncSeeks == 1, "exactly one seek queued");
+    check(d.find("B1:drop") != std::string::npos && d.find("B2:deliver") != std::string::npos, "older dropped, the rest goes on");
+    check(d.find("P6:deliver") != std::string::npos && !fx.p.m_CurrentVideo.replaying,
+          "a pts past every delivered one ends the replay");
+    check(d.find("R0:deliver") != std::string::npos && d.find("R1:deliver") != std::string::npos,
+          "packets after a timestamp reset are delivered");
+  }
+  {
+    std::puts("new video without dts past the delivered pts, no seek");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; auto again = fx.Replay({V("I0", 960000, N), V("P3", 1080000, 960000), V("B1", 1000000, 1000000),
+                                           V("P6", 1200000, N)}, d);
+    std::printf("    replay: %s\n", d.c_str());
+    check(again.empty() && fx.p.syncSeeks == 0, "replayed dropped, no seek");
+    check(d.find("P6:deliver") != std::string::npos && !fx.p.m_CurrentVideo.replaying, "new video ends the replay");
   }
   {
     std::puts("the fallback seek ends without a flush while a user seek is queued");

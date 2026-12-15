@@ -2187,10 +2187,12 @@ void CVideoPlayer::Process()
     }
 
     // If the queues are full, no need to read more, unless the full queue belongs
-    // to a stream that replays: its replayed packets are dropped and never reach it
+    // to a stream that replays: its replayed packets are dropped and never reach it.
+    // Once one of its packets can't be told apart, they may reach it again
     if ((!m_VideoPlayerAudio->AcceptsData() && m_CurrentAudio.id >= 0 &&
-         !m_CurrentAudio.replaying) ||
-        (!m_VideoPlayerVideo->AcceptsData() && m_CurrentVideo.id >= 0 && !m_CurrentVideo.replaying))
+         !(m_CurrentAudio.replaying && !m_CurrentAudio.replayPasses)) ||
+        (!m_VideoPlayerVideo->AcceptsData() && m_CurrentVideo.id >= 0 &&
+         !(m_CurrentVideo.replaying && !m_CurrentVideo.replayPasses)))
     {
       if (m_playSpeed == DVD_PLAYSPEED_PAUSE &&
           m_demuxerSpeed != DVD_PLAYSPEED_PAUSE)
@@ -2470,24 +2472,37 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
       m_subtitleReplaySeek = SubtitleReplaySeek::SKIPPED;
     }
 
-    // current->dts is the last dts the stream got, up to it the packets are replayed and
-    // the first one past it ends the replay
+    // Up to the last dts delivered before the re-read the packets are replayed, the first one
+    // past it ends the replay
+    const double cutoff{current->replayDts};
+    if (cutoff == DVD_NOPTS_VALUE)
+    {
+      current->replaying = false;
+      return false;
+    }
     if (packet->dts != DVD_NOPTS_VALUE)
     {
-      if (current->dts != DVD_NOPTS_VALUE && packet->dts <= current->dts)
+      if (packet->dts <= cutoff)
         return true;
     }
     // Without a dts the packet is in decode order up to its pts (dts <= pts)
-    else if (packet->pts != DVD_NOPTS_VALUE && current->dts != DVD_NOPTS_VALUE &&
-             packet->pts <= current->dts)
+    else if (packet->pts != DVD_NOPTS_VALUE && packet->pts <= cutoff)
       return true;
-    // One past it, or without timestamps, can't be told from a new one: seek as without the
-    // replay. The packet goes on, the flush drops it, or it is new if the seek is skipped.
-    else if (m_subtitleReplaySeek == SubtitleReplaySeek::NONE)
+    // Past the highest pts delivered before the re-read it is new. Between the two it may be
+    // reordered video, and without timestamps it can't be told from a new one: seek as without
+    // the replay. It goes on, the flush drops it, or it may be new if the seek is skipped.
+    // Replayed packets after it are still dropped.
+    else if (packet->pts == DVD_NOPTS_VALUE || current->replayMaxPts == DVD_NOPTS_VALUE ||
+             packet->pts <= current->replayMaxPts)
     {
-      CLog::LogF(LOGDEBUG, "packet without dts while re-reading subtitle data, seeking");
-      m_subtitleReplaySeek = SubtitleReplaySeek::QUEUED;
-      SeekForSubtitleData();
+      if (m_subtitleReplaySeek == SubtitleReplaySeek::NONE)
+      {
+        CLog::LogF(LOGDEBUG, "packet without dts while re-reading subtitle data, seeking");
+        m_subtitleReplaySeek = SubtitleReplaySeek::QUEUED;
+        SeekForSubtitleData();
+      }
+      current->replayPasses = true;
+      return false;
     }
 
     current->replaying = false;
@@ -3790,6 +3805,13 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
   else if(pPacket->pts != DVD_NOPTS_VALUE)
     dts = pPacket->pts;
   current.dtsFromPts = pPacket->dts == DVD_NOPTS_VALUE;
+
+  // dts is cleared by a flush
+  if (current.dts == DVD_NOPTS_VALUE)
+    current.maxPts = DVD_NOPTS_VALUE;
+  if (pPacket->pts != DVD_NOPTS_VALUE &&
+      (current.maxPts == DVD_NOPTS_VALUE || pPacket->pts > current.maxPts))
+    current.maxPts = pPacket->pts;
 
   /* calculate some average duration */
   if(pPacket->duration != DVD_NOPTS_VALUE)
@@ -5768,8 +5790,13 @@ bool CVideoPlayer::RereadSubtitleData()
   if (!m_pDemuxer->SeekTime(time, true))
     return false;
 
-  m_CurrentAudio.replaying = m_CurrentAudio.id >= 0;
-  m_CurrentVideo.replaying = m_CurrentVideo.id >= 0;
+  for (CCurrentStream* current : {&m_CurrentAudio, &m_CurrentVideo})
+  {
+    current->replaying = current->id >= 0;
+    current->replayDts = current->dts;
+    current->replayMaxPts = current->maxPts;
+    current->replayPasses = false;
+  }
   m_subtitleReplaySeek = SubtitleReplaySeek::NONE;
 
   CLog::LogF(LOGDEBUG, "re-reading subtitle data from demuxer time {:.0f}", time);

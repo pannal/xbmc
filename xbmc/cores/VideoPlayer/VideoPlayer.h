@@ -126,7 +126,11 @@ public:
   int changes; // remembered counter from stream to track codec changes
   bool inited;
   bool demuxDisabled; // disabled in the demuxer since it was opened
-  bool replaying; // Demuxer re-reads what was already delivered, up to dts
+  bool replaying; // Demuxer re-reads what was already delivered, up to replayDts
+  double replayDts; // last dts delivered before the re-read
+  double maxPts; // highest pts delivered since the last flush
+  double replayMaxPts; // maxPts before the re-read, packets past it are new
+  bool replayPasses; // a packet that can't be told apart went on during the replay
   bool dtsFromPts; // dts isn't a decode timestamp, the packet had none
   unsigned int packets;
   IDVDStreamPlayer::ESyncState syncState;
@@ -167,6 +171,10 @@ public:
     inited = false;
     demuxDisabled = false;
     replaying = false;
+    replayDts = DVD_NOPTS_VALUE;
+    maxPts = DVD_NOPTS_VALUE;
+    replayMaxPts = DVD_NOPTS_VALUE;
+    replayPasses = false;
     dtsFromPts = false;
     packets = 0;
     syncState = IDVDStreamPlayer::SYNC_STARTING;
