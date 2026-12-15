@@ -218,7 +218,7 @@ struct CActiveAE {
   std::chrono::milliseconds m_extTimeout{};
   uint64_t m_startupEpoch = 0;
   // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
-  void CancelStartupSync(CActiveAEStream* s) {assert(s->m_syncState != CAESyncInfo::SYNC_STARTUP);}
+  void CancelStartupSync(CActiveAEStream* s, bool = true) {assert(s->m_syncState != CAESyncInfo::SYNC_STARTUP);}
   void ResumeStream(CActiveAEStream*,AEStreamResume);
   void dispatch(bool idle) {
     struct Message {void* data;} message{&m_controlPort.message};

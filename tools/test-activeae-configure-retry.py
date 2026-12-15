@@ -199,7 +199,7 @@ struct CActiveAE {
   bool CompareFormat(const AEAudioFormat&,const AEAudioFormat&);
   bool FlushEngine();
   // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
-  void CancelStartupSync(CActiveAEStream* s){assert(s->m_syncState!=CAESyncInfo::SYNC_STARTUP);}
+  void CancelStartupSync(CActiveAEStream* s, bool = true){assert(s->m_syncState!=CAESyncInfo::SYNC_STARTUP);}
   uint64_t m_earlyForwardedGen=0; // no early prime is forwarded with the prime off
   std::deque<CSampleBuffer*> m_pausedSinkSamples;
   bool m_pausePreserved=false,m_resumeEpoch=false,m_trueHDPauseHeld=false;

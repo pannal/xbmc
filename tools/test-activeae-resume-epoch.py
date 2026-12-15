@@ -205,7 +205,7 @@ struct CActiveAE {
   void SResumeStream(CActiveAEStream* stream, AEStreamResume reason = AEStreamResume::NORMAL);
   bool FlushEngine();
   // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
-  void CancelStartupSync(CActiveAEStream* s) {assert(s->m_syncState != CAESyncInfo::SYNC_STARTUP);}
+  void CancelStartupSync(CActiveAEStream* s, bool = true) {assert(s->m_syncState != CAESyncInfo::SYNC_STARTUP);}
   void HandleGain(int signal, Message* msg);
 };
 '''

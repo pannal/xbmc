@@ -8324,11 +8324,14 @@ void CVideoPlayer::OnLostDisplay()
       CLog::Log(LOGINFO, "VideoPlayer: display lost during startup, re-prime on reset");
     }
   }
+  // Before the pause is queued: the audio thread can handle it after the display reset
+  // has re-armed the startup hold, and must then cancel only the hold it interrupted.
+  m_VideoPlayerAudio->NoteDisplayPause();
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
   // Only while a startup prime is owned: the audio thread is usually parked in
-  // AddPackets on a full sink and would read the pause only at its ~2.4s deadline -
-  // after a modeset this long has already reset the display and re-armed the startup
-  // hold, which that late pause then cancels. The wake changes no player state.
+  // AddPackets on a full sink and would read the pause only at its ~2.4s deadline,
+  // after a modeset this long has already reset the display. The wake stops the
+  // stream promptly and changes no player state.
   if (owned)
     m_VideoPlayerAudio->WakeForMessages();
   m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);

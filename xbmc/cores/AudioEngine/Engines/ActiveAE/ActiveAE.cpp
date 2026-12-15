@@ -821,7 +821,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         case CActiveAEControlProtocol::PAUSESTREAM:
           CActiveAEStream *stream;
           stream = *(CActiveAEStream**)msg->data;
-          CancelStartupSync(stream);
+          // The client cancels its clock hold before it queues the pause. Reaching
+          // back would cancel a hold it re-armed since (display reset).
+          CancelStartupSync(stream, false);
           if (!stream->m_paused && m_streams.size() == 1)
           {
             const bool inSync = stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC;
@@ -1720,11 +1722,11 @@ CActiveAEStream* CActiveAE::CreateStream(MsgStreamNew *streamMsg)
   return stream;
 }
 
-void CActiveAE::CancelStartupSync(CActiveAEStream* stream)
+void CActiveAE::CancelStartupSync(CActiveAEStream* stream, bool cancelClock)
 {
   if (stream->m_syncState != CAESyncInfo::SYNC_STARTUP)
     return;
-  if (stream->m_pClock)
+  if (cancelClock && stream->m_pClock)
     stream->m_pClock->CancelStartupSync();
   m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::CANCELSTARTUP,
                                     &m_startupEpoch, sizeof(m_startupEpoch));

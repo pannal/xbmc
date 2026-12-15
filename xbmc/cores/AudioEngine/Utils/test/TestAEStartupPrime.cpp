@@ -678,6 +678,33 @@ TEST(TestAEStartupPrime, ExpiredClockCannotRequestPrimeOrSuppressResync)
   EXPECT_TRUE(sink.ConsumeStartupResync());
 }
 
+TEST(TestAEStartupPrime, DisplayPauseCancelsTheHoldItInterrupted)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync());
+  sink.NoteDisplayPause();
+  sink.PauseForDisplay();
+
+  EXPECT_FALSE(sink.WantsStartupSync());
+  EXPECT_FALSE(clock.IsStartupHeld());
+}
+
+TEST(TestAEStartupPrime, LateDisplayPauseKeepsTheHoldRearmedByDisplayReset)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync());
+  sink.NoteDisplayPause();
+  // The display reset re-arms before the audio thread handles the display pause.
+  ASSERT_TRUE(sink.ArmStartupSync());
+  sink.PauseForDisplay();
+
+  EXPECT_TRUE(sink.WantsStartupSync());
+  EXPECT_TRUE(clock.IsStartupHeld());
+  ASSERT_TRUE(sink.SyncStartupClock(1000.0, StartupDelay()));
+}
+
 TEST(TestAEStartupPrime, ExpiredClockIsClearedWhenResyncArrivesFirst)
 {
   StartupClock clock;

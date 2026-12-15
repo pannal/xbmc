@@ -245,7 +245,7 @@ struct CActiveAE {
   } m_sink{{&sink}};
   void SPreservePausedPackets(CActiveAEStream*){}
   // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
-  void CancelStartupSync(CActiveAEStream* s){assert(s->m_syncState!=CAESyncInfo::SYNC_STARTUP);}
+  void CancelStartupSync(CActiveAEStream* s, bool = true){assert(s->m_syncState!=CAESyncInfo::SYNC_STARTUP);}
   void FlushEngine(){}
   // SPreservePausedPackets is a no-op here, so there is never preserved audio to release.
   void ReleasePausedSinkSamples(){}

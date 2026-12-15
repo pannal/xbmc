@@ -224,6 +224,29 @@ void CAudioSinkAE::SetDynamicRangeCompression(long drc)
 void CAudioSinkAE::Pause()
 {
   CancelStartupSync();
+  PauseStream();
+}
+
+void CAudioSinkAE::NoteDisplayPause()
+{
+  std::lock_guard<std::mutex> lock(m_startupMutex);
+  m_displayPauseArmSerial = m_startupArmSerial;
+}
+
+void CAudioSinkAE::PauseForDisplay()
+{
+  {
+    std::lock_guard<std::mutex> lock(m_startupMutex);
+    // The display pause can be handled after the display reset has already re-armed
+    // the hold; only a hold armed before the display was lost is cancelled here.
+    if (m_startupArmSerial <= m_displayPauseArmSerial)
+      CancelStartupSyncLocked();
+  }
+  PauseStream();
+}
+
+void CAudioSinkAE::PauseStream()
+{
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
     m_pAudioStream->Pause();
@@ -375,6 +398,7 @@ void CAudioSinkAE::SetResampleMode(int mode)
 bool CAudioSinkAE::ArmStartupSync()
 {
   std::lock_guard<std::mutex> lock(m_startupMutex);
+  ++m_startupArmSerial;
   // AE startup delay acknowledgement and the sink payload deadline are each
   // bounded at 2s; the hold must outlast both so failure is reported first.
   if (!m_pClock || !m_pClock->StartupHold(5.0, m_startupHoldGeneration))
@@ -416,6 +440,11 @@ bool CAudioSinkAE::ConsumeStartupResync()
 void CAudioSinkAE::CancelStartupSync()
 {
   std::lock_guard<std::mutex> lock(m_startupMutex);
+  CancelStartupSyncLocked();
+}
+
+void CAudioSinkAE::CancelStartupSyncLocked()
+{
   const bool armed = m_startupSync.exchange(false);
   m_startupResync = false;
   if (armed && m_pClock)
