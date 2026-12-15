@@ -240,6 +240,7 @@ struct Queue {
   void PutIfNoMessages(std::shared_ptr<CDVDMsgPlayerSeek>, std::initializer_list<CDVDMsg::Type> types) {
     if (std::find(types.begin(), types.end(), pending) == types.end()) ++seeks;
   }
+  int GetPacketCount(CDVDMsg::Type type) const { return pending == type ? 1 : 0; }
 };
 constexpr double DVD_NOPTS_VALUE = -1;
 double DVD_TIME_TO_MSEC(double pts) { return pts / 1000; }
@@ -263,6 +264,9 @@ struct Player {
   Queue m_messenger;
   CCurrentStream m_CurrentVideo, m_CurrentAudio;
   bool m_audioRecoveryPending = false;
+  bool rereadable = false;
+  int rereads = 0;
+  bool RereadSubtitleData() { ++rereads; return rereadable; }
   struct { double dts = DVD_NOPTS_VALUE, time_offset = 0; } m_State;
   struct { int iSelectedSPUStream = -1, iSelectedAudioStream = -1; } m_dvd;
   int opens = 0;
@@ -481,7 +485,9 @@ void checkOrdering() {
 void checkRuntimeVisibility() {
   for (bool supportsDisable : {false, true}) {
     for (auto pending : {CDVDMsg::NONE, CDVDMsg::PLAYER_SEEK, CDVDMsg::PLAYER_SEEK_CHAPTER}) {
+     for (bool rereadable : {false, true}) {
       Player p;
+      p.rereadable = rereadable;
       p.m_pDemuxer->supportsDisable = supportsDisable;
       p.m_messenger.pending = pending;
       const int source = STREAM_SOURCE_DEMUX + 1;
@@ -494,8 +500,11 @@ void checkRuntimeVisibility() {
       expect(p.opens == (supportsDisable ? 2 : 1), "show reopens only a disabled stream, once");
       expect(p.m_CurrentSubtitle.id == 7 && p.m_CurrentSubtitle.demuxerId == 19 &&
              p.m_CurrentSubtitle.source == source, "reopen preserves stream identity");
-      expect(p.m_messenger.seeks == (supportsDisable && pending == CDVDMsg::NONE ? 1 : 0),
+      expect(p.m_messenger.seeks == (supportsDisable && pending == CDVDMsg::NONE && !rereadable ? 1 : 0),
              "queued time and chapter seeks take precedence over subtitle resync");
+      expect(p.rereads == (supportsDisable && pending == CDVDMsg::NONE ? 1 : 0),
+             "subtitle reread is tried only without a queued seek, and replaces the seek");
+     }
     }
   }
 
