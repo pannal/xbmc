@@ -36,6 +36,11 @@ def main():
     # The hold relies on the loop handling messages and start-up sync on every
     # pass before it, and on it running before the input moves to the next clip.
     process = function(player, 'void CVideoPlayer::Process(')
+    # Keep the first-packet choice separate from the packet passed to ProcessPacket.
+    start = process.index(';', process.index('CheckBetterStream(m_CurrentAudio,')) + 1
+    end = process.index('CheckBetterStream(m_CurrentSubtitle,', start)
+    methods += ('\nvoid CVideoPlayer::SelectVideo(CDemuxStream* pStream, DemuxPacket* pPacket) {'
+                + process[start:end] + '\n}\n')
     order = [process.index(call) for call in ('HandleMessages();', 'HandlePlaySpeed();',
                                                'if (HoldBoundaryForVideoStart())',
                                                'm_pInputStream->NextStream();')]
@@ -161,6 +166,17 @@ struct CDemuxStream {
   int64_t demuxerId=20;
   bool disabled=false;
 };
+struct CDemuxStreamVideo : CDemuxStream {bool is_dual_track=true;};
+struct DemuxPacket {bool isELPackage=false;};
+struct Demuxer {
+  CDemuxStreamVideo base;
+  bool available=true;
+  int lookups=0;
+  Demuxer(){base.uniqueId=0;}
+  CDemuxStream* GetStream(int64_t demux,int id) {
+    ++lookups;assert(demux==20 && id==0);return available?&base:nullptr;
+  }
+};
 struct SelectionStream { int id=1; int64_t demuxerId=20; };
 struct PredicateAudioFilter { PredicateAudioFilter(int,bool) {} };
 struct SelectionStreams {
@@ -214,6 +230,9 @@ struct CVideoPlayer {
     return true;
   }
   void CheckBetterStream(CCurrentStream&,CDemuxStream*);
+  Demuxer demuxer;
+  Demuxer* m_pDemuxer=&demuxer;
+  void SelectVideo(CDemuxStream*,DemuxPacket*);
   void UpdateMenuDomainQueueDepth(bool);
   void DrainStreamsAtBoundary();
   bool HoldBoundaryForVideoStart();
@@ -253,6 +272,34 @@ struct CVideoPlayerVideo {
 
 TESTS = r'''
 int main() {
+  // Avatar can resume mid-playlist with EL arriving before its base picture.
+  for(bool retained:{false,true}) {
+    CVideoPlayer p;CDemuxStreamVideo el;DemuxPacket packet{true};
+    p.m_CurrentVideo.id=retained?0:-1;p.m_bdVideoReuse=retained;
+    p.SelectVideo(&el,&packet);
+    assert(p.opens==1 && p.m_CurrentVideo.id==0 && p.m_CurrentVideo.demuxerId==20);
+    assert(!p.m_bdVideoReuse && packet.isELPackage && el.uniqueId==1);
+    p.SelectVideo(&el,&packet);
+    assert(p.opens==1 && p.demuxer.lookups==1);
+  }
+  for(int invalid=0;invalid<6;++invalid) {
+    CVideoPlayer p;CDemuxStreamVideo el;DemuxPacket packet{true};
+    p.m_CurrentVideo.id=-1;
+    auto& base=p.demuxer.base;
+    if(invalid==0)p.demuxer.available=false;
+    if(invalid==1)base.disabled=true;
+    if(invalid==2)base.type=STREAM_AUDIO;
+    if(invalid==3)base.demuxerId=21;
+    if(invalid==4)base.source=0;
+    if(invalid==5)base.is_dual_track=false;
+    p.SelectVideo(&el,&packet);
+    assert(p.opens==0 && p.m_CurrentVideo.id==-1);
+  }
+  { CVideoPlayer p;CDemuxStreamVideo standalone;DemuxPacket packet;
+    p.m_CurrentVideo.id=-1;standalone.is_dual_track=false;
+    p.SelectVideo(&standalone,&packet);
+    assert(p.opens==1 && p.m_CurrentVideo.id==1 && p.demuxer.lookups==0);
+  }
   // A retained player must survive unrelated packets and rebind before old-ID validation.
   { CVideoPlayer p; p.m_bdAudioReuse=true; CDemuxStream s;
     p.CheckBetterStream(p.m_CurrentAudio,&s);

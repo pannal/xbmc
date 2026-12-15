@@ -2329,8 +2329,19 @@ void CVideoPlayer::Process()
     }
 
     // see if we can find something better to play
-    CheckBetterStream(m_CurrentAudio,    pStream);
-    CheckBetterStream(m_CurrentVideo,    pStream);
+    CheckBetterStream(m_CurrentAudio, pStream);
+    if (!pPacket->isELPackage)
+      CheckBetterStream(m_CurrentVideo, pStream);
+    else if (m_CurrentVideo.id < 0 || m_bdVideoReuse)
+    {
+      // A disc resume can deliver the DV enhancement layer first. Select its
+      // paired base stream and keep the original EL packet for ProcessPacket.
+      CDemuxStream* base = m_pDemuxer->GetStream(pStream->demuxerId, 0);
+      if (base && !base->disabled && base->type == STREAM_VIDEO &&
+          base->demuxerId == pStream->demuxerId && base->source == pStream->source &&
+          static_cast<CDemuxStreamVideo*>(base)->is_dual_track)
+        CheckBetterStream(m_CurrentVideo, base);
+    }
     CheckBetterStream(m_CurrentSubtitle, pStream);
     CheckBetterStream(m_CurrentTeletext, pStream);
     CheckBetterStream(m_CurrentRadioRDS, pStream);
