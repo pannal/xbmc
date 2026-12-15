@@ -60,6 +60,7 @@ def build_source():
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -89,33 +90,44 @@ def build_source():
 #define PLAYER_WR_FAILED -3
 #define LOGDEBUG 0
 #define LOGINFO 1
+#define LOGERROR 2
+static int g_errors = 0;
 #define LOGVIDEO 0
 
 namespace CLog {{
 template <typename... Args>
-void Log(int, const char*, Args&&...) {{}}
+void Log(int level, const char*, Args&&...) {{ if (level == LOGERROR) ++g_errors; }}
 template <typename... Args>
 void Log(int, int, const char*, Args&&...) {{}}
 }}
 
 static std::map<std::string, int> g_sysfs_int;
+static bool g_fail_read = false;
+static std::optional<int> g_fail_write;
+static std::vector<int> g_writes;
 static bool g_force_frameint_exists = true;
 static bool g_vc1_repair_setting = true;
 
 struct CSysfsPath {{
   std::string path;
   explicit CSysfsPath(std::string p) : path(std::move(p)) {{}}
-  CSysfsPath(std::string p, int v) : path(std::move(p)) {{ g_sysfs_int[path] = v; }}
+  CSysfsPath(std::string p, int v) : path(std::move(p)) {{ Set(v); }}
   CSysfsPath(std::string p, const char*) : path(std::move(p)) {{}}
   bool Exists() const {{
     return path.find("force_frameint") != std::string::npos && g_force_frameint_exists;
   }}
   template <typename T>
   std::optional<T> Get() const {{
+    if (g_fail_read) return std::nullopt;
     auto it = g_sysfs_int.find(path);
     return it == g_sysfs_int.end() ? std::optional<T>{{}} : std::optional<T>{{it->second}};
   }}
-  void Set(int v) const {{ g_sysfs_int[path] = v; }}
+  void Set(int v) const {{
+    g_writes.push_back(v);
+    if (g_fail_write == v)
+      throw std::runtime_error("sysfs write failed");
+    g_sysfs_int[path] = v;
+  }}
 }};
 
 struct CSettings {{
@@ -258,7 +270,7 @@ public:
   }}
   ~CAMLCodec() {{ delete am_private; }}
 
-  void RestoreVc1ForceFrameint();
+  void RestoreVc1ForceFrameint() noexcept;
   void NoteVc1Input(int picture, double dts, double pts);
 
   bool RunOpen(const CDVDStreamInfo& hints, int failStep = 0) {{
@@ -385,6 +397,43 @@ int main() {{
     CAMLCodec c3;
     assert(!c3.RunOpen(vc1i, 2));
     assert(g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] == 2);
+
+    const char* path = "/sys/module/amvdec_vc1/parameters/force_frameint";
+    for (int failStep : {{1, 0}}) {{
+      g_sysfs_int[path] = 0;
+      g_writes.clear();
+      g_errors = 0;
+      g_fail_write = 0;
+      CAMLCodec codec;
+      assert(codec.RunOpen(vc1i, failStep) == (failStep == 0));
+      if (!failStep)
+        codec.RunClose();
+      assert((g_writes == std::vector<int>{{1, 0}}));
+      assert(g_errors == 1 && !codec.m_vc1RestoreForceFrameint);
+      assert(g_sysfs_int[path] == 1);
+      g_fail_write.reset();
+    }}
+
+    // An unreadable parameter is not equivalent to an original value of zero.
+    g_sysfs_int[path] = 2;
+    g_writes.clear();
+    g_fail_read = true;
+    CAMLCodec unreadable;
+    assert(unreadable.RunOpen(vc1i));
+    assert(!unreadable.m_repairTimestamps && !unreadable.m_vc1RestoreForceFrameint);
+    unreadable.RunClose();
+    assert(g_writes.empty() && g_sysfs_int[path] == 2);
+    g_fail_read = false;
+
+    g_fail_write = 1;
+    g_errors = 0;
+    CAMLCodec unwritable;
+    assert(unwritable.RunOpen(vc1i));
+    assert(!unwritable.m_repairTimestamps && !unwritable.m_vc1RestoreForceFrameint);
+    unwritable.RunClose();
+    assert((g_writes == std::vector<int>{{1, 2}}));
+    assert(g_errors == 1 && g_sysfs_int[path] == 2);
+    g_fail_write.reset();
   }}
 
   // 4. CODEC_INTERLACED video_rate halving scoped strictly to VC-1/WMV3

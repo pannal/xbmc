@@ -2472,10 +2472,22 @@ bool CAMLCodec::OpenDecoderInternal()
     CSysfsPath forceFrameint{"/sys/module/amvdec_vc1/parameters/force_frameint"};
     if (forceFrameint.Exists())
     {
-      m_vc1PrevForceFrameint = forceFrameint.Get<int>().value_or(0);
-      m_vc1RestoreForceFrameint = true;
-      forceFrameint.Set(1);
-      decoderEmitsFrames = true;
+      // Leave field output alone if we cannot restore the original value.
+      if (const auto previous = forceFrameint.Get<int>())
+      {
+        m_vc1PrevForceFrameint = *previous;
+        m_vc1RestoreForceFrameint = true;
+        try
+        {
+          forceFrameint.Set(1);
+          decoderEmitsFrames = true;
+        }
+        catch (const std::exception& e)
+        {
+          CLog::Log(LOGERROR, "CAMLCodec::OpenDecoder - cannot set force_frameint: {}", e.what());
+          RestoreVc1ForceFrameint();
+        }
+      }
     }
     else
     {
@@ -3547,12 +3559,21 @@ void CAMLCodec::ClearVc1SkipSlots()
   m_vc1LastReorderIndex = UINT64_MAX;
 }
 
-void CAMLCodec::RestoreVc1ForceFrameint()
+void CAMLCodec::RestoreVc1ForceFrameint() noexcept
 {
-  if (m_vc1RestoreForceFrameint)
+  if (!m_vc1RestoreForceFrameint)
+    return;
+
+  // Called from the open rollback guard as well as normal close.
+  m_vc1RestoreForceFrameint = false;
+  try
   {
     CSysfsPath("/sys/module/amvdec_vc1/parameters/force_frameint", m_vc1PrevForceFrameint);
-    m_vc1RestoreForceFrameint = false;
+  }
+  catch (const std::exception& e)
+  {
+    CLog::Log(LOGERROR, "CAMLCodec - failed to restore force_frameint to {}: {}",
+              m_vc1PrevForceFrameint, e.what());
   }
 }
 
