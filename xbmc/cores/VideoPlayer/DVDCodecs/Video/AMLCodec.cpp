@@ -2534,7 +2534,7 @@ bool CAMLCodec::OpenDecoderInternal()
   m_vc1DtsLeadCount = 0;
   m_vc1DtsVerifyRemaining = 0;
   m_vc1DtsVerifyFrames = 0;
-  m_vc1DtsRecovering = false;
+  m_vc1DtsRecoveryRemaining = 0;
   if (m_repairTimestamps)
     CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder - VC-1 skipped frames: {}",
               m_vc1Interlace < 0 ? "no Advanced Profile sequence header yet, not tracked"
@@ -3091,7 +3091,7 @@ void CAMLCodec::ResetInternal()
   m_vc1DtsLeadCount = 0;
   m_vc1DtsVerifyRemaining = 0;
   m_vc1DtsVerifyFrames = 0;
-  m_vc1DtsRecovering = false;
+  m_vc1DtsRecoveryRemaining = 0;
   ClearVc1SkipSlots();
   m_outPtsRingPos = 0;
   m_outPtsRingCount = 0;
@@ -4202,6 +4202,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       // second post-shift match 21 pictures later). Only verification can
       // extend beyond the 16-picture window for proposing a shift.
       constexpr uint32_t DTS_VERIFY_WINDOW = 24;
+      constexpr uint8_t DTS_RECOVERY_MATCHES = 2;
       if (m_vc1DtsAlignFrames <= DTS_ALIGN_WINDOW)
         m_vc1DtsAlignFrames++;
       bool shiftedThisFrame = false;
@@ -4212,7 +4213,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         m_repairExcursionRun = 0;
         m_vc1DtsVerifyRemaining = 0;
         m_vc1DtsVerifyFrames = 0;
-        m_vc1DtsRecovering = false;
+        m_vc1DtsRecoveryRemaining = 0;
         const uint64_t catchupStep =
             static_cast<uint64_t>(std::max(1.0, rate_duration * 0.25));
         m_cur_pts = m_last_pts + catchupStep;
@@ -4224,14 +4225,14 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         m_vc1DtsLeadCount = 0;
         m_vc1DtsVerifyRemaining = 0;
         m_vc1DtsVerifyFrames = 0;
-        m_vc1DtsRecovering = false;
+        m_vc1DtsRecoveryRemaining = 0;
         // Keep the decoder's value: the chain re-bases on it.
         CLog::Log(LOGDEBUG, LOGVIDEO,
                   "CAMLCodec::GetPicture: VC-1 start re-anchored on a {:.1f}-frame step to pts "
                   "{:.3f}",
                   step_frames, static_cast<double>(m_cur_pts) / DVD_TIME_BASE);
       }
-      else if (m_vc1DtsRecovering && repair_speed &&
+      else if (m_vc1DtsRecoveryRemaining && skipsKept == 0 && repair_speed &&
                step_frames > -REANCHOR_FRAMES && step_frames < REANCHOR_FRAMES)
       {
         // Provisional DTS shift was not sustained by subsequent frames: recover
@@ -4242,14 +4243,22 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         if (static_cast<double>(raw_pts) >= nextHalf - 0.1 * rate_duration)
         {
           if (static_cast<double>(raw_pts) <= static_cast<double>(m_last_pts) + 1.1 * rate_duration)
+          {
             m_cur_pts = std::max(
                 m_last_pts + static_cast<uint64_t>(std::max(1.0, rate_duration * 0.25)), raw_pts);
+            // A lone spike can land exactly on the rejected grid. Require
+            // two consecutive accepted timestamps before leaving recovery.
+            --m_vc1DtsRecoveryRemaining;
+          }
           else
+          {
+            m_vc1DtsRecoveryRemaining = DTS_RECOVERY_MATCHES;
             m_cur_pts = m_last_pts + static_cast<uint64_t>(rate_duration);
-          m_vc1DtsRecovering = false;
+          }
         }
         else
         {
+          m_vc1DtsRecoveryRemaining = DTS_RECOVERY_MATCHES;
           m_cur_pts = m_last_pts + static_cast<uint64_t>(halfStep);
         }
       }
@@ -4338,7 +4347,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         m_vc1DtsLeadCount = 0;
         m_vc1DtsVerifyRemaining = 0;
         m_vc1DtsVerifyFrames = 0;
-        m_vc1DtsRecovering = false;
+        m_vc1DtsRecoveryRemaining = 0;
       }
 
       if (m_vc1DtsVerifyRemaining && !shiftedThisFrame)
@@ -4352,7 +4361,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         if (++m_vc1DtsVerifyFrames >= DTS_VERIFY_WINDOW && m_vc1DtsVerifyRemaining)
         {
           m_vc1DtsVerifyRemaining = 0;
-          m_vc1DtsRecovering = true;
+          m_vc1DtsRecoveryRemaining = DTS_RECOVERY_MATCHES;
           m_vc1DtsAlignFrames = DTS_ALIGN_WINDOW + 1;
         }
       }
