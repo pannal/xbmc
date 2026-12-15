@@ -317,7 +317,7 @@ private:
   };
   std::array<Vc1DtsLead, 16> m_vc1DtsLeads{};
   uint32_t m_vc1DtsLeadCount = 0;
-  bool m_vc1DtsVerifyPending = false;
+  uint32_t m_vc1DtsVerifyRemaining = 0;
   uint32_t m_vc1DtsVerifyFrames = 0;
   bool m_vc1DtsRecovering = false;
   // VC-1 skipped frames (PTYPE 1111) fed to the decoder and not yet passed by

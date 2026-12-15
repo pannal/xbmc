@@ -102,7 +102,8 @@ struct CAMLCodec {
   uint32_t m_repairStartVerifyRun=1;
   uint64_t m_vc1DtsShifted=1;
   uint32_t m_vc1DtsAlignFrames=1, m_vc1DtsLeadCount=1;
-  bool m_vc1DtsVerifyPending=true, m_vc1DtsRecovering=true;
+  uint32_t m_vc1DtsVerifyRemaining=1;
+  bool m_vc1DtsRecovering=true;
   uint32_t m_vc1DtsVerifyFrames=1;
   int vc1SkipClears=0;
   void ClearVc1SkipSlots() { ++vc1SkipClears; }
@@ -135,6 +136,7 @@ int main() {
   sdr.m_hints.colorSpace = AVCOL_SPC_BT709;
   sdr.ResetInternal();
   assert(liveStarts == 0);
+  assert(sdr.m_vc1DtsVerifyRemaining == 0 && sdr.m_vc1DtsVerifyFrames == 0);
   assert(sdr.m_repairStartPictures == 0);
   assert(sdr.m_repairStartAnchorRun == 0);
   assert(sdr.m_repairStartAnchorPts == static_cast<uint64_t>(DVD_NOPTS_VALUE));
