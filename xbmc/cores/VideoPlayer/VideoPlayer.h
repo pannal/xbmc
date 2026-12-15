@@ -127,6 +127,7 @@ public:
   bool inited;
   bool demuxDisabled; // disabled in the demuxer since it was opened
   bool replaying; // Demuxer re-reads what was already delivered, up to dts
+  bool dtsFromPts; // dts isn't a decode timestamp, the packet had none
   unsigned int packets;
   IDVDStreamPlayer::ESyncState syncState;
   double starttime;
@@ -166,6 +167,7 @@ public:
     inited = false;
     demuxDisabled = false;
     replaying = false;
+    dtsFromPts = false;
     packets = 0;
     syncState = IDVDStreamPlayer::SYNC_STARTING;
     starttime = DVD_NOPTS_VALUE;
@@ -468,6 +470,16 @@ protected:
   void SetSubtitleVisibleInternal(bool bVisible);
   bool ReopenSubtitleStream(int64_t demuxerId, int id, int source);
   bool RereadSubtitleData();
+  void SeekForSubtitleData();
+  // A re-read that can't tell replayed packets seeks instead; its flush ends the replay.
+  // Only read while replaying, a re-read starts it at NONE.
+  enum class SubtitleReplaySeek
+  {
+    NONE,
+    QUEUED,
+    SKIPPED, // the seek ended without a flush, the demuxer replays on
+  };
+  SubtitleReplaySeek m_subtitleReplaySeek{SubtitleReplaySeek::NONE};
 
   enum SubtitleChange
   {

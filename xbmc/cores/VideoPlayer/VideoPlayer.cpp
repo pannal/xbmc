@@ -2461,16 +2461,34 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
     if (!current->replaying || !CheckIsCurrent(*current, stream, packet))
       continue;
 
-    // A packet without timestamps can't be told from a new one. Drop it, the stream keeps
-    // replaying until a packet past the last dts arrives.
-    const double dts{packet->dts != DVD_NOPTS_VALUE ? packet->dts : packet->pts};
-    if (dts == DVD_NOPTS_VALUE)
-      return true;
+    // The seek queued below is handled before the next read and its flush ends the replay.
+    // Still replaying, it ended without one (not seekable, rejected by the demuxer, a failed
+    // chapter seek): filter on.
+    if (m_subtitleReplaySeek == SubtitleReplaySeek::QUEUED)
+    {
+      CLog::LogF(LOGWARNING, "seek for subtitle data ended without a flush");
+      m_subtitleReplaySeek = SubtitleReplaySeek::SKIPPED;
+    }
 
     // current->dts is the last dts the stream got, up to it the packets are replayed and
     // the first one past it ends the replay
-    if (current->dts != DVD_NOPTS_VALUE && dts <= current->dts)
+    if (packet->dts != DVD_NOPTS_VALUE)
+    {
+      if (current->dts != DVD_NOPTS_VALUE && packet->dts <= current->dts)
+        return true;
+    }
+    // Without a dts the packet is in decode order up to its pts (dts <= pts)
+    else if (packet->pts != DVD_NOPTS_VALUE && current->dts != DVD_NOPTS_VALUE &&
+             packet->pts <= current->dts)
       return true;
+    // One past it, or without timestamps, can't be told from a new one: seek as without the
+    // replay. The packet goes on, the flush drops it, or it is new if the seek is skipped.
+    else if (m_subtitleReplaySeek == SubtitleReplaySeek::NONE)
+    {
+      CLog::LogF(LOGDEBUG, "packet without dts while re-reading subtitle data, seeking");
+      m_subtitleReplaySeek = SubtitleReplaySeek::QUEUED;
+      SeekForSubtitleData();
+    }
 
     current->replaying = false;
     return false;
@@ -3771,6 +3789,7 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
     dts = pPacket->dts;
   else if(pPacket->pts != DVD_NOPTS_VALUE)
     dts = pPacket->pts;
+  current.dtsFromPts = pPacket->dts == DVD_NOPTS_VALUE;
 
   /* calculate some average duration */
   if(pPacket->duration != DVD_NOPTS_VALUE)
@@ -5675,36 +5694,40 @@ bool CVideoPlayer::ReopenSubtitleStream(int64_t demuxerId, int id, int source)
     return true;
 
   if (STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX)
-  {
-    CDVDMsgPlayerSeek::CMode mode;
-    // If A/V sync hasn't completed after a seek, the clock hasn't been
-    // updated via Discontinuity() yet, so GetUpdatedTime() returns a stale
-    // value (typically near 0). Use the seek target (m_State.dts) instead.
-    if ((m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_STARTING ||
-         m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_STARTING) &&
-        m_State.dts != DVD_NOPTS_VALUE)
-    {
-      mode.time = static_cast<double>(DVD_TIME_TO_MSEC(m_State.dts + m_State.time_offset));
-    }
-    else
-    {
-      mode.time = static_cast<double>(GetUpdatedTime());
-    }
-    mode.backward = true;
-    mode.accurate = true;
-    mode.trickplay = true;
-    mode.sync = true;
-    m_messenger.PutIfNoMessages(std::make_shared<CDVDMsgPlayerSeek>(mode),
-                                {CDVDMsg::PLAYER_SEEK, CDVDMsg::PLAYER_SEEK_CHAPTER});
-  }
+    SeekForSubtitleData();
   return true;
+}
+
+void CVideoPlayer::SeekForSubtitleData()
+{
+  CDVDMsgPlayerSeek::CMode mode;
+  // If A/V sync hasn't completed after a seek, the clock hasn't been
+  // updated via Discontinuity() yet, so GetUpdatedTime() returns a stale
+  // value (typically near 0). Use the seek target (m_State.dts) instead.
+  if ((m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_STARTING ||
+       m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_STARTING) &&
+      m_State.dts != DVD_NOPTS_VALUE)
+  {
+    mode.time = static_cast<double>(DVD_TIME_TO_MSEC(m_State.dts + m_State.time_offset));
+  }
+  else
+  {
+    mode.time = static_cast<double>(GetUpdatedTime());
+  }
+  mode.backward = true;
+  mode.accurate = true;
+  mode.trickplay = true;
+  mode.sync = true;
+  m_messenger.PutIfNoMessages(std::make_shared<CDVDMsgPlayerSeek>(mode),
+                              {CDVDMsg::PLAYER_SEEK, CDVDMsg::PLAYER_SEEK_CHAPTER});
 }
 
 bool CVideoPlayer::RereadSubtitleData()
 {
   // Seeks the demuxer back on its own. The stream players keep their data, the packets
   // the demuxer replays for them are dropped in Process(). Only for a file, other inputs
-  // seek in their own way and may reset the demuxer or restart the timeline. Not while
+  // seek in their own way and may reset the demuxer or restart the timeline. Not if the
+  // player can't seek, the fallback seek must be possible. Not while
   // fast-forwarding or rewinding, the demuxer discards frames there. Not while A/V sync
   // is still starting after a seek, the clock isn't valid yet. The player time has to be
   // the demuxer time. Not for a Dolby Vision dual-track file, its enhancement layer
@@ -5713,7 +5736,7 @@ bool CVideoPlayer::RereadSubtitleData()
   const bool ffrw{
       m_playSpeed != DVD_PLAYSPEED_NORMAL && m_playSpeed != DVD_PLAYSPEED_PAUSE &&
       !m_processInfo->IsTempoAllowed(static_cast<float>(m_playSpeed) / DVD_PLAYSPEED_NORMAL)};
-  if (ffrw || m_offset_pts != 0.0 || !m_pDemuxer || !m_pInputStream ||
+  if (ffrw || m_offset_pts != 0.0 || !m_State.canseek || !m_pDemuxer || !m_pInputStream ||
       !m_pInputStream->IsStreamType(DVDSTREAM_TYPE_FILE) || m_pInputStream->IsEOF() ||
       m_CurrentVideo.hint.is_dual_track)
     return false;
@@ -5726,14 +5749,16 @@ bool CVideoPlayer::RereadSubtitleData()
   }
 
   // Replayed packets are found by dts, the demuxer has to be ahead of the clock. Keep a
-  // margin, a seek can land a little after the target.
+  // margin, a seek can land a little after the target. A pts standing in for a missing dts
+  // isn't in decode order, B-frames would be delivered again.
   double clock{m_clock.GetClock()};
   if (m_CurrentVideo.startpts != DVD_NOPTS_VALUE && clock < m_CurrentVideo.startpts)
     clock = m_CurrentVideo.startpts;
   for (const CCurrentStream* current : {&m_CurrentAudio, &m_CurrentVideo})
   {
     if (current->id >= 0 &&
-        (current->dts == DVD_NOPTS_VALUE || current->dts < clock + DVD_MSEC_TO_TIME(1000)))
+        (current->dts == DVD_NOPTS_VALUE || current->dtsFromPts ||
+         current->dts < clock + DVD_MSEC_TO_TIME(1000)))
       return false;
   }
 
@@ -5745,6 +5770,7 @@ bool CVideoPlayer::RereadSubtitleData()
 
   m_CurrentAudio.replaying = m_CurrentAudio.id >= 0;
   m_CurrentVideo.replaying = m_CurrentVideo.id >= 0;
+  m_subtitleReplaySeek = SubtitleReplaySeek::NONE;
 
   CLog::LogF(LOGDEBUG, "re-reading subtitle data from demuxer time {:.0f}", time);
 

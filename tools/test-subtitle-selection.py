@@ -78,8 +78,8 @@ def main():
                                              "PLAYER_SET_SUBTITLESTREAM_VISIBLE", "SUBTITLE_ADDFILE"))
     runtime = "\n".join(declaration(player, f"CVideoPlayer::{name}(", include_return_type=True)
                         .replace("CVideoPlayer::", "")
-                        for name in ("SetEnableStream", "ReopenSubtitleStream", "SetSubtitle",
-                                     "AdaptForcedSubtitles", "OrderDownloadedSubtitle"))
+                        for name in ("SetEnableStream", "ReopenSubtitleStream", "SeekForSubtitleData",
+                                     "SetSubtitle", "AdaptForcedSubtitles", "OrderDownloadedSubtitle"))
 
     source = r'''
 #include <algorithm>
