@@ -848,7 +848,7 @@ void CVideoPlayerAudio::Process()
       // with the clock and start it again with it. Only on a change: opening a
       // stream sends the current state as well.
       if (m_paused && !wasPaused)
-        m_audioSink.Pause();
+        m_audioSink.PauseForDisplay();
       else if (!m_paused && wasPaused && m_syncState == IDVDStreamPlayer::SYNC_INSYNC &&
                m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL))
         m_audioSink.Resume();

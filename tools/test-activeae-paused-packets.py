@@ -220,7 +220,7 @@ struct CActiveAE {
   static constexpr int AE_TOP_CONFIGURED_PLAY=2;
   std::chrono::milliseconds m_extTimeout{0};
   // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
-  void CancelStartupSync(CActiveAEStream* stream) {assert(stream->m_syncState != CAESyncInfo::SYNC_STARTUP);}
+  void CancelStartupSync(CActiveAEStream* stream, bool = true) {assert(stream->m_syncState != CAESyncInfo::SYNC_STARTUP);}
   bool FlushEngine();
   void Configure(){@CONFIGURE_GUARD@ ++configured;}
   bool RunStages(){@STAGES_GUARD@ ++submitted;return true;}

@@ -103,6 +103,7 @@ public:
   double GetSinkDelay() override { return m_audioSink.GetDelay(); }
   bool IsPassthrough() const override;
   bool ArmStartupSync() override { return m_audioSink.ArmStartupSync(); }
+  void NoteDisplayPause() override { m_audioSink.NoteDisplayPause(); }
   // Partial writes are kept in framesOut and offered again, as for a speed change.
   void WakeForMessages() override { m_audioSink.AbortAddPackets(); }
   double GetFirstSourcePts() const override { return m_audioSink.GetFirstSourcePts(); }

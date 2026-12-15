@@ -14,6 +14,7 @@
 #include "threads/CriticalSection.h"
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 
 #include "PlatformDefs.h"
@@ -35,6 +36,10 @@ public:
   void SetVolume(float fVolume);
   void SetDynamicRangeCompression(long drc);
   void Pause();
+  // Records the holds armed before a display loss; only those are cancelled by the
+  // display pause, which PauseForDisplay() handles on the audio thread.
+  void NoteDisplayPause();
+  void PauseForDisplay();
   void Resume(AEStreamResume reason = AEStreamResume::NORMAL);
   bool Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool needresampler);
   bool IsValidFormat(const DVDAudioFrame &audioframe);
@@ -97,9 +102,13 @@ protected:
 
   std::atomic_bool m_bAbort{false};
   mutable std::atomic_bool m_startupSync{false};
+  void PauseStream();
+  void CancelStartupSyncLocked();
   mutable std::mutex m_startupMutex;
   mutable std::atomic_bool m_startupResync{false};
   uint64_t m_startupHoldGeneration{0};
+  uint64_t m_startupArmSerial{0};
+  uint64_t m_displayPauseArmSerial{UINT64_MAX};
   std::atomic<double> m_firstSourcePts;
   CDVDClock *m_pClock;
 };

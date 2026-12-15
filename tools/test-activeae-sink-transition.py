@@ -144,7 +144,7 @@ struct CActiveAE {
   // Startup-prime hooks: every flush cancels a pending startup sync and prime.
   std::list<CActiveAEStream*> m_streams;
   int startupCancels = 0;
-  void CancelStartupSync(CActiveAEStream*) { ++startupCancels; }
+  void CancelStartupSync(CActiveAEStream*, bool = true) { ++startupCancels; }
   bool FlushEngine();
   bool InitSink();
 };

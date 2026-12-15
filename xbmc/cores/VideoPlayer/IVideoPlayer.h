@@ -155,6 +155,7 @@ public:
   virtual double GetSinkDelay() { return 0.0; }
   virtual bool IsPassthrough() const = 0;
   virtual bool ArmStartupSync() { return false; }
+  virtual void NoteDisplayPause() {}
   // Wakes the audio thread from a blocking sink write so it reads queued messages now.
   virtual void WakeForMessages() {}
   virtual double GetFirstSourcePts() const { return DVD_NOPTS_VALUE; }
