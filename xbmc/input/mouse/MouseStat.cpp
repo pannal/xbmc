@@ -260,7 +260,9 @@ bool CMouseStat::IsActive()
 void CMouseStat::SetEnabled(bool enabled)
 {
   m_mouseEnabled = enabled;
-  SetActive(enabled);
+  // Enabling the mouse must not show the pointer by itself; only real mouse
+  // input does. Otherwise it appears at (0,0) for MOUSE_ACTIVE_LENGTH at boot.
+  SetActive(enabled && m_mouseState.active);
 }
 
 // IsEnabled - returns true if mouse is enabled
