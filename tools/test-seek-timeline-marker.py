@@ -34,7 +34,7 @@ def harness():
     dialog = (ROOT / "xbmc/dialogs/GUIDialogSeekBar.cpp").read_text()
     source = f.harness(ROOT).split("static std::shared_ptr<CDVDMsg> message(")[0]
     source = replace(source, "using CCriticalSection = std::mutex;",
-                     "using CCriticalSection = std::recursive_mutex;")
+                     "#include <atomic>\n#include <mutex>\n#include <thread>\n" + COUNTED_SECTION)
     cache_methods = "\n".join(f.block(cache, name) for name in (
         "void CDataCacheCore::SetSeekTarget(", "void CDataCacheCore::AdmitSeekTarget(",
         "std::optional<int64_t> CDataCacheCore::GetSeekTarget()",
@@ -56,12 +56,18 @@ struct CServiceBroker {
   static GUI* GetGUI();
   static Window* GetWinSystem(){static Window w;return &w;}
 """)
-    source = replace(source, "struct Parent {", cache_methods + INPUT + "\nstruct Parent {")
+    msec = "constexpr double DVD_MSEC_TO_TIME(double time){return time*1000;}\n"
+    # The lifecycle base may already provide the conversion.
+    input_support = INPUT.replace(msec, "") if "constexpr double DVD_MSEC_TO_TIME(" in source else INPUT
+    source = replace(source, "struct Parent {", cache_methods + input_support + "\nstruct Parent {")
     source = replace(source, "PLAYER_SEEK, PLAYER_VIDEO_RECOVERY",
                      "PLAYER_SEEK, PLAYER_SEEK_CHAPTER, PLAYER_VIDEO_RECOVERY")
     if "class CDVDMsgPlayerSeek :" not in source:
         source = replace(source, "struct CVideoPlayerAudio {",
                          f.block(messages, "class CDVDMsgPlayerSeek :") + ";\nstruct CVideoPlayerAudio {")
+    if "class CDVDMsgPlayerSeekChapter :" not in source:
+        source = replace(source, "struct CVideoPlayerAudio {",
+                         f.block(messages, "class CDVDMsgPlayerSeekChapter :") + ";\nstruct CVideoPlayerAudio {")
     source = replace(source, "  struct ProcessInfo { double", """
   struct ProcessInfo {
     void SetStateSeeking(bool active) {CServiceBroker::GetDataCacheCore().m_stateInfo.m_stateSeeking=active;}
@@ -86,18 +92,31 @@ struct CServiceBroker {
     source = replace(source, "struct CVideoPlayerVideo {",
                      "struct CVideoPlayerVideo {\n  double currentPts=DVD_NOPTS_VALUE;double GetCurrentPts(){return currentPts;}")
     source = replace(source, "  CDVDMessageQueue queue;", PARENT_FIELDS + "\n  CDVDMessageQueue queue;")
+    # Playback fixes may add a scan filter to the queue-state query or move its
+    # count into a file-local helper; use whichever production shape is present.
+    queue_state = "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState()"
+    if queue_state not in parent:
+        queue_state = "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState(bool ignoreScanSeeks)"
+        source = replace(source, "  CVideoSeekQueueState GetVideoSeekQueueState();",
+                         "  CVideoSeekQueueState GetVideoSeekQueueState(bool ignoreScanSeeks=false);")
+    if hasattr(f, "seek_queue_state_locked"):
+        source += "\n" + f.seek_queue_state_locked(parent)
     source += "\n".join(f.block(parent, name).replace("CVideoPlayer::", "Parent::") for name in (
         "bool CVideoPlayer::QueueTimeSeek(", "void CVideoPlayer::ClearSeekTarget(",
         "void CVideoPlayer::ClearRejectedLargeSkip(", "bool CVideoPlayer::SeekTimeRelative(int64_t iTime)",
         "bool CVideoPlayer::SeekTimeRelative(int64_t iTime,",
-        "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState()",
-        "void CVideoPlayer::FinishSeek(", "void CVideoPlayer::QueueRewindResync("))
+        queue_state,
+        "void CVideoPlayer::FinishSeek(", "void CVideoPlayer::QueueRewindResync(",
+        "void CVideoPlayer::QueueChapterSeek("))
+    scan = f.block(parent, "void CVideoPlayer::QueueScanSeek(").replace("CVideoPlayer::", "Parent::")
+    scan_put = "    m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));"
+    source += "\n" + replace(scan, scan_put, "  {\n    if (beforeScanPut)\n      beforeScanPut();\n" + scan_put + "\n  }")
     # Keep exactly the production locked state/intent publication. Earlier
     # UpdatePlayState providers are replaced by explicit clock samples below.
     update = f.block(parent, "void CVideoPlayer::UpdatePlayState(")
     tail = update[update.rindex("  std::unique_lock<CCriticalSection> lock(m_StateSection);"):]
     source += "\nvoid Parent::Publish(State state) {\n" + tail
-    seek = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||")
+    seek = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||").replace("CVideoPlayer*", "Parent*")
     source += """
 void Parent::DrainControls() {
   std::shared_ptr<CDVDMsg> pMsg; int lifecyclePriority=0;
@@ -105,6 +124,12 @@ void Parent::DrainControls() {
     lifecyclePriority=0;
     if(pMsg->IsType(CDVDMsg::PLAYER_ABORT)){m_bAbortRequest=true;break;}
     if(pMsg->IsType(CDVDMsg::PLAYER_SEEK)){@SEEK@}
+    else if(pMsg->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER)){
+      // Recording adapter: the final position follows this chapter unless a
+      // later seek executes after it.
+      chapterSeeks.push_back(std::static_pointer_cast<CDVDMsgPlayerSeekChapter>(pMsg)->GetChapter());
+      targetsAtChapter=demux.targets.size();
+    }
   }
 }
 """.replace("@LOOP@", parent[parent.index("  while (m_messenger.Get(pMsg,"):
@@ -182,6 +207,18 @@ DEMUX = r"""
   SubtitleDemux* m_pSubtitleDemuxer=nullptr;
 """
 
+# Recursive like the production section; counts threads that had to wait, so a
+# test can tell when another thread is blocked on it without sleeping.
+COUNTED_SECTION = r"""
+struct CCriticalSection {
+  std::recursive_mutex m;
+  std::atomic<int> waiters{0};
+  void lock() {if (m.try_lock()) return; ++waiters; m.lock();}
+  bool try_lock() {return m.try_lock();}
+  void unlock() {m.unlock();}
+};
+"""
+
 PARENT_FIELDS = r"""
   CCriticalSection m_StateSection;
   CDVDMessageQueue& m_messenger=queue;
@@ -206,6 +243,11 @@ PARENT_FIELDS = r"""
   void FinishSeek(bool);
   bool QueueTimeSeek(const CDVDMsgPlayerSeek::CMode&,bool=false,std::optional<uint64_t> =std::nullopt);
   std::optional<bool> m_rewindResync;void QueueRewindResync(bool);
+  void QueueScanSeek(const CDVDMsgPlayerSeek::CMode&);
+  void QueueChapterSeek(int);
+  // Test hook between QueueScanSeek's queue check and its Put.
+  std::function<void()> beforeScanPut;
+  std::vector<int> chapterSeeks;size_t targetsAtChapter=0;
   void ClearRejectedLargeSkip(const CDVDMsg*);
   bool SeekTimeRelative(int64_t);
   bool SeekTimeRelative(int64_t,std::optional<int64_t>,std::optional<uint64_t>);
@@ -417,6 +459,54 @@ int main() {
    t.player.demux.duringSeek=[&]{t.player.SeekTime(500000);};
    t.player.DrainControls();assert(!t.player.m_rewindResync);
    assert((t.player.demux.targets==std::vector<double>{110000,500000,123000}));}
+  // Queued FF/RW scan steps still coalesce to the newest one, but a scan step
+  // queued after a user seek does not drop that seek.
+  {Trial t;for(double target:{100000.,110000.}){
+     CDVDMsgPlayerSeek::CMode m;m.time=target;m.trickplay=true;m.sync=false;
+     t.player.queue.Put(std::make_shared<CDVDMsgPlayerSeek>(m));}
+   t.player.DrainControls();assert(t.player.demux.targets==std::vector<double>{110000});}
+  {Trial t;t.player.SeekTime(500000);CDVDMsgPlayerSeek::CMode m;m.time=520000;m.trickplay=true;
+   m.sync=false;t.player.queue.Put(std::make_shared<CDVDMsgPlayerSeek>(m));t.player.DrainControls();
+   assert(t.player.demux.targets==std::vector<double>{500000});
+   assert(t.player.queue.GetPacketCount(CDVDMsg::PLAYER_SEEK)==1);}
+  // FF/RW does not queue a scan step from the old clock behind a user seek;
+  // after that seek it would jump straight back. Without one it does.
+  {Trial t;t.player.m_playSpeed=4*DVD_PLAYSPEED_NORMAL;t.player.SeekTime(500000);
+   CDVDMsgPlayerSeek::CMode m;m.time=101000;m.trickplay=true;m.sync=false;t.player.QueueScanSeek(m);
+   assert(t.player.queue.GetPacketCount(CDVDMsg::PLAYER_SEEK)==1);
+   t.player.DrainControls();t.FinishFlush();t.player.DrainControls();
+   assert(t.player.demux.targets==std::vector<double>{500000});}
+  {Trial t;t.player.m_playSpeed=4*DVD_PLAYSPEED_NORMAL;CDVDMsgPlayerSeek::CMode m;m.time=101000;
+   m.trickplay=true;m.sync=false;t.player.QueueScanSeek(m);t.player.DrainControls();
+   assert(t.player.demux.targets==std::vector<double>{101000});}
+  // A Next/Previous chapter during FF/RW wins in either queue order: a scan
+  // step is not queued behind it, and a step queued first is dropped for it.
+  for(bool chapterFirst:{true,false}){
+   Trial t;t.player.m_playSpeed=4*DVD_PLAYSPEED_NORMAL;CDVDMsgPlayerSeek::CMode m;m.time=101000;
+   m.trickplay=true;m.sync=false;
+   if(chapterFirst){t.player.QueueChapterSeek(3);t.player.QueueScanSeek(m);}
+   else{t.player.QueueScanSeek(m);t.player.QueueChapterSeek(3);}
+   t.player.DrainControls();
+   assert(t.player.chapterSeeks==std::vector<int>{3});
+   assert(t.player.demux.targets.size()==t.player.targetsAtChapter);
+   assert(t.player.demux.targets.empty());}
+  // The chapter enqueue cannot land between the scan step's queue check and
+  // its Put; a step from the old clock would then undo the chapter jump.
+  {Trial t;t.player.m_playSpeed=4*DVD_PLAYSPEED_NORMAL;std::thread other;std::atomic<bool> queued{false};
+   t.player.beforeScanPut=[&]{
+     const int waiters=t.player.m_StateSection.waiters;
+     other=std::thread([&]{t.player.QueueChapterSeek(3);queued=true;});
+     // Proceed once the chapter is queued (unserialized) or blocked on the
+     // state section (serialized). The cap only turns a hang into a failure.
+     const auto cap=std::chrono::steady_clock::now()+10s;
+     while(!queued&&t.player.m_StateSection.waiters==waiters){
+       assert(std::chrono::steady_clock::now()<cap&&"chapter thread neither queued nor blocked");
+       std::this_thread::yield();}};
+   CDVDMsgPlayerSeek::CMode m;m.time=101000;m.trickplay=true;m.sync=false;
+   t.player.QueueScanSeek(m);other.join();t.player.beforeScanPut=nullptr;
+   t.player.DrainControls();
+   assert(t.player.chapterSeeks==std::vector<int>{3});
+   assert(t.player.demux.targets.size()==t.player.targetsAtChapter);}
   // Limits are zero until the first state update; an early seek is not clamped.
   {Trial t;t.player.m_State.timeMin=0;t.player.m_State.timeMax=0;
    t.player.SeekTime(700000);assert(cache.GetSeekTarget()==700000);}
@@ -487,6 +577,14 @@ def main():
                     "if (m_State.timeMax > m_State.timeMin)", "if (true)"),
                 "old-clock-new-seek": (
                     "pendingTarget.value_or(GetTime()) + iTime", "GetTime() + iTime"),
+                "unserialized-chapter-seek": (
+                    "  // Serialized with QueueScanSeek; see there.\n  std::unique_lock<CCriticalSection> lock(m_StateSection);\n",
+                    ""),
+                "scan-step-after-chapter": (
+                    "seekSuperseded = GetVideoSeekQueueState().HasQueuedUserSeek();",
+                    "seekSuperseded = m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) > 0;"),
+                "scan-steps-never-coalesce": (
+                    "if (!seekSuperseded && msg.GetTrickPlay() && !msg.GetSync())", "if (false)"),
             }
             for name, (old, new) in variants.items():
                 result = f.run(replace(source, old, new), output, name, expect_failure=True)
