@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Run the production AFBC presenter with recorded session, dma-buf and GL ownership.
 
-Exercises creation through BeginFrame with two/three buffers and setup failures.
+Exercises asynchronous setup, cancellation and two/three-buffer fallback through BeginFrame.
 The mock session owns each allocation independently of its exported fd and import.
 This establishes host cleanup behavior, not driver allocation or display behavior.
 """
@@ -20,7 +20,12 @@ FIXTURE = r'''
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdarg>
+#include <mutex>
+#include <thread>
+#include <chrono>
+#include <future>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -65,6 +70,11 @@ using PFNEGLCREATESYNCKHRPROC = EGLSyncKHR (*)(EGLDisplay, EGLint, const EGLint*
 using PFNEGLCLIENTWAITSYNCKHRPROC = EGLint (*)(EGLDisplay, EGLSyncKHR, EGLint, EGLTimeKHR);
 using PFNEGLDESTROYSYNCKHRPROC = EGLint (*)(EGLDisplay, EGLSyncKHR);
 
+const auto renderThread = std::this_thread::get_id();
+std::mutex gate;
+std::condition_variable changed;
+bool hold = false, entered = false;
+int retries = 0;
 enum class Failure { NONE, ALLOCATE, IMPORT, BIND, FRAMEBUFFER, GL_ERROR };
 struct Allocation
 {
@@ -111,6 +121,7 @@ struct Fixture
 
 int MockOpen(const char*, int, ...)
 {
+  assert(std::this_thread::get_id() != renderThread);
   const int fd = fixture.nextFd++;
   fixture.framebuffers.insert(fd);
   return fd;
@@ -145,6 +156,8 @@ public:
   static bool Supported() { return true; }
   bool Import(int fd, unsigned int, unsigned int, Layout)
   {
+    assert(std::this_thread::get_id() == renderThread);
+    fixture.currentIndex = static_cast<int>(fixture.exported.at(fd));
     if (fixture.Fails(Failure::IMPORT))
       return false;
     m_allocation = static_cast<int>(fixture.exported.at(fd));
@@ -156,6 +169,7 @@ public:
   {
     if (m_allocation < 0)
       return;
+    assert(fixture.allocations[m_allocation].exported);
     assert(fixture.allocations[m_allocation].imports > 0);
     --fixture.allocations[m_allocation].imports;
     m_allocation = -1;
@@ -171,7 +185,11 @@ struct CFrameBufferObject
 };
 struct CLog
 {
-  template<class... Args> static void Log(int, const char*, const Args&...) {}
+  template<class... Args> static void Log(int, const char* text, const Args&...)
+  {
+    if (std::strstr(text, "trying again"))
+      ++retries;
+  }
 };
 constexpr int LOGWARNING = 1;
 constexpr int LOGINFO = 2;
@@ -274,6 +292,16 @@ int MockIoctl(int fd, unsigned long request, ...)
     return 0;
   }
   assert(request == SESSION_ALLOC);
+  assert(std::this_thread::get_id() != renderThread);
+  {
+    std::unique_lock<std::mutex> lock(gate);
+    if (hold)
+    {
+      entered = true;
+      changed.notify_all();
+      assert(changed.wait_for(lock, std::chrono::seconds(3), [] { return !hold; }));
+    }
+  }
   auto& requestBuffer = *static_cast<ScanoutBuffer*>(data);
   auto& buffers = fixture.sessions.at(fd);
   assert(requestBuffer.index == buffers.size());
@@ -293,6 +321,22 @@ int MockIoctl(int fd, unsigned long request, ...)
   return 0;
 }
 
+bool FinishSetup(CAMLAFBCPresenter& presenter, bool third, int width = 3840)
+{
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  const int before = retries;
+  while (!presenter.BeginFrame("/mock/fb0", width, 2160, 24, 8, third))
+  {
+    assert(!presenter.Failed());
+    assert(CFrameBufferObject::GetDefaultFramebuffer() == 0);
+    if (retries != before)
+      return false;
+    assert(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::yield();
+  }
+  return true;
+}
+
 void RunCase(const char* parameter, Failure failure, int failIndex, bool replacementAllocation,
              bool replacementSession, unsigned int expectedBuffers, int expectedSessions,
              bool allowThirdBuffer = true)
@@ -306,8 +350,8 @@ void RunCase(const char* parameter, Failure failure, int failIndex, bool replace
   {
     CAMLAFBCPresenter presenter;
     presenter.SetQueuedFlipsParameter(parameter);
-    assert(presenter.BeginFrame("/mock/fb0", 3840, 2160, 24, 8, allowThirdBuffer) ==
-           (expectedBuffers > 0));
+    assert(!presenter.BeginFrame("/mock/fb0", 3840, 2160, 24, 8, allowThirdBuffer));
+    assert(FinishSetup(presenter, allowThirdBuffer) == (expectedBuffers > 0));
     assert(presenter.Buffers() == expectedBuffers);
     assert(fixture.LiveAllocations() == expectedBuffers);
     assert(fixture.sessionsOpened == expectedSessions);
@@ -334,9 +378,54 @@ void RunCase(const char* parameter, Failure failure, int failIndex, bool replace
   }
   fixture.AssertClean();
 }
+void BlockAllocation(const char* parameter, bool destroy, bool resize)
+{
+  fixture.AssertClean();
+  fixture = Fixture{};
+  const int before = retries;
+  CAMLAFBCPresenter presenter;
+  presenter.SetQueuedFlipsParameter(parameter);
+  hold = true;
+  entered = false;
+  assert(!presenter.BeginFrame("/mock/fb0", 3840, 2160, 24, 8, true));
+  {
+    std::unique_lock<std::mutex> lock(gate);
+    assert(changed.wait_for(lock, std::chrono::seconds(3), [] { return entered; }));
+  }
+
+  // The driver cannot return until the GUI has served more frames and, for
+  // a mode change, retired the old session. A synchronous wait deadlocks here.
+  for (int i = 0; i < 10; ++i)
+  {
+    assert(!presenter.BeginFrame("/mock/fb0", 3840, 2160, 24, 8, true));
+    presenter.BeginLinearFrame();
+    assert(!presenter.Shown() && !presenter.Failed() && presenter.Buffers() == 0);
+    assert(presenter.Present() == 0 && CFrameBufferObject::GetDefaultFramebuffer() == 0);
+  }
+  if (destroy)
+    presenter.Destroy(true);
+  const int width = resize ? 1920 : 3840;
+  assert(!presenter.BeginFrame("/mock/fb0", width, 2160, 24, 8, true));
+  assert(fixture.sessionRequests == 1 && fixture.renderbuffers.empty() && retries == before);
+  {
+    std::lock_guard<std::mutex> lock(gate);
+    hold = false;
+  }
+  changed.notify_all();
+  assert(FinishSetup(presenter, true, width));
+  assert(fixture.sessionsOpened == (destroy || resize ? 2 : 1));
+  assert(fixture.allocations.size() == (destroy || resize ? 4u : 3u));
+  assert(presenter.Buffers() == 3 && fixture.LiveAllocations() == 3);
+  presenter.Destroy(true);
+  fixture.AssertClean();
+}
+
 int main(int argc, char** argv)
 {
   assert(argc == 4);
+  BlockAllocation(argv[1], false, false);
+  BlockAllocation(argv[1], true, false);
+  BlockAllocation(argv[1], false, true);
   RunCase(argv[1], Failure::NONE, 2, false, false, 3, 1);
   RunCase(argv[1], Failure::NONE, 2, false, false, 2, 1, false); // forced two on a queued-flip kernel
   RunCase(argv[2], Failure::NONE, 2, false, false, 2, 1);
@@ -352,7 +441,7 @@ int main(int argc, char** argv)
     for (Failure failure : {Failure::ALLOCATE, Failure::IMPORT, Failure::BIND,
                             Failure::FRAMEBUFFER, Failure::GL_ERROR})
       RunCase(argv[1], failure, index, false, false, 0, 1);
-  puts("PASS production presenter allocation fallback, independent ownership and partial teardown");
+  puts("PASS nonblocking AFBC allocation, cancellation, fallback and teardown");
 }
 '''
 
@@ -399,8 +488,15 @@ def main():
             ('explicit two-buffer preference ignored',
              'const unsigned int wanted = queued && allowThirdBuffer ? MAX_BUFFERS : 2;',
              'const unsigned int wanted = (queued || allowThirdBuffer) && queued ? MAX_BUFFERS : 2;'),
-            ('session ownership retained', '    close(m_session);', '    (void)m_session;'),
-            ('exported ownership retained', '      close(buffer.fd);', '      (void)buffer.fd;'),
+            ('session ownership retained', 'close(std::exchange(session, -1));', '(void)session;'),
+            ('exported ownership retained', '        close(fd);', '        (void)fd;'),
+            ('GUI waits for outstanding allocation',
+             'm_allocation.wait_for(std::chrono::seconds(0))',
+             'm_allocation.wait_for(std::chrono::seconds(5))'),
+            ('cancelled session allocates remaining buffers',
+             'i < wanted && !cancelled.load()', 'i < wanted'),
+            ('stale dimensions adopted',
+             'if (m_scanout && (width != m_width || height != m_height))', 'if (false)'),
             ('import ownership retained', '    buffer.import.Release();', '    (void)buffer.import;'),
         ]
         for label, before, after in controls:
@@ -414,8 +510,8 @@ def main():
       if (buffer.texture) glDeleteTextures(1, &buffer.texture);
       buffer.framebuffer = buffer.texture = 0;
       buffer.import.Release();
-      close(buffer.fd);
-      buffer.fd = -1;
+      close(m_scanout->fds[i]);
+      m_scanout->fds[i] = -1;
       break;'''
         run(re.sub(pattern, old_fallback, source), header, negative=True)
         print('REJECTED: third buffer retained by original session')
