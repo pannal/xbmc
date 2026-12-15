@@ -194,6 +194,8 @@ public:
   void              SetPreferCovertHdr10Plus(bool value) { m_prefer_Hdr10Plus_conversion = value; }
   void              SetConvertHdr10PlusPeakBrightnessSource(enum PeakBrightnessSource value) { m_convert_Hdr10Plus_peak_brightness_source = value; };
   void              SetDualPriorityHdr10Plus(bool value) { m_dual_priority_Hdr10Plus = value; }
+  // HDR10+ has been converted to Dolby Vision metadata, on this packet or before.
+  bool              Hdr10PlusConverted() const { return m_hdr10PlusConverted; }
   void              SetRemoveDovi(bool value) { m_removeDovi = value; }
   void              SetRemoveHdr10Plus(bool value) { m_removeHdr10Plus = value; }
 
@@ -284,6 +286,7 @@ protected:
   bool              m_convert_Hdr10Plus;
   bool              m_prefer_Hdr10Plus_conversion;
   bool              m_dual_priority_Hdr10Plus;
+  bool              m_hdr10PlusConverted{false};
   Hdr10PlusMetadata m_lastHdr10PlusMeta{};
   bool              m_lastHdr10PlusMetaValid{false};
   enum PeakBrightnessSource m_convert_Hdr10Plus_peak_brightness_source;

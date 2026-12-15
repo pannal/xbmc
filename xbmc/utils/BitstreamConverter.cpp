@@ -1570,6 +1570,7 @@ void CBitstreamConverter::ProcessSeiPrefix(uint8_t *buf, int32_t nal_size, uint8
     if (convert) {      
       meta = res.value();
       convert_hdr10plus_meta = true;
+      m_hdr10PlusConverted = true;
     }
 
     if (convert || m_removeHdr10Plus) {

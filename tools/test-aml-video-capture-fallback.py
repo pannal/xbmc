@@ -6,7 +6,8 @@ video sysfs state, /dev/vdin1 and its ioctls and mmap, and checks Capture()'s
 result for each state. Only confirmed hidden video is NO_VIDEO; video state the
 video layer does not report, a missing vdin1 or one without the frame memory
 ioctl is UNAVAILABLE (amvideocap); a busy vdin1 or a failed vdin1 capture is
-FAILED. ASan/UBSan; no real VDIN, decoding or timing.
+FAILED. For Dolby Vision output also the format the codes are taken for.
+ASan/UBSan; no real VDIN, decoding or timing.
 """
 import os
 from pathlib import Path
@@ -57,8 +58,11 @@ constexpr int LOGDEBUG=0, LOGINFO=1, LOGWARNING=2;
 struct CLog {template<class... T> static void Log(T&&...) {}};
 enum class StreamHdrType {HDR_TYPE_NONE,HDR_TYPE_HDR10,HDR_TYPE_HDR10PLUS,HDR_TYPE_DOLBYVISION,HDR_TYPE_HLG};
 struct HDRStaticMetadataInfo {bool has_mdcv_metadata=false; uint32_t max_lum=0; bool has_cll_metadata=false; uint16_t max_cll=0;};
+struct DOVIStreamInfo {struct {int dv_profile=0;} dovi;};
 struct DataCache
 {
+  DOVIStreamInfo dovi;
+  DOVIStreamInfo GetVideoDoViStreamInfo() {return dovi;}
   StreamHdrType GetVideoSourceHdrType() {return StreamHdrType::HDR_TYPE_NONE;}
   HDRStaticMetadataInfo GetVideoHDRStaticMetadataInfo() {return {};}
 } dataCache;
@@ -155,6 +159,24 @@ void state(const char* disabled,const char* window)
   writeFile("display_vinfo","    width: 4\n    height: 2\n");
   for(size_t i=0;i<vdin.memory.size();++i) vdin.memory[i]=static_cast<uint8_t>(i);
 }
+// The format of Dolby Vision output, by what the driver reports.
+void checkChroma(const char* native,const char* applied,int profile,AML_VIDEO_CAPTURE::Chroma expected)
+{
+  const std::string dv="/sys/module/amdolby_vision/parameters/";
+  const std::string tunnel=std::to_string(DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL);
+  const std::string ipt=std::to_string(DOLBY_VISION_OUTPUT_MODE_IPT);
+  for(const char* mode : {tunnel.c_str(),ipt.c_str()})
+  {
+    state("0","VPP_hsc_startp 0x0\nVPP_hsc_endp 0x3\nVPP_vsc_startp 0x0\nVPP_vsc_endp 0x1\n");
+    sysfs[dv+"dolby_vision_enable"]="Y"; sysfs[dv+"dolby_vision_mode"]=mode;
+    sysfs[dv+"dolby_vision_src_format"]="3"; sysfs[dv+"dolby_vision_ll_policy"]="0";
+    if(native) sysfs[dv+"xbmc_dv_source_native"]=native;
+    if(applied) sysfs[dv+"xbmc_dv_source_applied"]=applied;
+    dataCache.dovi.dovi.dv_profile=profile;
+    AML_VIDEO_CAPTURE::Frame frame; assert(AML_VIDEO_CAPTURE::Capture(frame)==Result::OK);
+    assert(frame.signal==AML_VIDEO_CAPTURE::Signal::DV_TV_LED && frame.chroma==expected);
+  }
+}
 const char* SHOWN="VPP_hsc_startp 0x0\nVPP_hsc_endp 0x3\nVPP_vsc_startp 0x0\nVPP_vsc_endp 0x1\n";
 Result capture(AML_VIDEO_CAPTURE::Frame& frame) {return AML_VIDEO_CAPTURE::Capture(frame);}
 Result capture() {AML_VIDEO_CAPTURE::Frame frame; return capture(frame);}
@@ -188,6 +210,14 @@ int main()
     // Every frame taken is returned, and the session stopped and closed.
     assert(vdin.gets==2 && vdin.puts==2 && vdin.stops==1 && vdin.closes==1 && vdin.maps==vdin.unmaps);
   }
+  using AML_VIDEO_CAPTURE::Chroma;
+  checkChroma("Y",nullptr,8,Chroma::ICTCP); // a kernel without the title's own format
+  checkChroma("Y","N",8,Chroma::ICTCP);
+  checkChroma("Y","N",5,Chroma::ICTCP);
+  checkChroma("Y","Y",5,Chroma::TITLE_IPT);
+  checkChroma("Y","Y",7,Chroma::TITLE_YCC);
+  checkChroma("Y","Y",8,Chroma::TITLE_YCC);
+  checkChroma("N","N",8,Chroma::IPT); // HDR10+ that Kodi converted
 }
 '''
 

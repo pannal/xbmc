@@ -4664,6 +4664,27 @@
           </constraints>
           <control type="slider" format="integer" />
         </setting>
+        <setting id="coreelec.amlogic.dolbyvision.source.format" type="boolean" label="60671" help="60672" parent="coreelec.amlogic.dolbyvision.mode">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="visible">
+              <and>
+                <condition on="property" name="dvsourceformatavailable" />
+                <condition setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</condition>
+                <condition setting="coreelec.amlogic.dolbyvision.type" operator="is">0</condition>
+                <condition setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</condition>
+                <or>
+                  <condition setting="coreelec.amlogic.dolbyvision.vs10.dv" operator="is">0</condition>
+                  <condition setting="coreelec.amlogic.dolbyvision.vs10.dv" operator="is">1</condition>
+                </or>
+              </and>
+            </dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
         <setting id="coreelec.amlogic.dolbyvision.osd.brightness" type="integer" label="60067" help="60068" parent="coreelec.amlogic.dolbyvision.mode">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>

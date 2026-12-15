@@ -8784,6 +8784,16 @@ msgctxt "#60670"
 msgid "Try this if posters load slowly. Busy menus may stutter more. Restart Kodi to apply."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#60671"
+msgid "Dolby Vision source colour format"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60672"
+msgid "Send Dolby Vision video to a display-led TV with the title's own colour format and metadata, without converting it first. Turn it off if colours look wrong on your TV. Applies to Dolby Vision titles only."
+msgstr ""
+
 #. Force colour subsampling
 #: system/settings/settings.xml
 msgctxt "#14292"

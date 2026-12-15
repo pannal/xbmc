@@ -104,6 +104,7 @@ AMLDVCapability aml_read_dv_cap(){assert(!inCallback);assert(session&&!session->
 void aml_set_audio_ddr_urgent(bool v){effect("ddr",v);}
 void aml_apply_hdr10_metadata_limits(){effect("limits");}
 void aml_dv_apply_graphics_stability(){effect("stable",settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE));}
+void aml_dv_apply_source_format(){effect("source",settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_SOURCE_FORMAT));}
 void aml_dv_set_osd_max(int v){effect("gui",v);}
 void aml_dv_set_osd_brightness(int v){effect("osd",v);}
 void aml_dv_set_hdr10_osd_brightness(int v){effect("hdr",v);}
@@ -201,6 +202,8 @@ void policy_cases(){
  struct Case {const char* key;int value;bool on,play;unsigned int output;std::vector<std::pair<std::string,int>> expected;};
  const std::vector<Case> cases={
   {KEY(OSD_BRIGHTNESS),80,true,false,DOLBY_VISION_OUTPUT_MODE_IPT,{}},
+  {KEY(SOURCE_FORMAT),1,true,true,DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL,{{"source",1}}},
+  {KEY(SOURCE_FORMAT),1,false,false,DOLBY_VISION_OUTPUT_MODE_IPT,{{"source",1}}},
   {KEY(OSD_BRIGHTNESS),80,true,true,DOLBY_VISION_OUTPUT_MODE_HDR10,{}},
   {KEY(VS10_HDR10_OSD_BRIGHTNESS),70,true,true,DOLBY_VISION_OUTPUT_MODE_HDR10,{{"hdr",70}}},
   {KEY(VS10_HDR10_OSD_BRIGHTNESS),70,true,true,DOLBY_VISION_OUTPUT_MODE_IPT,{}},

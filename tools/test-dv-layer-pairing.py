@@ -73,31 +73,36 @@ DemuxPacket layer(uint8_t* data,bool el,double dts,double pts) {
 }
 using CAMLVideoBufferPool=int;
 struct CAMLCodec {
-  bool pending=false;
+  bool pending=false,sourceConverted=false;
   std::vector<double> nativePts,nativeDts;
+  std::vector<bool> nativeConverted;
   bool InputEnded(){return false;}
   bool HasPendingInput(){return pending;}
   bool OpenDecoder(){return true;}
   static void SetCaptureSource(CAMLCodec*){}
   bool AddData(uint8_t*,unsigned,double dts,double pts,bool=false){
     if (pending) {pending=false;return false;}
-    nativePts.push_back(pts);nativeDts.push_back(dts);return true;
+    nativePts.push_back(pts);nativeDts.push_back(dts);nativeConverted.push_back(sourceConverted);return true;
   }
+  void SetSourceConverted(){sourceConverted=true;}
   void SetStreamEOF(bool){}
   void SetDrain(bool){}
   void SetInputEnded(){}
 };
 struct Converter {
-  bool ready=true,valid=true,repair=true;
+  bool ready=true,valid=true,repair=true,hdr10Plus=false;
+  int hdr10PlusFrom=-1; // The picture whose HDR10+ replaces the DV metadata.
   uint8_t output=0;
   std::vector<double> rpuPts;
   std::vector<int> pictures;
   void SetMissingElRepair(bool enabled){repair=enabled;}
   bool Convert(uint8_t* bl,int,uint8_t* el,int,double pts){
     assert(!repair && *bl<128 && *el==*bl+128);
+    hdr10Plus|=*bl==hdr10PlusFrom;
     pictures.push_back(*bl);rpuPts.push_back(pts);return valid;
   }
-  bool Convert(uint8_t* bl,int,double){assert(*bl<128);pictures.push_back(*bl);return true;}
+  bool Convert(uint8_t* bl,int,double){assert(*bl<128);hdr10Plus|=*bl==hdr10PlusFrom;pictures.push_back(*bl);return true;}
+  bool Hdr10PlusConverted(){return hdr10Plus;}
   bool CanStartDecode(){return ready;}
   bool CanStartDecode(uint8_t*,unsigned){return ready;}
   uint8_t* GetConvertBuffer(){return &output;}
@@ -229,6 +234,22 @@ int main(){
     assert(c.m_packages.size()==64 && c.m_packagesBytes==64*data.size());
     c.SetCodecControl(DVD_CODEC_CTRL_DRAIN);
   }
+  for(bool elFirst:{false,true}) for(int from:{-1,0,2}) {
+    // The codec hears of converted HDR10+ before it gets that picture.
+    CDVDVideoCodecAmlogic c;
+    c.converter.hdr10PlusFrom=from;
+    std::vector<bool> expected;
+    for(int i=0;i<4;i++){
+      c.feed(i,elFirst,i*41708,i*41708);c.feed(i,!elFirst,i*41708,i*41708);
+      expected.push_back(from>=0 && i>=from);
+    }
+    assert(c.decoder.nativeConverted==expected);
+    CDVDVideoCodecAmlogic drain;
+    drain.converter.hdr10PlusFrom=from;
+    drain.feed(2,false,0,42);
+    drain.SetCodecControl(DVD_CODEC_CTRL_DRAIN);
+    assert(drain.decoder.nativeConverted==std::vector<bool>{from==2});
+  }
   {
     // Single-track packets and Matroska block additions bypass the queue.
     CDVDVideoCodecAmlogic c;
@@ -259,6 +280,9 @@ def main():
             ('retain stale playitem', 'staleLead = 2 *', 'staleLead = 120 *'),
             ('order by player timestamps', 'pairDts = packet.dvPairDts;', 'pairDts = packet.dts;'),
             ('retain rejected packet', 'if (!converted)', 'if (false)'),
+            ('conversion not passed on', 'if (m_bitstream->Hdr10PlusConverted())', 'if (false)'),
+            ('drained conversion not passed on', 'm_Codec->SetSourceConverted();\n          m_Codec->AddData',
+             '(void)0;\n          m_Codec->AddData'),
             ('unbounded queue', 'maxBytes = 64 *', 'maxBytes = 128 *'),
         ]
     with tempfile.TemporaryDirectory(prefix='dv-pair-') as tmp:

@@ -1198,6 +1198,9 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       }
       pData = m_bitstream->GetConvertBuffer();
       iSize = m_bitstream->GetConvertSize();
+      // Before the decoder opens or gets this packet, whichever packet is the first one.
+      if (m_bitstream->Hdr10PlusConverted())
+        m_Codec->SetSourceConverted();
     }
     else if (!m_has_keyframe && m_bitparser)
     {
@@ -1413,6 +1416,8 @@ void CDVDVideoCodecAmlogic::SetCodecControl(int flags)
         {
           CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: drain flush orphaned BL pts:{:.3f}",
                     __FUNCTION__, layer.pts / DVD_TIME_BASE);
+          if (m_bitstream->Hdr10PlusConverted())
+            m_Codec->SetSourceConverted();
           m_Codec->AddData(m_bitstream->GetConvertBuffer(), m_bitstream->GetConvertSize(),
                            DVD_NOPTS_VALUE, m_hints.ptsinvalid ? DVD_NOPTS_VALUE : layer.pts);
         }

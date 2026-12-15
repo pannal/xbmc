@@ -125,10 +125,13 @@ bool aml_dv_new_sdr_route_available();
 bool aml_dv_sdr_new_backend_type_ok(int type);
 bool aml_dv_graphics_stability_supported();
 void aml_dv_apply_graphics_stability();
+bool aml_dv_source_format_supported();
+void aml_dv_apply_source_format();
 // Enables automatic eligible routing; caller holds native Setup admission.
 void aml_dv_enable_new_backend();
 // CPU-only GUI accessors; bounded sampling belongs to the admitted AML decoder.
 std::string aml_dv_backend_label();
+std::string aml_dv_source_format_label();
 std::string aml_dv_backend_available_label();
 void aml_dv_backend_invalidate(const std::shared_ptr<const void>& session);
 // Explicit speed-zero pause retains a fresh observation; resume requires sampling.
@@ -203,6 +206,9 @@ unsigned int aml_dv_dolby_vision_mode();
 // conservative default prevents callers without provenance selecting a new backend.
 // startupBlackout opts a masked native-DV decoder into coordinated output startup.
 void aml_dv_open(StreamHdrType hdrType, unsigned int bitDepth, AVColorPrimaries colorPrimaries = AVCOL_PRI_UNSPECIFIED, bool swDecoded = false, std::shared_ptr<const void> session = {}, StreamHdrType originalSourceHdrType = StreamHdrType::HDR_TYPE_NONE, bool startupBlackout = false);
+// This playback's metadata is no longer the title's own: the driver goes on without
+// what is for native DV only. No-op unless session is the one that is open.
+void aml_dv_clear_source_native(const std::shared_ptr<const void>& session);
 void aml_dv_close();
 bool aml_dv_playback_active();
 // Hold DV_MODE_ON_DEMAND's DV output across the decoder closes of a Blu-ray
