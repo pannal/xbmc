@@ -2410,8 +2410,15 @@ bool CDVDInputStreamBluray::OnMenu(MenuCall call)
 
 bool CDVDInputStreamBluray::IsInMenu()
 {
-  return m_navmode &&
-         (m_menu || (m_hasMenuOverlay && (m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK)));
+  if (!m_navmode)
+    return false;
+  if (m_menu)
+    return true;
+
+  // BD-J sends MENU on plane initialization. A top menu can redraw the same
+  // plane after PLAYLIST_STOP cleared m_menu, even with time search allowed.
+  return m_hasMenuOverlay && ((m_currentTitleIsBdj && m_isInMainMenu) ||
+                              (m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK));
 }
 
 namespace

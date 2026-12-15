@@ -92,8 +92,14 @@ namespace real {
 struct Player {
  std::shared_ptr<CDVDOverlay> last;
  int lastEvent=0;
- void OnDiscNavResult(void* p,int e) { last=*static_cast<std::shared_ptr<CDVDOverlay>*>(p);lastEvent=e; }
+ void OnDiscNavResult(void* p,int e) {
+  if(e==BD_EVENT_MENU_OVERLAY||e==BD_EVENT_MENU_OVERLAY_REPOST)
+   last=*static_cast<std::shared_ptr<CDVDOverlay>*>(p);
+  lastEvent=e;
+ }
 };
+static BLURAY_DISC_INFO discInfo{};
+const BLURAY_DISC_INFO* bd_get_disc_info(BLURAY*) {return &discInfo;}
 struct FakeStream {
  std::vector<int> reads;size_t pos=0;bool clamp=false;
  int64_t Seek(int64_t v,int) {return clamp ? 0:v;}
@@ -151,7 +157,15 @@ public:
   }
   m_event.event=BD_EVENT_NONE;
  }
- bool IsInMenu(){return m_menu;}
+ std::atomic_bool m_isInMainMenu=false,m_currentTitleIsBdj=false;
+ std::atomic<uint32_t> m_uoMask{0};
+ uint32_t m_menuRestorePlaylist=MAX_PLAYLIST_ID+1;
+ bool IsInMenu();
+ bool CanSeek();
+ void MenuEvent(uint32_t event,uint32_t param);
+ void UpdateLibblurayDebugMask(){}
+ void ApplyUHDCapabilities(){}
+ void ProcessItem(uint32_t playlist){ReplaceTitleInfo(NewTitle(playlist,4));}
  bool IsNaturalChainBoundaryInFlight()const{return !m_bMVCPlayback&&(m_naturalChainBoundary||m_crossPlaylistPending||m_atTitleEnd);}
  void OverlayClose(bool deferrable=false,int closingPlane=-1);
  static void OverlayInit(SPlane&,int,int);
@@ -201,6 +215,12 @@ a=s.index('      if(result > 0)',a);functions.append('void CDVDInputStreamBluray
 pe=get(s,'CDVDInputStreamBluray::ProcessEvent')
 def case(name):
     i=pe.index('  case '+name+':');j=pe.index('\n  case ',i+1);return pe[i:j]
+# Exercise the actual navigation cases together, independently of the clip-table stand-in.
+functions += [get(s,'CDVDInputStreamBluray::'+name) for name in ('IsInMenu','CanSeek')]
+functions.append('void CDVDInputStreamBluray::MenuEvent(uint32_t event,uint32_t param) {'
+                 'm_event={event,param};switch(event){\n' +
+                 '\n'.join(case('BD_EVENT_'+name) for name in
+                           ('TITLE','PLAYLIST','PLAYLIST_STOP','MENU','UO_MASK_CHANGED')) + '\n}}')
 for name,must,never in [('BD_EVENT_TITLE',[],['ReplaceTitleInfo','StashBoundaryClip','FreePrevTitleInfo','m_titleInfo =']),
                         ('BD_EVENT_SEEK',[],['ReplaceTitleInfo','StashBoundaryClip','FreePrevTitleInfo']),
                         ('BD_EVENT_PLAYLIST_STOP',['ReplaceTitleInfo(nullptr)'],[]),
@@ -217,6 +237,48 @@ assert 'pid = m_clip->pg_streams[m_event.param - 1].pid;' in case('BD_EVENT_PG_T
 assert 'm_clip = (m_titleInfo && m_event.param < m_titleInfo->clip_count)' in case('BD_EVENT_PLAYITEM')
 tests=r'''
 int main(){
+ { // Avatar UHD keeps the BD-J plane open across playlists. Only INIT sends MENU 1.
+  Player player;CDVDInputStreamBluray m;m.m_player=&player;
+  BLURAY_TITLE top{},movie{};top.bdj=movie.bdj=1;
+  const BLURAY_TITLE* titles[]={&top,&movie};
+  discInfo.top_menu=&top;discInfo.num_titles=1;discInfo.titles=titles;
+  BD_ARGB_OVERLAY page{};page.plane=BD_OVERLAY_IG;page.w=page.h=page.stride=1;
+  page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);
+  uint32_t pixel=0xffffffff;
+  auto draw=[&]{
+   page.cmd=BD_ARGB_OVERLAY_DRAW;page.argb=&pixel;m.OverlayCallbackARGB(&page);
+   page.cmd=BD_ARGB_OVERLAY_FLUSH;m.OverlayCallbackARGB(&page);
+   assert(m.m_hasMenuOverlay);
+  };
+  m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);
+  m.MenuEvent(BD_EVENT_PLAYLIST,15);
+  m.MenuEvent(BD_EVENT_MENU,1);draw();assert(m.IsInMenu());
+  for(auto from:{15u,800u}){
+   assert(m.m_playlist==from);
+   m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,3); // Menu call blocked, time search allowed.
+   m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);
+   m.MenuEvent(BD_EVENT_PLAYLIST,20);
+   assert(!m.IsInMenu());
+   draw();
+   assert(m.IsInMenu()&&!m.CanSeek());
+   m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+   m.MenuEvent(BD_EVENT_TITLE,1);
+   m.MenuEvent(BD_EVENT_PLAYLIST,800);
+   draw();assert(!m.IsInMenu()&&m.CanSeek());
+  }
+  m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,BLURAY_UO_TIME_SEARCH_MASK);
+  assert(m.IsInMenu()&&!m.CanSeek());
+  m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,0);
+  top.bdj=0;m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);
+  assert(!m.IsInMenu()); // HDMV graphics alone do not take control.
+  top.bdj=1;m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);
+  assert(m.IsInMenu());
+  m.MenuEvent(BD_EVENT_MENU,0);assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_MENU,1);assert(m.IsInMenu());
+  m.m_navmode=false;assert(!m.IsInMenu());
+  m.ReplaceTitleInfo(nullptr);discInfo={};assert(liveTitles==0);
+ }
  { // Real palette conversion: the SDR matrix is unchanged; BT.2020 matches ffmpeg-003's PGS path.
    auto px=[](uint32_t v,int shift){return int((v>>shift)&0xff);};
    BD_PG_PALETTE_ENTRY white{235,128,128,255},black{16,128,128,255},red{};red.Y=64;red.Cb=100;red.Cr=200;red.T=128;
