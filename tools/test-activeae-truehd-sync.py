@@ -294,7 +294,7 @@ struct Replay {
       pauseMs += elapsed;
     }
     else if (packet.pkt->nb_samples < 960 && stream.m_syncState != CAESyncInfo::SYNC_MUTE) {
-      double elapsed = engine.m_mode == CActiveAE::MODE_RAW ? 20 :
+      double elapsed = engine.m_mode == CActiveAE::MODE_RAW ? stream.m_format.m_streamInfo.GetDuration() :
                        (960 - packet.pkt->nb_samples) * 1000.0 / packet.pkt->config.sample_rate;
       rawError += elapsed;
       droppedMs += elapsed;
@@ -558,6 +558,56 @@ void seekAdjustment() {
     }
   }
 }
+void acquisitionGate() {
+  // Errors captured on am6bplus starts and seeks (ms, positive = audio early).
+  // Non-TrueHD passthrough finishes within half a packet plus 0.5 ms: DTS packets
+  // are 512 samples at 48 kHz, AC-3 and E-AC-3 packets are 32 ms.
+  const double dts = 512.0 / 48;
+  struct Case {double duration, error;};
+  const Case raw[] = {{dts, 105.912490}, {dts, 88.962114}, {dts, 57.892860}, {dts, -48.807698},
+                      {dts, -37.0}, {dts, 186.1}, {32, 66.7}, {32, 61.0}, {32, -36.7},
+                      {32, -120.5}, {32, 29.0}};
+  for (auto c : raw) for (bool seek : {false, true}) {
+    Replay r(false);
+    r.stream.m_format.m_streamInfo.duration = c.duration;
+    r.engine.m_sinkFormat.m_streamInfo.duration = c.duration;
+    r.resume(seek);
+    r.acquire(c.error);
+    r.settle();
+    assert(r.stream.m_syncState == CAESyncInfo::SYNC_INSYNC);
+    assert(std::abs(r.rawError) < c.duration / 2 + 0.5);
+    // Corrections stay whole pause bursts and whole packets.
+    assert(c.error > 0 ? r.droppedMs == 0 : r.pauseMs == 0);
+  }
+  // PCM silence buffers hold 1024 samples, so a delay corrects at most 21.3 ms
+  // per step while skips trim to the sample. Without resampling, PCM finishes
+  // within 5 ms.
+  auto pcm = [](double error, bool resample) {
+    Replay r(false, true);
+    for (auto* b : {&r.engine.pool.buffer, &r.engine.pool.extra, &r.engine.pool.second})
+      b->packet.max_nb_samples = 1024;
+    r.stream.m_resampleMode = resample;
+    r.acquire(error);
+    // Capped PCM delays count 1024 samples as a whole 21 ms (integer division),
+    // 0.33 ms short of what is played, so skip the unit check here.
+    r.settle(false);
+    return r.rawError;
+  };
+  for (double error : {174.4, 29.6, -24.4, -153.3, 6.0})
+    assert(std::abs(pcm(error, false)) < 5);
+  // With resampling, PCM keeps the 30 ms gate and leaves the rest to it.
+  near(pcm(174.4, true), 174.4 - 7 * 1024 / 48.0);
+  // TrueHD keeps its tuned 30 ms gate: two scaled 20 ms pauses take 47 ms to
+  // 29 ms, which is left for the player's own gates.
+  {
+    Replay r;
+    r.acquire(47);
+    r.settle();
+    near(r.scale * r.rawError, 29);
+    assert(r.pauseMs == 40 && r.droppedMs == 0);
+  }
+}
+
 int main(int argc, char**) {
   const bool describeOriginal = argc > 1;
   // Reported good/earlier-bad/newer-bad. Original correction counts are archived.
@@ -613,13 +663,14 @@ int main(int argc, char**) {
   }
   startupAdjustment();
   seekAdjustment();
+  acquisitionGate();
   // Negative error must use the same units; both signs retain packet granularity.
   for (bool truehd : {true, false}) for (double error : {-179.284037, 179.284037}) {
     Replay replay(truehd);
     replay.acquire(error);
     replay.settle();
-    assert(std::abs(replay.scale * replay.rawError) < 30);
-    assert((error > 0 ? replay.pauseMs : replay.droppedMs) == (truehd ? 340 : 160));
+    assert(std::abs(replay.scale * replay.rawError) < (truehd ? 30 : 10.5));
+    assert((error > 0 ? replay.pauseMs : replay.droppedMs) == (truehd ? 340 : (error > 0 ? 179 : 180)));
     replay.nextWindow();
     assert(replay.stream.m_syncState == CAESyncInfo::SYNC_INSYNC);
   }
@@ -686,7 +737,7 @@ int main(int argc, char**) {
     assert(replay.stream.m_syncState == CAESyncInfo::SYNC_INSYNC);
   }
   std::cout << "production TrueHD sync: bounded starts and playing seeks, captured errors, both signs, jitter, RAW/PCM, "
-               "recovery, resume/flush and unavailable boundaries PASS\n";
+               "recovery, resume/flush, unavailable boundaries and the non-TrueHD acquisition gate PASS\n";
 }
 '''.replace("@REASON@", reason).replace("@SYNC_ERROR@", block(header, "class CSyncError")).replace(
         "@CONSTANTS@", constants).replace("@PREDICATE@", predicate).replace(
@@ -735,7 +786,10 @@ def main():
                                                 "stream->m_format.m_streamInfo.GetDuration();"),
                 "wrong-nontruehd-scale": engine.replace("? TRUEHD_SYNC_ERROR_SCALE : 1.0;", "? TRUEHD_SYNC_ERROR_SCALE : 0.45;"),
                 "undamped-sampling": engine.replace("error *= TRUEHD_SYNC_ERROR_SCALE;", "error *= 1.0;"),
-                "relaxed-residual": engine.replace("if (fabs(error) < 30)", "if (fabs(error) < 120)"),
+                "relaxed-residual": engine.replace("double acquiredThreshold = 30.0;", "double acquiredThreshold = 120.0;"),
+                "loose-passthrough-gate": engine.replace("GetDuration() / 2 + 0.5", "GetDuration() / 2 + 30"),
+                "loose-pcm-gate": engine.replace("acquiredThreshold = 5.0;", "acquiredThreshold = 30.0;"),
+                "gated-truehd": engine.replace("MODE_RAW && !isTrueHDPassthrough", "MODE_RAW"),
                 "wrong-local-residual": engine.replace("error -= correction;", "error -= ret->pkt->pause_burst_ms;"),
                 "missing-seek": engine.replace("stream->m_resumeReason = resume.reason;",
                                                "stream->m_resumeReason = AEStreamResume::NORMAL;"),
