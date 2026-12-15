@@ -144,7 +144,7 @@ public:
   std::array<Vc1DtsLead, 16> m_vc1DtsLeads{};
   uint32_t m_vc1DtsVerifyRemaining = 0;
   uint32_t m_vc1DtsVerifyFrames = 0;
-  bool m_vc1DtsRecovering = false;
+  uint8_t m_vc1DtsRecoveryRemaining = 0;
   struct Vc1SkipSlot { uint64_t pts; uint64_t index; bool reordered; };
   std::mutex m_vc1SkipMutex;
   std::deque<Vc1SkipSlot> m_vc1SkipSlots;

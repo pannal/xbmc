@@ -103,7 +103,7 @@ struct CAMLCodec {
   uint64_t m_vc1DtsShifted=1;
   uint32_t m_vc1DtsAlignFrames=1, m_vc1DtsLeadCount=1;
   uint32_t m_vc1DtsVerifyRemaining=1;
-  bool m_vc1DtsRecovering=true;
+  uint8_t m_vc1DtsRecoveryRemaining=2;
   uint32_t m_vc1DtsVerifyFrames=1;
   int vc1SkipClears=0;
   void ClearVc1SkipSlots() { ++vc1SkipClears; }

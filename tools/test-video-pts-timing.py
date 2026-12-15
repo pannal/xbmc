@@ -529,9 +529,9 @@ int main() {
     assert(decoder.m_vc1DtsShifted == 0);
   }
 
-  // Case R: Two consecutive spikes and at most one further match cannot
-  // confirm an anchor. Keep the recovered output strictly monotonic.
-  for (uint64_t extra : {0ULL, 83416ULL, 166832ULL, 208540ULL}) {
+  // Case R: Sweep a third spike through verification, recovery (29-32)
+  // and steady state. Rejecting a spike must not end recovery early.
+  auto checkRecovery = [&](unsigned idx, uint64_t extra, unsigned skipAt = 80) {
     CAMLCodec decoder;
     decoder.m_hints.codec = AV_CODEC_ID_VC1;
     decoder.m_repairTimestamps = true;
@@ -539,18 +539,35 @@ int main() {
     decoder.storage.video_rate = kRate4004;
     double prevPts = 0.0;
     for (unsigned i = 0; i < 80; ++i) {
-      const uint64_t raw = 1000000ULL + i * 41708ULL +
-          ((i == 3 || i == 4) ? 83416ULL : i == 6 ? extra : 0ULL);
+      const uint64_t grid = 1000000ULL + i * kNominalStep;
+      if (i == skipAt)
+        decoder.m_vc1SkipSlots.push_back({grid, i, false});
+      const uint64_t expected = grid + (i >= skipAt ? kNominalStep : 0ULL);
+      const uint64_t raw = expected +
+          ((i == 3 || i == 4) ? 83416ULL : i == idx ? extra : 0ULL);
       decoder.incoming.push_back({raw, i, false});
       VideoPicture picture;
       assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (skipAt == 80 && i == idx && idx >= 29 && idx <= 32 && extra != 0)
+        assert(decoder.m_vc1DtsRecoveryRemaining > 0);
       if (i > 0)
         assert(picture.pts > prevPts);
       prevPts = picture.pts;
       if (i == 79)
-        assert(std::abs(picture.pts - (1000000ULL + 79ULL * 41708ULL)) < 100.0);
+        assert(picture.pts == static_cast<double>(expected));
     }
-    assert(!decoder.m_vc1DtsRecovering);
+    assert(!decoder.m_vc1DtsRecoveryRemaining);
+  };
+  for (unsigned idx = 5; idx <= 40; ++idx) {
+    for (uint64_t extra : {0ULL, 83416ULL, 166832ULL, 208540ULL})
+      checkRecovery(idx, extra);
+  }
+
+  // A kept skip must advance the grid even while recovery is waiting
+  // for its second match. Exercise both clean and interrupted recovery.
+  for (unsigned skip = 28; skip <= 37; ++skip) {
+    checkRecovery(29, 0, skip);
+    checkRecovery(29, 83416, skip);
   }
 
   // One exact match followed by a miss on either side of the proposed
@@ -627,7 +644,7 @@ int main() {
       if (i == 26)
         assert(decoder.m_vc1DtsVerifyRemaining == 1);
     }
-    assert(!decoder.m_vc1DtsRecovering && !decoder.m_vc1DtsVerifyRemaining);
+    assert(!decoder.m_vc1DtsRecoveryRemaining && !decoder.m_vc1DtsVerifyRemaining);
     assert(decoder.m_vc1DtsShifted > 0 && decoder.m_vc1SkipSlots.empty());
   }
 
