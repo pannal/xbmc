@@ -147,6 +147,7 @@ public:
 
 private:
   MsgQueueReturnCode Put(const std::shared_ptr<CDVDMsg>& pMsg, int priority, bool front);
+  void FlushLocked(CDVDMsg::Message type, std::list<DVDMessageListItem>& removed);
   void UpdateTimeFront();
   void UpdateTimeBack();
 

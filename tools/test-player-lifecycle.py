@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run production queue filtering and player reset/flush continuations under ASan/UBSan.
 
-Extracts whole DVDMessageQueue Put/Get/Flush methods, the production decode-loop
+Extracts whole DVDMessageQueue Put/Get/Flush/End methods, the production decode-loop
 lifecycle selection, GENERAL_RESET/FLUSH and VC_FLUSHED/REOPEN/EOF handlers,
 Flush and receipt queries, CloseStream's cancellation fragment, and the parent's
 pending flush, file replacement, HDR cache reset, startup handlers and clock/resync policy.
@@ -124,6 +124,8 @@ struct CDVDMessageQueue {
   int GetDataSize() const { return m_iDataSize; }
   bool IsFull() const { return full; } bool full=true;
   void Flush(CDVDMsg::Message type=CDVDMsg::DEMUXER_PACKET);
+  void FlushLocked(CDVDMsg::Message, std::list<DVDMessageListItem>&);
+  void End();
   bool m_bInitialized=true, m_bAbortRequest=false, m_drain=false;
   mutable CCriticalSection m_section; Event m_hEvent; std::string m_owner="fixture";
   std::list<DVDMessageListItem> m_messages,m_prioMessages;
@@ -132,6 +134,8 @@ struct CDVDMessageQueue {
 @PUT@
 @GET@
 @QUEUE_FLUSH@
+@QUEUE_FLUSH_LOCKED@
+@QUEUE_END@
 @PACKET_COUNT@
 struct CVideoPlayerAudio {
   CDVDMessageQueue m_messageQueue;
@@ -1072,6 +1076,8 @@ def harness(root=ROOT):
         '@USER_TIME_SEEK_COUNT@': block(queue_header, '  unsigned GetUserTimeSeekCount() const'),
         '@TIME_SEEK_MESSAGE@': block(messages, 'class CDVDMsgPlayerSeek :') + ';',
         '@QUEUE_FLUSH@': block(queue, 'void CDVDMessageQueue::Flush('),
+        '@QUEUE_FLUSH_LOCKED@': block(queue, 'void CDVDMessageQueue::FlushLocked('),
+        '@QUEUE_END@': block(queue, 'void CDVDMessageQueue::End('),
         '@GET@': block(queue, 'MsgQueueReturnCode CDVDMessageQueue::Get('),
         '@VC_FLUSHED@': body(video, 'if (decoderState == CDVDVideoCodec::VC_FLUSHED ||'),
         '@RECOVERY_HEADER@': '#include "' + str(root / 'xbmc/cores/VideoPlayer/DecoderFlushRecovery.h') + '"',
