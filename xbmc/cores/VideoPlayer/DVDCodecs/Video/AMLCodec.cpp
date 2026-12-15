@@ -2532,7 +2532,7 @@ bool CAMLCodec::OpenDecoderInternal()
   m_vc1DtsShifted = 0;
   m_vc1DtsAlignFrames = 0;
   m_vc1DtsLeadCount = 0;
-  m_vc1DtsVerifyPending = false;
+  m_vc1DtsVerifyRemaining = 0;
   m_vc1DtsVerifyFrames = 0;
   m_vc1DtsRecovering = false;
   if (m_repairTimestamps)
@@ -3089,7 +3089,7 @@ void CAMLCodec::ResetInternal()
   m_vc1DtsShifted = 0;
   m_vc1DtsAlignFrames = 0;
   m_vc1DtsLeadCount = 0;
-  m_vc1DtsVerifyPending = false;
+  m_vc1DtsVerifyRemaining = 0;
   m_vc1DtsVerifyFrames = 0;
   m_vc1DtsRecovering = false;
   ClearVc1SkipSlots();
@@ -4198,7 +4198,10 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
 
       constexpr uint32_t DTS_ALIGN_WINDOW = 16;
       constexpr uint32_t DTS_LEAD_MAX_GAP = 6;
-      constexpr uint32_t DTS_VERIFY_WINDOW = 8;
+      // Allow sparse B-frames across P-only fades (Three Kings has its
+      // second post-shift match 21 pictures later). Only verification can
+      // extend beyond the 16-picture window for proposing a shift.
+      constexpr uint32_t DTS_VERIFY_WINDOW = 24;
       if (m_vc1DtsAlignFrames <= DTS_ALIGN_WINDOW)
         m_vc1DtsAlignFrames++;
       bool shiftedThisFrame = false;
@@ -4207,7 +4210,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       {
         m_repairCatchup = true;
         m_repairExcursionRun = 0;
-        m_vc1DtsVerifyPending = false;
+        m_vc1DtsVerifyRemaining = 0;
         m_vc1DtsVerifyFrames = 0;
         m_vc1DtsRecovering = false;
         const uint64_t catchupStep =
@@ -4219,7 +4222,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         m_vc1DtsShifted = 0;
         m_vc1DtsAlignFrames = 0;
         m_vc1DtsLeadCount = 0;
-        m_vc1DtsVerifyPending = false;
+        m_vc1DtsVerifyRemaining = 0;
         m_vc1DtsVerifyFrames = 0;
         m_vc1DtsRecovering = false;
         // Keep the decoder's value: the chain re-bases on it.
@@ -4293,7 +4296,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
               m_vc1DtsShifted += shift;
               m_vc1DtsLeadCount = 0;
               m_repairExcursionRun = 0;
-              m_vc1DtsVerifyPending = true;
+              m_vc1DtsVerifyRemaining = 2;
               m_vc1DtsVerifyFrames = 0;
               shiftedThisFrame = true;
               CLog::Log(LOGDEBUG, LOGVIDEO,
@@ -4333,23 +4336,22 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         m_vc1DtsShifted = 0;
         m_vc1DtsAlignFrames = 0;
         m_vc1DtsLeadCount = 0;
-        m_vc1DtsVerifyPending = false;
+        m_vc1DtsVerifyRemaining = 0;
         m_vc1DtsVerifyFrames = 0;
         m_vc1DtsRecovering = false;
       }
 
-      if (m_vc1DtsVerifyPending && !m_vc1DtsRecovering && !shiftedThisFrame)
+      if (m_vc1DtsVerifyRemaining && !shiftedThisFrame)
       {
-        m_vc1DtsVerifyFrames++;
-        if (static_cast<double>(raw_pts) >= static_cast<double>(m_cur_pts) - 0.35 * rate_duration)
+        // I/P frames can still carry earlier DTS. Require two later samples
+        // on the proposed display grid, ignoring spikes in either direction.
+        const double error = static_cast<double>(raw_pts) - static_cast<double>(m_cur_pts);
+        if (std::abs(error) <= 0.35 * rate_duration)
+          --m_vc1DtsVerifyRemaining;
+
+        if (++m_vc1DtsVerifyFrames >= DTS_VERIFY_WINDOW && m_vc1DtsVerifyRemaining)
         {
-          m_vc1DtsVerifyPending = false;
-          m_vc1DtsVerifyFrames = 0;
-        }
-        else if (m_vc1DtsVerifyFrames >= DTS_VERIFY_WINDOW)
-        {
-          m_vc1DtsVerifyPending = false;
-          m_vc1DtsVerifyFrames = 0;
+          m_vc1DtsVerifyRemaining = 0;
           m_vc1DtsRecovering = true;
           m_vc1DtsAlignFrames = DTS_ALIGN_WINDOW + 1;
         }

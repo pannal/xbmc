@@ -142,7 +142,7 @@ public:
   uint32_t m_vc1DtsAlignFrames = 0, m_vc1DtsLeadCount = 0;
   struct Vc1DtsLead { uint64_t lead = 0; uint32_t frame = 0; };
   std::array<Vc1DtsLead, 16> m_vc1DtsLeads{};
-  bool m_vc1DtsVerifyPending = false;
+  uint32_t m_vc1DtsVerifyRemaining = 0;
   uint32_t m_vc1DtsVerifyFrames = 0;
   bool m_vc1DtsRecovering = false;
   struct Vc1SkipSlot { uint64_t pts; uint64_t index; bool reordered; };

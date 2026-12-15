@@ -548,8 +548,9 @@ int main() {
     assert(decoder.m_vc1DtsShifted == 0);
   }
 
-  // Case R: Consecutive outliers (pannal 80-picture replay, spikes at 3 and 4) recover monotonically.
-  {
+  // Case R: Two consecutive spikes and at most one further match cannot
+  // confirm an anchor. Keep the recovered output strictly monotonic.
+  for (uint64_t extra : {0ULL, 83416ULL, 166832ULL, 208540ULL}) {
     CAMLCodec decoder;
     decoder.m_hints.codec = AV_CODEC_ID_VC1;
     decoder.m_repairTimestamps = true;
@@ -557,7 +558,8 @@ int main() {
     decoder.storage.video_rate = kRate4004;
     double prevPts = 0.0;
     for (unsigned i = 0; i < 80; ++i) {
-      const uint64_t raw = 1000000ULL + i * 41708ULL + ((i == 3 || i == 4) ? 83416ULL : 0ULL);
+      const uint64_t raw = 1000000ULL + i * 41708ULL +
+          ((i == 3 || i == 4) ? 83416ULL : i == 6 ? extra : 0ULL);
       decoder.incoming.push_back({raw, i, false});
       VideoPicture picture;
       assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
@@ -568,6 +570,28 @@ int main() {
         assert(std::abs(picture.pts - (1000000ULL + 79ULL * 41708ULL)) < 100.0);
     }
     assert(!decoder.m_vc1DtsRecovering);
+  }
+
+  // One exact match followed by a miss on either side of the proposed
+  // timeline is insufficient. A second near match confirms the shift.
+  for (int miss : {-20000, 20000, -10000, 10000}) {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_VC1;
+    decoder.m_repairTimestamps = decoder.m_vc1DtsOnly = true;
+    decoder.storage.video_rate = kRate4004;
+    double last = 0;
+    for (unsigned i = 0; i < 80; ++i) {
+      const uint64_t grid = 1000000ULL + i * kNominalStep;
+      const uint64_t raw = grid + ((i == 3 || i == 4 || i == 6) ? 83416 :
+                                  i == 8 ? 83416 + miss : 0);
+      decoder.incoming.push_back({raw, i, false});
+      VideoPicture picture;
+      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      assert(picture.pts > last);
+      last = picture.pts;
+      if (i == 79)
+        assert(std::abs(last - (grid + (std::abs(miss) == 10000 ? 83416 : 0))) < 100.0);
+    }
   }
 
   // Case S: 20 leading skips consume the 16-picture startup window (pannal replay).
@@ -598,32 +622,32 @@ int main() {
     assert(decoder.m_vc1DtsShifted == 0);
   }
 
-  // Case T: Three Kings s0 pattern (shift +1 B-frame confirmation then 17 P-frames) stays confirmed.
+  // Case T: Three Kings startup after the two 23-picture skip gaps.
+  // Replay the AM6B+ dequeue trace through the end of the P-only fade.
   {
     CAMLCodec decoder;
     decoder.m_hints.codec = AV_CODEC_ID_VC1;
-    decoder.m_repairTimestamps = true;
-    decoder.m_vc1DtsOnly = true;
+    decoder.m_repairTimestamps = decoder.m_vc1DtsOnly = true;
     decoder.storage.video_rate = kRate4004;
-    const uint64_t base = 2002000ULL;
-    const uint64_t head[] = {
-        base, base + kNominalStep,
-        base + 3 * kNominalStep, base + 2 * kNominalStep,
-        base + 5 * kNominalStep, base + 4 * kNominalStep,
-        base + 6 * kNominalStep,
-    };
-    for (unsigned i = 0; i < 7; ++i) {
-      decoder.incoming.push_back({head[i], i, false});
+    const uint64_t rawMs[] = {
+        0, 1001, 2044, 2002, 2127, 2085, 2211, 2169, 2294, 2252, 2336, 2377,
+        2419, 2461, 2503, 2544, 2586, 2628, 2669, 2711, 2753, 2794, 2836,
+        2878, 2920, 2961, 3003, 3086, 3045, 3170, 3128, 3253, 3212, 3337};
+    for (unsigned i = 1; i < 48; ++i) {
+      if (i != 24)
+        decoder.m_vc1SkipSlots.push_back({i * kNominalStep, i, false});
+    }
+    for (unsigned i = 0; i < std::size(rawMs); ++i) {
+      decoder.incoming.push_back({rawMs[i] * 1000, i, false});
       VideoPicture picture;
       assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      if (i >= 6)
+        assert(std::abs(picture.pts - (i + 47) * kNominalStep) < 1000.0);
+      if (i == 26)
+        assert(decoder.m_vc1DtsVerifyRemaining == 1);
     }
-    for (unsigned i = 7; i < 25; ++i) {
-      decoder.incoming.push_back({base + (i - 1) * kNominalStep, i, false});
-      VideoPicture picture;
-      assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
-    }
-    assert(!decoder.m_vc1DtsRecovering);
-    assert(decoder.m_vc1DtsShifted > 0);
+    assert(!decoder.m_vc1DtsRecovering && !decoder.m_vc1DtsVerifyRemaining);
+    assert(decoder.m_vc1DtsShifted > 0 && decoder.m_vc1SkipSlots.empty());
   }
 
   std::cout << "PASS " << std::size(formats) << " AML codec IDs, eight rates, startup, "
