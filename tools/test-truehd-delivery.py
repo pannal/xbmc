@@ -183,6 +183,7 @@ def build(root,directory,ref=None,mutation=None,sanitize=False,require_diagnosti
         codec=codec.replace(old,'Crc32::Compute(m_trueHDBuffer.data(), m_trueHDBuffer.size())')
     trace='TrueHD delivery sink:' in output
     harness=HARNESS.replace('@OUTPUT@',output).replace('@ALSA@',alsa).replace('@CODEC_BRANCH@',codec)
+    harness=with_queued_audio(harness,output,read,directory)
     harness=harness.replace('@HANDLE_ERROR@',block(read(ae+'Sinks/AESinkALSA.cpp'),'void CAESinkALSA::HandleError('))
     harness=harness.replace('@SWAP@',block(read(ae+'Engines/ActiveAE/ActiveAESink.cpp'),'void CActiveAESink::SwapInit('))
     harness=harness.replace('@TRACE_AVAILABLE@','true' if trace else 'false')
@@ -218,6 +219,22 @@ struct CAEStreamInfo{enum Type {STREAM_TYPE_TRUEHD,STREAM_TYPE_AC3,STREAM_TYPE_E
     (directory/'stdout.txt').write_text(r.stdout);(directory/'stderr.txt').write_text(r.stderr)
     return r,result
 
+
+
+def with_queued_audio(harness,output,read,directory):
+    # The keep-alive drop tracker adds a delay out-parameter and silence-write tracking;
+    # match the scraped signature and use the real header-only tracker.
+    if 'double* delaySeconds)' not in output.split('\n',1)[0]:
+        return harness
+    stub='unsigned OutputSamples(CSampleBuffer*);'
+    assert stub in harness
+    harness=harness.replace(stub,'unsigned OutputSamples(CSampleBuffer*,double* =nullptr);',1)
+    sink='struct CActiveAESink {enum SwapState{SKIP_SWAP,NEED_BYTESWAP,CHECK_SWAP};'
+    assert sink in harness
+    harness=harness.replace(sink,'#include "AEQueuedAudioTracker.h"\n'+sink+'CSampleBuffer m_sampleOfSilence;CAEQueuedAudioTracker m_queuedAudio;',1)
+    tracker='xbmc/cores/AudioEngine/Utils/AEQueuedAudioTracker.h'
+    (directory/'AEQueuedAudioTracker.h').write_text(read(tracker))
+    return harness
 
 
 def catalog(root,directory,media,destination,sanitize=False):
