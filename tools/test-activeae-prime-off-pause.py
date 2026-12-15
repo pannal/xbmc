@@ -2,16 +2,18 @@
 """Host test: with receiver priming off, passthrough pauses use no priming code.
 
 The format-matched pause silence (TrueHD access units, DTS-HD extension
-substreams) comes with the startup prime option. This test compiles the sink's real InitPauseSilence,
+substreams) and the DTS-HD MA low-bit detector that guards it come with the
+startup prime option. This test compiles the sink's real InitPauseSilence,
 TrackPausePacket and ResetStreamState against counting stubs and checks that:
 
-* with the option off, no TrueHD tracker exists, TrueHD packets are not
-  tracked, and DTS-HD pause silence stays core-only, also after a new stream
-  starts;
-* with the option on, TrueHD packets are tracked and DTS-HD pauses use
-  extension silence;
+* with the option off, no TrueHD tracker or detector exists, the detector's
+  Feed() (an FFmpeg decode) is never called for DTS-HD MA packets, TrueHD
+  packets are not tracked, and DTS-HD pause silence stays core-only, also
+  after a new stream starts;
+* with the option on, DTS-HD MA packets reach the detector, TrueHD packets are
+  tracked and extension silence is used until the detector finds a data layer;
 * OpenSink passes the option to InitPauseSilence and nothing else creates the
-  tracker.
+  tracker or detector.
 
 Run with --negative-control to check that broken copies of the code fail.
 """
@@ -74,7 +76,21 @@ struct CAEBitstreamPacker
   }
 };
 
-int g_tracks = 0, g_trackers = 0;
+int g_feeds = 0, g_tracks = 0, g_detectors = 0, g_trackers = 0;
+struct CAEDtsLsbDetector
+{
+  enum class Result { UNKNOWN, ABSENT, PRESENT };
+  Result result = Result::UNKNOWN, next = Result::UNKNOWN;
+  CAEDtsLsbDetector() { g_detectors++; }
+  Result GetResult() const { return result; }
+  Result Feed(const uint8_t*, unsigned int)
+  {
+    g_feeds++;
+    return result = next;
+  }
+  double GetScore() const { return 0.5; }
+  void Reset() { result = Result::UNKNOWN; }
+};
 
 struct CActiveAESink
 {
@@ -88,6 +104,7 @@ struct CActiveAESink
   Format m_sinkFormat;
   std::unique_ptr<CAEBitstreamPacker> m_packer = std::make_unique<CAEBitstreamPacker>();
   std::unique_ptr<TrueHDPause> m_thdPause;
+  std::unique_ptr<CAEDtsLsbDetector> m_lsbDetector;
   void InitPauseSilence(bool formatMatched);
   void TrackPausePacket(const uint8_t* data, unsigned int size);
   void ResetStreamState();
@@ -120,33 +137,39 @@ int main()
     // an earlier sink with it on.
     CActiveAESink s;
     s.InitPauseSilence(true);
-    g_tracks = g_trackers = 0;
+    g_feeds = g_tracks = g_detectors = g_trackers = 0;
     s.InitPauseSilence(false);
-    Expect(!s.m_thdPause, "off: no TrueHD tracker");
+    Expect(!s.m_thdPause && !s.m_lsbDetector, "off: no tracker or detector");
     Expect(!s.m_packer->extension, "off: DTS-HD pause silence is core-only");
     Play(s, CAEStreamInfo::STREAM_TYPE_DTSHD_MA, 200);
+    Expect(g_feeds == 0, "off: DTS-HD MA packets never reach Feed()");
     Play(s, CAEStreamInfo::STREAM_TYPE_TRUEHD, 200);
     Expect(g_tracks == 0, "off: TrueHD packets are not tracked");
     s.ResetStreamState();
     Expect(!s.m_packer->extension, "off: a new stream keeps core-only silence");
-    Play(s, CAEStreamInfo::STREAM_TYPE_TRUEHD, 10);
-    Expect(g_tracks == 0 && g_trackers == 0, "off: nothing is created after a new stream");
+    Play(s, CAEStreamInfo::STREAM_TYPE_DTSHD_MA, 10);
+    Expect(g_feeds == 0 && g_detectors == 0 && g_trackers == 0,
+           "off: nothing is created or fed after a new stream");
   }
   {
     // Priming on
     CActiveAESink s;
-    g_tracks = 0;
+    g_feeds = g_tracks = 0;
     s.InitPauseSilence(true);
-    Expect(s.m_thdPause != nullptr, "on: TrueHD tracker exists");
+    Expect(s.m_thdPause && s.m_lsbDetector, "on: tracker and detector exist");
     Expect(s.m_packer->extension, "on: extension silence");
     Play(s, CAEStreamInfo::STREAM_TYPE_DTSHD_MA, 3);
-    Expect(s.m_packer->extension, "on: DTS-HD MA keeps extension silence");
+    Expect(g_feeds == 3, "on: DTS-HD MA packets reach Feed() until a verdict");
+    s.m_lsbDetector->next = CAEDtsLsbDetector::Result::PRESENT;
+    Play(s, CAEStreamInfo::STREAM_TYPE_DTSHD_MA, 3);
+    Expect(g_feeds == 4, "on: Feed() stops after the verdict");
+    Expect(!s.m_packer->extension, "on: a data layer switches to core-only silence");
     s.ResetStreamState();
-    Expect(s.m_packer->extension, "on: a new stream keeps extension silence");
+    Expect(s.m_packer->extension, "on: a new stream restores extension silence");
     Play(s, CAEStreamInfo::STREAM_TYPE_TRUEHD, 2);
     Expect(g_tracks == 2 && !s.m_thdPause->active, "on: TrueHD packets are tracked");
     Play(s, CAEStreamInfo::STREAM_TYPE_AC3, 5);
-    Expect(g_tracks == 2, "on: other formats are not tracked");
+    Expect(g_feeds == 4 && g_tracks == 2, "on: other formats are neither fed nor tracked");
   }
   std::printf("%s\n", failures ? "FAILED" : "OK");
   return failures ? 1 : 0;
@@ -162,9 +185,11 @@ def structural(source):
                      re.S):
         problems.append("OpenSink does not pass the startup prime option to InitPauseSilence")
     init = block(source, FUNCTIONS[0])
-    helper = "TrueHDPause>("
-    if source.count(helper) != init.count(helper):
-        problems.append(f"make_unique<{helper[:-2]}> outside InitPauseSilence")
+    for helper in ("TrueHDPause>(", "CAEDtsLsbDetector>("):
+        if source.count(helper) != init.count(helper):
+            problems.append(f"make_unique<{helper[:-2]}> outside InitPauseSilence")
+    if "->Feed(" in source.replace(block(source, FUNCTIONS[1]), ""):
+        problems.append("the detector is fed outside TrackPausePacket")
     return problems
 
 
@@ -187,13 +212,19 @@ def run(source):
 
 
 MUTANTS = [
-    ("tracker created with priming off", "  else\n    m_thdPause.reset();",
-     "  else\n    m_thdPause = std::make_unique<TrueHDPause>();"),
+    ("helpers created with priming off", "  else\n  {\n    m_thdPause.reset();\n    m_lsbDetector.reset();\n  }",
+     "  else\n  {\n    m_thdPause = std::make_unique<TrueHDPause>();\n    m_lsbDetector = std::make_unique<CAEDtsLsbDetector>();\n  }"),
     ("extension silence with priming off", "  m_packer->SetDTSHDExtensionSilence(formatMatched);",
      "  m_packer->SetDTSHDExtensionSilence(true);"),
+    ("new stream re-enables extension silence",
+     "m_packer->SetDTSHDExtensionSilence(m_lsbDetector != nullptr);",
+     "m_packer->SetDTSHDExtensionSilence(true);"),
     ("OpenSink ignores the option",
      "InitPauseSilence(settings &&\n                       settings->GetBool(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME));",
      "InitPauseSilence(true);"),
+    ("detector not re-checked after the verdict",
+     "      m_lsbDetector->GetResult() == CAEDtsLsbDetector::Result::UNKNOWN)",
+     "      true)"),
 ]
 
 

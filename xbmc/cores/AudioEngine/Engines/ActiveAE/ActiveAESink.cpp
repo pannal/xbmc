@@ -22,6 +22,7 @@
 #include "ActiveAE.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
 #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
+#include "cores/AudioEngine/Utils/AEDtsLsbDetector.h"
 #include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
@@ -3142,13 +3143,20 @@ void CActiveAESink::GenerateNoise()
 void CActiveAESink::InitPauseSilence(bool formatMatched)
 {
   // Format-matched pause silence (TrueHD access units in the content's layout, DTS-HD
-  // extension substreams) comes with receiver priming. With priming off, nothing here
-  // runs: pauses use the core-only silence and pause bursts of the plain passthrough
-  // pause handling. The setting is read when the sink opens.
+  // extension substreams) and the DTS-HD MA low-bit check that guards it come with
+  // receiver priming. With priming off, nothing here runs: pauses use the core-only
+  // silence and pause bursts of the plain passthrough pause handling. The setting is
+  // read when the sink opens.
   if (formatMatched)
+  {
     m_thdPause = std::make_unique<TrueHDPause>();
+    m_lsbDetector = std::make_unique<CAEDtsLsbDetector>();
+  }
   else
+  {
     m_thdPause.reset();
+    m_lsbDetector.reset();
+  }
   m_packer->SetDTSHDExtensionSilence(formatMatched);
 }
 
@@ -3159,12 +3167,34 @@ void CActiveAESink::TrackPausePacket(const uint8_t* data, unsigned int size)
     m_thdPause->active = false;
     m_thdPause->Track(data, size);
   }
+  // A receiver that found a data layer in the low bits of the audio loses it during
+  // silent DTS-HD MA packets, so those streams pause with core-only silence.
+  if (m_lsbDetector && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA &&
+      !m_sinkFormat.m_streamInfo.m_dataIsLE &&
+      m_lsbDetector->GetResult() == CAEDtsLsbDetector::Result::UNKNOWN)
+  {
+    const auto result = m_lsbDetector->Feed(data, size);
+    if (result != CAEDtsLsbDetector::Result::UNKNOWN)
+    {
+      CLog::Log(LOGINFO,
+                "CActiveAESink::OutputSamples - DTS-HD MA low-bit data layer {} (score {:.3f})",
+                result == CAEDtsLsbDetector::Result::PRESENT
+                    ? "found, pause silence keeps core only"
+                    : "not found",
+                m_lsbDetector->GetScore());
+      m_packer->SetDTSHDExtensionSilence(result != CAEDtsLsbDetector::Result::PRESENT);
+    }
+  }
 }
 
 void CActiveAESink::ResetStreamState()
 {
   // Streaming that starts other than by resuming a pause is a new stream: per-stream
   // findings must not carry over from the previous title in the same format.
+  if (m_lsbDetector)
+    m_lsbDetector->Reset();
+  if (m_packer)
+    m_packer->SetDTSHDExtensionSilence(m_lsbDetector != nullptr);
   if (m_thdPause)
     m_thdPause->hasLayout = false;
 }

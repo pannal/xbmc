@@ -1,4 +1,5 @@
 set(SOURCES TestAEBluetooth.cpp
+            TestAEDtsLsbDetector.cpp
             TestAEQueuedAudioTracker.cpp
             TestAEStartupPrime.cpp
             TestAEStreamParser.cpp)
