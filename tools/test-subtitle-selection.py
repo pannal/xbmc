@@ -11,6 +11,7 @@ Requires Python 3 and g++; temporary build files are removed automatically.
 import pathlib
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -34,6 +35,15 @@ def declaration(source, signature, include_return_type=False):
 
 
 def main():
+    settings = ET.parse(ROOT / "system/settings/settings.xml")
+    toggle, = settings.findall(".//category[@id='language']//setting[@id='videoplayer.preferforcedsubtitles']")
+    assert toggle.get("type") == "boolean" and toggle.findtext("default") == "false"
+    assert toggle.find("control").get("type") == "toggle"
+    conditions = toggle.findall("./dependencies/dependency[@type='enable']/and/condition")
+    assert {c.text for c in conditions if c.get("setting") == "locale.subtitlelanguage"
+            and c.get("operator") == "!is"} == {"none", "original", "default", "forced_only"}
+    assert any(c.get("setting") == "accessibility.subhearing" and c.get("operator") == "is"
+               and c.text == "false" for c in conditions)
     player = read("xbmc/cores/VideoPlayer/VideoPlayer.cpp")
     player_h = read("xbmc/cores/VideoPlayer/VideoPlayer.h")
     download = declaration(read("xbmc/cores/IPlayer.h"), "struct SubtitleDownload") + ";\n"
@@ -95,10 +105,14 @@ struct SelectionStream {
 struct CSettings {
   static constexpr int SETTING_LOCALE_SUBTITLELANGUAGE = 0;
   static constexpr int SETTING_ACCESSIBILITY_SUBHEARING = 1;
+  static constexpr int SETTING_VIDEOPLAYER_PREFERFORCEDSUBTITLES = 2;
   std::string preference = "original";
   bool hearing = false;
+  bool preferForced = false;
   std::string GetString(int) const { return preference; }
-  bool GetBool(int) const { return hearing; }
+  bool GetBool(int setting) const {
+    return setting == SETTING_VIDEOPLAYER_PREFERFORCEDSUBTITLES ? preferForced : hearing;
+  }
 };
 struct SettingsComponent {
   std::shared_ptr<CSettings> settings = std::make_shared<CSettings>();
@@ -347,7 +361,8 @@ SelectionStream sub(int id, std::string language, int flags = FLAG_NONE,
 void configure(const std::string& preference, const std::string& audio, bool hearing) {
   component.settings->preference = preference;
   component.settings->hearing = hearing;
-  g_langInfo.subtitle = preference == "eng" || preference == "jpn" ? preference : "";
+  g_langInfo.subtitle = preference == "eng" || preference == "jpn" || preference == "chi"
+                            ? preference : "";
   g_langInfo.audio = audio;
 }
 void check(const std::string& label, const std::string& preference, const std::string& played,
@@ -369,6 +384,41 @@ void check(const std::string& label, const std::string& preference, const std::s
     expect(!visible || p.m_pDemuxer->delivering, label + " visible stream enabled");
     std::reverse(streams.begin(), streams.end());
   }
+}
+void checkForcedPreference() {
+  const auto forcedDefault = sub(0, "chi", FLAG_FORCED | FLAG_DEFAULT);
+  const auto full = sub(1, "chi");
+  const auto english = sub(2, "eng");
+  const auto forced = sub(3, "chi", FLAG_FORCED);
+  const auto regularDefault = sub(4, "chi", FLAG_DEFAULT);
+  for (auto played : {"eng", "chi"}) {
+    component.settings->preferForced = false;
+    check("full Chinese by default", "chi", played, true, {forcedDefault, full, english}, 1, true);
+    component.settings->preferForced = true;
+    check("prefer forced Chinese", "chi", played, true, {forcedDefault, full, english}, 0, true);
+    check("forced default wins among forced tracks", "chi", played, true,
+          {forced, forcedDefault, regularDefault}, 0, true);
+    check("forced beats regular default", "chi", played, true, {regularDefault, forced}, 3, true);
+    check("regular default fallback", "chi", played, true, {regularDefault, full}, 4, true);
+    check("failed forced open falls back to full", "chi", played, true,
+          {forcedDefault, full}, 1, true, false, -1, "", {0});
+    check("foreign forced default rejected", "eng", played, true, {forcedDefault, english}, 2, true);
+    check("saved full Chinese wins", "chi", played, true, {forcedDefault, full}, 1, true, false, 1);
+    check("external preference retained", "chi", played, true,
+          {forcedDefault, sub(5, "chi", FLAG_NONE, STREAM_SOURCE_TEXT)}, 5, true);
+    check("hearing preference retained", "chi", played, true,
+          {forcedDefault, sub(6, "chi", FLAG_HEARING_IMPAIRED)}, 6, true, true);
+    check("off stays off with only regular tracks", "chi", played, false, {full}, 1, false);
+    check("off retains automatic forced selection", "chi", played, false,
+          {forcedDefault, full}, 0, true);
+  }
+  check("default language keeps regular priority", "default", "chi", true,
+        {forcedDefault, full}, 1, true);
+  check("none still rejects forced", "none", "chi", true, {forcedDefault}, 0, false);
+  check("forced only still rejects full", "forced_only", "chi", true, {full}, 1, false);
+  check("original retains forced priority", "original", "chi", true,
+        {forced, regularDefault}, 3, true);
+  component.settings->preferForced = false;
 }
 void checkOrdering() {
   std::vector<SelectionStream> streams;
@@ -861,12 +911,17 @@ int main() {
         {def, sub(0, "jpn", FLAG_DEFAULT)}, 0, true, false, -1, "", {1});
   check("failed default cannot enable unflagged fallback", "original", "eng", true,
         {def, regular}, 0, false, false, -1, "", {1});
-  checkOrdering();
+  checkForcedPreference();
+  for (bool enabled : {false, true}) {
+    component.settings->preferForced = enabled;
+    checkOrdering();
+    checkEmbeddedForcedReplay();
+  }
+  component.settings->preferForced = false;
   checkRuntimeVisibility();
   checkParadiseAutoplay();
   checkNativeDownloadReplay();
   checkSubtitleIdentity();
-  checkEmbeddedForcedReplay();
   checkTwoDownloads();
   std::cout << checks << " subtitle checks, " << failures << " failures\n";
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;

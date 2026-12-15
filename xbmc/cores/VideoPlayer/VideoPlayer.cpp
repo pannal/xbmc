@@ -277,8 +277,8 @@ public:
  *
  *        "Original" preserves container-default selection. Other language preferences
  *        use the default flag to choose between matching tracks. After saved and
- *        external-track preferences, eligible forced subtitles take precedence
- *        when regular subtitles are disabled.
+ *        external-track preferences, an explicit language can prefer forced
+ *        subtitles while still allowing regular tracks as a fallback.
  */
 class PredicateSubtitlePriority
 {
@@ -288,13 +288,13 @@ private:
   bool m_isPrefOriginal;
   bool m_isPrefForced;
   bool m_isPrefHearingImp;
-  bool m_subtitlesOn;
+  bool m_preferForced;
   PredicateSubtitleFilter m_filter;
   int m_subStream;
 
 public:
   explicit PredicateSubtitlePriority(const std::string& lang, int stream, bool subtitlesOn)
-    : m_playedAudioLang(lang), m_subtitlesOn(subtitlesOn), m_filter(lang, stream), m_subStream(stream)
+    : m_playedAudioLang(lang), m_filter(lang, stream), m_subStream(stream)
   {
     auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
     const std::string subLangSetting =
@@ -305,7 +305,13 @@ public:
     m_isPrefHearingImp = settings->GetBool(CSettings::SETTING_ACCESSIBILITY_SUBHEARING);
 
     m_subLang = g_langInfo.GetSubtitleLanguage(false);
-    if (m_subLang.empty()) // No language set (due to none, original, forced_only settings)
+    // Apply the opt-in only to an explicit language, before the audio fallback.
+    // Keep forced_only separate because it also excludes regular tracks.
+    const bool preferForcedInLanguage =
+        !m_subLang.empty() && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_PREFERFORCEDSUBTITLES);
+    m_preferForced = !m_isPrefHearingImp &&
+                     (m_isPrefOriginal || m_isPrefForced || !subtitlesOn || preferForcedInLanguage);
+    if (m_subLang.empty())
     {
       m_subLang = g_langInfo.GetAudioLanguage(false);
       if (m_subLang.empty()) // No language set (due to default, original, mediadefault settings)
@@ -366,7 +372,7 @@ public:
                        (rh.flags & checkFlags) == checkFlags && isRSameSubLang);
     }
 
-    if (!m_isPrefHearingImp && (m_isPrefOriginal || m_isPrefForced || !m_subtitlesOn))
+    if (m_preferForced)
     {
       const int checkFlags = FLAG_FORCED | FLAG_DEFAULT;
       PREDICATE_RETURN((lh.flags & checkFlags) == checkFlags && isLSameSubLang,

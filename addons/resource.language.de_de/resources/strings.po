@@ -20929,3 +20929,13 @@ msgstr "IPv4 erzwingen"
 msgctxt "#69394"
 msgid "Use only IPv4 when Kodi’s curl file layer connects to a hostname. If disableipv6 is set to true in the network section of advancedsettings.xml, Kodi uses IPv4 for these requests even when this setting is off."
 msgstr "Nur IPv4 verwenden, wenn Kodis curl-Dateizugriff eine Verbindung über einen Hostnamen herstellt. Ist disableipv6 im Abschnitt network der Datei advancedsettings.xml auf true gesetzt, verwendet Kodi für diese Anfragen auch bei ausgeschalteter Option IPv4."
+
+#: system/settings/settings.xml
+msgctxt "#69395"
+msgid "Prefer forced subtitles"
+msgstr "Erzwungene Untertitel bevorzugen"
+
+#: system/settings/settings.xml
+msgctxt "#69396"
+msgid "When subtitles are on, prefer forced tracks in the selected language. If several match, prefer the one marked as default. If none match, Kodi uses the usual selection rules. A saved choice for the video takes priority."
+msgstr "Bei eingeschalteten Untertiteln erzwungene Spuren in der gewählten Sprache bevorzugen. Sind mehrere solche Spuren vorhanden, hat die als Standard markierte Spur Vorrang. Fehlt eine passende erzwungene Spur, wählt Kodi wie gewohnt aus. Eine für das Video gespeicherte Auswahl hat immer Vorrang."
