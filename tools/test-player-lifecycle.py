@@ -35,6 +35,14 @@ def body(source, marker):
     return result[result.index('{') + 1:-1]
 
 
+def speed_helpers(root=ROOT):
+    # The production speed classes, so fixtures cannot drift from them. Only the
+    # helpers: fixtures keep their own DVD_PLAYSPEED_* and timing constants.
+    timing = (root / 'xbmc/cores/VideoPlayer/Interface/TimingConstants.h').read_text()
+    return '\n'.join(block(timing, 'constexpr bool ' + name + '(') for name in (
+        'DVD_IsTempoSpeed', 'DVD_IsNormalSpeed', 'DVD_IsFastForward'))
+
+
 PREFIX = r'''
 #include <algorithm>
 #include <atomic>
@@ -62,6 +70,7 @@ using CCriticalSection = std::mutex;
 constexpr int LOGFATAL=0, LOGWARNING=1, LOGDEBUG=2, LOGERROR=3, LOGAUDIO=4, LOGVIDEO=5, LOGINFO=6;
 constexpr double DVD_NOPTS_VALUE=-1;
 constexpr int DVD_PLAYSPEED_NORMAL=1000, DVD_PLAYSPEED_PAUSE=0;
+@SPEED_HELPERS@
 constexpr int SYNCSOURCE_AUDIO=1,SYNCSOURCE_VIDEO=2,CACHESTATE_FLUSH=3,CACHESTATE_DONE=4,CACHESTATE_INIT=5;
 constexpr int VideoPlayer_AUDIO=1, VideoPlayer_VIDEO=2, TMSG_SWITCHTOFULLSCREEN=3;
 constexpr double DVD_TIME_BASE=1000000;
@@ -1080,6 +1089,7 @@ def harness(root=ROOT):
         '@QUEUE_END@': block(queue, 'void CDVDMessageQueue::End('),
         '@GET@': block(queue, 'MsgQueueReturnCode CDVDMessageQueue::Get('),
         '@VC_FLUSHED@': body(video, 'if (decoderState == CDVDVideoCodec::VC_FLUSHED ||'),
+        '@SPEED_HELPERS@': speed_helpers(root),
         '@RECOVERY_HEADER@': '#include "' + str(root / 'xbmc/cores/VideoPlayer/DecoderFlushRecovery.h') + '"',
         '@RECOVERY_MESSAGE@': block(messages, 'class CDVDMsgVideoRecoveryRequest') + ';',
         '@PUBLISH_RECOVERY@': (block(video, 'void CVideoPlayerVideo::PublishNoOutputRecovery()') if 'void CVideoPlayerVideo::PublishNoOutputRecovery()' in video else 'void CVideoPlayerVideo::PublishNoOutputRecovery() {}'),
