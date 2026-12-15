@@ -516,9 +516,9 @@ int main() {
         m_Codec->SetSourceConverted();
 '''
         add = function(codec, 'bool CDVDVideoCodecAmlogic::AddData(')
-        assert add.rindex('m_bitstream->Convert(') < add.index(tell) < add.index('AddPreparedInput(packet);\n}')
-        drain = function(codec, 'void CDVDVideoCodecAmlogic::SetCodecControl(')
-        assert drain.index('m_bitstream->Convert(') < drain.index('SetSourceConverted();') < drain.index('m_Codec->AddData(')
+        assert add.rindex('m_bitstream->Convert(') < add.index(tell) < add.index('AddPreparedInput(&packet);\n}')
+        submit = function(codec, 'bool CDVDVideoCodecAmlogic::SubmitLayer(')
+        assert submit.index('SetSourceConverted();') < submit.index('AddPreparedInput(packet);')
         provenance_source = r'''
 #include <cassert>
 #include <iostream>

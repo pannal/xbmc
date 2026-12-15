@@ -162,13 +162,13 @@ protected:
 private:
   void ResetDecoder(bool holdVideo);
   void FinishReset();
-  bool AddPreparedInput(const DemuxPacket& packet);
+  bool AddPreparedInput(const DemuxPacket* packet);
   struct PendingInput
   {
-    const DemuxPacket* packet;
+    const DemuxPacket* packet; // null for a queued BL submitted on its own
     uint8_t* data;
     uint32_t size;
-    bool dualLayer;
+    bool queuedLayer;
     double dts;
     double pts;
   };
@@ -188,16 +188,20 @@ private:
   {
     uint8_t* data;
     uint32_t size;
-    bool enhancement;
     double pairDts;
     double dts;
     double pts;
     double pairPts{DVD_NOPTS_VALUE};
   };
-  std::list<LayerPacket> m_packages;
+  std::list<LayerPacket> m_baseLayers;
+  std::list<LayerPacket> m_enhancements;
   size_t m_packagesBytes{0};
-  void PopLayer();
-  bool ConvertLayers(const DemuxPacket& packet, double& dts, double& pts);
+  double m_layerDtsOffset{0}; // EL minus BL, for matching only
+
+  void PopLayer(bool enhancement);
+  bool AddLayer(const DemuxPacket& packet);
+  bool SubmitBase(const DemuxPacket* packet = nullptr);
+  bool SubmitLayer(const DemuxPacket* packet, double dts, double pts, bool queued);
 
   std::atomic<StreamHdrType> m_originalSourceHdrType{StreamHdrType::HDR_TYPE_NONE};
   std::atomic<int> m_appendCMv40ModeSetting{static_cast<int>(DOVICMv40Mode::CMV40_NONE)};

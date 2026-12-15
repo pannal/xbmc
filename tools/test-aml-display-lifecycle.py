@@ -201,6 +201,11 @@ class CDVDVideoCodecAmlogic:public CDVDVideoCodec {
 public:
   std::shared_ptr<CAMLCodec> m_Codec;
   std::shared_ptr<CAMLVideoBufferPool> m_videoBufferPool;
+  static constexpr int DVD_CODEC_CTRL_DRAIN=1;
+  int m_codecControlFlags=0;
+  struct Pending {void* packet;};
+  Pending* m_pendingInput=nullptr;
+  std::vector<int> m_baseLayers;
   VideoPicture m_videobuffer;
   struct Sequence{float ratio{1.0f};};
   Sequence *m_mpeg2_sequence{nullptr},*m_h264_sequence{nullptr};
@@ -292,6 +297,11 @@ void DeferredPressure() {
   assert(codec->returned.size()==CAMLVideoBufferPool::MAX_BUFFERS+1);
   const auto freeCount=pool->m_freeBuffers.size();codec->output=CDVDVideoCodec::VC_BUFFER;
   assert(wrapper.GetPicture(&output)==CDVDVideoCodec::VC_BUFFER&&codec->dequeues==2);
+  wrapper.m_codecControlFlags=wrapper.DVD_CODEC_CTRL_DRAIN;
+  wrapper.m_baseLayers.push_back(1);
+  assert(wrapper.GetPicture(&output)==CDVDVideoCodec::VC_NONE&&codec->dequeues==3);
+  wrapper.m_baseLayers.clear();
+  assert(wrapper.GetPicture(&output)==CDVDVideoCodec::VC_BUFFER&&codec->dequeues==4);
   assert(pool->m_freeBuffers.size()==freeCount);
 }
 // CVideoPlayerVideo keeps m_picture after output (still-frame repeats) and

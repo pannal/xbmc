@@ -37,7 +37,7 @@ def harness():
         'int CAMLCodec::PollFrame(', 'void CAMLCodec::SetPollDevice(',
         'void CAMLCodec::SetSpeed(', 'void CAMLCodec::SetSpeedInternal('])
     methods += '\n' + '\n'.join(function(wrapper, signature) for signature in [
-        'void CDVDVideoCodecAmlogic::PopLayer()', 'void CDVDVideoCodecAmlogic::Close(', 'void CDVDVideoCodecAmlogic::Reset(',
+        'void CDVDVideoCodecAmlogic::PopLayer(', 'void CDVDVideoCodecAmlogic::Close(', 'void CDVDVideoCodecAmlogic::Reset(',
         'bool CDVDVideoCodecAmlogic::LifecyclePending()',
         'bool CDVDVideoCodecAmlogic::LifecycleFailed()',
         'bool CDVDVideoCodecAmlogic::ContinueLifecycle()', 'void CDVDVideoCodecAmlogic::FinishReset()',
@@ -348,7 +348,8 @@ public:
   int *m_mpeg2_sequence{nullptr},*m_h264_sequence{nullptr},*m_bitparser{nullptr};
   bool m_opened{true};
   @LAYER@
-  std::list<LayerPacket> m_packages; size_t m_packagesBytes=0; void PopLayer();
+  double m_layerDtsOffset=0;
+  std::list<LayerPacket> m_baseLayers,m_enhancements; size_t m_packagesBytes=0; void PopLayer(bool);
   int m_mpeg2_sequence_pts{100};
   bool m_has_keyframe{true};
   std::unique_ptr<Bitstream> m_bitstream{std::make_unique<Bitstream>()};
@@ -417,16 +418,16 @@ void DecoderDisplayAdmission() {
 
   CDVDVideoCodecAmlogic wrapper;
   assert(wrapper.m_Codec->OpenDecoder());
-  wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,1.0}); ++wrapper.m_packagesBytes;
+  wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   const int initialFreed=freed;
   display=CAMLSession::FenceDisplay();
   wrapper.Reset(); // Reset may overtake a fenced but unstarted display request.
-  assert(wrapper.m_resetCleanupPending && wrapper.m_packages.size()==1);
+  assert(wrapper.m_resetCleanupPending && wrapper.m_baseLayers.size()==1);
   assert(!wrapper.ContinueLifecycle() && freed==initialFreed);
   assert(CAMLSession::TryBeginDisplay(display));
   assert(CAMLSession::EndDisplay(display,CAMLSession::DisplayPhase::READY));
   assert(wrapper.ContinueLifecycle() && !wrapper.m_resetCleanupPending);
-  assert(wrapper.m_packages.empty() && freed==initialFreed+1);
+  assert(wrapper.m_baseLayers.empty() && freed==initialFreed+1);
 }
 void PollSessionAndDescriptor() {
   CAMLCodec original,replacement;
@@ -592,7 +593,7 @@ void WrapperFailure(bool delayed) {
   wrapper.m_Codec->openSucceeds=false;
   cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
   const int initialFreed=freed;
-  wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,1.0}); ++wrapper.m_packagesBytes;
+  wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   if(delayed) {
     {
       auto permit=wrapper.m_Codec->m_session.Acquire(wrapper.m_Codec->m_session.Epoch());
@@ -604,7 +605,7 @@ void WrapperFailure(bool delayed) {
   } else wrapper.Reset();
   assert(wrapper.LifecycleFailed());
   for(int i=0;i<3;++i) assert(!wrapper.ContinueLifecycle());
-  assert(wrapper.m_packages.size()==1 && freed==initialFreed);
+  assert(wrapper.m_baseLayers.size()==1 && freed==initialFreed);
   assert(wrapper.m_resetCleanupPending && wrapper.m_bitstream->resets==0);
   assert(!wrapper.m_Codec->m_decoderNeedsClose && !wrapper.m_Codec->deviceAcquired);
   assert(!wrapper.m_Codec->holdActive && !wrapper.m_Codec->m_dvOpened);
@@ -615,7 +616,7 @@ void WrapperFailure(bool delayed) {
   wrapper.m_Codec->openSucceeds=true;
   wrapper.Reset();
   assert(!wrapper.LifecycleFailed() && !wrapper.LifecyclePending());
-  assert(wrapper.m_packages.empty() && freed==initialFreed+1);
+  assert(wrapper.m_baseLayers.empty() && freed==initialFreed+1);
   assert(wrapper.m_bitstream->resets==1 && wrapper.m_Codec->generation==2);
   assert((wrapper.m_Codec->trace==std::vector<std::string>{"close","open","close","open"}));
   cpu=AML_G12B;
@@ -628,7 +629,7 @@ void CloseDeferredCleanup(bool failed) {
   wrapper.m_h264_sequence=new int(2);
   wrapper.m_bitparser=new int(3);
   cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
-  wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,1.0}); ++wrapper.m_packagesBytes;
+  wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   const int initialFreed=freed;
   if(failed) {
     wrapper.m_Codec->openSucceeds=false;
@@ -638,13 +639,13 @@ void CloseDeferredCleanup(bool failed) {
     wrapper.Reset(); assert(wrapper.LifecyclePending());
     assert(wrapper.m_Codec->trace.empty());
   }
-  assert(wrapper.m_resetCleanupPending && wrapper.m_packages.size()==1);
+  assert(wrapper.m_resetCleanupPending && wrapper.m_baseLayers.size()==1);
   assert(wrapper.m_bitstream->resets==0 && freed==initialFreed);
   auto original=wrapper.m_Codec;
   wrapper.Close();
   assert(!wrapper.m_Codec && !wrapper.m_videoBufferPool);
   assert(!wrapper.m_resetCleanupPending && !wrapper.LifecyclePending());
-  assert(wrapper.m_packages.empty() && freed==initialFreed+1);
+  assert(wrapper.m_baseLayers.empty() && freed==initialFreed+1);
   assert(wrapper.m_bitstream->resets==1 && !wrapper.m_has_keyframe);
   assert(!wrapper.m_opened && wrapper.m_videobuffer.iFlags==0);
   assert(!wrapper.m_mpeg2_sequence && !wrapper.m_h264_sequence && !wrapper.m_bitparser);
@@ -685,20 +686,21 @@ void WrapperCleanup(bool reopen) {
   cpu=reopen ? AML_G12B+1 : AML_G12B;
   wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
   const int initialFreed=freed;
-  wrapper.m_packages.push_back({new uint8_t[1],1,false,0,0,1.0}); ++wrapper.m_packagesBytes;
-  wrapper.m_packages.push_back({new uint8_t[1],1,true,0,0,1.0}); ++wrapper.m_packagesBytes;
+  wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
+  wrapper.m_layerDtsOffset=41708;
+  wrapper.m_enhancements.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   {
     auto permit=wrapper.m_Codec->m_session.Acquire(wrapper.m_Codec->m_session.Epoch());
     wrapper.Reset();
     assert(wrapper.LifecyclePending() && !wrapper.ContinueLifecycle());
     assert(wrapper.m_Codec->trace.empty());
-    assert(wrapper.m_packages.size()==2 && freed==initialFreed);
+    assert(wrapper.m_baseLayers.size()==1 && wrapper.m_enhancements.size()==1 && freed==initialFreed);
     assert(wrapper.m_has_keyframe && wrapper.m_bitstream->resets==0);
   }
   assert(wrapper.ContinueLifecycle() && !wrapper.LifecyclePending());
-  assert(wrapper.m_packages.empty() && freed==initialFreed+2);
+  assert(wrapper.m_baseLayers.empty() && wrapper.m_enhancements.empty() && freed==initialFreed+2);
   assert(!wrapper.m_has_keyframe && wrapper.m_bitstream->resets==1);
-  assert(wrapper.m_packagesBytes==0 && wrapper.m_mpeg2_sequence_pts==0);
+  assert(wrapper.m_layerDtsOffset==0 && wrapper.m_packagesBytes==0 && wrapper.m_mpeg2_sequence_pts==0);
   assert(wrapper.ContinueLifecycle() && wrapper.m_bitstream->resets==1);
   assert(wrapper.m_Codec->trace==(reopen ? std::vector<std::string>{"close","open"}
                                        : std::vector<std::string>{"reset"}));
