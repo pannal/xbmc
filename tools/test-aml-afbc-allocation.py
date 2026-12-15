@@ -243,7 +243,7 @@ void glGetIntegerv(GLenum, GLint* value) { *value = fixture.framebuffer; }
 void glFinish() {}
 void glFlush() {}
 EGLDisplay eglGetCurrentDisplay() { return reinterpret_cast<EGLDisplay>(1); }
-EGLSyncKHR CreateSync(EGLDisplay, EGLint, const EGLint*) { assert(false); return nullptr; }
+EGLSyncKHR CreateSync(EGLDisplay, EGLint, const EGLint*) { return EGL_NO_SYNC_KHR; }
 EGLint WaitSync(EGLDisplay, EGLSyncKHR, EGLint, EGLTimeKHR) { assert(false); return 0; }
 EGLint DestroySync(EGLDisplay, EGLSyncKHR) { assert(false); return 0; }
 using EGLFunction = void (*)();
@@ -289,6 +289,13 @@ int MockIoctl(int fd, unsigned long request, ...)
     const int session = fixture.nextFd++;
     fixture.sessions.emplace(session, std::vector<size_t>{});
     *static_cast<int32_t*>(data) = session;
+    return 0;
+  }
+  if (request == SESSION_FLIP)
+  {
+    auto& flip = *static_cast<ScanoutFlip*>(data);
+    assert(std::this_thread::get_id() != renderThread);
+    assert(flip.index < fixture.sessions.at(fd).size());
     return 0;
   }
   assert(request == SESSION_ALLOC);
@@ -420,9 +427,57 @@ void BlockAllocation(const char* parameter, bool destroy, bool resize)
   fixture.AssertClean();
 }
 
+void CheckGuiHandoff(const char* parameter)
+{
+  // Exercise the GUI side of a 2160p60 desktop opening 2160p30 AVC.
+  // Mode teardown can happen at the same dimensions. The sizing test
+  // covers the optional 1080p intermediate window. No decoder or HDMI here.
+  fixture.AssertClean();
+  fixture = Fixture{};
+  CAMLAFBCPresenter presenter;
+  presenter.SetQueuedFlipsParameter(parameter);
+  for (int session : {1, 2})
+  {
+    assert(FinishSetup(presenter, true));
+    assert(fixture.sessionsOpened == session);
+    // A static GUI may have nothing dirty after the linear swap.
+    presenter.BeginLinearFrame();
+    CAMLAFBCPresenter::Outcome outcome;
+    presenter.TakeOutcome(outcome);
+    assert(outcome.redraw && outcome.frames.empty());
+    presenter.TakeOutcome(outcome);
+    assert(!outcome.redraw);
+
+    // Keep using the established compressed surface throughout the
+    // decoder-open interval, until the display actually changes.
+    for (int frame = 0; frame < 60; ++frame)
+    {
+      assert(presenter.BeginFrame("/mock/fb0", 3840, 2160, 24, 8, true));
+      const auto number = presenter.Present();
+      assert(number && presenter.Shown());
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      do
+      {
+        presenter.TakeOutcome(outcome);
+        assert(!outcome.redraw);
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+      } while (outcome.frames.empty());
+      assert(outcome.frames.size() == 1 && outcome.frames[0].number == number &&
+             outcome.frames[0].shown);
+      assert(fixture.sessionRequests == session);
+    }
+    presenter.Destroy(true);
+    presenter.TakeOutcome(outcome);
+    assert(outcome.redraw && !presenter.Shown());
+    fixture.AssertClean();
+  }
+}
+
 int main(int argc, char** argv)
 {
   assert(argc == 4);
+  CheckGuiHandoff(argv[1]);
   BlockAllocation(argv[1], false, false);
   BlockAllocation(argv[1], true, false);
   BlockAllocation(argv[1], false, true);
@@ -493,6 +548,8 @@ def main():
             ('GUI waits for outstanding allocation',
              'm_allocation.wait_for(std::chrono::seconds(0))',
              'm_allocation.wait_for(std::chrono::seconds(5))'),
+            ('idle GUI left linear',
+             'm_outcome.redraw = true;\n  if (!m_reported)', 'if (!m_reported)'),
             ('cancelled session allocates remaining buffers',
              'i < wanted && !cancelled.load()', 'i < wanted'),
             ('stale dimensions adopted',

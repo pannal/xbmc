@@ -231,6 +231,34 @@ void AutomaticFallbackFollowsVideoAndOutputRate() {
   CheckSize(f, 3840, 2160, 2);
   CheckCalibration();
 }
+void UhdAvcStartsAtDesktopRate() {
+  // AMLCodec registers the 4K non-FEL stream before refresh-rate selection.
+  // Exercise the sizing decisions only, including a delayed 30 Hz request.
+  for (float fps : {30.0f, 30000.0f / 1001.0f}) {
+    Fixture f;
+    NativeSetup(f);
+    CDisplaySettings::GetInstance().GetResolutionInfo(3).fRefreshRate = fps;
+    assert(f.gfx.SetVideoResolution(2, false));
+    CheckSize(f, 3840, 2160, 2);
+    appPlayer.pendingVideo = true;
+    aml_native_gui_set_video(true, false);
+    // The decoder can open before IsPlayingLocalVideo becomes true.
+    f.gfx.ProcessPendingVideoResolution();
+    CheckSize(f, 3840, 2160, 2);
+    appPlayer.playingVideo = true;
+    f.gfx.ProcessPendingVideoResolution();
+    CheckSize(f, 1920, 1080, 2);
+    appPlayer.pendingVideo = false;
+    f.gfx.m_pendingVideoResolution = CGraphicContext::ResolutionRequest{3, false};
+    f.gfx.ProcessPendingVideoResolution();
+    CheckSize(f, 3840, 2160, 3);
+    CheckCalibration();
+    appPlayer.playingVideo = false;
+    aml_native_gui_set_video(false, false);
+    assert(f.gfx.SetVideoResolution(2, false));
+    CheckSize(f, 3840, 2160, 2);
+  }
+}
 void AutomaticFallbackIgnores1440pOutput() {
   Fixture f;
   NativeSetup(f);
@@ -269,6 +297,7 @@ int main() {
   StopKeepsOutputAndRestoresSize();CleanupWins();BusyDisplayRestoresOnRetry();
   ReplacementKeepsHeavyPolicy();NativeDisabledAndLightControls();OptInAtFilmRate();
   AutomaticFallbackFollowsVideoAndOutputRate();AutomaticFallbackIgnores1440pOutput();
+  UhdAvcStartsAtDesktopRate();
   AutomaticFallbackCanBeDisabled();
   RejectedResizeIsRetried();
 }

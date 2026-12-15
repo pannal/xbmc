@@ -89,8 +89,8 @@ public:
     // order they were presented; Destroy() reports every frame not yet
     // taken as not shown, since its buffers are gone.
     std::vector<Frame> frames;
-    // A frame was lost, or the session was closed while one was shown: the
-    // plane shows an older frame or nothing, so the GUI must be drawn again.
+    // Draw the GUI again after a lost frame, a closed session that was
+    // showing one, or a new scanout session replacing linear frames.
     bool redraw{false};
   };
   // Replaces outcome with what became of the frames handed over since the

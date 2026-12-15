@@ -270,6 +270,9 @@ CAMLAFBCPresenter::Setup CAMLAFBCPresenter::Create(const std::string& framebuffe
     return Reject(std::string("presenter thread: ") + error.what(), error.code().value(), false);
   }
   m_ready = true;
+  // The linear surface may already have consumed the last dirty region.
+  // Request one full redraw so an idle GUI also switches back to AFBC.
+  m_outcome.redraw = true;
   if (!m_reported)
     CLog::Log(LOGINFO, "AFBC scanout: active; {}x{} GUI frames are rendered as AFBC display buffers ({}{})",
               width, height, m_count,
