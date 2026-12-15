@@ -23,8 +23,10 @@ def source():
     code = replace(code, "PLAYER_SEEK_CHAPTER, PLAYER_VIDEO_RECOVERY",
                    "PLAYER_SEEK_CHAPTER, PLAYER_SETSPEED, PLAYER_VIDEO_RECOVERY")
     code = replace(code, "struct CVideoPlayerAudio {",
-                   f.block(messages, "class CDVDMsgPlayerSetSpeed :") + ";\n" +
-                   f.block(messages, "class CDVDMsgPlayerSeekChapter") + ";\nstruct CVideoPlayerAudio {")
+                   f.block(messages, "class CDVDMsgPlayerSetSpeed :") + ";\nstruct CVideoPlayerAudio {")
+    if "class CDVDMsgPlayerSeekChapter" not in code:
+        code = replace(code, "struct CVideoPlayerAudio {",
+                       f.block(messages, "class CDVDMsgPlayerSeekChapter") + ";\nstruct CVideoPlayerAudio {")
     code = replace(code, "  void LogSyncTransition(const char*, double) {}",
                    "  void SetSpeed(int speed){m_speed=speed;}\n"
                    "  void LogSyncTransition(const char*, double) {}")

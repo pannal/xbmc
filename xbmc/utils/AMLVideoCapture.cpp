@@ -117,6 +117,9 @@ constexpr unsigned int DV_SRC_FORMAT_DOVI = 3;
 // Y while the title is Dolby Vision as authored; N for an RPU Kodi made
 // (HDR10+ converted to Dolby Vision)
 constexpr const char* DV_SOURCE_NATIVE = "/sys/module/amdolby_vision/parameters/xbmc_dv_source_native";
+// Y while the output carries the title's own codes
+constexpr const char* DV_SOURCE_APPLIED = "/sys/module/amdolby_vision/parameters/xbmc_dv_source_applied";
+constexpr int DV_PROFILE_IPT = 5;
 
 // The peak of a Dolby Vision title without HDR statics, and of a frame the DV
 // core already mapped to an HDR display (as CoreELEC's Kodi 22 capture uses).
@@ -239,12 +242,19 @@ Signal GetPassedSignal(float& peak)
   return Signal::SDR;
 }
 
-bool IsNativeDolbyVision()
+bool IsEnabled(const char* path)
 {
-  CSysfsPath native{DV_SOURCE_NATIVE};
-  const std::optional<std::string> value =
-      native.Exists() ? native.Get<std::string>() : std::nullopt;
+  CSysfsPath file{path};
+  const std::optional<std::string> value = file.Exists() ? file.Get<std::string>() : std::nullopt;
   return value && !value->empty() && (*value)[0] == 'Y';
+}
+
+Chroma GetTitleChroma()
+{
+  if (!IsEnabled(DV_SOURCE_APPLIED))
+    return Chroma::ICTCP;
+  const DOVIStreamInfo info = CServiceBroker::GetDataCacheCore().GetVideoDoViStreamInfo();
+  return info.dovi.dv_profile == DV_PROFILE_IPT ? Chroma::TITLE_IPT : Chroma::TITLE_YCC;
 }
 
 Signal GetSignal(float& peak, Chroma& chroma)
@@ -263,11 +273,12 @@ Signal GetSignal(float& peak, Chroma& chroma)
   {
     case DOLBY_VISION_OUTPUT_MODE_IPT:
     case DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL:
-      // The core composes a Dolby Vision title by its own metadata in ICtCp.
+      // The core composes a Dolby Vision title by its own metadata in ICtCp,
+      // or leaves it in the title's format.
       // An RPU Kodi made from HDR10+ comes out IPT, as does what VS10
       // converts to SDR10 or HDR10.
-      if (ReadUint(DV_SRC_FORMAT).value_or(0) == DV_SRC_FORMAT_DOVI && IsNativeDolbyVision())
-        chroma = Chroma::ICTCP;
+      if (ReadUint(DV_SRC_FORMAT).value_or(0) == DV_SRC_FORMAT_DOVI && IsEnabled(DV_SOURCE_NATIVE))
+        chroma = GetTitleChroma();
       if (ReadUint(DV_LL_POLICY).value_or(DOLBY_VISION_LL_DISABLE) != DOLBY_VISION_LL_DISABLE)
       {
         peak = MAPPED_PEAK_NITS;

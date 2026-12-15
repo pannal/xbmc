@@ -508,6 +508,102 @@ int main() {
 }
 '''
         run(capability_source, 'capability-provenance')
+        # Compile the real SEI decision, the codec's reaction and the driver flag: a
+        # title's own DV is native until its HDR10+ is converted instead, on any packet.
+        sei = function(converter, 'void CBitstreamConverter::ProcessSeiPrefix(')
+        decide = sei[sei.index('    bool isDual ='):sei.index('    if (convert || m_removeHdr10Plus) {')]
+        tell = '''if (m_bitstream->Hdr10PlusConverted())
+        m_Codec->SetSourceConverted();
+'''
+        add = function(codec, 'bool CDVDVideoCodecAmlogic::AddData(')
+        assert add.rindex('m_bitstream->Convert(') < add.index(tell) < add.index('AddPreparedInput(packet);\n}')
+        drain = function(codec, 'void CDVDVideoCodecAmlogic::SetCodecControl(')
+        assert drain.index('m_bitstream->Convert(') < drain.index('SetSourceConverted();') < drain.index('m_Codec->AddData(')
+        provenance_source = r'''
+#include <cassert>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+enum class StreamHdrType {HDR_TYPE_NONE,HDR_TYPE_HDR10,HDR_TYPE_DOLBYVISION,HDR_TYPE_HDR10PLUS};
+#define LOGINFO 0
+struct CLog {template<class...T>static void Log(T...) {}};
+struct CDVCoreGuard {explicit CDVCoreGuard(const char*) {}};
+std::map<std::string,unsigned> nodes;int flagWrites=0;
+struct CSysfsPath {std::string p;bool Exists() {return nodes.count(p);}void Set(unsigned v) {nodes[p]=v;++flagWrites;}};
+std::shared_ptr<const void> s_dvPlaybackSession;
+''' + function(read('xbmc/utils/AMLUtils.cpp'), 'void aml_dv_clear_source_native(') + r'''
+struct CAMLCodec {
+ StreamHdrType m_originalSourceHdrType;std::shared_ptr<const void> m_dvSession;
+ void SetSourceConverted();
+};
+''' + function(native_codec, 'void CAMLCodec::SetSourceConverted(') + r'''
+struct Cache {
+ StreamHdrType source{},additional{};
+ void SetVideoSourceHdrType(StreamHdrType type) {source=type;}
+ void SetVideoSourceAdditionalHdrType(StreamHdrType type) {additional=type;}
+};
+struct Hints {StreamHdrType hdrType{};};
+struct Result {int value() {return 1;}};
+struct Converter {
+ StreamHdrType m_intial_hdrType;bool m_convert_Hdr10Plus,m_prefer_Hdr10Plus_conversion,m_dual_priority_Hdr10Plus;
+ bool m_first_frame=true,m_hdr10PlusConverted=false;Cache m_dataCacheCore{};Hints m_hints{m_intial_hdrType};
+ bool Hdr10PlusConverted() const {return m_hdr10PlusConverted;}
+ bool Packet(bool hdr10plus) {
+  bool convert_hdr10plus_meta=false;Result res;int meta=0;
+  if(hdr10plus) {
+''' + decide + r'''
+  }
+  if(convert_hdr10plus_meta&&m_first_frame)m_hints.hdrType=StreamHdrType::HDR_TYPE_DOLBYVISION; // AddDoViRpuNalu
+  (void)meta;m_first_frame=false;return convert_hdr10plus_meta;
+ }
+};
+const char* flag="/sys/module/amdolby_vision/parameters/xbmc_dv_source_native";
+const auto dv=StreamHdrType::HDR_TYPE_DOLBYVISION,hdr10=StreamHdrType::HDR_TYPE_HDR10;
+// HDR10+ from packet `from` on (and gone again after two), the decoder opens on packet `opens`.
+void play(StreamHdrType type,int from,int opens,bool convert,bool prefer,bool priority,bool windowed) {
+ auto converter=std::make_unique<Converter>(Converter{type,convert,prefer,priority});auto* m_bitstream=converter.get();
+ CAMLCodec codec{type,{}};auto* m_Codec=&codec;bool converted=false;
+ for(int packet=1;packet<=6;++packet) {
+  converted|=m_bitstream->Packet(from&&packet>=from&&packet<from+2);
+  ''' + tell + r'''
+  if(packet==opens&&!windowed) { // aml_dv_open()
+   codec.m_dvSession=std::make_shared<const unsigned char>(0);s_dvPlaybackSession=codec.m_dvSession;
+   nodes[flag]=codec.m_originalSourceHdrType==dv;flagWrites=0;
+  }
+  // No packet reaches the decoder with a claim that does not hold for it, now or after a seek.
+  assert(codec.m_originalSourceHdrType==(type==dv&&!converted?dv:hdr10));
+  if(packet>=opens&&!windowed)assert(nodes[flag]==(type==dv&&!converted));
+ }
+ assert(converted==(from&&convert&&(type!=dv||prefer)&&!priority));
+ assert(flagWrites==(type==dv&&converted&&from>opens&&!windowed)); // once, only when already open
+}
+int main() {
+ for(int from=0;from<=4;++from)for(int opens=1;opens<=3;++opens)for(int i=0;i<8;++i)for(int windowed=0;windowed<2;++windowed) {
+  const bool convert=i&1,priority=i&4,prefer=(i&2)&&convert&&!priority; // as the codec sets them
+  nodes[flag]=0;flagWrites=0;s_dvPlaybackSession.reset();
+  play(dv,from,opens,convert,prefer,priority,windowed);
+  play(hdr10,from,opens,convert,false,priority,windowed);
+  play(dv,0,opens,convert,prefer,priority,false);assert(nodes[flag]==1); // straight back to native DV
+ }
+ // A codec that is closing must not touch the next title's flag.
+ CAMLCodec old{dv,std::make_shared<const unsigned char>(0)};s_dvPlaybackSession=std::make_shared<const unsigned char>(0);
+ nodes[flag]=1;old.SetSourceConverted();assert(nodes[flag]==1);
+ nodes.erase(flag);CAMLCodec open{dv,s_dvPlaybackSession};open.SetSourceConverted();assert(!nodes.count(flag)); // older kernel
+ std::cout<<"Converted HDR10+ in place of native DV provenance passed\n";
+}
+'''
+        run(provenance_source, 'dual-provenance')
+        if args.mutations:
+            for name, old, new in [
+                    ('first-packet-only', '      m_hdr10PlusConverted = true;', '      m_hdr10PlusConverted |= m_first_frame;'),
+                    ('codec-not-told', '  m_originalSourceHdrType = StreamHdrType::HDR_TYPE_HDR10;', ''),
+                    ('open-driver-not-told', '  aml_dv_clear_source_native(m_dvSession);', ''),
+                    ('other-session', '  if (session != std::atomic_load(&s_dvPlaybackSession))\n    return;\n', ''),
+                    ('missing-node', '  if (native_source.Exists())\n', ''),
+                    ('told-every-packet', '  if (m_originalSourceHdrType != StreamHdrType::HDR_TYPE_DOLBYVISION)\n    return;\n', '')]:
+                assert provenance_source.count(old) == 1, (name, provenance_source.count(old))
+                run(provenance_source.replace(old, new), 'dual-provenance-' + name, False)
         # Separate programs retain the production one-time initialization guard.
         for name, setup in [('missing-new-node', 'nodes.erase("/sys/module/amdolby_vision/parameters/dv_new_backend_available");'),
                             ('legacy-only', 'nodes["/sys/module/amdolby_vision/parameters/dv_new_backend_available"]=0;'),

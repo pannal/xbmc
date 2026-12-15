@@ -125,6 +125,9 @@ public:
   { m_processInfoLifetime = std::move(lifetime); }
   void          Abort();
 
+  // The title's own DV metadata was replaced with its converted HDR10+. Decode
+  // thread only, before the first packet this applies to; holds until close.
+  void          SetSourceConverted();
   bool          AddData(uint8_t *pData, size_t size, double dts, double pts,
                         bool allowInputPause = false);
   bool          HasPendingInput() const { return m_inputPending; }
@@ -361,7 +364,7 @@ private:
   static double m_ttd;
 
   CDVDStreamInfo  &m_hints;         // Reference as values can change.
-  const StreamHdrType m_originalSourceHdrType; // Captured before bitstream conversion.
+  StreamHdrType m_originalSourceHdrType; // From before bitstream conversion; HDR10 if that replaced the title's DV.
   CProcessInfo    &m_processInfo;
   CDataCacheCore  &m_dataCacheCore;
 

@@ -23,6 +23,7 @@ set(HEADERS BlurayStateSerializer.h
             DVDInputStreamStack.h
             DVDStateSerializer.h
             DllDvdNav.h
+            HttpStreamClassify.h
             InputStreamAddon.h
             InputStreamMultiStreams.h
             InputStreamMultiSource.h

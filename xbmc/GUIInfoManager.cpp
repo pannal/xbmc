@@ -1205,6 +1205,14 @@ const infomap player_times[] =   {{ "seektime",         PLAYER_SEEKTIME },
 ///     alone cannot prove the current decoder lifetime.
 ///     Example skin label: `<label>$INFO[Player.Process(amlogic.dv.backend)]</label>`.
 ///   }
+///   \table_row3{   <b>`Player.Process(amlogic.dv.source.format)`</b>,
+///                  \anchor Player_Process_aml_dv_source_format
+///                  _string_,
+///     @return `1` while display-led Dolby Vision leaves the box in the original
+///     colour format of the title, `0` while a Dolby library converts it. Sampled,
+///     expired and emptied together with \link Player_Process_aml_dv_backend
+///     `Player.Process(amlogic.dv.backend)`\endlink.
+///   }
 ///   \table_row3{   <b>`Player.Process(amlogic.dv.backend.available)`</b>,
 ///                  \anchor Player_Process_aml_dv_backend_available
 ///                  _string_,
@@ -1402,6 +1410,7 @@ const infomap player_process[] = {{"videodecoder", PLAYER_PROCESS_VIDEODECODER},
                                   {"video.dovi.vsvdb.max.lum", PLAYER_PROCESS_VIDEO_DOVI_VSVDB_MAX_LUM },
                                   {"amlogic.dv.target.max.nits", PLAYER_PROCESS_VIDEO_DOVI_VSVDB_MAX_LUM },
                                   {"amlogic.dv.backend", PLAYER_PROCESS_AML_DV_BACKEND },
+                                  {"amlogic.dv.source.format", PLAYER_PROCESS_AML_DV_SOURCE_FORMAT },
                                   {"amlogic.dv.backend.available", PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE },
 
                                   {"video.dovi.l1.min.pq", PLAYER_PROCESS_VIDEO_DOVI_L1_MIN_PQ },

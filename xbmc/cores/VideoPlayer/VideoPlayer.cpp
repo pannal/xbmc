@@ -1142,6 +1142,17 @@ bool CVideoPlayer::OpenInputStream()
     return false;
   }
 
+  if (auto hlsInput = CDVDFactoryInputStream::ReopenIfRedirectedToHls(m_pInputStream))
+  {
+    m_pInputStream = hlsInput;
+    if (m_bAbortRequest || !m_pInputStream->Open())
+    {
+      CLog::Log(LOGERROR, "CVideoPlayer::OpenInputStream - error opening HLS input for [{}]",
+                CURL::GetRedacted(m_item.GetPath()));
+      return false;
+    }
+  }
+
   // Disc navigation advances with the demux position, not with what is on
   // screen. With data-only fullness a low-bitrate disc title queues minutes
   // ahead, so the disc VM reaches end-of-playlist and jumps on (TNG S1D1: a
@@ -2798,6 +2809,12 @@ void CVideoPlayer::FetchActiveSubtitleFromFile(double seekTimeMs, double targetP
     auto input = CDVDFactoryInputStream::CreateInputStream(nullptr, m_item);
     if (!input || !input->Open())
       return;
+    if (auto hlsInput = CDVDFactoryInputStream::ReopenIfRedirectedToHls(input))
+    {
+      input = hlsInput;
+      if (!input->Open())
+        return;
+    }
     auto demux = std::make_shared<CDVDDemuxFFmpeg>();
     if (!demux->Open(input, false))
       return;
@@ -3578,8 +3595,10 @@ void CVideoPlayer::HandlePlaySpeed()
             mode.accurate = false;
             mode.restore = false;
             mode.trickplay = true;
+            // A trickplay seek without sync marks an FF/RW scan step; the seek
+            // handler drops such a step when any newer seek is queued.
             mode.sync = false;
-            m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+            QueueScanSeek(mode);
           }
         }
       }
@@ -4042,6 +4061,24 @@ void CVideoPlayer::FinishSeek(bool trickplay)
   m_processInfo->SetStateSeeking(false);
 }
 
+void CVideoPlayer::QueueScanSeek(const CDVDMsgPlayerSeek::CMode& mode)
+{
+  // A scan step targets the clock from before any queued user seek, so queued
+  // behind that seek it would undo it. User time and chapter seeks queue under
+  // the same lock, so they are either seen here or queued behind the step,
+  // which the seek handler then drops.
+  std::unique_lock<CCriticalSection> lock(m_StateSection);
+  if (!GetVideoSeekQueueState().HasQueuedUserSeek())
+    m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+}
+
+void CVideoPlayer::QueueChapterSeek(int chapter)
+{
+  // Serialized with QueueScanSeek; see there.
+  std::unique_lock<CCriticalSection> lock(m_StateSection);
+  m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(chapter));
+}
+
 void CVideoPlayer::QueueRewindResync(bool backward)
 {
   // A queued user seek realigns the clock itself, and a seek from the current
@@ -4305,6 +4342,10 @@ void CVideoPlayer::HandleMessages()
       {
         std::unique_lock<CCriticalSection> lock(m_StateSection);
         seekSuperseded = GetVideoSeekQueueState().HasQueuedUserSeek();
+        // Only user seeks supersede a user seek, but a newer seek of any kind still
+        // replaces a queued FF/RW scan step, so scanning does not lag behind.
+        if (!seekSuperseded && msg.GetTrickPlay() && !msg.GetSync())
+          seekSuperseded = m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) > 0;
         if (!seekSuperseded && !msg.GetTrickPlay() && m_pendingLargeSkip != pMsg)
           m_pendingLargeSkip.reset();
         if (!seekSuperseded && !msg.GetTrickPlay() && m_pendingSeek != pMsg)
@@ -7244,7 +7285,7 @@ bool CVideoPlayer::OnAction(const CAction &action)
     case ACTION_NEXT_ITEM:
       if (GetChapter() > 0 && GetChapter() < GetChapterCount())
       {
-        m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(GetChapter() + 1));
+        QueueChapterSeek(GetChapter() + 1);
         m_processInfo->SeekFinished(0);
         return true;
       }
@@ -7255,7 +7296,7 @@ bool CVideoPlayer::OnAction(const CAction &action)
     case ACTION_PREV_ITEM:
       if (GetChapter() > 0)
       {
-        m_messenger.Put(std::make_shared<CDVDMsgPlayerSeekChapter>(GetPreviousChapter()));
+        QueueChapterSeek(GetPreviousChapter());
         m_processInfo->SeekFinished(0);
         return true;
       }

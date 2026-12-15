@@ -20289,6 +20289,16 @@ msgctxt "#60651"
 msgid "Use only if scene-dependent dimming of SDR subtitles or controls is unwanted in display-led Dolby Vision. Leave disabled for dovi5’s native graphics tone mapping (SDR-only adjustment)."
 msgstr "Nur bei störendem Abdunkeln von SDR-Untertiteln oder Bedienelementen in einzelnen Szenen mit TV-geführtem Dolby Vision einschalten. Ausgeschaltet gilt das native Grafik-Tonemapping von dovi5."
 
+#: system/settings/settings.xml
+msgctxt "#60671"
+msgid "Dolby Vision source colour format"
+msgstr "Dolby-Vision-Farbformat der Quelle"
+
+#: system/settings/settings.xml
+msgctxt "#60672"
+msgid "Send Dolby Vision video to a display-led TV with the title's own colour format and metadata, without converting it first. Turn it off if colours look wrong on your TV. Applies to Dolby Vision titles only."
+msgstr "Dolby-Vision-Video mit dem eigenen Farbformat und den eigenen Metadaten des Titels und ohne vorherige Umwandlung an einen Fernseher mit TV-geführtem Dolby Vision senden. Ausschalten, falls der Fernseher falsche Farben zeigt. Gilt nur für Dolby-Vision-Titel."
+
 
 msgctxt "#69196"
 msgid "Convert DV Profile 7 FEL to MEL or to Profile 8.1"

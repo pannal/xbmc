@@ -1949,6 +1949,17 @@ CAMLCodec::CaptureSource CAMLCodec::GetCaptureSource()
   return {std::move(codec), epoch};
 }
 
+void CAMLCodec::SetSourceConverted()
+{
+  if (m_originalSourceHdrType != StreamHdrType::HDR_TYPE_DOLBYVISION)
+    return;
+
+  // Like any other converted HDR10+, which the demuxer reports as HDR10. Opening
+  // and seeking use this; DV that is open already has to be told.
+  m_originalSourceHdrType = StreamHdrType::HDR_TYPE_HDR10;
+  aml_dv_clear_source_native(m_dvSession);
+}
+
 bool CAMLCodec::OpenDecoder()
 {
   if (m_opened && !LifecyclePending())

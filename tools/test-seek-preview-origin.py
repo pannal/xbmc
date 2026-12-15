@@ -14,10 +14,13 @@ def source():
     parent = (ROOT / "xbmc/cores/VideoPlayer/VideoPlayer.cpp").read_text()
     application = (ROOT / "xbmc/application/ApplicationPlayer.cpp").read_text()
     code = replace(code, "struct Settings {", "bool fastSeek=false;\nstruct Settings {")
+    # Other playback fixes may extend the setting enum; append the fast-seek id.
+    start = code.index("struct CSettings { enum {") + len("struct CSettings { enum {")
+    end = code.index("};", start)
+    fast_seek = len(code[start:end].split(","))
+    code = code[:end] + ",SETTING_COREELEC_AMLOGIC_FAST_SEEK" + code[end:]
     code = replace(code, "bool GetBool(int) const {return false;}",
-                   "bool GetBool(int id) const {return id==2 && fastSeek;}")
-    code = replace(code, "SETTING_COREELEC_AMLOGIC_DV_AUDIO_SEAMLESSBRANCH};",
-                   "SETTING_COREELEC_AMLOGIC_DV_AUDIO_SEAMLESSBRANCH,SETTING_COREELEC_AMLOGIC_FAST_SEEK};")
+                   "bool GetBool(int id) const {return id==%d && fastSeek;}" % fast_seek)
     old = "void SeekTime(int64_t time){CDVDMsgPlayerSeek::CMode m;m.time=time;QueueTimeSeek(m);}"
     code = replace(code, old, "void SeekTime(int64_t);")
     old = ("void SeekTimeAbsolute(int64_t time,std::optional<uint64_t> intent){CDVDMsgPlayerSeek::CMode m;"
