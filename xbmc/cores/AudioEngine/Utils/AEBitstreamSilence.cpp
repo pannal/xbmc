@@ -805,6 +805,12 @@ unsigned int PopCount(uint32_t value)
   return count;
 }
 
+// Speakers in a DTS-HD speaker mask, where some bits are pairs (ff_dca_count_chs_for_mask)
+unsigned int DtsHDSpeakerCount(uint32_t mask)
+{
+  return PopCount(mask) + PopCount(mask & 0xAE66);
+}
+
 constexpr unsigned int DTS_SAMPLE_RATES[16] = {8000,  16000, 32000,  64000,  128000, 22050,
                                                44100, 88200, 176400, 352800, 12000,  24000,
                                                48000, 96000, 192000, 384000};
@@ -1172,6 +1178,8 @@ bool SilentXxchFrame(const uint8_t* data,
   setOut.insert(setOut.end(), audio.begin(), audio.end());
 
   out.assign(data, data + headerSize);
+  if (setOut.size() > (1u << 14))
+    return false;
   PutBits(out.data(), setSizePos, 14, setOut.size() - 1);
   PutDtsHDCrc16(out.data() + 4, headerSize - 6);
   out.insert(out.end(), setOut.begin(), setOut.end());
@@ -1234,6 +1242,8 @@ bool SilentXbrFrame(const uint8_t* data,
     if (setOut.empty())
       setOut.push_back(0);
     baseChannel += channels;
+    if (setOut.size() > (1u << 14))
+      return false;
     PutBits(out.data(), setSizePos + 14 * set, 14, setOut.size() - 1);
     out.insert(out.end(), setOut.begin(), setOut.end());
   }
@@ -1283,7 +1293,8 @@ bool SilentExtensionSubstream(const uint8_t* data,
   const unsigned int assetSize = bits.Read(sizeBits) + 1;
 
   // Audio asset descriptor
-  const unsigned int descriptorEnd = bits.Pos() + 8 * (bits.Read(9) + 1);
+  const unsigned int descriptorStart = bits.Pos();
+  const unsigned int descriptorEnd = descriptorStart + 8 * (bits.Read(9) + 1);
   if (descriptorEnd > (headerSize - 2) * 8) // must end before the header CRC
     return false;
   bits.Read(3); // asset index
@@ -1316,7 +1327,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
         return false;
       unsigned int speakers[8] = {};
       for (unsigned int i = 0; i < remapSets; ++i)
-        speakers[i] = PopCount(bits.Read(maskBits));
+        speakers[i] = DtsHDSpeakerCount(bits.Read(maskBits));
       for (unsigned int i = 0; i < remapSets; ++i)
       {
         const unsigned int remapChannels = bits.Read(5) + 1;
@@ -1348,7 +1359,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
     // DTS-HD HRA. DTS:X data follows the asset and is kept, as with XLL.
     const unsigned int componentSizePos = bits.Pos();
     const unsigned int componentSize = bits.Read(14) + 1;
-    if (bits.Failed() || bits.Pos() > headerSize * 8 || componentSize > assetSize ||
+    if (bits.Failed() || bits.Pos() > descriptorEnd || componentSize > assetSize ||
         assetSize > exssSize - headerSize)
       return false;
     std::vector<uint8_t> component;
@@ -1362,7 +1373,8 @@ bool SilentExtensionSubstream(const uint8_t* data,
     const uint8_t* tail = data + headerSize + assetSize;
     const unsigned int tailSize = exssSize - headerSize - assetSize;
     // Nothing points at data after the asset here, so it can't be checked; see XLL below
-    if (tailSize)
+    if (tailSize || component.size() > (1u << 14) ||
+        headerSize + component.size() - 1 >= (1ull << sizeBits))
       return false;
 
     out.assign(data, data + headerSize);
@@ -1393,7 +1405,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
     if (bits.Read(sizeBits))
       return false;
   }
-  if (bits.Failed() || bits.Pos() > headerSize * 8 || xllSize > assetSize ||
+  if (bits.Failed() || bits.Pos() > descriptorEnd || xllSize > assetSize ||
       assetSize > exssSize - headerSize)
     return false;
 
