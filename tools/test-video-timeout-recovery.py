@@ -439,12 +439,29 @@ int main() {
   }
 }
 '''
+def reset_display(body):
+    # The startup re-prime path needs player state this fixture does not model, and the
+    # fixture never owns a startup prime; keep the production non-reprime path only.
+    if 'bool reprime = false;' not in body:
+        return body
+    start = body.index('  if (!reprime)\n  {\n') + len('  if (!reprime)\n  {\n')
+    end = body.index('    return;\n  }\n', start)
+    inner = ''.join(line[2:] + '\n' for line in body[start:end].splitlines())
+    return body[:body.index('  // Eligibility')] + inner + '}\n'
+
+
 for marker, body in (
     ('@FIELDS@', fields), ('@GUARD@', wedge_guard), ('@WEDGE@', wedge),
     ('@LOST@', f.block(parent, 'void CVideoPlayer::OnLostDisplay()').replace('CVideoPlayer::', '')),
-    ('@RESET@', f.block(parent, 'void CVideoPlayer::OnResetDisplay()').replace('CVideoPlayer::', '')),
+    ('@RESET@', reset_display(f.block(parent, 'void CVideoPlayer::OnResetDisplay()')).replace('CVideoPlayer::', '')),
 ):
     wedge_source = wedge_source.replace(marker, body)
+if 'g_startupReprimeMutex' in wedge_source:
+    # OnLostDisplay's startup re-prime hooks; the fixture never owns a prime.
+    wedge_source = wedge_source.replace('struct Watchdog {', '''struct Watchdog {
+  int64_t GetTime() const {return 39926;}''', 1).replace(
+        '    void SendMessage(std::shared_ptr<CDVDMsg>, int) {}\n',
+        '    void SendMessage(std::shared_ptr<CDVDMsg>, int) {}\n    void NoteDisplayPause() {}\n    void WakeForMessages() {}\n', 1)
 wedge_source = queue + wedge_source.replace('std::chrono::steady_clock::now()', 'FakeClock::Now()')
 with tempfile.TemporaryDirectory(prefix='video-timeout-recovery-') as tmp:
     f.run(wedge_source, Path(tmp), 'video-output-watchdog')
