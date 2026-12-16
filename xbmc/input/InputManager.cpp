@@ -41,6 +41,7 @@
 #include "utils/ExecString.h"
 #include "utils/Geometry.h"
 #include "utils/StringUtils.h"
+#include "utils/TimeUtils.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -313,7 +314,11 @@ void CInputManager::ProcessQueuedActions()
   }
 
   for (const CAction& action : queuedActions)
+  {
+    // Controller buttons and their repeats arrive here
+    UpdateKeyHeld(action);
     g_application.OnAction(action);
+  }
 }
 
 void CInputManager::QueueAction(const CAction& action)
@@ -731,6 +736,8 @@ bool CInputManager::ExecuteInputAction(const CAction& action)
   bool bResult = false;
   CGUIComponent* gui = CServiceBroker::GetGUI();
 
+  UpdateKeyHeld(action);
+
   // play sound before the action unless the button is held,
   // where we execute after the action as held actions aren't fired every time.
   if (action.GetHoldTime())
@@ -749,6 +756,25 @@ bool CInputManager::ExecuteInputAction(const CAction& action)
     bResult = g_application.OnAction(action);
   }
   return bResult;
+}
+
+void CInputManager::UpdateKeyHeld(const CAction& action)
+{
+  m_keyHeld = action.GetHoldTime() > 0;
+  if (m_keyHeld)
+  {
+    m_keyHeldTime = CTimeUtils::GetFrameTime();
+    m_keyHeldReleases = m_keyReleaseCount;
+  }
+}
+
+bool CInputManager::IsKeyHeld() const
+{
+  // Remotes that report no release stop repeating instead. Once a key repeats, its
+  // repeats usually come less than 300 ms apart (a CEC adapter repeat rate is at most
+  // 250 ms); slower repeats only lose the wait for a loading background image.
+  return m_keyHeld && m_keyReleaseCount == m_keyHeldReleases &&
+         CTimeUtils::GetFrameTime() - m_keyHeldTime <= 300;
 }
 
 bool CInputManager::HasBuiltin(const std::string& command)

@@ -1025,7 +1025,10 @@ void CGUIBaseContainer::UpdateHoldTick(unsigned int currentTime)
   // No tick while the next repeat is late: the key was probably let go.
   if (currentTime - m_tick.lastRepeat >
       static_cast<unsigned int>(HoldLate(m_tick.interval, m_tick.lastGap)))
+  {
+    CServiceBroker::GetInputManager().EndKeyHold();
     return;
+  }
   // A tick is due on the frame nearest its time (frame times are counted as differences: as a
   // float, a frame time after days of uptime is too coarse for a tick interval).
   if (static_cast<float>(currentTime - m_tick.lastTick) + m_tick.frameMs / 2 < m_tick.tickMs)
@@ -1154,12 +1157,16 @@ void CGUIBaseContainer::UpdateHoldGlide(unsigned int currentTime)
       CLog::Log(LOGDEBUG, "CGUIBaseContainer::{} - control {}: key released", __FUNCTION__,
                 GetID());
     m_glide.released = true;
+    CServiceBroker::GetInputManager().EndKeyHold();
     if (!m_glide.stopping)
       BeginGlideStop();
   }
   else if (!m_glide.stopping &&
            sinceGrant > static_cast<unsigned int>(HoldLate(m_glide.interval, m_glide.lastGap)))
+  {
+    CServiceBroker::GetInputManager().EndKeyHold();
     BeginGlideStop();
+  }
   const unsigned int dt = currentTime - m_glide.lastUpdate;
   m_glide.lastUpdate = currentTime;
   const float previous = m_glide.position;
