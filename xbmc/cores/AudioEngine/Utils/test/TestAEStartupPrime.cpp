@@ -223,6 +223,33 @@ const std::vector<uint8_t> SilentDtsHraXbrExss{
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x24, 0xFF, 0xFF, 0xFF, 0xFF, 0x80,
     0x00, 0x00};
 
+// Writes a big-endian bit field of an extension substream header and redoes the header CRC.
+void SetExssField(std::vector<uint8_t>& exss,
+                  unsigned int headerSize,
+                  unsigned int pos,
+                  unsigned int bits,
+                  unsigned int value)
+{
+  for (unsigned int i = 0; i < bits; ++i)
+  {
+    const unsigned int bit = pos + i;
+    const uint8_t mask = 0x80 >> (bit % 8);
+    if (value >> (bits - 1 - i) & 1)
+      exss[bit / 8] |= mask;
+    else
+      exss[bit / 8] &= ~mask;
+  }
+  uint16_t crc = 0xFFFF;
+  for (unsigned int i = 5; i < headerSize - 2; ++i)
+  {
+    crc ^= exss[i] << 8;
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+  }
+  exss[headerSize - 2] = crc >> 8;
+  exss[headerSize - 1] = crc & 0xFF;
+}
+
 std::vector<uint8_t> Swapped(std::vector<uint8_t> data)
 {
   for (size_t i = 0; i + 1 < data.size(); i += 2)
@@ -310,6 +337,44 @@ TEST(TestAEStartupPrime, DtsHdMaSilenceKeepsTheLosslessExtension)
   packet[core.size() + 40 + 10] ^= 0x01;
   ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
   EXPECT_EQ(silentCore, out);
+}
+
+TEST(TestAEStartupPrime, DtsHdSilenceIsTheCoreAloneForExtensionsItCantCheck)
+{
+  std::vector<uint8_t> out;
+
+  // A smoothed stream's lossless frame that ends before its asset: the rest of the asset
+  // is the next frame's fragment.
+  {
+    const auto core = DtsCoreFrame();
+    std::vector<uint8_t> silentCore;
+    ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(core.data(), core.size(), false, silentCore));
+    auto exss = PaddedSilentDtsXExss;
+    const unsigned int headerSize = 40, exssSizePos = 51, assetSizePos = 90, xllSizePos = 175;
+    const unsigned int xllSize = static_cast<unsigned int>(exss.size()) - headerSize;
+    exss.insert(exss.end(), 4, 0);
+    SetExssField(exss, headerSize, exssSizePos, 16, static_cast<unsigned int>(exss.size()) - 1);
+    SetExssField(exss, headerSize, assetSizePos, 16, xllSize + 4 - 1);
+    SetExssField(exss, headerSize, xllSizePos, 16, xllSize + 4 - 1);
+    auto packet = core;
+    packet.insert(packet.end(), exss.begin(), exss.end());
+    ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+    EXPECT_EQ(silentCore, out);
+  }
+
+  // An HRA asset followed by data (DTS:X) that nothing in the header points at.
+  {
+    const auto core = DtsCoreFrame(9, 1, false, 1008);
+    std::vector<uint8_t> silentCore;
+    ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(core.data(), core.size(), false, silentCore));
+    auto exss = PaddedSilentDtsHraExss;
+    exss.insert(exss.end(), 4, 0);
+    SetExssField(exss, 28, 51, 16, static_cast<unsigned int>(exss.size()) - 1);
+    auto packet = core;
+    packet.insert(packet.end(), exss.begin(), exss.end());
+    ASSERT_TRUE(AEStartupPrime::MakeDtsSilence(packet.data(), packet.size(), false, out));
+    EXPECT_EQ(silentCore, out);
+  }
 }
 
 TEST(TestAEStartupPrime, DtsHdHraSilenceKeepsTheXxchExtension)
