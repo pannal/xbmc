@@ -807,7 +807,7 @@ void CVideoPlayerVideo::Process()
       int codecControl = 0;
       if (iDropDirective & DROP_BUFFER_LEVEL)
         codecControl |= DVD_CODEC_CTRL_HURRY;
-      if (m_speed > DVD_PLAYSPEED_NORMAL)
+      if (DVD_IsFastForward(m_speed))
         codecControl |= DVD_CODEC_CTRL_NO_POSTPROC;
       if (bPacketDrop)
         codecControl |= DVD_CODEC_CTRL_DROP;
@@ -1117,7 +1117,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     // No output is no evidence of a wedge while input is starved (stalled) or while
     // WAITSYNC holds packet intake for A/V sync after the first post-seek frame.
     if (decoderState == CDVDVideoCodec::VC_FLUSHED_TIMEOUT && playback.normalPlayback &&
-        (m_speed == DVD_PLAYSPEED_NORMAL || playback.DecoderOutputBlocked()) && !m_paused &&
+        (DVD_IsNormalSpeed(m_speed) || playback.DecoderOutputBlocked()) && !m_paused &&
         !m_stalled && m_syncState != IDVDStreamPlayer::SYNC_WAITSYNC)
     {
       requestRecovery = m_decoderFlushRecovery.OnNoOutputTimeout();
@@ -1237,7 +1237,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     // to 3 recoveries with a doubling hop (1s/2s/4s) while re-detections
     // arrive within 15s of the last one, then back off for 60s.
     if ((m_picture.iFlags & DVP_FLAG_STREAM_CORRUPTION) &&
-        m_syncState == IDVDStreamPlayer::SYNC_INSYNC && m_speed == DVD_PLAYSPEED_NORMAL)
+        m_syncState == IDVDStreamPlayer::SYNC_INSYNC && DVD_IsNormalSpeed(m_speed))
     {
       const auto now = std::chrono::steady_clock::now();
       const bool fresh = m_lastCorruptionRecovery == std::chrono::steady_clock::time_point{} ||
@@ -1715,7 +1715,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   // make sure waiting time is not negative
   std::chrono::milliseconds maxWaitTime = std::min(std::max(timeToDisplay + 500ms, 50ms), 500ms);
   // don't wait when going ff
-  if (m_speed > DVD_PLAYSPEED_NORMAL)
+  if (DVD_IsFastForward(m_speed))
     maxWaitTime = std::max(timeToDisplay, 0ms);
 
   CRenderManager::BufferReservation reservation;
@@ -1857,7 +1857,7 @@ double CVideoPlayerVideo::GetCurrentPts()
     return DVD_NOPTS_VALUE;
   else if (m_stalled)
     return DVD_NOPTS_VALUE;
-  else if (m_speed == DVD_PLAYSPEED_NORMAL)
+  else if (DVD_IsNormalSpeed(m_speed))
   {
     if (renderPts < 0)
       renderPts = 0;

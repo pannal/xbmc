@@ -46,6 +46,7 @@ public:
   void SetSpeedAdjust(double adjust);
   double GetSpeedAdjust();
 
+  double GetPlaySpeed(); /**< the speed set with SetSpeed (tempo, ff), without refclock or sync trim */
   double GetClockSpeed(); /**< get the current speed of the clock relative normal system time */
   bool IsPaused();
 

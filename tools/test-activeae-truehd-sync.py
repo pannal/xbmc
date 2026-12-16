@@ -91,7 +91,11 @@ struct Format {CAEStreamInfo m_streamInfo; int m_frames = 960;};
 struct Clock {
   double value = 1000;
   double GetClock() const {return value;}
-  double GetClockSpeed() const {return 1;}
+  // The requested play speed (tempo) and the DISCON trim are independent:
+  // GetClockSpeed() carries both, GetPlaySpeed() only the request.
+  double playSpeed = 1, trim = 0;
+  double GetClockSpeed() const {return playSpeed + trim;}
+  double GetPlaySpeed() const {return playSpeed;}
   PLAYBACK_DIAGNOSTICS::SyncTrace* trace = nullptr;
   auto GetSyncTrace() const {return trace;}
 };
@@ -113,7 +117,8 @@ struct CSampleBuffer {
 struct Buffers {
   Format m_inputFormat;
   std::deque<CSampleBuffer*> m_outputSamples, m_inputSamples;
-  void SetRR(double, double) {}
+  double rr = 0;
+  void SetRR(double value, double) {rr = value;}
 };
 struct Pool {
   CSampleBuffer buffer, extra, second;
@@ -284,6 +289,7 @@ struct Replay {
     engine.Sample(&stream);
   }
   void resetPacket() {packet.pkt->nb_samples = 960; packet.pkt->pause_burst_ms = 0;}
+  Buffers& buffers() {return stream.buffers;}
   void acquire(double measuredError) {
     rawError = measuredError / scale;
     assert(engine.SyncStream(&stream) == nullptr);
@@ -624,6 +630,21 @@ void seekAdjustment() {
 }
 int main(int argc, char**) {
   const bool describeOriginal = argc > 1;
+  // Clock-feedback (non-resample) audio runs at the requested tempo, quantized to
+  // 0.01, from acquisition through steady state. The clock trim never reaches it,
+  // so 0.99x and 1.01x are not mistaken for trim, and trim alone stays at 1x.
+  // Fast-forward speeds and resample mode keep 1.0.
+  for(double speed:{1.0,0.99,1.01,1.15,0.8,1.5,2.0})for(double trim:{-0.015,0.0,0.015})for(bool resample:{false,true}){
+    Replay r(false,true);
+    r.stream.clock.playSpeed=speed;
+    r.stream.clock.trim=trim;
+    r.stream.m_resampleMode=resample;
+    const double expected=(resample||speed>=2.0)?1.0:1.0/(std::round(speed*100)/100);
+    r.acquire(0);
+    near(r.buffers().rr,expected);
+    for(int i=0;i<12;++i){nowMs+=101;r.resetPacket();r.sample();r.step();
+      if(!resample&&r.stream.m_syncState!=CAESyncInfo::SYNC_ADJUST)near(r.buffers().rr,expected);}
+  }
   // Acquisition must remain inaudible, before either sign of correction.
   for(bool pcm:{false,true})for(bool truehd:{false,true}){
     Replay replay(truehd,pcm);
@@ -903,6 +924,13 @@ def main():
                 "audible-raw-acquisition": engine.replace(
                     "buf->pkt->pause_burst_ms = stream->m_processingBuffers->m_inputFormat.m_streamInfo.GetDuration();",
                     "buf->pkt->nb_samples = 960;"),
+                "trimmed-tempo": engine.replace("stream->m_pClock->GetPlaySpeed()",
+                                                "stream->m_pClock->GetClockSpeed()"),
+                "small-tempo-guard": engine.replace("if (q > 0.5 && q < 2.0)",
+                                                    "if (q > 0.5 && q < 2.0 && std::fabs(q - 1.0) > 0.02)"),
+                "unit-rate-insync": engine.replace(
+                    "stream->m_processingBuffers->SetRR(baseRR, m_settings.atempoThreshold);\n  }\n\n  stream->m_syncError.SetErrorInterval",
+                    "stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);\n  }\n\n  stream->m_syncError.SetErrorInterval"),
                 "audible-pcm-acquisition": engine.replace(
                     "memset(buf->pkt->data[i], 0, buf->pkt->linesize);",
                     "memset(buf->pkt->data[i], 0x5a, buf->pkt->linesize);"),

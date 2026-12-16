@@ -197,6 +197,10 @@ PARENT_FIELDS = r"""
 
 TESTS = r"""
 static void speed(Parent& p,int value) {p.SetPlaySpeed(value);p.DrainControls();}
+static void tempo(Parent& p,int value) {
+  p.m_messenger.Put(std::make_shared<CDVDMsgPlayerSetSpeed>(CDVDMsgPlayerSetSpeed::SpeedParams{value,true}));
+  p.DrainControls();
+}
 static void finish(Parent& p,CVideoPlayerVideo& v) {
   assert(p.ParentLifecyclePending());
   assert(!p.ContinueParentLifecycle());
@@ -260,6 +264,21 @@ int main() {
     assert(p.demux.targets.empty()&&!p.audio.m_audioSink.paused);
     speed(p,-8000);speed(p,-4000);assert(p.demux.targets.empty());
     speed(p,1000);assert(p.demux.targets==std::vector<double>{90000});finish(p,v);
+  }
+  // Tempo is normal playback: leaving it for 1x, or pausing from it and resuming,
+  // queues no resync seek. Real fast-forward and rewind still resync, on 1x and on
+  // pause, including 2x, the first speed past the tempo range.
+  for(int value:{1150,990,1010,1500,800}){
+    CVideoPlayerVideo v;Parent p(v);
+    tempo(p,value);assert(p.m_playSpeed==value);tempo(p,1000);
+    assert(p.demux.targets.empty()&&!p.ParentLifecyclePending());
+    tempo(p,value);speed(p,0);assert(p.demux.targets.empty()&&!p.ParentLifecyclePending());
+    speed(p,1000);assert(p.demux.targets.empty()&&!p.ParentLifecyclePending());
+  }
+  for(int value:{2000,-2000})for(int next:{1000,0}){
+    CVideoPlayerVideo v;Parent p(v);speed(p,value);speed(p,next);
+    assert(p.demux.targets==std::vector<double>{90000});
+    assert(p.demux.backwards==std::vector<bool>{value<0});finish(p,v);
   }
   // Fast pause/resume producers can queue 1x before the internal seek. A recent
   // scan must not coalesce the synchronized return, even before video INSYNC.
@@ -360,6 +379,8 @@ def main():
         if args.negative_controls:
             for label, old, new in (
                 ("original-paused-return", "speed == DVD_PLAYSPEED_NORMAL || speed == DVD_PLAYSPEED_PAUSE", "speed == DVD_PLAYSPEED_NORMAL"),
+                ("tempo-resyncs", "(m_playSpeed != DVD_PLAYSPEED_PAUSE) &&\n          !DVD_IsTempoSpeed(m_playSpeed))",
+                 "(m_playSpeed != DVD_PLAYSPEED_PAUSE))"),
                 ("coalesce-synchronized-return", "msg.GetTrickPlay() && !msg.GetSync() && !msg.IsVideoRecovery()", "msg.GetTrickPlay() && !msg.IsVideoRecovery()"),
                 ("overwrite-user-seek", "if (GetVideoSeekQueueState().HasQueuedUserSeek())\n  {\n    m_rewindResync = backward;", "if (false)\n  {\n    m_rewindResync = backward;"),
                 ("resume-before-flush-receipt", "(m_waitingForVideoFlush || ParentLifecyclePending()) ? 2 : 0", "0"),

@@ -84,6 +84,10 @@ def player_source():
     guard_start = source.index('bool skipHalving =')
     guard = source[guard_start:source.index(';', guard_start) + 1]
     recovery_header = (ROOT / 'xbmc/cores/VideoPlayer/DecoderFlushRecovery.h').read_text()
+    # The production speed classes, so the fixture cannot drift from them.
+    timing = (ROOT / 'xbmc/cores/VideoPlayer/Interface/TimingConstants.h').read_text()
+    speed_helpers = '\n'.join(function(timing, 'constexpr bool ' + name + '(')
+                              for name in ('DVD_IsTempoSpeed', 'DVD_IsNormalSpeed', 'DVD_IsFastForward'))
     return r'''
 #include <atomic>
 #include <memory>
@@ -96,6 +100,7 @@ constexpr double DVD_TIME_BASE=1000000;
 struct CDVDMsg{};struct CDVDMsgDemuxerPacket:CDVDMsg{};
 struct CDVDVideoCodec {enum State{VC_FLUSHED,VC_REOPEN,VC_FLUSHED_TIMEOUT};};
 constexpr int DVD_PLAYSPEED_NORMAL=1000,DVD_PLAYSPEED_PAUSE=0;
+''' + speed_helpers + r'''
 struct IDVDStreamPlayer {enum ESyncState {SYNC_STARTING,SYNC_WAITSYNC,SYNC_INSYNC};};
 constexpr int LOGDEBUG=0;
 struct CLog {template<class... Args> static void Log(Args...){}};

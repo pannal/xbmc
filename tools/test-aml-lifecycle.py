@@ -43,6 +43,10 @@ def harness():
         'bool CDVDVideoCodecAmlogic::ContinueLifecycle()', 'void CDVDVideoCodecAmlogic::FinishReset()',
         'void CDVDVideoCodecAmlogic::ResetDecoder('])
     prelude = PRELUDE.replace('@FAILED_METHOD@', function(header, 'bool          LifecycleFailed()'))
+    # The production speed classes, so the fixture cannot drift from them.
+    timing = (ROOT / 'xbmc/cores/VideoPlayer/Interface/TimingConstants.h').read_text()
+    prelude = prelude.replace('@SPEED_HELPERS@', '\n'.join(function(timing, 'constexpr bool ' + name + '(')
+                                                        for name in ('DVD_IsTempoSpeed', 'DVD_IsNormalSpeed', 'DVD_IsFastForward')))
     opened = function(codec, 'bool CAMLCodec::OpenDecoderInternal()')
     setup = opened[opened.index('  aml_video_fps_reset();'):opened.index('  m_drain = false;')]
     prelude = prelude.replace('@OPEN_SPEED_SETUP@', setup.replace('  aml_video_fps_reset();', ''))
@@ -179,6 +183,7 @@ constexpr int PLAYER_SUCCESS=0,STREAM_TYPE_STREAM=1,STATE_HASPTS=1,KEYFRAME_PTS_
 constexpr uint64_t UINT64_0=0;
 constexpr unsigned int RW_WAIT_TIME=1;
 constexpr int DVD_PLAYSPEED_NORMAL=1000,DVD_PLAYSPEED_PAUSE=0;
+@SPEED_HELPERS@
 constexpr int TRICKMODE_NONE=0,TRICKMODE_FFFB=1,TRICKMODE_I=2;
 constexpr int VFORMAT_H264=4,VFORMAT_H264_4K2K=5;
 constexpr int AV_CODEC_ID_H264=27,AV_CODEC_ID_HEVC=173;

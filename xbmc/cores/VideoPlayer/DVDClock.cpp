@@ -335,6 +335,13 @@ double CDVDClock::SystemToPlaying(int64_t system)
   return DVD_TIME_BASE * (double)(current - m_startClock + m_systemAdjust) / m_systemUsed + m_iDisc;
 }
 
+double CDVDClock::GetPlaySpeed()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+
+  return static_cast<double>(m_systemFrequency) / m_systemUsed;
+}
+
 double CDVDClock::GetClockSpeed()
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);

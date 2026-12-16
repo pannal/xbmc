@@ -188,6 +188,8 @@ struct CVideoPlayer {
   Stream m_CurrentVideo,m_CurrentAudio;CDVDDemuxFFmpeg* m_pDemuxer=nullptr;
   std::shared_ptr<CDVDInputStream> m_pInputStream;
   struct RenderManager {void SetRealtimeStream(bool){}} m_renderManager;
+  struct AudioPlayer {bool passthrough=false;bool IsPassthrough() const{return passthrough;}} audioPlayer;
+  AudioPlayer* m_VideoPlayerAudio=&audioPlayer;
   ProcessInfo process;ProcessInfo* m_processInfo=&process;Edl m_Edl;
   Messenger m_messenger;std::atomic<int> m_chapterSeekTarget{0};
   std::shared_ptr<CDVDMsg> m_pendingLargeSkip,m_pendingSeek;

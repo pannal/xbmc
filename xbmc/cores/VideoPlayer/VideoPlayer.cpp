@@ -3564,8 +3564,12 @@ void CVideoPlayer::HandlePlaySpeed()
     {
       bool check = true;
 
+      // tempo is normal playback at a different clock speed: every frame is
+      // decoded and shown, so there is no ff/rw lag to catch up on
+      if (DVD_IsTempoSpeed(m_playSpeed))
+        check = false;
       // only check if we have video
-      if (m_CurrentVideo.id < 0 || m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC)
+      else if (m_CurrentVideo.id < 0 || m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC)
         check = false;
       // video message queue either initiated or already seen eof
       else if (m_CurrentVideo.inited == false && m_playSpeed >= 0)
@@ -4874,9 +4878,12 @@ void CVideoPlayer::HandleMessages()
 
       // Reanchor when leaving trickplay, including for a real pause. Otherwise
       // pause -> normal resumes the old trickplay timeline without a seek.
+      // Not after tempo: the clock stayed in step with the pts, and a trickplay
+      // seek would skip back to the last keyframe.
       if ((speed == DVD_PLAYSPEED_NORMAL || speed == DVD_PLAYSPEED_PAUSE) &&
           (m_playSpeed != DVD_PLAYSPEED_NORMAL) &&
-          (m_playSpeed != DVD_PLAYSPEED_PAUSE))
+          (m_playSpeed != DVD_PLAYSPEED_PAUSE) &&
+          !DVD_IsTempoSpeed(m_playSpeed))
         QueueRewindResync(m_playSpeed < 0);
 
       if (std::static_pointer_cast<CDVDMsgPlayerSetSpeed>(pMsg)->IsTempo())
@@ -7770,7 +7777,11 @@ void CVideoPlayer::UpdatePlayState(double timeout)
 
     bool realtime = m_pInputStream->IsRealtime();
 
-    state.cantempo = false;
+    // Tempo (pitch-corrected speed change) needs decoded audio: bitstreamed
+    // (passthrough) audio cannot be time-stretched. The display-as-clock gate
+    // upstream used here is gone on Amlogic (A/V sync is the software presenter
+    // against CDVDClock, which follows the tempo speed).
+    state.cantempo = !realtime && !m_VideoPlayerAudio->IsPassthrough();
 
     m_processInfo->SetStateRealtime(realtime);
     m_renderManager.SetRealtimeStream(realtime);
