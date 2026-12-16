@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Host ASan/UBSan tests for VC-1 disc input, headers, rate scoping, and force_frameint."""
+
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+function = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
+
+
+def extract_between(text, start_marker, end_marker):
+    i = text.index(start_marker)
+    j = text.index(end_marker, i)
+    return text[i:j]
+
+
+def build_source():
+    codec = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp').read_text()
+
+    vc1_enum = ''
+    vc1_parse = extract_between(codec, 'static size_t vc1_find_ebdu', 'static int wvc1_write_header')
+    write_hdr = function(codec, 'static int write_header(')
+    wvc1_hdr = function(codec, 'static int wvc1_write_header(')
+    vrate_fn = function(codec, 'unsigned int VideoRateFromHints(')
+    note_vc1 = function(codec, 'void CAMLCodec::NoteVc1Input(')
+    restore_ff = function(codec, 'void CAMLCodec::RestoreVc1ForceFrameint(')
+
+    # Extract the exact production rate-scoping + force_frameint + failure/close blocks
+    open_full = function(codec, 'bool CAMLCodec::OpenDecoderInternal(')
+    rate_block = open_full[open_full.index('  am_private->video_rate = VideoRateFromHints'):open_full.index('  // SD H.264')]
+    ff_guard_block = open_full[open_full.index('  const bool isVc1 ='):open_full.index('  if (isVc1)')]
+    close_full = function(codec, 'void CAMLCodec::CloseDecoderInternal(')
+    close_restore_block = close_full[close_full.index('  RestoreVc1ForceFrameint();'):close_full.index('  am_packet_release(')]
+
+    # Extract AddData() VC-1 classification + PTS suppression + NoteVc1Input
+    add_full = function(codec, 'bool CAMLCodec::AddData(')
+    add_vc1_classify = add_full[add_full.index('  if (m_repairTimestamps && m_vc1Interlace < 0)'):add_full.index('  int data_len, free_len;')]
+    add_pts_block = add_full[add_full.index('    // handle pts'):add_full.index('    // handle dts')]
+    add_note_block = add_full[add_full.index('  if (m_repairTimestamps && m_vc1Interlace >= 0)'):add_full.index('  if (timedFEL && !continuousFEL)')]
+
+    # Extract write_codec_header VC-1 branch
+    wch_full = function(codec, 'static int write_codec_header(')
+    wch_vc1_branch = wch_full[wch_full.index('        } else if (CODEC_TAG_WMV3 == para->video_codec_tag)'):wch_full.index('        } else if (VFORMAT_MJPEG')]
+
+    return f"""
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cerrno>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#define DVD_TIME_BASE 1000000.0
+#define DVD_NOPTS_VALUE (-1.0)
+#define UNIT_FREQ 96000
+#define UINT64_0 (0x8000000000000000ULL)
+#define AVERROR(e) (-(e))
+
+#define AV_CODEC_ID_H264 27
+#define AV_CODEC_ID_MPEG2VIDEO 2
+#define AV_CODEC_ID_VC1 70
+#define AV_CODEC_ID_WMV3 71
+#define CODEC_TAG_WMV3 0x33564D57
+#define CODEC_TAG_WVC1 0x31435657
+#define CODEC_TAG_VC_1 0x312D4356
+#define CODEC_TAG_WMVA 0x41564D57
+#define CODEC_INTERLACED 0x01
+
+#define VFORMAT_VC1 5
+#define VIDEO_DEC_FORMAT_WVC1 10
+#define STATE_HASPTS 2
+#define AML_SC2 1
+#define PLAYER_SUCCESS 0
+#define PLAYER_FAILED -1
+#define PLAYER_EMPTY_P -2
+#define PLAYER_WR_FAILED -3
+#define LOGDEBUG 0
+#define LOGINFO 1
+#define LOGERROR 2
+static int g_errors = 0;
+#define LOGVIDEO 0
+
+namespace CLog {{
+template <typename... Args>
+void Log(int level, const char*, Args&&...) {{ if (level == LOGERROR) ++g_errors; }}
+template <typename... Args>
+void Log(int, int, const char*, Args&&...) {{}}
+}}
+
+static std::map<std::string, int> g_sysfs_int;
+static bool g_fail_read = false;
+static std::optional<int> g_fail_write;
+static std::vector<int> g_writes;
+static bool g_force_frameint_exists = true;
+static bool g_vc1_repair_setting = true;
+
+struct CSysfsPath {{
+  std::string path;
+  explicit CSysfsPath(std::string p) : path(std::move(p)) {{}}
+  CSysfsPath(std::string p, int v) : path(std::move(p)) {{ Set(v); }}
+  CSysfsPath(std::string p, const char*) : path(std::move(p)) {{}}
+  bool Exists() const {{
+    return path.find("force_frameint") != std::string::npos && g_force_frameint_exists;
+  }}
+  template <typename T>
+  std::optional<T> Get() const {{
+    if (g_fail_read) return std::nullopt;
+    auto it = g_sysfs_int.find(path);
+    return it == g_sysfs_int.end() ? std::optional<T>{{}} : std::optional<T>{{it->second}};
+  }}
+  void Set(int v) const {{
+    g_writes.push_back(v);
+    if (g_fail_write == v)
+      throw std::runtime_error("sysfs write failed");
+    g_sysfs_int[path] = v;
+  }}
+}};
+
+struct CSettings {{
+  static constexpr const char* SETTING_COREELEC_AMLOGIC_VC1_REPAIR_TIMESTAMPS = "vc1";
+  bool GetBool(const char*) const {{ return g_vc1_repair_setting; }}
+}};
+struct CServiceBroker {{
+  static CServiceBroker* GetSettingsComponent() {{ static CServiceBroker b; return &b; }}
+  static CSettings* GetSettings() {{ static CSettings s; return &s; }}
+}};
+
+static int aml_get_cpufamily_id() {{ return AML_SC2; }}
+
+struct FFmpegExtraData {{
+  std::vector<uint8_t> buf;
+  size_t GetSize() const {{ return buf.size(); }}
+  const uint8_t* GetData() const {{ return buf.empty() ? nullptr : buf.data(); }}
+}};
+
+struct CDVDStreamInfo {{
+  int codec = AV_CODEC_ID_VC1;
+  uint32_t codec_tag = CODEC_TAG_WVC1;
+  int fpsrate = 24000, fpsscale = 1001;
+  bool interlaced = false;
+  bool ptsinvalid = false;
+  int codecOptions = 0;
+  FFmpegExtraData extradata;
+}};
+
+struct hdr_buf_t {{
+  uint8_t* data = nullptr;
+  int size = 0;
+  size_t cap = 0;
+  ~hdr_buf_t() {{ free(data); }}
+}};
+
+struct codec_para_t {{
+  int has_video = 1;
+}};
+
+struct am_packet_t {{
+  codec_para_t* codec = nullptr;
+  hdr_buf_t* hdr = nullptr;
+  const uint8_t* data = nullptr;
+  int data_size = 0;
+  uint64_t avpts = UINT64_0;
+  uint64_t avdts = UINT64_0;
+  int newflag = 0;
+}};
+
+struct DllLibAmCodec {{
+  std::vector<std::vector<uint8_t>> writes;
+  int codec_write(codec_para_t*, uint8_t* d, int sz) {{
+    writes.emplace_back(d, d + sz);
+    return sz;
+  }}
+}};
+
+struct am_private_t {{
+  DllLibAmCodec* m_dll = nullptr;
+  codec_para_t vcodec{{}};
+  am_packet_t am_pkt{{}};
+  hdr_buf_t hdr_buf{{}};
+  int video_format = 0;
+  int video_codec_type = 0;
+  uint32_t video_codec_tag = 0;
+  std::atomic<unsigned int> video_rate{{0}};
+  FFmpegExtraData extradata;
+}};
+
+static bool reserve_codec_header(hdr_buf_t* hdr, size_t size) {{
+  if (size > hdr->cap) {{
+    uint8_t* p = static_cast<uint8_t*>(realloc(hdr->data, size));
+    if (!p) return false;
+    hdr->data = p;
+    hdr->cap = size;
+  }}
+  return true;
+}}
+
+static std::vector<std::string> g_header_calls;
+static std::vector<uint64_t> g_written_avpts;
+static int g_write_fail_once = 0;
+
+static void dumpfile_write(am_private_t*, uint8_t*, int) {{}}
+static int write_av_packet(am_private_t* para, am_packet_t* pkt) {{
+  if (g_write_fail_once > 0) {{
+    --g_write_fail_once;
+    return PLAYER_WR_FAILED;
+  }}
+  if (pkt->newflag && pkt->data && pkt->data_size > 0) {{
+    para->m_dll->writes.emplace_back(pkt->data, pkt->data + pkt->data_size);
+    g_written_avpts.push_back(pkt->avpts);
+  }} else if (pkt->hdr && pkt->hdr->size > 0) {{
+    para->m_dll->writes.emplace_back(pkt->hdr->data, pkt->hdr->data + pkt->hdr->size);
+  }}
+  pkt->newflag = 0;
+  return PLAYER_SUCCESS;
+}}
+
+{vc1_enum}
+{vc1_parse}
+{write_hdr}
+
+static int wmv3_write_header(am_private_t* para, am_packet_t* pkt) {{
+  g_header_calls.push_back("wmv3_write_header");
+  return write_av_packet(para, pkt);
+}}
+
+{wvc1_hdr.replace('CLog::Log(LOGDEBUG, "wvc1_write_header");', 'CLog::Log(LOGDEBUG, "wvc1_write_header"); g_header_calls.push_back("wvc1_write_header");')}
+
+static int write_codec_header_vc1(am_private_t* para, am_packet_t* pkt) {{
+  int ret = PLAYER_SUCCESS;
+  if (false) {{
+{wch_vc1_branch}
+  }}
+  return ret;
+}}
+{vrate_fn}
+
+class CAMLCodec {{
+public:
+  am_private_t* am_private = nullptr;
+  DllLibAmCodec dll;
+  CDVDStreamInfo m_hints;
+  bool m_repairTimestamps = false;
+  bool m_vc1RestoreForceFrameint = false;
+  int m_vc1PrevForceFrameint = 0;
+  int m_vc1Interlace = -1;
+  uint32_t m_state = 0;
+  struct Vc1SkipSlot {{ uint64_t pts; uint64_t index; bool reordered; }};
+  std::mutex m_vc1SkipMutex;
+  std::deque<Vc1SkipSlot> m_vc1SkipSlots;
+  uint64_t m_vc1InputIndex = 0;
+  uint64_t m_vc1LastReorderIndex = UINT64_MAX;
+
+  CAMLCodec() {{
+    am_private = new am_private_t();
+    am_private->m_dll = &dll;
+  }}
+  ~CAMLCodec() {{ delete am_private; }}
+
+  void RestoreVc1ForceFrameint() noexcept;
+  void NoteVc1Input(int picture, double dts, double pts);
+
+  bool RunOpen(const CDVDStreamInfo& hints, int failStep = 0) {{
+    m_hints = hints;
+    am_private->video_format = (hints.codec == AV_CODEC_ID_VC1 || hints.codec == AV_CODEC_ID_WMV3) ? VFORMAT_VC1 : 0;
+{rate_block}
+{ff_guard_block}
+    if (failStep != 0)
+      return false;
+    forceFrameintGuard.armed = false;
+    return true;
+  }}
+
+  void RunClose() {{
+{close_restore_block}
+  }}
+
+  bool FeedAddData(uint8_t* pData, size_t iSize, double dts, double pts) {{
+{add_vc1_classify}
+    am_private->am_pkt.data = pData;
+    am_private->am_pkt.data_size = static_cast<int>(iSize);
+    am_private->am_pkt.newflag = 1;
+    am_private->am_pkt.avpts = UINT64_0;
+    am_private->am_pkt.avdts = static_cast<uint64_t>(dts);
+{add_pts_block}
+    if (write_av_packet(am_private, &am_private->am_pkt) != PLAYER_SUCCESS)
+      return false;
+{add_note_block}
+  return true;
+  }}
+}};
+
+{restore_ff}
+{note_vc1}
+
+int main() {{
+  // 1. AddData() skip-frame PTS suppression + single-slot recording + retry safety
+  {{
+    CAMLCodec c;
+    c.m_repairTimestamps = true;
+    c.m_vc1Interlace = 0;
+    g_written_avpts.clear();
+
+    uint8_t coded[] = {{0x00, 0x00, 0x01, 0x0D, 0x7A, 0x00, 0x11, 0x22}};
+    uint8_t skip[]  = {{0x00, 0x00, 0x01, 0x0D, 0xF2}};
+    assert(c.FeedAddData(coded, sizeof(coded), 1000000.0, 1000000.0));
+    g_write_fail_once = 1;
+    assert(!c.FeedAddData(skip, sizeof(skip), 1041708.0, 1041708.0));
+    assert(c.m_vc1SkipSlots.empty());
+    assert(c.FeedAddData(skip, sizeof(skip), 1041708.0, 1041708.0));
+    assert(c.m_vc1SkipSlots.size() == 1);
+    assert(c.FeedAddData(coded, sizeof(coded), 1083416.0, 1083416.0));
+    assert(g_written_avpts.size() == 3);
+    assert(g_written_avpts[0] == 1000000ULL);
+    assert(g_written_avpts[1] == UINT64_0);
+    assert(g_written_avpts[2] == 1083416ULL);
+  }}
+
+  // 2. Raw Annex-B 00 00 01 0F vs ASF-prefixed headers + Annex-E EBDUs
+  {{
+    am_private_t para;
+    DllLibAmCodec dll;
+    para.m_dll = &dll;
+    para.video_format = VFORMAT_VC1;
+    para.video_codec_type = VIDEO_DEC_FORMAT_WVC1;
+    para.video_codec_tag = CODEC_TAG_WVC1;
+    am_packet_t pkt{{}};
+    pkt.hdr = &para.hdr_buf;
+
+    para.extradata.buf = {{0x00, 0x00, 0x01, 0x0F, 0xC3, 0x1A, 0x2B}};
+    g_header_calls.clear();
+    dll.writes.clear();
+    assert(write_codec_header_vc1(&para, &pkt) == PLAYER_SUCCESS);
+    assert(g_header_calls.size() == 1 && g_header_calls[0] == "wvc1_write_header");
+    assert(dll.writes.size() == 1 && dll.writes[0] == para.extradata.buf);
+
+    para.extradata.buf = {{0x41, 0x00, 0x00, 0x01, 0x0F, 0xDB}};
+    dll.writes.clear();
+    assert(wvc1_write_header(&para, &pkt) == PLAYER_SUCCESS);
+    assert(dll.writes.size() == 1 && dll.writes[0].size() == 5 && dll.writes[0][0] == 0x00);
+
+    const uint8_t ebdus[] = {{0x0C, 0x0D, 0x0E, 0x0F, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F}};
+    reserve_codec_header(pkt.hdr, 4);
+    pkt.hdr->size = 4;
+    for (uint8_t eb : ebdus) {{
+      uint8_t frame[] = {{0x00, 0x00, 0x01, eb, 0x55}};
+      pkt.data = frame;
+      pkt.data_size = sizeof(frame);
+      dll.writes.clear();
+      assert(write_header(&para, &pkt) == PLAYER_SUCCESS);
+      assert(dll.writes.empty());
+    }}
+    uint8_t rawFrame[] = {{0xAA, 0xBB, 0xCC, 0xDD}};
+    pkt.data = rawFrame;
+    pkt.data_size = sizeof(rawFrame);
+    dll.writes.clear();
+    assert(write_header(&para, &pkt) == PLAYER_SUCCESS);
+    assert(dll.writes.size() == 1);
+  }}
+
+  // 3. force_frameint restored on normal close AND failed open
+  {{
+    g_force_frameint_exists = true;
+    g_vc1_repair_setting = true;
+    CDVDStreamInfo vc1i;
+    vc1i.codec = AV_CODEC_ID_VC1;
+    vc1i.codecOptions = CODEC_INTERLACED;
+    vc1i.fpsrate = 60000;
+    vc1i.fpsscale = 1001;
+
+    g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] = 2;
+    CAMLCodec c1;
+    assert(c1.RunOpen(vc1i, 0));
+    assert(g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] == 1);
+    c1.RunClose();
+    assert(g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] == 2);
+
+    g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] = 0;
+    CAMLCodec c2;
+    assert(!c2.RunOpen(vc1i, 1));
+    assert(g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] == 0);
+
+    g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] = 2;
+    CAMLCodec c3;
+    assert(!c3.RunOpen(vc1i, 2));
+    assert(g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] == 2);
+
+    const char* path = "/sys/module/amvdec_vc1/parameters/force_frameint";
+    for (int failStep : {{1, 0}}) {{
+      g_sysfs_int[path] = 0;
+      g_writes.clear();
+      g_errors = 0;
+      g_fail_write = 0;
+      CAMLCodec codec;
+      assert(codec.RunOpen(vc1i, failStep) == (failStep == 0));
+      if (!failStep)
+        codec.RunClose();
+      assert((g_writes == std::vector<int>{{1, 0}}));
+      assert(g_errors == 1 && !codec.m_vc1RestoreForceFrameint);
+      assert(g_sysfs_int[path] == 1);
+      g_fail_write.reset();
+    }}
+
+    // An unreadable parameter is not equivalent to an original value of zero.
+    g_sysfs_int[path] = 2;
+    g_writes.clear();
+    g_fail_read = true;
+    CAMLCodec unreadable;
+    assert(unreadable.RunOpen(vc1i));
+    assert(!unreadable.m_repairTimestamps && !unreadable.m_vc1RestoreForceFrameint);
+    unreadable.RunClose();
+    assert(g_writes.empty() && g_sysfs_int[path] == 2);
+    g_fail_read = false;
+
+    g_fail_write = 1;
+    g_errors = 0;
+    CAMLCodec unwritable;
+    assert(unwritable.RunOpen(vc1i));
+    assert(!unwritable.m_repairTimestamps && !unwritable.m_vc1RestoreForceFrameint);
+    unwritable.RunClose();
+    assert((g_writes == std::vector<int>{{1, 2}}));
+    assert(g_errors == 1 && g_sysfs_int[path] == 2);
+    g_fail_write.reset();
+  }}
+
+  // 4. CODEC_INTERLACED video_rate halving scoped strictly to VC-1/WMV3
+  {{
+    g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] = 0;
+    CDVDStreamInfo vc1;
+    vc1.codec = AV_CODEC_ID_VC1;
+    vc1.codecOptions = CODEC_INTERLACED;
+    vc1.fpsrate = 50;
+    vc1.fpsscale = 1;
+    CAMLCodec cv;
+    assert(cv.RunOpen(vc1, 0));
+    assert(cv.am_private->video_rate.load() == 3840);
+    cv.RunClose();
+
+    CDVDStreamInfo h264;
+    h264.codec = AV_CODEC_ID_H264;
+    h264.codecOptions = CODEC_INTERLACED;
+    h264.fpsrate = 60000;
+    h264.fpsscale = 1001;
+    CAMLCodec ch;
+    assert(ch.RunOpen(h264, 0));
+    assert(ch.am_private->video_rate.load() == 1602);
+    ch.RunClose();
+
+    CDVDStreamInfo mpeg2;
+    mpeg2.codec = AV_CODEC_ID_MPEG2VIDEO;
+    mpeg2.codecOptions = CODEC_INTERLACED;
+    mpeg2.fpsrate = 50;
+    mpeg2.fpsscale = 1;
+    CAMLCodec cm;
+    assert(cm.RunOpen(mpeg2, 0));
+    assert(cm.am_private->video_rate.load() == 1920);
+    cm.RunClose();
+  }}
+
+  std::cout << "PASS: VC-1 disc AddData skip-PTS, Annex-B/E headers, force_frameint close/fail restore, and rate scoping\\n";
+  return 0;
+}}
+"""
+
+
+def main():
+    src = build_source()
+    with tempfile.TemporaryDirectory(prefix='vc1-disc-input-') as tmp:
+        cpp = Path(tmp) / 'test.cpp'
+        exe = Path(tmp) / 'test'
+        cpp.write_text(src)
+        cmd = [
+            os.environ.get('CXX', 'g++'), '-std=c++17', '-Wall', '-Wextra',
+            '-Wno-unused-parameter', '-Wno-unused-variable', '-Wno-unused-function',
+            '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+            str(cpp), '-o', str(exe),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe)], check=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -2108,6 +2108,23 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         if (st->iFpsScale)
           fps = static_cast<float>(st->iFpsRate) / static_cast<float>(st->iFpsScale);
 
+        // VC-1 Advanced Profile with PULLDOWN=1 sets repeat_pict=1 in FFmpeg's
+        // parser, so r_frame_rate reports field rate (48000/1001 or 48/1) even
+        // when field_order is progressive and avg_frame_rate is not yet populated.
+        if (pStream->codecpar->codec_id == AV_CODEC_ID_VC1 &&
+            (pStream->codecpar->field_order == AV_FIELD_PROGRESSIVE ||
+             pStream->codecpar->field_order == AV_FIELD_UNKNOWN) &&
+            (!pStream->avg_frame_rate.den || !pStream->avg_frame_rate.num) &&
+            st->iFpsRate > 0 && st->iFpsScale > 0 &&
+            fps > 47.5f && fps < 48.5f)
+        {
+          if (st->iFpsRate % 2 == 0)
+            st->iFpsRate /= 2;
+          else
+            st->iFpsScale *= 2;
+          fps = static_cast<float>(st->iFpsRate) / static_cast<float>(st->iFpsScale);
+        }
+
         if (fps > 24.5f && pStream->time_base.num && pStream->time_base.den &&
             pStream->codecpar->field_order != AV_FIELD_PROGRESSIVE && pStream->codecpar->field_order != AV_FIELD_UNKNOWN)
         {
@@ -2127,7 +2144,11 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
 
           st->bInterlaced = true;
         }
-        else if (r_frame_rate.den && r_frame_rate.num && std::abs(static_cast<float>(r_frame_rate.num) / static_cast<float>(r_frame_rate.den) - 2.0f * fps) < 0.01f)
+        else if ((!(pStream->codecpar->codec_id == AV_CODEC_ID_VC1 ||
+                    pStream->codecpar->codec_id == AV_CODEC_ID_WMV3) ||
+                  (fps > 24.5f && pStream->codecpar->field_order != AV_FIELD_PROGRESSIVE)) &&
+                 r_frame_rate.den && r_frame_rate.num &&
+                 std::abs(static_cast<float>(r_frame_rate.num) / static_cast<float>(r_frame_rate.den) - 2.0f * fps) < 0.01f)
         {
           st->iFpsRate  = r_frame_rate.num;
           st->iFpsScale = r_frame_rate.den;

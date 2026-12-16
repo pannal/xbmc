@@ -672,7 +672,10 @@ static int write_header(am_private_t *para, am_packet_t *pkt)
         if (para->video_format == VFORMAT_VC1 && para->video_codec_type == VIDEO_DEC_FORMAT_WVC1) {
             if ((pkt->data) && (pkt->data_size >= 4)
               && (pkt->data[0] == 0) && (pkt->data[1] == 0)
-              && (pkt->data[2] == 1) && (pkt->data[3] == 0xd || pkt->data[3] == 0xf)) {
+              && (pkt->data[2] == 1)
+              && (pkt->data[3] == 0x0c || pkt->data[3] == 0x0d ||
+                  pkt->data[3] == 0x0e || pkt->data[3] == 0x0f ||
+                  (pkt->data[3] >= 0x1b && pkt->data[3] <= 0x1f))) {
                 return PLAYER_SUCCESS;
             }
         }
@@ -1398,12 +1401,19 @@ static int wvc1_write_header(am_private_t *para, am_packet_t *pkt)
 {
     CLog::Log(LOGDEBUG, "wvc1_write_header");
     const size_t extra = para->extradata.GetSize();
-    if (extra <= 1) // Sequence headers can arrive in-band.
+    const uint8_t* data = para->extradata.GetData();
+    // Elementary-stream containers (e.g. MPEG-TS / Blu-ray) pass the Annex-B
+    // sequence header (00 00 01 0F) directly without ASF's 1-byte binding prefix.
+    const bool hasStartCode = extra >= 4 && data[0] == 0 && data[1] == 0 &&
+                              data[2] == 1 && data[3] == 0x0f;
+    const size_t offset = hasStartCode ? 0 : 1;
+    if (extra <= offset) // Sequence headers can arrive in-band.
       return PLAYER_SUCCESS;
-    if (extra > INT_MAX || !reserve_codec_header(pkt->hdr, extra - 1))
+    const size_t copySize = extra - offset;
+    if (copySize > INT_MAX || !reserve_codec_header(pkt->hdr, copySize))
       return PLAYER_FAILED;
-    memcpy(pkt->hdr->data, para->extradata.GetData() + 1, extra - 1);
-    pkt->hdr->size = para->extradata.GetSize() - 1;
+    memcpy(pkt->hdr->data, data + offset, copySize);
+    pkt->hdr->size = copySize;
     if (1) {
         pkt->codec = &para->vcodec;
     } else {
@@ -1510,7 +1520,9 @@ static int write_codec_header(am_private_t *para, am_packet_t *pkt)
                 || (CODEC_TAG_VC_1 == para->video_codec_tag)
                 || (CODEC_TAG_WMVA == para->video_codec_tag)) {
             if (para->extradata.GetSize() > 4 && !para->extradata.GetData()[0] && !para->extradata.GetData()[1] &&
-                para->extradata.GetData()[2] == 0x01 && para->extradata.GetData()[3] == 0x0f && ((para->extradata.GetData()[4] & 0x03) == 0x03))
+                para->extradata.GetData()[2] == 0x01 && para->extradata.GetData()[3] == 0x0f &&
+                (para->extradata.GetData()[4] >> 6) != 3 &&
+                ((para->extradata.GetData()[4] & 0x03) == 0x03))
             {
                 CLog::Log(LOGDEBUG, "CODEC_TAG_WVC1 == para->video_codec_tag, using wmv3_write_header");
                 ret = wmv3_write_header(para, pkt);
@@ -2357,7 +2369,10 @@ bool CAMLCodec::OpenDecoderInternal()
   // Recalculate from source (fpsscale * 2) to avoid rounding error from
   // doubling the already-rounded field rate.  Gate on hints.interlaced to
   // avoid halving genuine progressive content (720p50, 1080p50, etc.).
-  if (hints.interlaced && am_private->video_rate <= 1920)
+  const bool isVc1Codec = (hints.codec == AV_CODEC_ID_VC1 || hints.codec == AV_CODEC_ID_WMV3);
+  if ((hints.interlaced ||
+       (isVc1Codec && (hints.codecOptions & CODEC_INTERLACED) == CODEC_INTERLACED)) &&
+      am_private->video_rate <= 1920)
   {
     CLog::Log(LOGDEBUG, "CAMLCodec::OpenDecoder video_rate exception");
     am_private->video_rate = VideoRateFromHints(hints.fpsrate, hints.fpsscale, 2);
@@ -2450,14 +2465,40 @@ bool CAMLCodec::OpenDecoderInternal()
   const bool repairWanted = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
       CSettings::SETTING_COREELEC_AMLOGIC_VC1_REPAIR_TIMESTAMPS);
 
+  struct ForceFrameintGuard
+  {
+    CAMLCodec* codec;
+    bool armed = true;
+    ~ForceFrameintGuard()
+    {
+      if (armed)
+        codec->RestoreVc1ForceFrameint();
+    }
+  } forceFrameintGuard{this};
+
   bool decoderEmitsFrames = false;
+  m_vc1RestoreForceFrameint = false;
   if (isVc1 && isInterlaced && repairWanted)
   {
     CSysfsPath forceFrameint{"/sys/module/amvdec_vc1/parameters/force_frameint"};
     if (forceFrameint.Exists())
     {
-      forceFrameint.Set(1);
-      decoderEmitsFrames = true;
+      // Leave field output alone if we cannot restore the original value.
+      if (const auto previous = forceFrameint.Get<int>())
+      {
+        m_vc1PrevForceFrameint = *previous;
+        m_vc1RestoreForceFrameint = true;
+        try
+        {
+          forceFrameint.Set(1);
+          decoderEmitsFrames = true;
+        }
+        catch (const std::exception& e)
+        {
+          CLog::Log(LOGERROR, "CAMLCodec::OpenDecoder - cannot set force_frameint: {}", e.what());
+          RestoreVc1ForceFrameint();
+        }
+      }
     }
     else
     {
@@ -2813,12 +2854,12 @@ bool CAMLCodec::OpenDecoderInternal()
 
   CSysfsPath("/sys/class/video/freerun_mode", 1);
 
+  forceFrameintGuard.armed = false;
   m_opened = true;
   // vcodec is open, update speed if it was
   // changed before VideoPlayer called OpenDecoder.
   SetSpeedInternal(m_speed);
   SetPollDevice(am_private->vcodec.cntl_handle);
-
   {
     std::lock_guard<std::mutex> lock(m_presentationMutex);
     ++m_presentationGeneration;
@@ -2910,6 +2951,7 @@ void CAMLCodec::CloseDecoderInternal()
   // Reset VC1 deinterlace workaround
   if (am_private->video_format == VFORMAT_VC1 && aml_get_cpufamily_id() <= AML_SC2)
     CSysfsPath("/sys/class/deinterlace/di0/debug", "di_debug_flag0x0");
+  RestoreVc1ForceFrameint();
 
   am_packet_release(&am_private->am_pkt);
   am_private->extradata = {};
@@ -3204,7 +3246,8 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
     am_private->am_pkt.avduration = 0;
 
     // handle pts
-    if (m_hints.ptsinvalid || pts == DVD_NOPTS_VALUE)
+    if (m_hints.ptsinvalid || pts == DVD_NOPTS_VALUE ||
+        (m_repairTimestamps && vc1Picture == Vc1Picture::SKIPPED && (m_state & STATE_HASPTS) != 0))
       am_private->am_pkt.avpts = UINT64_0;
     else
     {
@@ -3525,6 +3568,24 @@ void CAMLCodec::ClearVc1SkipSlots()
   m_vc1SkipSlots.clear();
   m_vc1InputIndex = 0;
   m_vc1LastReorderIndex = UINT64_MAX;
+}
+
+void CAMLCodec::RestoreVc1ForceFrameint() noexcept
+{
+  if (!m_vc1RestoreForceFrameint)
+    return;
+
+  // Called from the open rollback guard as well as normal close.
+  m_vc1RestoreForceFrameint = false;
+  try
+  {
+    CSysfsPath("/sys/module/amvdec_vc1/parameters/force_frameint", m_vc1PrevForceFrameint);
+  }
+  catch (const std::exception& e)
+  {
+    CLog::Log(LOGERROR, "CAMLCodec - failed to restore force_frameint to {}: {}",
+              m_vc1PrevForceFrameint, e.what());
+  }
 }
 
 // Called once per VC-1 packet the decoder accepted, in decode order.
