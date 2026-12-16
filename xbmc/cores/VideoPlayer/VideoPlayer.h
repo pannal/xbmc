@@ -569,6 +569,7 @@ protected:
   void CheckStreamChanges(CCurrentStream& current, CDemuxStream* stream);
 
   bool OpenInputStream();
+  void ConfigureQueueReadAhead();
   bool OpenDemuxStream();
   void CloseDemuxer();
   void OpenDefaultStreams(bool reset = true);
@@ -783,7 +784,7 @@ protected:
   bool m_bdVideoReuse{false};
   double m_messageQueueTimeSize{0.0};
   bool m_menuDomainLowLatency{false};
-  bool m_discTimeBound{false};
+  bool m_inputTimeBound{false};
   bool m_boundaryStartWait{false};
   XbmcThreads::EndTime<> m_boundaryStartTimer;
   bool m_menuDomainClampPending{false};

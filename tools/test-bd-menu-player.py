@@ -213,7 +213,7 @@ struct CVideoPlayer {
   ProcessInfo info; ProcessInfo* m_processInfo=&info;
   Messenger m_messenger; RenderManager m_renderManager;
   double m_messageQueueTimeSize=16,m_menuDomainRampCap=0;
-  bool m_menuDomainLowLatency=false,m_menuDomainClampPending=false,m_discTimeBound=false;
+  bool m_menuDomainLowLatency=false,m_menuDomainClampPending=false,m_inputTimeBound=false;
   bool m_displayLost=false;
   bool m_boundaryStartWait=false; XbmcThreads::EndTime<> m_boundaryStartTimer;
   bool m_menuDomainSegment=false,m_menuDomainFillPending=false;
@@ -363,7 +363,7 @@ int main() {
   }
   // Leaving the menu domain on a disc restores the disc's own time bound, not data-only.
   { CVideoPlayer p;auto bd=std::make_shared<CDVDInputStreamBluray>();p.m_pInputStream=bd;
-    p.m_discTimeBound=true;p.video.queue=1.2;p.UpdateMenuDomainQueueDepth(true);
+    p.m_inputTimeBound=true;p.video.queue=1.2;p.UpdateMenuDomainQueueDepth(true);
     assert(p.m_menuDomainLowLatency && p.video.limit==1 && p.video.timeBound);
     bd->domain=false;p.UpdateMenuDomainQueueDepth(false);
     assert(!p.m_menuDomainLowLatency && p.video.limit==16 && p.video.timeBound && p.audio.timeBound);

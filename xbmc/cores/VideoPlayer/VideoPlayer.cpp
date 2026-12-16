@@ -21,6 +21,7 @@
 #include "DVDInputStreams/DVDInputStreamBluray.h"
 #endif
 #include "DVDInputStreams/DVDInputStreamNavigator.h"
+#include "DVDInputStreams/InputStreamAddon.h"
 #include "DVDInputStreams/InputStreamPVRBase.h"
 #include "DVDMessage.h"
 #include "FileItem.h"
@@ -1125,6 +1126,37 @@ void CVideoPlayer::OnStartup()
   UTILS::FONT::ClearTemporaryFonts();
 }
 
+void CVideoPlayer::ConfigureQueueReadAhead()
+{
+  // Disc navigation follows the demux position. Reading minutes ahead can
+  // advance the disc VM to the next playlist before the intro finishes.
+  const bool disc = m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) ||
+                    m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD);
+
+  // Adaptive quality changes queue behind the old representation's packets.
+  // Check the opened demuxer, including automatically selected add-ons.
+  // SABR is a streaming protocol. InputStream Adaptive also opens local files.
+  bool adaptive = false;
+  if (auto* addon = dynamic_cast<CInputStreamAddon*>(m_pInputStream.get());
+      addon && addon->GetIDemux())
+  {
+    const auto id = addon->ID();
+    adaptive = id == "inputstream.sabr" ||
+               (id == "inputstream.adaptive" && URIUtils::IsInternetStream(addon->GetURL()));
+  }
+
+  m_inputTimeBound = disc || adaptive;
+  m_VideoPlayerAudio->SetMaxTimeSize(m_messageQueueTimeSize, m_inputTimeBound);
+  m_VideoPlayerVideo->SetMaxTimeSize(m_messageQueueTimeSize, m_inputTimeBound);
+  const char* policy = "data bound";
+  if (disc)
+    policy = "time and data bound (disc)";
+  else if (adaptive)
+    policy = "time and data bound (adaptive)";
+  CLog::Log(LOGDEBUG, "CVideoPlayer::OpenInputStream - queue read-ahead {:.0f}s, {}",
+            m_messageQueueTimeSize, policy);
+}
+
 bool CVideoPlayer::OpenInputStream()
 {
   if (m_pInputStream.use_count() > 1)
@@ -1166,18 +1198,8 @@ bool CVideoPlayer::OpenInputStream()
     }
   }
 
-  // Disc navigation advances with the demux position, not with what is on
-  // screen. With data-only fullness a low-bitrate disc title queues minutes
-  // ahead, so the disc VM reaches end-of-playlist and jumps on (TNG S1D1: a
-  // 2:39 intro cut after ~40s, its menu drawn early). Bound disc read-ahead
-  // in time as well; other inputs keep data-only fullness.
   m_boundaryStartWait = false;
-  m_discTimeBound = m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) ||
-                    m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD);
-  m_VideoPlayerAudio->SetMaxTimeSize(m_messageQueueTimeSize, m_discTimeBound);
-  m_VideoPlayerVideo->SetMaxTimeSize(m_messageQueueTimeSize, m_discTimeBound);
-  CLog::Log(LOGDEBUG, "CVideoPlayer::OpenInputStream - queue read-ahead {:.0f}s, {}",
-            m_messageQueueTimeSize, m_discTimeBound ? "time and data bound (disc)" : "data bound");
+  ConfigureQueueReadAhead();
 
   // find any available external subtitles for non dvd files
   if (!m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) &&
@@ -1736,8 +1758,8 @@ void CVideoPlayer::UpdateMenuDomainQueueDepth(bool segmentOpen)
       return;
 
     m_menuDomainLowLatency = false;
-    m_VideoPlayerAudio->SetMaxTimeSize(m_messageQueueTimeSize, m_discTimeBound);
-    m_VideoPlayerVideo->SetMaxTimeSize(m_messageQueueTimeSize, m_discTimeBound);
+    m_VideoPlayerAudio->SetMaxTimeSize(m_messageQueueTimeSize, m_inputTimeBound);
+    m_VideoPlayerVideo->SetMaxTimeSize(m_messageQueueTimeSize, m_inputTimeBound);
     CLog::Log(LOGDEBUG, "menudomain: leaving low-latency mode, queue read-ahead {:.1f}s",
               m_messageQueueTimeSize);
     return;
@@ -1809,8 +1831,8 @@ void CVideoPlayer::UpdateMenuDomainQueueDepth(bool segmentOpen)
     m_menuDomainLowLatency = false;
     m_menuDomainRampCap = 0.0;
     m_menuDomainStarveStart = {};
-    m_VideoPlayerAudio->SetMaxTimeSize(m_messageQueueTimeSize, m_discTimeBound);
-    m_VideoPlayerVideo->SetMaxTimeSize(m_messageQueueTimeSize, m_discTimeBound);
+    m_VideoPlayerAudio->SetMaxTimeSize(m_messageQueueTimeSize, m_inputTimeBound);
+    m_VideoPlayerVideo->SetMaxTimeSize(m_messageQueueTimeSize, m_inputTimeBound);
     CLog::Log(
         LOGDEBUG,
         "menudomain: starvation release, queue read-ahead {:.1f}s until the next menu segment",
@@ -1874,8 +1896,8 @@ void CVideoPlayer::Prepare()
   if (m_menuDomainLowLatency)
   {
     m_menuDomainLowLatency = false;
-    m_VideoPlayerAudio->SetMaxTimeSize(m_messageQueueTimeSize, m_discTimeBound);
-    m_VideoPlayerVideo->SetMaxTimeSize(m_messageQueueTimeSize, m_discTimeBound);
+    m_VideoPlayerAudio->SetMaxTimeSize(m_messageQueueTimeSize, m_inputTimeBound);
+    m_VideoPlayerVideo->SetMaxTimeSize(m_messageQueueTimeSize, m_inputTimeBound);
   }
   m_bdAudioReuse = false;
   m_bdVideoReuse = false;
