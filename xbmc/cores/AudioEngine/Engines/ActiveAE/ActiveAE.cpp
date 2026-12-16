@@ -1843,7 +1843,7 @@ bool CActiveAE::RunResumeEpoch()
   if (pad > 0.0 && (!raw || duration >= 1.0) &&
       (!m_resumePadBuffers || !CompareFormat(m_resumePadFormat, padFormat) ||
        m_resumePadFormat.m_frames != padFormat.m_frames ||
-       m_resumePadFormat.m_streamInfo.GetDuration() != duration))
+       (raw && m_resumePadFormat.m_streamInfo.GetDuration() != duration)))
   {
     if (m_resumePadBuffers)
       m_discardBufferPools.push_back(std::move(m_resumePadBuffers));

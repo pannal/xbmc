@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the production resume epoch: one re-anchor of preserved pause audio.
 
-SResumeStream, RunResumeEpoch and the preservation release/abandon/flush helpers
-are production code. Clock, delay stats, buffer pools and sink ports are controlled
-host boundaries; delay is a fixed sample (no elapsed-time correction). This checks
-padding units, FIFO order and fallbacks, not receiver lock or live sink delay.
+The resume and preservation methods, format comparison and packet duration
+calculation come from production. The harness controls the clock, delay stats,
+buffer pools and sink ports. It checks padding units, pool reuse, FIFO order
+and fallbacks using a fixed delay sample.
 """
 import argparse
 import importlib.util
@@ -21,7 +21,12 @@ AE = ROOT / "xbmc/cores/AudioEngine/Engines/ActiveAE"
 
 
 def harness(engine):
+    utils = AE.parents[1] / "Utils"
+    stream_info = paused.block((utils / "AEStreamInfo.h").read_text(), "class CAEStreamInfo\n")
+    duration = paused.block((utils / "AEStreamInfo.cpp").read_text(),
+                            "double CAEStreamInfo::GetDuration() const")
     methods = "\n".join(paused.block(engine, marker) for marker in (
+        "bool CActiveAE::CompareFormat(",
         "void CActiveAE::ReleasePausedSinkSamples(", "void CActiveAE::AbandonPausePreservation(",
         "void CActiveAE::SendPausedSinkSamples(", "bool CActiveAE::RunResumeEpoch(",
         "void CActiveAE::SResumeStream(", "bool CActiveAE::FlushEngine("))
@@ -31,7 +36,8 @@ def harness(engine):
             engine[start:end] + "        default:\n          return;\n  }\n}\n")
     reason = paused.block((AE.parents[1] / "Interfaces/AEStream.h").read_text(),
                           "enum class AEStreamResume")
-    return PREFIX.replace("@REASON@", reason) + methods + gain + TESTS
+    prefix = PREFIX.replace("@STREAM_INFO@", stream_info + ";\n" + duration)
+    return prefix.replace("@REASON@", reason) + methods + gain + TESTS
 
 
 PREFIX = r'''
@@ -39,6 +45,7 @@ PREFIX = r'''
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <iostream>
@@ -55,16 +62,18 @@ template<class T = void> struct EndTime {
 };
 }
 constexpr int LOGERROR = 1, LOGINFO = 2;
-struct CLog {template<class... T> static void Log(int, T...) {}};
-struct CAESyncInfo {enum AESyncState {SYNC_START, SYNC_INSYNC};};
-struct CAEStreamInfo {
-  enum {STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
-  int m_type = STREAM_TYPE_AC3;
-  double GetDuration() const {return 32;}
+struct CLog {
+  static inline int errors = 0;
+  template<class... T> static void Log(int level, T...) {
+    if (level == LOGERROR) ++errors;
+  }
 };
+struct CAESyncInfo {enum AESyncState {SYNC_START, SYNC_INSYNC};};
+@STREAM_INFO@
 enum AEDataFormat {AE_FMT_S16NE, AE_FMT_RAW};
 struct AEAudioFormat {
   AEDataFormat m_dataFormat = AE_FMT_S16NE;
+  int m_channelLayout = 2;
   unsigned int m_sampleRate = 48000, m_frames = 1024;
   CAEStreamInfo m_streamInfo;
 };
@@ -192,9 +201,7 @@ struct CActiveAE {
     m_silenceBuffers = std::make_unique<CActiveAEBufferPool>(m_sinkFormat);
     m_silenceBuffers->Create(0);
   }
-  bool CompareFormat(const AEAudioFormat& a, const AEAudioFormat& b) {
-    return a.m_dataFormat == b.m_dataFormat && a.m_sampleRate == b.m_sampleRate;
-  }
+  bool CompareFormat(const AEAudioFormat& lhs, const AEAudioFormat& rhs);
   void ReleasePausedSinkSamples();
   void AbandonPausePreservation();
   void SendPausedSinkSamples();
@@ -215,7 +222,11 @@ struct Fixture {
     engine.m_streams.push_back(&stream);
     if (pcm) engine.m_mode = CActiveAE::MODE_PCM;
     // IEC passthrough: the sink reports its PCM carrier format with 61440-frame packets.
-    else engine.m_sinkFormat.m_frames = 61440;
+    else {
+      engine.m_sinkFormat.m_frames = 61440;
+      engine.m_sinkFormat.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+      engine.m_sinkFormat.m_streamInfo.m_sampleRate = 48000;
+    }
   }
   CSampleBuffer* make(int frames) {
     owned.push_back(std::make_unique<CSampleBuffer>());
@@ -313,6 +324,54 @@ int main() {
     assert(padded == frames && f.engine.m_stats.added == frames);
     assert(a->returns == 0 && b->returns == 0 && f.engine.sinkBuffers.m_inputSamples.empty());
   }
+  // Two PCM resumes with the same format must reuse the pool without querying
+  // a compressed packet duration. A different frame capacity still needs a new pool.
+  {
+    Fixture f(true);
+    auto* packet = f.add(1150);
+    auto& e = f.engine;
+    for (int i = 0; i < 3; ++i) {
+      f.stream.m_paused = true;
+      if (i == 2) e.m_sinkFormat.m_frames = 512;
+      auto* held = f.hold(480);
+      auto& sent = e.m_sink.m_dataPort.sent;
+      sent.clear();
+      f.open();
+      assert(e.RunResumeEpoch());
+      assert(CLog::errors == 0);
+      assert(e.m_discardBufferPools.size() == (i == 2 ? 1u : 0u));
+      assert(!sent.empty() && sent.back() == held);
+      int padded = 0;
+      for (size_t j = 0; j + 1 < sent.size(); ++j) {
+        assert(sent[j]->pkt->max_nb_samples == static_cast<int>(e.m_sinkFormat.m_frames));
+        padded += sent[j]->pkt->nb_samples;
+      }
+      assert(padded == 2400);
+      assert(e.m_stats.added == (i + 1) * 2400);
+      assert(packet->timestamp == 1150 && f.stream.clock.value == 1000);
+      assert(!e.m_resumeEpoch && f.stream.m_syncState == CAESyncInfo::SYNC_INSYNC);
+    }
+  }
+  // DTS-HD MA packet duration can change even when the carrier format stays the same.
+  {
+    Fixture f(false);
+    auto& e = f.engine;
+    auto& info = e.m_sinkFormat.m_streamInfo;
+    info.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
+    info.m_dtsPeriod = 8192;
+    f.add(1164);  // 64 ms of padding
+    f.open();
+    assert(e.RunResumeEpoch());
+    assert(e.sinkBuffers.m_inputSamples.size() == 6);
+    e.sinkBuffers.m_inputSamples.clear();
+    f.stream.m_paused = true;
+    info.m_dtsPeriod = 16384;
+    f.open();
+    assert(e.RunResumeEpoch());
+    assert(e.m_discardBufferPools.size() == 1);
+    assert(e.sinkBuffers.m_inputSamples.size() == 3 && e.m_stats.added == 9);
+    assert(e.m_resumePadFormat.m_streamInfo.m_dtsPeriod == info.m_dtsPeriod);
+  }
   // Outside the window, or with a stale sink delay: flush and reacquire, never pad.
   for (bool pcm : {false, true}) for (int which = 0; which < 3; which++) {
     Fixture f(pcm);
@@ -379,8 +438,8 @@ int main() {
     assert(f.engine.m_sink.m_controlPort.volumes == (which == 2 ? 1 : 0));
   }
   std::cout << "PASS production resume epoch: RAW bursts, leading untimed and partial bursts, "
-               "PCM pad/FIFO, leading untimed PCM, window/stale fallbacks, timed-audio wait and "
-               "gain changes while preserved\n";
+               "PCM pad/FIFO, pool reuse and resizing, leading untimed PCM, window/stale fallbacks, "
+               "timed-audio wait and gain changes while preserved\n";
 }
 '''
 
@@ -408,6 +467,11 @@ def main():
              "        break;\n      buf->pkt->nb_samples = 0;"),
             ("raw-pad-in-carrier-format",
              "  if (raw)\n    padFormat.m_dataFormat = AE_FMT_RAW;\n", ""),
+            ("pcm-queries-packet-duration",
+             "raw && m_resumePadFormat.m_streamInfo.GetDuration() != duration",
+             "m_resumePadFormat.m_streamInfo.GetDuration() != duration"),
+            ("raw-ignores-duration-change",
+             "raw && m_resumePadFormat.m_streamInfo.GetDuration() != duration", "false"),
             ("mute-keeps-stale-gain", "if (m_mode == MODE_PCM && muted != m_muted)", "if (false)"),
             ("volume-keeps-stale-gain",
              "if (m_mode == MODE_PCM && !m_sinkHasVolume && volume != m_volume)", "if (false)"),
