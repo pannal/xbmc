@@ -7,6 +7,7 @@ This is a host decision/continuation test, not full VideoPlayer or target proof.
 """
 import importlib.util
 import os
+import runpy
 from pathlib import Path
 import tempfile
 
@@ -307,48 +308,89 @@ int main() {
 }
 '''
 os.environ.setdefault('ASAN_OPTIONS', 'detect_leaks=0')
+# Combine the real input policy, queue and AcceptsData with the parent's
+# watchdog. Display callbacks run between samples, as they do when Process
+# skips HandlePlaySpeed for the entire duration of an HDMI mode change.
+adaptive = runpy.run_path(str(ROOT / 'tools/test-adaptive-read-ahead.py'))
+queue = adaptive['harness']().split('int main()')[0]
+queue = queue.replace('PLAYER_ABORT, PLAYER_SEEK,', 'PLAYER_DISPLAY_RESET, PLAYER_ABORT, PLAYER_SEEK,')
 guard_start = parent.index('  // Do not count intentional holds')
 wedge_guard = parent[guard_start:parent.index('  if (m_caching == CACHESTATE_DONE)', guard_start)]
 wedge = f.block(parent, '      // Video feed/drain WEDGE recovery.')
+header = (ROOT / 'xbmc/cores/VideoPlayer/VideoPlayer.h').read_text()
+fields = header[header.index('  std::atomic<unsigned int> m_displayResetGeneration'):
+                header.index('  // HandlePlaySpeed: bounded wait')]
 wedge_source = r'''
-#include <cassert>
-#include <chrono>
-#include <memory>
-using namespace std::chrono_literals;
-constexpr int DVD_PLAYSPEED_NORMAL=1000,CACHESTATE_DONE=0,LOGWARNING=1;
-constexpr double DVD_NOPTS_VALUE=-1,DVD_TIME_BASE=1000000;
 struct FakeClock {
   static inline std::chrono::steady_clock::time_point now{};
   static auto Now() {return now;}
+  bool paused=false;
+  bool IsPaused() const {return paused;}
+  void Pause(bool value) {paused=value;}
 };
-struct CLog {template<class... T> static void Log(T&&...) {}};
 struct IDVDStreamPlayer {static constexpr int SYNC_INSYNC=1;};
-struct CDVDMsgPlayerSeek {struct CMode {int time=0;bool backward=false,accurate=false,sync=false;};explicit CDVDMsgPlayerSeek(CMode) {}};
 struct Watchdog {
-  struct {bool paused=false;bool IsPaused() const {return paused;}} m_clock;
+  CVideoPlayer player;
+  CDVDMessageQueue& q=player.video;
+  bool& m_inputTimeBound=player.m_inputTimeBound;
+  FakeClock m_clock;
   int m_playSpeed=DVD_PLAYSPEED_NORMAL,m_caching=CACHESTATE_DONE;
   bool tolerateStall=false;
-  double m_videoWedgePts=DVD_NOPTS_VALUE;
-  std::chrono::steady_clock::time_point m_videoWedgeStart{};
-  struct {int id=1,syncState=1;bool inited=true;} m_CurrentVideo;
-  struct Video {bool AcceptsData() const {return false;}} video;
+  std::atomic<bool> m_displayLost{false};
+@FIELDS@
+  struct {int id=1,syncState=1;bool inited=true;unsigned int packets=0;} m_CurrentVideo;
+  struct Video : CVideoPlayerVideo {
+    void SendMessage(std::shared_ptr<CDVDMsg>, int) {}
+  } video{{q}};
   Video* m_VideoPlayerVideo=&video;
-  struct {double GetFramePts() const {return 1000000;}} m_renderManager;
-  struct {void Put(std::shared_ptr<CDVDMsgPlayerSeek>) {}} m_messenger;
-  int resets=0;
-  int GetUpdatedTime() const {return 1000;}
-  template<class F> void FlushBuffers(double,bool,bool,F,bool) {++resets;}
-  void Tick() {
-    {
-@GUARD@
+  Video* m_VideoPlayerAudio=&video;
+  struct {double pts=39033000;double GetFramePts() const {return pts;}} m_renderManager;
+  struct {
+    int seeks=0;
+    void Put(std::shared_ptr<CDVDMsgPlayerSeek> seek) {
+      assert(seek->GetTime()==39926 && !seek->GetBackward());
+      assert(seek->GetAccurate() && seek->GetSync());
+      ++seeks;
     }
-    if (m_caching == CACHESTATE_DONE && m_playSpeed == DVD_PLAYSPEED_NORMAL &&
-        !tolerateStall) { @WEDGE@ }
+  } m_messenger;
+  int resets=0;
+  int GetUpdatedTime() const {return 39926;}
+  template<class F> void FlushBuffers(double pts,bool accurate,bool sync,F complete,bool preserve) {
+    assert(pts==DVD_NOPTS_VALUE && accurate && sync && preserve);
+    ++resets;
+    complete();
+  }
+  explicit Watchdog(const char* addon="inputstream.sabr") {
+    FakeClock::now={};
+    if(addon)
+      player.m_pInputStream=std::make_shared<CInputStreamAddon>(addon,true);
+    else
+      player.m_pInputStream=std::make_shared<CDVDInputStream>(DVDSTREAM_TYPE_FILE);
+    player.ConfigureQueueReadAhead();
+    q.Init();
+    q.SetMaxDataSize(256*1024*1024);
+    for(int i=0;i<=16;++i)Feed(39.033+i);
+  }
+  ~Watchdog(){q.End();}
+  void Feed(double t) {
+    assert(q.Put(packet(t,500000))==MSGQ_OK);
+    ++m_CurrentVideo.packets;
+  }
+  @LOST@
+  @RESET@
+  void Tick() {
+@GUARD@
+  @WEDGE@
+  }
+  void ExpectRecovery() {
+    FakeClock::now+=2s;Tick();assert(resets==0);
+    FakeClock::now+=1ms;Tick();assert(resets==1 && m_messenger.seeks==1);
+    Tick();assert(resets==1);
   }
 };
 int main() {
   for(int hold=0;hold<4;++hold) {
-    FakeClock::now={};Watchdog w;w.Tick();
+    Watchdog w;w.Tick();
     FakeClock::now+=1s;
     if(hold==0)w.m_playSpeed=0;
     if(hold==1)w.m_clock.paused=true;
@@ -358,16 +400,57 @@ int main() {
     w.m_playSpeed=DVD_PLAYSPEED_NORMAL;w.m_clock.paused=false;
     w.m_caching=CACHESTATE_DONE;w.tolerateStall=false;w.Tick();
     assert(w.resets==0);
-    FakeClock::now+=2s;w.Tick();assert(w.resets==0);
-    FakeClock::now+=1ms;w.Tick();assert(w.resets==1);
+    w.ExpectRecovery();
+  }
+  // Both RC2 incidents fired 5 ms after display reset. No intervening
+  // watchdog sample saw the paused clock or lost display.
+  for(auto duration:{2508ms,2510ms}) {
+    Watchdog w;
+    assert(!w.video.AcceptsData() && w.q.GetLevel(true)==3);
+    w.Tick();
+    w.OnLostDisplay();
+    FakeClock::now+=duration;
+    w.OnResetDisplay();
+    FakeClock::now+=5ms;w.Tick();assert(w.resets==0);
+    w.ExpectRecovery(); // genuine deadlock after a switch, time limit only
+  }
+  {
+    Watchdog w("inputstream.adaptive");
+    w.Tick();
+    FakeClock::now+=3s;
+    pop(w.q);w.Feed(56.033);assert(!w.video.AcceptsData());
+    w.Tick();assert(w.resets==0); // refilled between samples
+    FakeClock::now+=3s;w.m_renderManager.pts+=16667;w.Tick();assert(w.resets==0);
+    FakeClock::now+=3s;pop(w.q);w.Tick();assert(w.resets==0);
+    FakeClock::now+=3s;w.Feed(57.033);w.Tick();assert(w.resets==0);
+    w.ExpectRecovery();
+  }
+  {
+    Watchdog w(nullptr); // file remains byte-limited
+    w.Tick();FakeClock::now+=3s;w.Tick();assert(w.resets==0 && w.video.AcceptsData());
+    w.q.Put(packet(56,w.q.GetMaxDataSize()-w.q.GetDataSize()));
+    assert(!w.video.AcceptsData());w.Tick();assert(w.resets==0);
+    w.ExpectRecovery();
   }
 }
-'''.replace('@GUARD@', wedge_guard).replace('@WEDGE@', wedge)
-wedge_source = wedge_source.replace('std::chrono::steady_clock::now()', 'FakeClock::Now()')
+'''
+for marker, body in (
+    ('@FIELDS@', fields), ('@GUARD@', wedge_guard), ('@WEDGE@', wedge),
+    ('@LOST@', f.block(parent, 'void CVideoPlayer::OnLostDisplay()').replace('CVideoPlayer::', '')),
+    ('@RESET@', f.block(parent, 'void CVideoPlayer::OnResetDisplay()').replace('CVideoPlayer::', '')),
+):
+    wedge_source = wedge_source.replace(marker, body)
+wedge_source = queue + wedge_source.replace('std::chrono::steady_clock::now()', 'FakeClock::Now()')
 with tempfile.TemporaryDirectory(prefix='video-timeout-recovery-') as tmp:
-    f.run(wedge_source, Path(tmp), 'pause-output-watchdog')
-    f.run(wedge_source.replace(wedge_guard, '', 1), Path(tmp),
-          'count-paused-time-as-wedge', expect_failure=True)
+    f.run(wedge_source, Path(tmp), 'video-output-watchdog')
+    for label, old, new in (
+        ('count-paused-time-as-wedge', 'if (!watchVideoOutput)', 'if (false)'),
+        ('count-display-loss-as-wedge', '++m_displayResetGeneration;', ''),
+        ('ignore-feed-progress', 'm_CurrentVideo.packets != m_videoWedgePackets', 'false'),
+        ('miss-time-bound-deadlock', '!m_VideoPlayerVideo->AcceptsData()', 'q.GetLevel(true)==100'),
+    ):
+        assert old in wedge_source, label
+        f.run(wedge_source.replace(old, new, 1), Path(tmp), label, expect_failure=True)
     f.run(source, Path(tmp), 'video-timeout-recovery')
     # Each mutant removes a specific safety/lifecycle side effect.
     for label, old, new in (

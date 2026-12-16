@@ -756,8 +756,11 @@ protected:
   double m_videoRecoveryStartPts{DVD_NOPTS_VALUE};
   double m_videoRecoveryStartTime{DVD_NOPTS_VALUE};
 
-  // Video feed/drain wedge recovery (see HandlePlaySpeed): the render pts last
-  // seen while the video input byte-buffer was full, and when it froze.
+  // Display callbacks can run entirely between two HandlePlaySpeed samples.
+  // Only the player thread owns the watchdog's observations and timer.
+  std::atomic<unsigned int> m_displayResetGeneration{0};
+  unsigned int m_videoWedgeDisplayGeneration{0};
+  unsigned int m_videoWedgePackets{0};
   double m_videoWedgePts = DVD_NOPTS_VALUE;
   std::chrono::steady_clock::time_point m_videoWedgeStart;
 

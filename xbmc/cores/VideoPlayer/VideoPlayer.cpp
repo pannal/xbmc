@@ -3370,8 +3370,9 @@ void CVideoPlayer::HandlePlaySpeed()
   }
 
   // Do not count intentional holds toward the playing-output watchdog.
-  if (m_clock.IsPaused() || m_playSpeed != DVD_PLAYSPEED_NORMAL ||
-      m_caching != CACHESTATE_DONE || tolerateStall)
+  const bool watchVideoOutput = !m_clock.IsPaused() && m_playSpeed == DVD_PLAYSPEED_NORMAL &&
+                                m_caching == CACHESTATE_DONE && !tolerateStall;
+  if (!watchVideoOutput)
     m_videoWedgePts = DVD_NOPTS_VALUE;
 
   if (m_caching == CACHESTATE_DONE)
@@ -3453,20 +3454,10 @@ void CVideoPlayer::HandlePlaySpeed()
         }
       }
 
-      // Video feed/drain WEDGE recovery. Distinct from the IsStalled()/buffering
-      // cases above (those have an EMPTY input queue): here the decoder INPUT is
-      // saturated (byte buffer full, !AcceptsData) yet no decoded frame has
-      // reached the screen for a while (render pts frozen) while we are playing.
-      // That is the Amlogic single-thread feed/drain deadlock -- VideoPlayerVideo
-      // is spun inside AddData on codec_write EAGAIN so it never drains
-      // GetPicture; audio and the clock run on. GetFramePts() is the right probe:
-      // it is written only by the render present path, so it freezes exactly when
-      // the pipeline wedges and is not owned by the stuck decode thread. Recover
-      // with the same accurate+sync reseek the audio-stall path uses --
-      // FlushBuffers Abort()s the codec, which trips m_abort and breaks AddData's
-      // spin so the flush completes (this is how a manual seek already recovers
-      // it), giving a clean A/V resync instead of the codec's own loop==100
-      // video-only reset (which leaves audio ahead -> a 2-10x catch-up).
+      // Video feed/drain WEDGE recovery. Amlogic can get stuck retrying
+      // codec_write in AddData and never drain GetPicture. An accurate
+      // reseek aborts that write and resynchronizes both streams.
+      if (watchVideoOutput)
       {
         const double rpts = m_renderManager.GetFramePts();
         const bool saturated =
@@ -3474,14 +3465,23 @@ void CVideoPlayer::HandlePlaySpeed()
             m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
             !m_VideoPlayerVideo->AcceptsData();
 
-        if (!saturated || rpts == DVD_NOPTS_VALUE || rpts != m_videoWedgePts)
+        // A time-limited queue can refill between samples. New packets
+        // prove the feed progressed even if both samples report full.
+        // A real deadlock can still fill only the time limit.
+        const auto now = std::chrono::steady_clock::now();
+        const bool displayLost = m_displayLost;
+        const unsigned int displayGeneration = m_displayResetGeneration;
+        if (!saturated || rpts == DVD_NOPTS_VALUE || displayLost)
+          m_videoWedgePts = DVD_NOPTS_VALUE;
+        else if (rpts != m_videoWedgePts || displayGeneration != m_videoWedgeDisplayGeneration ||
+                 (m_inputTimeBound && m_CurrentVideo.packets != m_videoWedgePackets))
         {
-          // output advancing, not rendering yet, or input not saturated: re-arm
           m_videoWedgePts = rpts;
-          m_videoWedgeStart = std::chrono::steady_clock::now();
+          m_videoWedgeDisplayGeneration = displayGeneration;
+          m_videoWedgePackets = m_CurrentVideo.packets;
+          m_videoWedgeStart = now;
         }
-        else if (std::chrono::steady_clock::now() - m_videoWedgeStart >
-                 std::chrono::milliseconds(2000))
+        else if (now - m_videoWedgeStart > std::chrono::milliseconds(2000))
         {
           CLog::Log(LOGWARNING,
                     "CVideoPlayer::HandlePlaySpeed - video output wedged (input "
@@ -8093,6 +8093,9 @@ void CVideoPlayer::OnResetDisplay()
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
   m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
   m_clock.Pause(false);
+  // Process skips HandlePlaySpeed while the display is lost. Invalidate
+  // the pre-switch sample before letting the player observe the reset.
+  ++m_displayResetGeneration;
   m_displayLost = false;
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
 }
