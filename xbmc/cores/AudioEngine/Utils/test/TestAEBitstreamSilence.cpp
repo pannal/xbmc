@@ -217,6 +217,43 @@ TEST(TestAEBitstreamSilence, DtsHdMaSilenceKeepsTheLosslessExtension)
   EXPECT_EQ(silentCore, out);
 }
 
+TEST(TestAEBitstreamSilence, DtsXHeightChannelsAreSilenced)
+{
+  // The DTS:X tail after the 7.1 bed carries four height channels. Copying it would
+  // repeat their audio on every pause packet, so their segment data must be rewritten.
+  const auto core = DtsCoreFrame();
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(Silence(CORE, core, silentCore));
+  auto expected = silentCore;
+  expected.insert(expected.end(), SilentDtsXExss.begin(), SilentDtsXExss.end());
+
+  const unsigned int tailStart = 132, heightData = tailStart + 42;
+  ASSERT_EQ(0x02000850u, static_cast<unsigned int>(PaddedSilentDtsXExss[tailStart] << 24 |
+                                                   PaddedSilentDtsXExss[tailStart + 1] << 16 |
+                                                   PaddedSilentDtsXExss[tailStart + 2] << 8 |
+                                                   PaddedSilentDtsXExss[tailStart + 3]));
+  auto exss = PaddedSilentDtsXExss;
+  for (unsigned int i = heightData; i < heightData + 3; ++i)
+    exss[i] = 0xA5;
+  auto packet = core;
+  packet.insert(packet.end(), exss.begin(), exss.end());
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(Silence(HD, packet, out));
+  EXPECT_EQ(expected, out);
+
+  // A damaged height channel set header fails its CRC, and a tail that is not the DTS:X
+  // standard presentation (e.g. IMAX) cannot be checked. Both give the silent core.
+  for (const unsigned int pos : {tailStart + 22 + 2, tailStart + 3})
+  {
+    exss = PaddedSilentDtsXExss;
+    exss[pos] ^= 0x01;
+    packet = core;
+    packet.insert(packet.end(), exss.begin(), exss.end());
+    ASSERT_TRUE(Silence(HD, packet, out));
+    EXPECT_EQ(silentCore, out) << "byte " << pos;
+  }
+}
+
 TEST(TestAEBitstreamSilence, DtsHdMaLsbSectionLargerThanItsSegmentIsRejected)
 {
   // A crafted LSB section size bigger than its segment would make the silent frame

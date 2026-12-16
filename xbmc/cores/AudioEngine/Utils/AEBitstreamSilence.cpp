@@ -833,7 +833,7 @@ struct XllChannelSet
 };
 
 // Reads a channel set sub-header for the band layout that silent band data must follow.
-// Mirrors chs_parse_header() of FFmpeg's dca_xll.c.
+// Mirrors chs_parse_header() of FFmpeg's dca_xll.c, including its DTS:X height set.
 bool ParseXllChannelSet(const uint8_t* data,
                         unsigned int size,
                         bool oneToOne,
@@ -844,14 +844,15 @@ bool ParseXllChannelSet(const uint8_t* data,
                         unsigned int channelSets,
                         unsigned int hierChannels,
                         XllChannelSet& set,
-                        unsigned int& headerSize)
+                        unsigned int& headerSize,
+                        bool dtsXHeights = false)
 {
   CBitReader bits(data, size);
   headerSize = bits.Read(10) + 1;
   if (headerSize > size || DtsHDCrc16(data, headerSize) != 0)
     return false;
   const unsigned int channels = set.channels = bits.Read(4) + 1;
-  bits.Read(channels); // residual type
+  const unsigned int residualCoded = bits.Read(channels);
   const unsigned int pcmBits = bits.Read(5) + 1;
   const unsigned int storageBits = bits.Read(5) + 1;
   const unsigned int rate = DTS_SAMPLE_RATES[bits.Read(4)];
@@ -861,7 +862,13 @@ bool ParseXllChannelSet(const uint8_t* data,
     return false;
 
   bool dmixEmbedded = false;
-  if (oneToOne)
+  if (dtsXHeights)
+  {
+    // Four height channels, each coded on its own, with no speaker mask or downmix
+    if (channels != 4 || residualCoded != 0xF || bits.Read(1))
+      return false;
+  }
+  else if (oneToOne)
   {
     const bool primary = bits.Read(1);
     const bool dmixCoeffs = bits.Read(1);
@@ -940,8 +947,95 @@ struct DtsXData
   unsigned int size = 0;
 };
 
+// Writes coding parameters that give every sample of a segment a zero residual
+void WriteSilentSegmentParameters(CBitWriter& writer,
+                                  const XllChannelSet& set,
+                                  unsigned int band,
+                                  unsigned int seg)
+{
+  if (seg == 0)
+  {
+    writer.Write(1, 1); // common coding parameters for all channels
+    writer.Write(1, 0); // linear code
+    writer.Write(2 * set.abits, 0); // no bits for parts A and B
+    if (band == 1)
+    {
+      writer.Write(5, 0); // 1-bit decimator history
+      writer.Write(set.channels * (XLL_DECI_HISTORY - 1), 0);
+    }
+  }
+  else
+  {
+    // New all-zero parameters as the reference encoder writes them
+    writer.Write(1, 0);
+    writer.Write(1, 1);
+    writer.Write(1 + set.abits, 0);
+  }
+}
+
+constexpr uint32_t DTSX_SYNC = 0x02000850;
+constexpr unsigned int DTSX_HEADER_SIZE = 22;
+
+// The DTS:X data after the band data of a standard presentation is a header and a
+// channel set with the front and rear height pairs, coded like the bed's channel sets
+// and also folded into the bed. It is audio, so a copy would repeat it through a pause.
+// Each of its segments is silenced in place, so its size, NAVI table and CRCs are kept.
+bool SilentDtsXHeights(uint8_t* data,
+                       unsigned int size,
+                       bool oneToOne,
+                       unsigned int chMaskBits,
+                       unsigned int segSizeBits,
+                       bool scalableLsbs,
+                       unsigned int channelSets,
+                       unsigned int segments)
+{
+  if (size < DTSX_HEADER_SIZE ||
+      ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) != DTSX_SYNC)
+    return false;
+  unsigned int pos = DTSX_HEADER_SIZE;
+  XllChannelSet set;
+  unsigned int setSize = 0;
+  if (!ParseXllChannelSet(data + pos, size - pos, oneToOne, chMaskBits, segSizeBits,
+                          scalableLsbs, channelSets, channelSets, 0, set, setSize, true) ||
+      set.bands != 1)
+    return false;
+  pos += setSize;
+
+  CBitReader navi(data + pos, size - pos);
+  std::vector<unsigned int> segSizes(segments);
+  uint64_t bandData = 0;
+  for (unsigned int& segSize : segSizes)
+  {
+    segSize = navi.Read(segSizeBits) + 1;
+    if (navi.Failed() || set.lsbBytes[0] > segSize)
+      return false;
+    bandData += segSize;
+  }
+  const unsigned int naviSize = (navi.Pos() + 7) / 8 + 2;
+  if (naviSize > size - pos || DtsHDCrc16(data + pos, naviSize) != 0)
+    return false;
+  pos += naviSize;
+  // A two-byte trailer and up to three bytes of padding follow, as FFmpeg checks
+  if (bandData > size - pos || size - pos - bandData > 5)
+    return false;
+
+  for (unsigned int seg = 0; seg < segments; ++seg)
+  {
+    std::vector<uint8_t> msb;
+    CBitWriter writer(msb);
+    WriteSilentSegmentParameters(writer, set, 0, seg);
+    if (msb.size() + set.lsbBytes[0] > segSizes[seg])
+      return false;
+    std::copy(msb.begin(), msb.end(), data + pos);
+    std::fill(data + pos + msb.size(), data + pos + segSizes[seg], 0);
+    pos += segSizes[seg];
+  }
+  return true;
+}
+
 // Rewrites an XLL frame with the source's headers and zero residuals in every segment.
-// The data after the band data (DTS:X metadata) is kept, so the stream type is unchanged.
+// DTS:X height channels after the band data are silenced too and keep their place, so
+// the stream type is unchanged. Other data after the band data can't be silenced.
 bool SilentXllFrame(const uint8_t* data,
                     unsigned int size,
                     bool oneToOne,
@@ -1028,24 +1122,7 @@ bool SilentXllFrame(const uint8_t* data,
           continue;
         std::vector<uint8_t> msb;
         CBitWriter writer(msb);
-        if (seg == 0)
-        {
-          writer.Write(1, 1); // common coding parameters for all channels
-          writer.Write(1, 0); // linear code
-          writer.Write(2 * set.abits, 0); // no bits for parts A and B
-          if (band == 1)
-          {
-            writer.Write(5, 0); // 1-bit decimator history
-            writer.Write(set.channels * (XLL_DECI_HISTORY - 1), 0);
-          }
-        }
-        else
-        {
-          // New all-zero parameters as the reference encoder writes them
-          writer.Write(1, 0);
-          writer.Write(1, 1);
-          writer.Write(1 + set.abits, 0);
-        }
+        WriteSilentSegmentParameters(writer, set, band, seg);
         const unsigned int segSize = msb.size() + set.lsbBytes[band];
         if (segSize - 1 >= (1ull << segSizeBits) || segmentData.size() + segSize > frameSize)
           return false;
@@ -1062,6 +1139,10 @@ bool SilentXllFrame(const uint8_t* data,
   out.resize((out.size() + 3) & ~3u, 0);
   dtsX = {tailStart, static_cast<unsigned int>(out.size()), tailSize};
   out.insert(out.end(), data + tailStart, data + tailStart + tailSize);
+  if (tailSize && (bands != 1 || !SilentDtsXHeights(out.data() + dtsX.offset, tailSize,
+                                                    oneToOne, chMaskBits, segSizeBits,
+                                                    scalableLsbs, channelSets, segments)))
+    return false;
   out.resize((out.size() + 3) & ~3u, 0);
 
   if (out.size() - 1 >= (1ull << frameSizeBits))
@@ -1356,7 +1437,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
   const unsigned int hdExtensions = extensions & ~CORE_SUBSTREAM_COMPONENTS;
   if (hdExtensions == EXSS_XXCH || hdExtensions == EXSS_XBR)
   {
-    // DTS-HD HRA. DTS:X data follows the asset and is kept, as with XLL.
+    // DTS-HD HRA. Data after the asset, such as DTS:X, can't be checked and falls back below.
     const unsigned int componentSizePos = bits.Pos();
     const unsigned int componentSize = bits.Read(14) + 1;
     if (bits.Failed() || bits.Pos() > descriptorEnd || componentSize > assetSize ||
@@ -1459,8 +1540,8 @@ bool SilentExtensionSubstream(const uint8_t* data,
 
 // A DTS-HD packet is a core frame followed by an extension substream. Its silent
 // packet is a silent copy of the core followed by a silent copy of a lossless
-// (DTS-HD MA), XXCH or XBR (DTS-HD HRA) extension, keeping any DTS:X data, so the
-// receiver keeps decoding the stream's own format across a pause. With the core
+// (DTS-HD MA, with any DTS:X height channels) or XXCH or XBR (DTS-HD HRA) extension,
+// so the receiver keeps decoding the stream's own format across a pause. With the core
 // alone, some receivers drop an Auro-3D DTS-HD MA stream to plain DTS during the
 // pause and don't return to Auro-3D after it. Other extensions, or ones that can't
 // be parsed, give the silent core alone, which the packer still sends as DTS-HD.
