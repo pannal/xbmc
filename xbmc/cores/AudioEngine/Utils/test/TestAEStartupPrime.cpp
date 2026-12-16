@@ -690,6 +690,84 @@ TEST(TestAEStartupPrime, DisplayPauseCancelsTheHoldItInterrupted)
   EXPECT_FALSE(clock.IsStartupHeld());
 }
 
+TEST(TestAEStartupPrime, SpeedPauseQueuedBeforeTheArmKeepsTheHold)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  // A network start leaves the full cache state and queues a pause, then Sync
+  // arms before the audio thread reads it.
+  const uint64_t queued = sink.GetPlayArmSerial();
+  ASSERT_TRUE(sink.ArmStartupSync(true));
+
+  EXPECT_FALSE(sink.PauseForSpeed(queued));
+  EXPECT_TRUE(sink.WantsStartupSync());
+  EXPECT_TRUE(clock.IsStartupHeld());
+  ASSERT_TRUE(sink.SyncStartupClock(1000.0, StartupDelay()));
+}
+
+TEST(TestAEStartupPrime, UserPauseAfterASupersededPauseStillCancelsTheHold)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  const uint64_t queued = sink.GetPlayArmSerial();
+  ASSERT_TRUE(sink.ArmStartupSync(true));
+  ASSERT_FALSE(sink.PauseForSpeed(queued));
+
+  EXPECT_TRUE(sink.PauseForSpeed(sink.GetPlayArmSerial()));
+  EXPECT_FALSE(sink.WantsStartupSync());
+  EXPECT_FALSE(clock.IsStartupHeld());
+}
+
+TEST(TestAEStartupPrime, SpeedPauseQueuedAfterTheArmCancelsTheHold)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  ASSERT_TRUE(sink.ArmStartupSync(true));
+
+  EXPECT_TRUE(sink.PauseForSpeed(sink.GetPlayArmSerial()));
+  EXPECT_FALSE(sink.WantsStartupSync());
+  EXPECT_FALSE(clock.IsStartupHeld());
+}
+
+TEST(TestAEStartupPrime, StaleSpeedPauseStillPausesWithoutAPendingHold)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  const uint64_t queued = sink.GetPlayArmSerial();
+  ASSERT_TRUE(sink.ArmStartupSync(true));
+  clock.ReachStartupDeadline();
+
+  EXPECT_TRUE(sink.PauseForSpeed(queued));
+  EXPECT_FALSE(sink.HasStartupFlags());
+}
+
+TEST(TestAEStartupPrime, DisplayRearmDoesNotSupersedeAQueuedSpeedPause)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  // A user pause read its serial just before a display reset re-armed the hold;
+  // no normal speed follows that re-arm, so the pause must still pause.
+  const uint64_t queued = sink.GetPlayArmSerial();
+  ASSERT_TRUE(sink.ArmStartupSync(false));
+
+  EXPECT_TRUE(sink.PauseForSpeed(queued));
+  EXPECT_FALSE(sink.WantsStartupSync());
+  EXPECT_FALSE(clock.IsStartupHeld());
+}
+
+TEST(TestAEStartupPrime, DisplayRearmAfterAPlayArmStillSupersedesAnOlderPause)
+{
+  StartupClock clock;
+  StartupSink sink(&clock);
+  const uint64_t queued = sink.GetPlayArmSerial();
+  ASSERT_TRUE(sink.ArmStartupSync(true));
+  ASSERT_TRUE(sink.ArmStartupSync(false));
+
+  EXPECT_FALSE(sink.PauseForSpeed(queued));
+  EXPECT_TRUE(sink.WantsStartupSync());
+  EXPECT_TRUE(clock.IsStartupHeld());
+}
+
 TEST(TestAEStartupPrime, LateDisplayPauseKeepsTheHoldRearmedByDisplayReset)
 {
   StartupClock clock;

@@ -245,6 +245,27 @@ void CAudioSinkAE::PauseForDisplay()
   PauseStream();
 }
 
+uint64_t CAudioSinkAE::GetPlayArmSerial() const
+{
+  std::lock_guard<std::mutex> lock(m_startupMutex);
+  return m_playArmSerial;
+}
+
+bool CAudioSinkAE::PauseForSpeed(uint64_t queuedArmSerial)
+{
+  {
+    std::lock_guard<std::mutex> lock(m_startupMutex);
+    // A caching pause queued just before Sync armed the hold reaches the audio
+    // thread after the arm. Pausing the stream would end the hold and the AE
+    // startup, so the start would lose its prime.
+    if (m_playArmSerial > queuedArmSerial && IsStartupSyncPending())
+      return false;
+    CancelStartupSyncLocked();
+  }
+  PauseStream();
+  return true;
+}
+
 void CAudioSinkAE::PauseStream()
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
@@ -398,10 +419,12 @@ void CAudioSinkAE::SetResampleMode(int mode)
   }
 }
 
-bool CAudioSinkAE::ArmStartupSync()
+bool CAudioSinkAE::ArmStartupSync(bool forPlay)
 {
   std::lock_guard<std::mutex> lock(m_startupMutex);
   ++m_startupArmSerial;
+  if (forPlay)
+    ++m_playArmSerial;
   // AE startup delay acknowledgement and the sink payload deadline are each
   // bounded at 2s; the hold must outlast both so failure is reported first.
   if (!m_pClock || !m_pClock->StartupHold(5.0, m_startupHoldGeneration))

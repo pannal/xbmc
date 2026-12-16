@@ -40,6 +40,12 @@ public:
   // display pause, which PauseForDisplay() handles on the audio thread.
   void NoteDisplayPause();
   void PauseForDisplay();
+  // A speed pause is queued on the player thread and handled later on the audio
+  // thread. Taken when it is queued, the serial lets PauseForSpeed() skip a pause
+  // superseded by a hold armed since for play. Only arms that also queue normal
+  // speed count; the display-reset re-arm does not.
+  uint64_t GetPlayArmSerial() const;
+  bool PauseForSpeed(uint64_t queuedArmSerial);
   void Resume(AEStreamResume reason = AEStreamResume::NORMAL);
   bool Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool needresampler);
   bool IsValidFormat(const DVDAudioFrame &audioframe);
@@ -70,7 +76,7 @@ public:
   double GetClock() override;
   double GetClockSpeed() override;
   double GetPlaySpeed() override;
-  bool ArmStartupSync();
+  bool ArmStartupSync(bool forPlay = false);
   bool ConsumeStartupResync();
   double GetFirstSourcePts() const { return m_firstSourcePts.load(); }
   bool WantsStartupSync() const override;
@@ -108,6 +114,7 @@ protected:
   mutable std::atomic_bool m_startupResync{false};
   uint64_t m_startupHoldGeneration{0};
   uint64_t m_startupArmSerial{0};
+  uint64_t m_playArmSerial{0};
   uint64_t m_displayPauseArmSerial{UINT64_MAX};
   std::atomic<double> m_firstSourcePts;
   CDVDClock *m_pClock;

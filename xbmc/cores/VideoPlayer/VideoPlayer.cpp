@@ -3400,7 +3400,7 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
         }
         // The clock stays frozen at this position until AE commits the first
         // native burst's presentation time, so video cannot move ahead of audio.
-        if (m_VideoPlayerAudio->ArmStartupSync())
+        if (m_VideoPlayerAudio->ArmStartupSync(true))
           SetCaching(CACHESTATE_DONE);
         else
         {
@@ -8489,7 +8489,7 @@ void CVideoPlayer::OnResetDisplay()
     if (superseded)
       // The startup state this reset read is gone; that seek or flush owns the start now.
       CLog::Log(LOGINFO, "VideoPlayer: startup hold not re-armed, superseded after display reset");
-    else if (m_VideoPlayerAudio->ArmStartupSync())
+    else if (m_VideoPlayerAudio->ArmStartupSync(false))
       CLog::Log(LOGINFO, "VideoPlayer: startup hold re-armed after display reset");
     else
       CLog::Log(LOGINFO, "VideoPlayer: startup hold re-arm unavailable after display reset");

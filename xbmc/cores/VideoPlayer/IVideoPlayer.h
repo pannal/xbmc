@@ -154,7 +154,8 @@ public:
   bool IsStalled() const override = 0;
   virtual double GetSinkDelay() { return 0.0; }
   virtual bool IsPassthrough() const = 0;
-  virtual bool ArmStartupSync() { return false; }
+  // forPlay: armed by the player thread, which then queues normal speed.
+  virtual bool ArmStartupSync(bool forPlay) { return false; }
   virtual void NoteDisplayPause() {}
   // Wakes the audio thread from a blocking sink write so it reads queued messages now.
   virtual void WakeForMessages() {}

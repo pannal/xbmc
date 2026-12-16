@@ -805,7 +805,8 @@ void CVideoPlayerAudio::Process()
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))
     {
-      double speed = std::static_pointer_cast<CDVDMsgInt>(pMsg)->m_value;
+      const SpeedMsg& speedMsg = std::static_pointer_cast<CDVDMsgType<SpeedMsg>>(pMsg)->m_value;
+      double speed = speedMsg.speed;
       CLog::Log(LOGDEBUG, LOGAUDIO, "CVideoPlayerAudio - CDVDMsg::PLAYER_SETSPEED: {:f} last: {:d}", speed, m_speed);
 
       if (m_processInfo.IsTempoAllowed(static_cast<float>(speed)/DVD_PLAYSPEED_NORMAL))
@@ -822,9 +823,10 @@ void CVideoPlayerAudio::Process()
           }
         }
       }
-      else
+      else if (!m_audioSink.PauseForSpeed(speedMsg.armSerial))
       {
-        m_audioSink.Pause();
+        CLog::Log(LOGDEBUG, "CVideoPlayerAudio - speed {:f} pause superseded by startup hold",
+                  speed);
       }
       m_speed = (int)speed;
     }
@@ -1617,7 +1619,10 @@ void CVideoPlayerAudio::OnExit()
 void CVideoPlayerAudio::SetSpeed(int speed)
 {
   if(m_messageQueue.IsInited())
-    m_messageQueue.Put(std::make_shared<CDVDMsgInt>(CDVDMsg::PLAYER_SETSPEED, speed), 1);
+    m_messageQueue.Put(std::make_shared<CDVDMsgType<SpeedMsg>>(
+                           CDVDMsg::PLAYER_SETSPEED,
+                           SpeedMsg{speed, m_audioSink.GetPlayArmSerial()}),
+                       1);
   else
     m_speed = speed;
 

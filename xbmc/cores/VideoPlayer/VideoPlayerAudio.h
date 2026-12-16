@@ -102,7 +102,7 @@ public:
   bool IsStalled() const override { return m_stalled;  }
   double GetSinkDelay() override { return m_audioSink.GetDelay(); }
   bool IsPassthrough() const override;
-  bool ArmStartupSync() override { return m_audioSink.ArmStartupSync(); }
+  bool ArmStartupSync(bool forPlay) override { return m_audioSink.ArmStartupSync(forPlay); }
   void NoteDisplayPause() override { m_audioSink.NoteDisplayPause(); }
   // Partial writes are kept in framesOut and offered again, as for a speed change.
   void WakeForMessages() override { m_audioSink.AbortAddPackets(); }
@@ -162,6 +162,12 @@ protected:
 
   bool   m_prevskipped;
   double m_maxspeedadjust;
+
+  struct SpeedMsg
+  {
+    int speed;
+    uint64_t armSerial;
+  };
 
   struct SInfo
   {
