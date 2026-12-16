@@ -157,7 +157,7 @@ struct Stream {
  void SetSpeed(int value){speed=value;}
  void SendMessage(std::shared_ptr<CDVDMsgDouble> msg,int){++resyncs;pts=msg->value;}
  double GetFirstSourcePts(){return DVD_NOPTS_VALUE;}
- bool ArmStartupSync(){assert(false);return false;}
+ bool ArmStartupSync(bool=false){assert(false);return false;}
 };
 struct IDVDStreamPlayer {enum {SYNC_STARTING,SYNC_WAITSYNC,SYNC_INSYNC};};
 struct CCurrentStream {enum {AV_SYNC_NONE,AV_SYNC_CONT};};

@@ -320,7 +320,7 @@ struct Parent {
     bool AcceptsData() const {return accepts;} int GetLevel() const {return level;}
     int startupArms=0;
     double GetFirstSourcePts() const {return DVD_NOPTS_VALUE;}
-    bool ArmStartupSync() {++startupArms; return false;}
+    bool ArmStartupSync(bool=false) {++startupArms; return false;}
   } audio;
   struct Other {int flushes=0; void Flush() {++flushes;} } otherPlayer;
   Other *m_VideoPlayerSubtitle=&otherPlayer,*m_VideoPlayerTeletext=&otherPlayer,
