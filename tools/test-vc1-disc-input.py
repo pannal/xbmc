@@ -257,6 +257,7 @@ public:
   bool m_vc1RestoreForceFrameint = false;
   int m_vc1PrevForceFrameint = 0;
   int m_vc1Interlace = -1;
+  bool m_vc1HasPts = false;
   uint32_t m_state = 0;
   struct Vc1SkipSlot {{ uint64_t pts; uint64_t index; bool reordered; }};
   std::mutex m_vc1SkipMutex;
@@ -328,6 +329,31 @@ int main() {{
     assert(g_written_avpts[1] == UINT64_0);
     assert(g_written_avpts[2] == 1083416ULL);
   }}
+
+  // Read-ahead can queue 354 skipped pictures before the first is due.
+  // Check both retention and the hard bound, including duplicate packets.
+  auto checkQueue = [](int codec, int interlace, bool hasPts, unsigned limit) {{
+    CAMLCodec c;
+    c.m_hints.codec = codec;
+    c.am_private->video_rate = 4004;
+    c.m_vc1Interlace = interlace;
+    c.m_vc1HasPts = hasPts;
+    const auto skip = static_cast<int>(Vc1Picture::SKIPPED);
+    for (unsigned i = 0; i < 1100; ++i) {{
+      const double t = 23314956.0 + i * 83416.0;
+      c.NoteVc1Input(skip, t, hasPts ? t : DVD_NOPTS_VALUE);
+      c.NoteVc1Input(skip, t, hasPts ? t : DVD_NOPTS_VALUE);
+      assert(c.m_vc1SkipSlots.size() == std::min(i + 1, limit));
+      if (i == 353 && limit > 353)
+        assert(c.m_vc1SkipSlots.front().pts == 23314956);
+    }}
+    assert(c.m_vc1SkipSlots.front().pts == 23314956ULL + (1100 - limit) * 83416ULL);
+  }};
+  checkQueue(AV_CODEC_ID_VC1, 0, true, 1024);
+  checkQueue(AV_CODEC_ID_VC1, 1, true, 256);
+  checkQueue(AV_CODEC_ID_VC1, 0, false, 256);
+  checkQueue(AV_CODEC_ID_WMV3, 0, true, 256);
+  checkQueue(AV_CODEC_ID_H264, 0, true, 256);
 
   // 2. Raw Annex-B 00 00 01 0F vs ASF-prefixed headers + Annex-E EBDUs
   {{

@@ -3627,7 +3627,6 @@ void CAMLCodec::RestoreVc1ForceFrameint() noexcept
 // Called once per VC-1 packet the decoder accepted, in decode order.
 void CAMLCodec::NoteVc1Input(int picture, double dts, double pts)
 {
-  constexpr size_t MAX_SKIP_SLOTS = 256;
   const auto type = static_cast<Vc1Picture>(picture);
   std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
   const uint64_t index = m_vc1InputIndex++;
@@ -3659,7 +3658,13 @@ void CAMLCodec::NoteVc1Input(int picture, double dts, double pts)
       return;
   }
   const bool reordered = m_vc1Interlace != 0 || m_vc1LastReorderIndex != UINT64_MAX;
-  if (m_vc1SkipSlots.size() >= MAX_SKIP_SLOTS)
+  // Low-bitrate progressive VC-1 can queue a long sequence of repeats
+  // before its first picture is displayed. A 32 s sequence with 354 skips
+  // lost its first 98 slots at the old limit. Allow about 85 s at 12 skips/s
+  // while bounding the queue and the work under the lock.
+  const size_t maxSlots =
+      m_hints.codec == AV_CODEC_ID_VC1 && m_vc1HasPts && !reordered ? 1024 : 256;
+  while (m_vc1SkipSlots.size() >= maxSlots)
     m_vc1SkipSlots.pop_front();
   m_vc1SkipSlots.push_back({slotPts, index, reordered});
 }
