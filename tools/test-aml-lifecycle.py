@@ -319,6 +319,7 @@ public:
   float m_minimum_buffer_level{},m_decoder_minimum_stream_buffer{},m_decoder_minimum_buffer{};
   bool m_no_data_since_reset{true},m_abort{false},m_resetHoldsVideo{true};
   bool m_repairTimestamps{false};
+  bool m_vc1HasPts{false}, m_vc1DtsOnly{false};
   int m_vc1Interlace{-1};
   void NoteVc1Input(int, double, double) {}
   std::atomic<int> m_chromaLocPackets{0};
