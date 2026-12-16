@@ -1,4 +1,5 @@
-set(SOURCES TestAEBluetooth.cpp
+set(SOURCES TestAEBitstreamSilence.cpp
+            TestAEBluetooth.cpp
             TestAEQueuedAudioTracker.cpp
             TestAEStreamParser.cpp)
 
