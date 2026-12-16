@@ -9,11 +9,11 @@ keeps sending silent frames built from the last real packet.
 This test compiles the real generator, packer and sink code on the host and
 checks that:
 
-* silent frames keep the size and header of the source frame, have their
+* silent AC-3, E-AC-3 and DTS core frames keep their size and header, have their
   AC-3 and E-AC-3 CRCs recomputed (DTS frames are sent without CRC) and
   dither switched off, and unsupported packets are rejected;
-* a DTS-HD packet becomes a silent copy of its DTS core alone, packed with
-  the burst type and period of the DTS-HD stream;
+* DTS-HD silence keeps supported extensions and falls back to the silent
+  core for unsupported extensions, preserving the burst type and period;
 * the packer only builds silence from the last AC-3, E-AC-3, DTS or DTS-HD
   packet;
 * the sink only sends silence while the pause bridge is armed and the gap is
@@ -24,8 +24,9 @@ checks that:
 If FFmpeg is available (on PATH or via --ffmpeg), FFmpeg also encodes
 AC-3, E-AC-3 and DTS streams in many channel layouts, sample rates and
 bitrates, and the silent frames generated from them must decode to exact
-zeros with CRC checking on. With --dts-hd, silence built from the packets
-of a DTS-HD stream and from their DTS core is checked the same way.
+zeros with CRC checking on. Use --dts-hd with a supported MA or HRA sample
+and ffprobe to check the rewritten extension, decoded format and duration
+as well as the separate core-only decode.
 
 Run with --negative-control to check that broken copies of the code fail.
 """
@@ -33,6 +34,7 @@ Run with --negative-control to check that broken copies of the code fail.
 import argparse
 import array
 import concurrent.futures
+import json
 import pathlib
 import shutil
 import struct
@@ -372,7 +374,7 @@ Bytes DtsFrame(uint32_t seed)
   return w.Finish(size, seed);
 }
 
-// a DTS core frame followed by an extension substream
+// An unsupported extension with a size header but no valid asset or CRC.
 Bytes DtsHdPacket(uint32_t seed)
 {
   const unsigned int exssSize = 64;
@@ -522,7 +524,7 @@ void TestGenerator()
          "DTS: little-endian packets give the same frame");
   const Bytes dtsHd = DtsHdPacket(3);
   Expect(Generate(DtsHdInfo(), dtsHd) == silentDts,
-         "DTS-HD: the silent packet is the silent core alone");
+         "DTS-HD: an unsupported extension must fall back to the silent core");
   Expect(Generate(Info(kAc3), ac3) == Generate(Info(kAc3), ac3),
          "AC-3: the silent frame is deterministic");
 
@@ -888,7 +890,7 @@ def header(kind, frame):
     if kind == "dtshd":
         core = header("dts", frame)
         exss = frame[core["size"]:core["size"] + 12]
-        if exss[:4] != b"\x64\x58\x20\x25":
+        if len(exss) < 9 or exss[:4] != b"\x64\x58\x20\x25":
             raise ValueError("no DTS-HD extension substream")
         wide = bits(exss, 42, 1)
         return dict(core, core=core["size"],
@@ -967,6 +969,44 @@ def decode(ffmpeg, kind, data):
     return array.array("f", result.stdout), ""
 
 
+def dts_hd_format(ffmpeg, data):
+    """Probe the full extension decode. The core can have fewer channels or a lower rate."""
+    probe = pathlib.Path(shutil.which(ffmpeg) or ffmpeg).with_name("ffprobe")
+    command = [str(probe) if probe.is_file() else "ffprobe", "-v", "error", "-f", "dts",
+               "-show_entries", "stream=profile,sample_rate,channels:frame=nb_samples,channels",
+               "-of", "json", "-i", "pipe:0"]
+    result = subprocess.run(command, input=data, capture_output=True, timeout=300)
+    if result.returncode or result.stderr:
+        raise ValueError(result.stderr.decode(errors="replace").strip() or "ffprobe failed")
+    info = json.loads(result.stdout)
+    stream, = info["streams"]
+    profile = stream.get("profile", "")
+    if not profile.startswith("DTS-HD"):
+        raise ValueError(f"expected a supported DTS-HD sample, got {profile!r}")
+    channels = stream["channels"]
+    frames = info["frames"]
+    if not frames or any(frame["channels"] != channels for frame in frames):
+        raise ValueError("missing frames or inconsistent decoded channel count")
+    return (profile, int(stream["sample_rate"]), channels), [f["nb_samples"] for f in frames]
+
+
+def check_dts_hd(ffmpeg, frames, silent, headers):
+    for index, (packet, source) in enumerate(zip(silent, headers)):
+        if len(packet) <= source["core"]:
+            raise ValueError(f"packet {index} lost its DTS-HD extension")
+        rewritten = header("dtshd", packet)
+        if rewritten["core"] != source["core"] or rewritten["size"] != len(packet):
+            raise ValueError(f"packet {index} has the wrong core or extension size")
+
+    original, frame_sizes = dts_hd_format(ffmpeg, b"".join(frames))
+    output, silent_sizes = dts_hd_format(ffmpeg, b"".join(silent))
+    if output != original:
+        raise ValueError(f"decoded format changed from {original} to {output}")
+    if len(frame_sizes) != len(frames) or silent_sizes != frame_sizes:
+        raise ValueError("decoded frame count or duration changed")
+    return output[2] * sum(silent_sizes)
+
+
 def check_case(binary, ffmpeg, case):
     """Generates silence for one stream, checks it and decodes it with FFmpeg."""
     kind, name, data = case["kind"], case["name"], b""
@@ -991,9 +1031,17 @@ def check_case(binary, ffmpeg, case):
     silent = generate(binary, kind, frames)
     if [bool(s) for s in silent] != [not h.get("ext_audio") for h in headers]:
         failures.append(f"{name}: wrong frames rejected")
-    if any(s and len(s) != h.get("core", h["size"]) for s, h in zip(silent, headers)):
-        failures.append(f"{name}: a silent packet has the wrong size")
     kept = [(s, h) for s, h in zip(silent, headers) if s]
+    if kind == "dtshd":
+        # --dts-hd exercises supported extensions. The synthetic packet tests fallback.
+        try:
+            expected = check_dts_hd(ffmpeg, frames, silent, headers)
+        except (ValueError, KeyError, OSError) as exc:
+            return failures + [f"{name}: {exc}"], 0, ""
+    else:
+        if any(len(s) != h["size"] for s, h in kept):
+            failures.append(f"{name}: a silent packet has the wrong size")
+        expected = sum(h["samples"] * h["channels"] for _, h in kept)
     if kind == "ac3":
         for s, h in kept:
             words = h["size"] // 2
@@ -1002,7 +1050,6 @@ def check_case(binary, ffmpeg, case):
     if not kept:
         return failures, 0, f"{name}: all {len(frames)} frames rejected"
     samples, error = decode(ffmpeg, kind, b"".join(s for s, _ in kept))
-    expected = sum(h["samples"] * h["channels"] for _, h in kept)
     if samples is None:
         failures.append(f"{name}: FFmpeg rejected the silent frames: {error}")
     elif len(samples) != expected or any(samples):
@@ -1077,9 +1124,11 @@ def main():
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"),
                         help="FFmpeg that decodes the silent frames (default: from PATH)")
     parser.add_argument("--dts-hd", metavar="FILE",
-                        help="also check the DTS-HD packets of the first audio stream in "
-                             "FILE and their DTS core, given as a path FFmpeg can open")
+                        help="check a supported DTS-HD MA or HRA first audio stream and "
+                             "its core (requires ffprobe beside FFmpeg or on PATH)")
     args = parser.parse_args()
+    if args.dts_hd and not args.ffmpeg:
+        parser.error("--dts-hd requires FFmpeg, pass --ffmpeg")
     files = read_sources()
     decoded = []
     result = run(files, sanitize=True,

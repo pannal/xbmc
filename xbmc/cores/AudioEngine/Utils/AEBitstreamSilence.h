@@ -22,7 +22,8 @@ class CAEStreamInfo;
  * keeps the size and header of the source packet so the receiver sees no format
  * change, and AC-3 and E-AC-3 frames are filled with skip data because some
  * receivers also mute frames that are mostly empty. A DTS-HD packet becomes a
- * silent copy of its core frame, without the extension substream.
+ * silent copy of its core frame followed by a silent copy of its DTS-HD MA or HRA
+ * extension substream, or the silent core alone if the extension isn't supported.
  */
 class CAEBitstreamSilence
 {
@@ -32,8 +33,8 @@ public:
    * \param info stream info of the packet
    * \param data the packet
    * \param size packet size in bytes
-   * \param out receives the silent packet, which has the same size as the packet, or the
-   *            size of its core frame for DTS-HD
+   * \param out receives the silent packet, which has the same size as the packet, except
+   *            for DTS-HD, where the silent extension substream is shorter or absent
    * \return false with an empty out if the packet is not supported
    */
   static bool Generate(const CAEStreamInfo& info,
