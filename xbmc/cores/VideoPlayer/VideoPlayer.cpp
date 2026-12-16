@@ -2472,13 +2472,24 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
       m_subtitleReplaySeek = SubtitleReplaySeek::SKIPPED;
     }
 
-    // Up to the last dts delivered before the re-read the packets are replayed, the first one
-    // past it ends the replay
+    // The demuxer reads a stream in order: up to the last packet delivered before the re-read
+    // the packets are replayed, after it they are new. With a dts that is the cutoff, without
+    // one the pts. The last packet itself is found by its pts and size after as many matches
+    // as were delivered: packets may share both, like TrueHD frames in one block, or a frame
+    // and an earlier one with the same pts. Any other dts past the cutoff ends the replay too.
     const double cutoff{current->replayDts};
     if (cutoff == DVD_NOPTS_VALUE)
     {
       current->replaying = false;
       return false;
+    }
+    if ((packet->dts == DVD_NOPTS_VALUE || packet->dts <= cutoff) &&
+        packet->pts != DVD_NOPTS_VALUE && packet->pts == current->replayEnd.pts &&
+        packet->iSize == current->replayEnd.size && current->replayEndCount > 0 &&
+        --current->replayEndCount == 0)
+    {
+      current->replaying = false;
+      return true;
     }
     if (packet->dts != DVD_NOPTS_VALUE)
     {
@@ -2488,13 +2499,20 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
     // Without a dts the packet is in decode order up to its pts (dts <= pts)
     else if (packet->pts != DVD_NOPTS_VALUE && packet->pts <= cutoff)
       return true;
-    // Past the highest pts delivered before the re-read it is new. Between the two it may be
-    // reordered video, and without timestamps it can't be told from a new one: seek as without
-    // the replay. It goes on, the flush drops it, or it may be new if the seek is skipped.
-    // Replayed packets after it are still dropped.
-    else if (packet->pts == DVD_NOPTS_VALUE || current->replayMaxPts == DVD_NOPTS_VALUE ||
-             packet->pts <= current->replayMaxPts)
+    else
     {
+      // Past the cutoff it may be reordered video. Before that last packet, one delivered with
+      // the same pts and size is the replayed one.
+      if (packet->pts != DVD_NOPTS_VALUE &&
+          std::any_of(current->recentPackets.begin(), current->recentPackets.end(),
+                      [packet](const CCurrentStream::RecentPacket& recent)
+                      { return recent.pts == packet->pts && recent.size == packet->iSize; }))
+        return true;
+      // Without timestamps or a match it can't be told apart: a replayed packet the demuxer
+      // gives another pts this time, one delivered without pts or forgotten (a reorder delay
+      // longer than recentPackets), or a new one if the last packet came back changed. Seek as
+      // without the replay. It goes on, the flush drops it, or it may be a duplicate if the seek
+      // is skipped. Filtering goes on: replayed packets after it are still dropped.
       if (m_subtitleReplaySeek == SubtitleReplaySeek::NONE)
       {
         CLog::LogF(LOGDEBUG, "packet without dts while re-reading subtitle data, seeking");
@@ -3808,10 +3826,21 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
 
   // dts is cleared by a flush
   if (current.dts == DVD_NOPTS_VALUE)
-    current.maxPts = DVD_NOPTS_VALUE;
-  if (pPacket->pts != DVD_NOPTS_VALUE &&
-      (current.maxPts == DVD_NOPTS_VALUE || pPacket->pts > current.maxPts))
-    current.maxPts = pPacket->pts;
+  {
+    current.recentPackets.fill({DVD_NOPTS_VALUE, 0});
+    current.recentPacketsNext = 0;
+    current.recentPacketsEvictedPts = DVD_NOPTS_VALUE;
+  }
+  if (pPacket->pts != DVD_NOPTS_VALUE)
+  {
+    const double evicted{current.recentPackets[current.recentPacketsNext].pts};
+    if (evicted != DVD_NOPTS_VALUE && (current.recentPacketsEvictedPts == DVD_NOPTS_VALUE ||
+                                       evicted > current.recentPacketsEvictedPts))
+      current.recentPacketsEvictedPts = evicted;
+    current.recentPackets[current.recentPacketsNext] = {pPacket->pts, pPacket->iSize};
+    current.recentPacketsNext = (current.recentPacketsNext + 1) % current.recentPackets.size();
+  }
+  current.lastPacket = {pPacket->pts, pPacket->iSize};
 
   /* calculate some average duration */
   if(pPacket->duration != DVD_NOPTS_VALUE)
@@ -5782,6 +5811,13 @@ bool CVideoPlayer::RereadSubtitleData()
         (current->dts == DVD_NOPTS_VALUE || current->dtsFromPts ||
          current->dts < clock + DVD_MSEC_TO_TIME(1000)))
       return false;
+    // The replay ends after as many packets with the pts and size of the last one as were
+    // delivered. If one with a pts as high was forgotten, the count may be short (hundreds of
+    // PCM packets can share a pts, reordered video can interleave older ones).
+    if (current->id >= 0 && current->lastPacket.pts != DVD_NOPTS_VALUE &&
+        current->recentPacketsEvictedPts != DVD_NOPTS_VALUE &&
+        current->recentPacketsEvictedPts >= current->lastPacket.pts)
+      return false;
   }
 
   // The clock is in demuxer time
@@ -5794,7 +5830,16 @@ bool CVideoPlayer::RereadSubtitleData()
   {
     current->replaying = current->id >= 0;
     current->replayDts = current->dts;
-    current->replayMaxPts = current->maxPts;
+    current->replayEnd = current->lastPacket;
+    current->replayEndCount =
+        current->replayEnd.pts == DVD_NOPTS_VALUE
+            ? 0
+            : std::count_if(current->recentPackets.begin(), current->recentPackets.end(),
+                            [current](const CCurrentStream::RecentPacket& recent)
+                            {
+                              return recent.pts == current->replayEnd.pts &&
+                                     recent.size == current->replayEnd.size;
+                            });
     current->replayPasses = false;
   }
   m_subtitleReplaySeek = SubtitleReplaySeek::NONE;

@@ -28,6 +28,7 @@
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -128,10 +129,21 @@ public:
   bool demuxDisabled; // disabled in the demuxer since it was opened
   bool replaying; // Demuxer re-reads what was already delivered, up to replayDts
   double replayDts; // last dts delivered before the re-read
-  double maxPts; // highest pts delivered since the last flush
-  double replayMaxPts; // maxPts before the re-read, packets past it are new
   bool replayPasses; // a packet that can't be told apart went on during the replay
   bool dtsFromPts; // dts isn't a decode timestamp, the packet had none
+  // pts and size of the last packets delivered since the last flush, a ring, to find replayed
+  // packets the re-read can't order by dts
+  struct RecentPacket
+  {
+    double pts;
+    int size;
+  };
+  std::array<RecentPacket, 64> recentPackets;
+  size_t recentPacketsNext;
+  double recentPacketsEvictedPts; // highest pts overwritten in recentPackets
+  RecentPacket lastPacket; // last packet delivered
+  RecentPacket replayEnd; // lastPacket before the re-read, the replay ends with it
+  size_t replayEndCount; // delivered packets with the pts and size of replayEnd still to come
   unsigned int packets;
   IDVDStreamPlayer::ESyncState syncState;
   double starttime;
@@ -172,10 +184,13 @@ public:
     demuxDisabled = false;
     replaying = false;
     replayDts = DVD_NOPTS_VALUE;
-    maxPts = DVD_NOPTS_VALUE;
-    replayMaxPts = DVD_NOPTS_VALUE;
     replayPasses = false;
     dtsFromPts = false;
+    recentPackets.fill({DVD_NOPTS_VALUE, 0});
+    recentPacketsNext = 0;
+    recentPacketsEvictedPts = DVD_NOPTS_VALUE;
+    lastPacket = replayEnd = {DVD_NOPTS_VALUE, 0};
+    replayEndCount = 0;
     packets = 0;
     syncState = IDVDStreamPlayer::SYNC_STARTING;
     starttime = DVD_NOPTS_VALUE;

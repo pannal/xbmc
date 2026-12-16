@@ -4,7 +4,8 @@
 Compiles the real CVideoPlayer::CheckIsCurrent, IsReplayedPacket, UpdateTimestamps and
 RereadSubtitleData from the source tree into a host fixture. Demuxer, input stream, clock
 messenger and the synchronized seek (SeekForSubtitleData) are recording stubs. Delivered
-packets go through UpdateTimestamps like ProcessAudioData/ProcessVideoData. The player handles
+packets go through UpdateTimestamps like ProcessAudioData/ProcessVideoData, which also remembers
+their pts and size and the last packet for the re-read. The player handles
 a queued seek before the next demuxer read: with a flush it ends the feed (the flush drops what
 was delivered after it was queued), a skipped seek (not seekable, rejected) only leaves the
 queue. Not a decoder or device test.
@@ -25,8 +26,11 @@ f = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(f)
 
 PREFIX = r'''
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -40,13 +44,19 @@ constexpr int DVD_PLAYSPEED_NORMAL = 1000, DVD_PLAYSPEED_PAUSE = 0;
 enum StreamType { STREAM_NONE, STREAM_AUDIO, STREAM_VIDEO };
 struct CLog { template<typename... A> static void LogF(int, const char*, A&&...) {} };
 struct IDVDStreamPlayer { enum ESyncState { SYNC_STARTING, SYNC_WAITSYNC, SYNC_INSYNC }; };
-struct DemuxPacket { int iStreamId; double pts, dts, duration; int dispTime; std::string name; };
+struct DemuxPacket { int iStreamId; double pts, dts, duration; int dispTime; std::string name; int iSize = 0; };
 struct CDemuxStream { int64_t demuxerId = 0; int source = 0; StreamType type; };
 struct Hint { bool is_dual_track = false; };
 struct CCurrentStream {
   int id = -1; int64_t demuxerId = 0; int source = 0; StreamType type;
   double dts = DVD_NOPTS_VALUE, dur = DVD_NOPTS_VALUE; int dispTime = 0;
-  bool replaying = false, dtsFromPts = false; double replayDts = DVD_NOPTS_VALUE, maxPts = DVD_NOPTS_VALUE, replayMaxPts = DVD_NOPTS_VALUE; bool replayPasses = false;
+  bool replaying = false, dtsFromPts = false; double replayDts = DVD_NOPTS_VALUE; bool replayPasses = false;
+  struct RecentPacket { double pts; int size; };
+  std::array<RecentPacket, 64> recentPackets = Unused(); size_t recentPacketsNext = 0; double recentPacketsEvictedPts = DVD_NOPTS_VALUE;
+  RecentPacket lastPacket{DVD_NOPTS_VALUE, 0}, replayEnd{DVD_NOPTS_VALUE, 0}; size_t replayEndCount = 0, lastPacketRun = 0;
+  // Fields of earlier revisions, so --source-root runs them as negative controls
+  double maxPts = DVD_NOPTS_VALUE, replayMaxPts = DVD_NOPTS_VALUE, lostPts = DVD_NOPTS_VALUE; bool untimedPts = false;
+  static std::array<RecentPacket, 64> Unused() { std::array<RecentPacket, 64> a; a.fill({DVD_NOPTS_VALUE, 0}); return a; }
   IDVDStreamPlayer::ESyncState syncState = IDVDStreamPlayer::SYNC_INSYNC;
   double startpts = DVD_NOPTS_VALUE; Hint hint;
   explicit CCurrentStream(StreamType t) : type(t) {}
@@ -88,8 +98,10 @@ static void check(bool ok, const std::string& what) {
 }
 static const double N = DVD_NOPTS_VALUE;
 static CDemuxStream videoStream{0, 0, STREAM_VIDEO}, audioStream{0, 0, STREAM_AUDIO};
-static DemuxPacket V(const char* n, double pts, double dts) { return {0, pts, dts, N, 0, n}; }
-static DemuxPacket A(const char* n, double ts, bool hasDts = true) { return {1, ts, hasDts ? ts : N, 21333, 0, n}; }
+// The same packet read again has the same size, different packets have different sizes
+static int SizeOf(const char* n) { return 100 + static_cast<int>(std::hash<std::string>{}(n) % 100000); }
+static DemuxPacket V(const char* n, double pts, double dts, int size = 0) { return {0, pts, dts, N, 0, n, size ? size : SizeOf(n)}; }
+static DemuxPacket A(const char* n, double ts, bool hasDts = true) { return {1, ts, hasDts ? ts : N, 21333, 0, n, SizeOf(n)}; }
 static CDemuxStream* StreamOf(const DemuxPacket& p) { return p.iStreamId == 0 ? &videoStream : &audioStream; }
 
 struct Fixture {
@@ -146,9 +158,9 @@ int main() {
     }
   }
   {
-    std::puts("pannal: forced replay without dts (replaying=true, current.dts=1000000)");
+    std::puts("pannal: forced replay without dts (replaying=true, current.dts=1000000), the delivered packets are not remembered");
     Fixture fx;
-    fx.p.m_CurrentVideo.replaying = true; fx.p.m_CurrentVideo.dts = fx.p.m_CurrentVideo.replayDts = 1000000; fx.p.m_CurrentVideo.replayMaxPts = 1080000; fx.p.m_CurrentVideo.dtsFromPts = true;
+    fx.p.m_CurrentVideo.replaying = true; fx.p.m_CurrentVideo.dts = fx.p.m_CurrentVideo.replayDts = 1000000; fx.p.m_CurrentVideo.dtsFromPts = true;
     fx.delivered = {"I0", "P3", "B1"};
     std::string d; auto again = fx.Replay({V("I0", 960000, N), V("P3", 1080000, N), V("B1", 1000000, N), V("B2", 1040000, N)}, d);
     std::printf("    replay: %s\n", d.c_str());
@@ -156,9 +168,9 @@ int main() {
     check(fx.p.syncSeeks == 1, "synchronized seek queued");
   }
   {
-    std::puts("pannal: forced replay, the fallback seek ends without a flush");
+    std::puts("pannal: forced replay, not remembered, the fallback seek ends without a flush");
     Fixture fx;
-    fx.p.m_CurrentVideo.replaying = true; fx.p.m_CurrentVideo.dts = fx.p.m_CurrentVideo.replayDts = 1000000; fx.p.m_CurrentVideo.replayMaxPts = 1080000; fx.p.m_CurrentVideo.dtsFromPts = true;
+    fx.p.m_CurrentVideo.replaying = true; fx.p.m_CurrentVideo.dts = fx.p.m_CurrentVideo.replayDts = 1000000; fx.p.m_CurrentVideo.dtsFromPts = true;
     fx.delivered = {"I0", "P3", "B1"};
     std::string d; auto again = fx.Replay({V("I0", 960000, N), V("P3", 1080000, N), V("B1", 1000000, N), V("B2", 1040000, N)}, d, false);
     std::printf("    replay: %s\n", d.c_str());
@@ -167,14 +179,157 @@ int main() {
     check(Join(again) == "P3", "only the packet that can't be told apart repeats (again: " + Join(again) + ")");
   }
   {
-    std::puts("dts disappears during the reread");
+    std::puts("pannal: forced replay without dts, the delivered packets are remembered");
+    Fixture fx;
+    fx.Deliver(V("I0", 960000, N)); fx.Deliver(V("P3", 1080000, N)); fx.Deliver(V("B1", 1000000, N));
+    fx.p.m_CurrentVideo.replaying = true; fx.p.m_CurrentVideo.replayDts = fx.p.m_CurrentVideo.dts; fx.p.m_CurrentVideo.replayEnd = fx.p.m_CurrentVideo.lastPacket; fx.p.m_CurrentVideo.replayEndCount = 1;
+    std::string d; auto again = fx.Replay({V("I0", 960000, N), V("P3", 1080000, N), V("B1", 1000000, N), V("B2", 1040000, N)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(again.empty() && fx.p.syncSeeks == 0, "no packet twice, no seek (again: " + Join(again) + ")");
+    check(d.find("P3:drop") != std::string::npos && d.find("B2:deliver") != std::string::npos, "P3 dropped, new B2 delivered");
+    check(!fx.p.m_CurrentVideo.replaying, "B1, the last packet delivered, found without dts, ends the replay");
+  }
+  for (bool seekFlushes : {true, false}) {
+    // pannal: P3 itself loses its dts, its pts is past the cutoff and equal to the highest
+    // delivered one. B2 at 1040 ms is new and in the same range.
+    std::puts(seekFlushes ? "dts disappears during the reread"
+                          : "dts disappears during the reread, a seek would end without a flush");
     Fixture fx; Audio(fx);
     fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
     check(fx.p.RereadSubtitleData(), "reread starts with real dts");
-    std::string d; auto again = fx.Replay({A("a980", 980000), V("I0", 960000, N), V("P3", 1080000, N), V("B1", 1000000, N), V("B2", 1040000, N)}, d);
+    std::string d; auto again = fx.Replay({A("a980", 980000), V("I0", 960000, N), V("P3", 1080000, N), V("B1", 1000000, N), V("B2", 1040000, N),
+                                           V("P6", 1200000, 1120000)}, d, seekFlushes);
     std::printf("    replay: %s\n", d.c_str());
+    check(d.find("P3:drop") != std::string::npos, "P3 found by its delivered pts and dropped");
     check(again.empty(), "no packet delivered twice (again: " + Join(again) + ")");
-    check(fx.p.syncSeeks == 1, "synchronized seek queued");
+    check(d.find("B2:deliver") != std::string::npos, "new B2 delivered");
+    check(d.find("P6:deliver") != std::string::npos && !fx.p.m_CurrentVideo.replaying, "the replay ended at B1, P6 delivered");
+    check(fx.p.syncSeeks == 0, "no synchronized seek needed");
+  }
+  for (bool seekFlushes : {true, false}) {
+    // X was delivered without pts, so the remembered packets don't hold every pts past the
+    // cutoff. On the re-read it has a pts in the ambiguous range.
+    std::puts(seekFlushes ? "packet delivered without pts gets one on the reread"
+                          : "packet delivered without pts gets one on the reread, the seek ends without a flush");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("X", N, 940000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; auto again = fx.Replay({V("X", 1040000, N), V("P3", 1080000, N), V("B1", 1000000, 1000000), V("B2", 1060000, 1060000)}, d, seekFlushes);
+    std::printf("    replay: %s\n", d.c_str());
+    check(fx.p.syncSeeks == 1, "can't be told apart, seek queued");
+    check(Join(again) == (seekFlushes ? "none" : "X"), "only the packet that can't be told apart may repeat (again: " + Join(again) + ")");
+    if (!seekFlushes)
+      check(d.find("P3:drop") != std::string::npos && d.find("B1:drop") != std::string::npos &&
+            d.find("B2:deliver") != std::string::npos, "older dropped, new delivered");
+  }
+  {
+    // A first packet without any timestamp leaves dts unset, so the next one resets the history
+    std::puts("leading packet without timestamps gets one on the reread, the seek ends without a flush");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("X", N, N)); fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; auto again = fx.Replay({V("X", 1040000, N), V("I0", 960000, N), V("P3", 1080000, N), V("B1", 1000000, 1000000), V("B2", 1060000, 1060000)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(fx.p.syncSeeks == 1, "can't be told apart, seek queued");
+    check(Join(again) == "X", "only that packet repeats (again: " + Join(again) + ")");
+  }
+  struct Changed { const char* what; double pts; int size; };
+  for (Changed c : {Changed{"another pts", 1070000, 0}, Changed{"a pts past every delivered one", 1100000, 0},
+                    Changed{"another size", 1080000, SizeOf("P3") + 1}})
+    for (bool seekFlushes : {true, false}) {
+    // A demuxer that fills in a missing pts may give the packet another value after the seek.
+    // Past the highest delivered pts it must not end the replay: B1 would repeat.
+    std::printf("replayed packet comes back with %s%s\n", c.what, seekFlushes ? "" : ", the seek ends without a flush");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; auto again = fx.Replay({V("I0", 960000, N), V("P3", c.pts, N, c.size), V("B1", 1000000, N), V("B2", 1040000, 1040000)}, d, seekFlushes);
+    std::printf("    replay: %s\n", d.c_str());
+    check(fx.p.syncSeeks == 1, "can't be told apart, seek queued");
+    check(Join(again) == (seekFlushes ? "none" : "P3"), "only that packet may repeat (again: " + Join(again) + ")");
+    if (!seekFlushes) {
+      check(d.find("B1:drop") != std::string::npos, "filtering goes on after it, B1 dropped");
+      check(d.find("B2:deliver") != std::string::npos && !fx.p.m_CurrentVideo.replaying, "the replay ends at B1, new B2 delivered");
+    }
+  }
+  for (bool withDts : {true, false}) {
+    // Astra: TrueHD frames in one block share pts, dts and size. The last delivered one ends
+    // the replay, not the first one that matches.
+    std::puts(withDts ? "the last packets delivered share pts, dts and size"
+                      : "the last packets delivered share pts, dts and size, re-read without dts");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    auto T = [&](const char* n) { DemuxPacket t = A(n, 1120000, withDts); t.iSize = 10; return t; };
+    DemuxPacket t1 = T("t1"), t2 = T("t2"); t1.dts = t2.dts = 1120000;
+    fx.Deliver(t1); fx.Deliver(t2);
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    check(fx.p.m_CurrentAudio.replayEndCount == 2, "both remembered");
+    std::string d; auto again = fx.Replay({A("a1100", 1100000, withDts), T("t1"), T("t2"), A("a1140", 1140000, withDts),
+                                           V("B1", 1000000, 1000000), V("B2", 1040000, 1040000)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(again.empty() && fx.p.syncSeeks == 0, "no packet twice, no seek (again: " + Join(again) + ")");
+    check(d.find("a1140:deliver") != std::string::npos && !fx.p.m_CurrentAudio.replaying, "new audio ends the replay");
+  }
+  for (bool withDts : {true, false}) {
+    // Astra: an earlier frame shares the last one's pts and size (H.264 in MKV)
+    std::puts(withDts ? "an earlier packet shares the last packet's pts and size"
+                      : "an earlier packet shares the last packet's pts and size, re-read without dts");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("v26", 1040000, 960000, 12)); fx.Deliver(V("v27", 960000, 960000, 13)); fx.Deliver(V("v28", 1040000, 1040000, 12));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; auto again = fx.Replay({V("v26", 1040000, withDts ? 960000 : N, 12), V("v27", 960000, withDts ? 960000 : N, 13),
+                                           V("v28", 1040000, withDts ? 1040000 : N, 12), V("v29", 1200000, withDts ? 1040000 : N, 20)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(again.empty() && fx.p.syncSeeks == 0, "no packet twice, no seek (again: " + Join(again) + ")");
+    check(d.find("v29:deliver") != std::string::npos && !fx.p.m_CurrentVideo.replaying, "new v29 delivered, replay ended");
+  }
+  for (int split : {0, 144}) {
+    // Astra: 192 kHz PCM, one sample per packet: more packets with the last one's pts than
+    // recentPackets holds, in one run or broken by a packet of another size. The count could
+    // be short, the reread is refused and the player seeks.
+    std::puts(split ? "more packets sharing the last pts than the ring holds, another size among them"
+                    : "more identical packets than the ring holds");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    for (int i = 0; i < 192; ++i) { DemuxPacket t = A(("pcm" + std::to_string(i)).c_str(), 1120000); t.iSize = i == split && split ? 8 : 4; fx.Deliver(t); }
+    check(!fx.p.RereadSubtitleData() && !fx.p.m_CurrentAudio.replaying, "reread refused, the player seeks");
+  }
+  {
+    std::puts("identical packets that fit in the ring");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    std::vector<DemuxPacket> run;
+    for (int i = 0; i < 63; ++i) { DemuxPacket t = A(("pcm" + std::to_string(i)).c_str(), 1120000); t.iSize = i == 20 ? 8 : 4; run.push_back(t); fx.Deliver(t); }
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    check(fx.p.m_CurrentAudio.replayEndCount == 62, "all counted");
+    std::vector<DemuxPacket> replay{A("a1100", 1100000)}; replay.insert(replay.end(), run.begin(), run.end());
+    replay.push_back(A("a1140", 1140000));
+    std::string d; auto again = fx.Replay(replay, d, false);
+    check(again.empty() && fx.p.syncSeeks == 0, "no packet twice, no seek (again: " + Join(again) + ")");
+    check(d.find("a1140:deliver") != std::string::npos && !fx.p.m_CurrentAudio.replaying, "new audio ends the replay");
+  }
+  {
+    // Astra: reordered video with quantized pts. A packet with the last one's pts and size
+    // was forgotten while the oldest remembered has another pts, the count would be short.
+    std::puts("a forgotten packet shares the last pts, the oldest remembered doesn't");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("m0", 1200000, 800000, 19));
+    for (int i = 0; i < 63; ++i) fx.Deliver(V(("f" + std::to_string(i)).c_str(), 800000 + i * 10, 800000 + i * 5, 12));
+    fx.Deliver(V("m1", 1200000, 1200000, 19));
+    fx.Deliver(A("a1200", 1200000));
+    check(!fx.p.RereadSubtitleData() && !fx.p.m_CurrentVideo.replaying, "reread refused, the player seeks");
+  }
+  {
+    std::puts("new packets after the last delivered one, also with a delivered pts and size");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; auto again = fx.Replay({V("P3", 1080000, N), V("B1", 1000000, N), V("Q3", 1080000, N, SizeOf("P3") + 1),
+                                           V("R3", 1080000, N, SizeOf("P3")), V("B2", 1040000, 1040000)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(again.empty() && fx.p.syncSeeks == 0, "no packet twice, no seek (again: " + Join(again) + ")");
+    check(d.find("P3:drop") != std::string::npos && d.find("Q3:deliver") != std::string::npos &&
+          d.find("R3:deliver") != std::string::npos, "replayed dropped, new delivered");
   }
   {
     std::puts("dts disappears during the reread, the seek is rejected without a flush");
@@ -232,25 +387,51 @@ int main() {
     check(fx.p.RereadSubtitleData(), "reread starts with real dts");
     std::string d; auto again = fx.Replay({V("P9", 2200000, N), V("B1", 1000000, 1000000), V("B2", 1040000, 1040000)}, d, false);
     std::printf("    replay: %s\n", d.c_str());
-    check(fx.p.syncSeeks == 1, "can't be told apart, seek queued");
-    check(d.find("B1:drop") != std::string::npos && Join(again) == "P9", "older packets still dropped (again: " + Join(again) + ")");
+    check(fx.p.syncSeeks == 0, "found by its delivered pts, no seek");
+    check(d.find("P9:drop") != std::string::npos && d.find("B1:drop") != std::string::npos && again.empty(),
+          "replayed packets dropped (again: " + Join(again) + ")");
     check(d.find("B2:deliver") != std::string::npos, "new video delivered");
   }
   {
-    std::puts("dts stays lost after the rejected seek, then the timestamps reset");
+    // P9 is delivered more packets before the re-read than are remembered: its pts is lost and
+    // higher than the last packet's, so the count could be short. The player seeks as before.
+    std::puts("reorder delay longer than the remembered pts");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 0, 0)); fx.Deliver(V("P9", 5000000, 10000));
+    for (int i = 1; i <= 64; ++i) fx.Deliver(V(("B" + std::to_string(i)).c_str(), 10000 + i * 20000, 10000 + i * 20000));
+    check(!fx.p.RereadSubtitleData() && !fx.p.m_CurrentVideo.replaying, "reread refused, the player seeks");
+  }
+  {
+    // B1, the last packet delivered, comes back changed: everything after it is filtered until
+    // a dts past the cutoff or a flush. A timestamp reset before that would be dropped
+    // (documented trade-off); here B4 comes first.
+    std::puts("dts stays lost after the rejected seek and the last packet comes back changed");
     Fixture fx; Audio(fx);
     fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
     check(fx.p.RereadSubtitleData(), "reread starts with real dts");
-    std::string d; fx.Replay({V("X", N, N), V("P3", 1080000, N), V("B1", 1000000, N), V("B2", 1040000, N)}, d, false);
+    std::string d; fx.Replay({V("X", N, N), V("P3", 1080000, N), V("B1", 1000000, N, SizeOf("B1") + 1)}, d, false);
     check(fx.p.m_CurrentVideo.replaying && fx.p.m_CurrentVideo.replayPasses, "still filtering, queue wait applies");
-    fx.Replay({V("P6", 1200000, N), V("R0", 40000, 0), V("R1", 80000, 40000)}, d, false);
+    fx.Replay({V("B2", 1040000, N), V("P6", 1200000, N), V("B4", 1120000, 1080000), V("R0", 40000, 0), V("R1", 80000, 40000)}, d, false);
     std::printf("    replay: %s\n", d.c_str());
     check(fx.p.syncSeeks == 1, "exactly one seek queued");
-    check(d.find("B1:drop") != std::string::npos && d.find("B2:deliver") != std::string::npos, "older dropped, the rest goes on");
-    check(d.find("P6:deliver") != std::string::npos && !fx.p.m_CurrentVideo.replaying,
-          "a pts past every delivered one ends the replay");
+    check(d.find("P3:drop") != std::string::npos && d.find("B1:drop") != std::string::npos, "older dropped");
+    check(d.find("B2:deliver") != std::string::npos && d.find("P6:deliver") != std::string::npos, "new packets without a match delivered");
+    check(d.find("B4:deliver") != std::string::npos && !fx.p.m_CurrentVideo.replaying, "a dts past the cutoff ends the replay");
     check(d.find("R0:deliver") != std::string::npos && d.find("R1:deliver") != std::string::npos,
-          "packets after a timestamp reset are delivered");
+          "packets after the replay ended are delivered");
+  }
+  {
+    // Documented trade-off: with the last packet changed and no dts past the cutoff, a timestamp
+    // reset inside the window is still filtered (packets at or before the cutoff are dropped).
+    std::puts("trade-off: timestamp reset while the changed last packet keeps filtering on");
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
+    check(fx.p.RereadSubtitleData(), "reread starts with real dts");
+    std::string d; fx.Replay({V("X", N, N), V("P3", 1080000, N), V("B1", 1000000, N, SizeOf("B1") + 1),
+                              V("R0", 40000, 0), V("R1", 80000, 40000)}, d, false);
+    std::printf("    replay: %s\n", d.c_str());
+    check(d.find("R0:drop") != std::string::npos && d.find("R1:drop") != std::string::npos && fx.p.m_CurrentVideo.replaying,
+          "reset packets dropped until a dts past the cutoff or a flush");
   }
   {
     std::puts("new video without dts past the delivered pts, no seek");
