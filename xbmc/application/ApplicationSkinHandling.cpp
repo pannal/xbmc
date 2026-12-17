@@ -19,6 +19,7 @@
 #include "addons/AddonVersion.h"
 #include "addons/Skin.h"
 #include "addons/addoninfo/AddonType.h"
+#include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "dialogs/GUIDialogButtonMenu.h"
@@ -114,11 +115,6 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
     if (pWindow)
       currentFocusedControlID = pWindow->GetFocusedControlID();
   }
-
-  // The old skin's delayed save must not race the final save in UnloadSkin()
-  // or the new skin reading the same file. Keep the profile switch save policy.
-  if (g_SkinInfo)
-    g_SkinInfo->StopSettingsTimer();
 
   UnloadSkin();
 
@@ -265,7 +261,15 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
 void CApplicationSkinHandling::UnloadSkin()
 {
   if (g_SkinInfo)
+  {
+    // Updates unload the skin before LoadSkin() runs. Wait for delayed saves here
+    // so they cannot race the final save after the windows close.
+    // At shutdown Cleanup() still needs to flush changes made by exiting scripts.
+    if (!g_application.IsStopping())
+      g_SkinInfo->StopSettingsTimer();
+
     g_SkinInfo->Unload();
+  }
 
   CGUIComponent* gui = CServiceBroker::GetGUI();
   if (gui)
