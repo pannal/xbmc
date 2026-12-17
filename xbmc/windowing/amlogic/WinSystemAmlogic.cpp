@@ -30,9 +30,11 @@
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
 #include "guilib/DispResource.h"
+#include "messaging/ApplicationMessenger.h"
 #include "utils/AMLUtils.h"
 #include "utils/PlaybackDiagnostics.h"
 #include "utils/PlaybackEndDiagnostics.h"
+#include "utils/StringUtils.h"
 #include "utils/log.h"
 #include "threads/SingleLock.h"
 #include "DolbyVisionAML.h"
@@ -243,6 +245,67 @@ bool CWinSystemAmlogic::DestroyWindow()
   return true;
 }
 
+namespace
+{
+bool SameMode(const RESOLUTION_INFO& a, const RESOLUTION_INFO& b)
+{
+  return a.iWidth == b.iWidth && a.iHeight == b.iHeight && a.iScreenWidth == b.iScreenWidth &&
+         a.iScreenHeight == b.iScreenHeight &&
+         (a.dwFlags & D3DPRESENTFLAG_MODEMASK) == (b.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
+         fabs(a.fRefreshRate - b.fRefreshRate) < FLT_EPSILON;
+}
+
+// The HDMI mode Kodi last saved for the kernel to set at boot.
+bool GetSavedHdmiMode(RESOLUTION_INFO* res)
+{
+  std::ifstream ini("/flash/resolution.ini");
+  std::string line, mode;
+  bool fractional = false;
+  while (std::getline(ini, line))
+  {
+    StringUtils::Trim(line);
+    if (line.rfind("kernel_hdmimode=", 0) == 0)
+      mode = line.substr(16);
+    else if (line.rfind("frac_rate_policy=", 0) == 0)
+      fractional = line.substr(17) == "1";
+  }
+  if (mode.empty() || !aml_mode_to_resolution(mode.c_str(), res))
+    return false;
+  // Same rule as aml_probe_resolutions: only integer 24/30/60 modes have a
+  // fractional twin.
+  if (fractional && aml_has_frac_rate_policy() &&
+      (res->fRefreshRate == 24 || res->fRefreshRate == 30 || res->fRefreshRate == 60))
+    res->fRefreshRate /= 1.001f;
+  return true;
+}
+
+// A progressive 1080p mode nearest to 60 Hz, for a sink without the saved mode.
+bool GetHeadlessFallbackMode(const std::vector<RESOLUTION_INFO>& modes, RESOLUTION_INFO* res)
+{
+  const RESOLUTION_INFO* best = nullptr;
+  for (const auto& r : modes)
+  {
+    if (r.iScreenWidth != 1920 || r.iScreenHeight != 1080 ||
+        (r.dwFlags & D3DPRESENTFLAG_MODEMASK) != 0)
+      continue;
+    if (!best || fabs(r.fRefreshRate - 60.0f) < fabs(best->fRefreshRate - 60.0f))
+      best = &r;
+  }
+  if (best)
+    *res = *best;
+  return best != nullptr;
+}
+
+// Audio counts too: the forced mode switch reopens the HDMI audio sink, which
+// drops about 3 s of sound.
+bool IsPlaybackActive()
+{
+  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  return player && (player->IsPlaying() || player->IsPlayingOpenedVideo() ||
+                    player->HasPendingVideoOpen() || player->HasCurrentOpen());
+}
+} // namespace
+
 void CWinSystemAmlogic::UpdateResolutions()
 {
   RefreshHDRCapabilities();
@@ -254,13 +317,28 @@ void CWinSystemAmlogic::UpdateResolutions()
   if (!aml_probe_resolutions(resolutions) || resolutions.empty())
   {
     CLog::Log(LOGWARNING, "{}: ProbeResolutions failed.",__FUNCTION__);
+    SetHeadlessDesktop();
     return;
   }
 
   /* ProbeResolutions includes already all resolutions.
    * Only get desktop resolution so we can replace xbmc's desktop res
    */
-  if (aml_get_native_resolution(&curDisplay))
+  bool haveDesktop = false;
+  // After a start without a sink, the display mode was never set for this
+  // sink (it reads "null" or a stale mode). Use the mode the kernel would set
+  // at boot when the sink offers it, else a progressive 1080p mode.
+  if (m_headlessDesktop)
+  {
+    if (GetSavedHdmiMode(&curDisplay))
+      haveDesktop = std::any_of(resolutions.begin(), resolutions.end(),
+                                [&](const RESOLUTION_INFO& r) { return SameMode(r, curDisplay); });
+    if (!haveDesktop)
+      haveDesktop = GetHeadlessFallbackMode(resolutions, &curDisplay);
+  }
+  if (!haveDesktop)
+    haveDesktop = aml_get_native_resolution(&curDisplay);
+  if (haveDesktop)
   {
     resDesktop = curDisplay;
 
@@ -314,12 +392,7 @@ void CWinSystemAmlogic::UpdateResolutions()
       resolutions[i].dwFlags & D3DPRESENTFLAG_INTERLACED ? "i" : "",
       resolutions[i].fRefreshRate);
 
-    if(resDesktop.iWidth == resolutions[i].iWidth &&
-       resDesktop.iHeight == resolutions[i].iHeight &&
-       resDesktop.iScreenWidth == resolutions[i].iScreenWidth &&
-       resDesktop.iScreenHeight == resolutions[i].iScreenHeight &&
-       (resDesktop.dwFlags & D3DPRESENTFLAG_MODEMASK) == (resolutions[i].dwFlags & D3DPRESENTFLAG_MODEMASK) &&
-       fabs(resDesktop.fRefreshRate - resolutions[i].fRefreshRate) < FLT_EPSILON)
+    if (SameMode(resDesktop, resolutions[i]))
     {
       desktopIndex = static_cast<RESOLUTION>(RES_CUSTOM + i);
     }
@@ -331,6 +404,104 @@ void CWinSystemAmlogic::UpdateResolutions()
             desktop.dwFlags & D3DPRESENTFLAG_INTERLACED ? "i" : "",
             desktop.fRefreshRate, static_cast<int>(desktopIndex), static_cast<int>(RES_DESKTOP));
   display.GetResolutionInfo(RES_DESKTOP) = desktop;
+}
+
+void CWinSystemAmlogic::SetHeadlessDesktop()
+{
+  // A sink lost while running keeps the desktop and modes of its last probe.
+  auto& desktop = CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP);
+  if (!m_headlessDesktop && !desktop.strId.empty())
+    return;
+
+  // Kodi started with no sink (e.g. the display or AVR was off). The default
+  // RES_DESKTOP has no overscan, so every GUI font failed to load at a zero
+  // scale and the GUI stayed black after the sink appeared. Lay the GUI out
+  // at 1080p60 until the sink reports its modes. The empty mode ID keeps the
+  // HDMI mode and resolution.ini as they were before.
+  RESOLUTION_INFO res;
+  if (!aml_mode_to_resolution("1080p60hz", &res))
+    return;
+  res.strId.clear();
+  CServiceBroker::GetWinSystem()->GetGfxContext().ResetOverscan(res);
+  desktop = res;
+  if (!m_headlessDesktop.exchange(true))
+    CLog::Log(LOGWARNING, "{}: no display modes; using a {}x{} GUI placeholder until the display reports its modes",
+              __FUNCTION__, res.iWidth, res.iHeight);
+}
+
+void CWinSystemAmlogic::PollHeadlessRecovery()
+{
+  if (!m_headlessDesktop || m_headlessRecoveryQueued)
+    return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - m_headlessPollTime < std::chrono::seconds(1))
+    return;
+  m_headlessPollTime = now;
+
+  // Leave any playing or opening media alone; polling resumes after it stops.
+  if (IsPlaybackActive() ||
+      CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/hpd_state"}.Get<int>().value_or(0) != 1)
+  {
+    m_headlessModes.clear();
+    return;
+  }
+  // The sink's EDID can arrive after its hot-plug, and some AVRs first report
+  // a short list. Wait until two polls in a row see the same modes.
+  std::vector<RESOLUTION_INFO> modes;
+  std::vector<std::string> ids;
+  if (aml_probe_resolutions(modes))
+    for (const auto& mode : modes)
+      ids.push_back(mode.strId + "@" + std::to_string(mode.fRefreshRate));
+  const bool stable = !ids.empty() && ids == m_headlessModes;
+  m_headlessModes = std::move(ids);
+  if (!stable)
+    return;
+  m_headlessModes.clear();
+
+  m_headlessRecoveryQueued = true;
+  CServiceBroker::GetAppMessenger()->PostCallback([] {
+    if (auto* winSystem = dynamic_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem()))
+      winSystem->RecoverFromHeadless();
+  });
+}
+
+void CWinSystemAmlogic::RecoverFromHeadless()
+{
+  m_headlessRecoveryQueued = false;
+  if (!m_headlessDesktop)
+    return;
+  // Wait for another display change to finish; the next poll retries.
+  if (IsPlaybackActive() || IsDisplayChangePending())
+    return;
+
+  UpdateResolutions();
+  auto& display = CDisplaySettings::GetInstance();
+  if (display.GetResolutionInfo(RES_DESKTOP).strId.empty())
+    return;
+  // The probe reset every mode's overscan; restore the user's calibration.
+  display.ApplyCalibrations();
+  m_headlessDesktop = false;
+
+  auto& gfx = GetGfxContext();
+  RESOLUTION res = display.GetDisplayResolution();
+  if (!gfx.IsValidResolution(res))
+    res = RES_DESKTOP;
+  const auto& info = display.GetResolutionInfo(res);
+  CLog::Log(LOGINFO, "{}: display connected after a start without one; switching to {} ({})",
+            __FUNCTION__, info.strMode, info.strId);
+  // The HDMI mode file can already name this mode without the sink having
+  // been set up for it; always write it.
+  m_force_mode_switch = true;
+  const bool switched = gfx.SetVideoResolution(res, true);
+  m_force_mode_switch = false;
+  if (!switched)
+  {
+    m_headlessDesktop = true;
+    CLog::Log(LOGWARNING, "{}: switching to {} failed; retrying", __FUNCTION__, info.strId);
+    return;
+  }
+  // Save the mode for the next boot only after the switch succeeded.
+  display.SetCurrentResolution(res, false);
 }
 
 void CWinSystemAmlogic::RefreshHDRCapabilities()

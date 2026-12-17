@@ -502,7 +502,7 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
       m_bFullScreen == fullScreen && current_resolution.fRefreshRate == res.fRefreshRate &&
       (current_resolution.dwFlags & D3DPRESENTFLAG_MODEMASK) == (res.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
       m_stereo_mode == stereo_mode && m_bWindowCreated && IsPrimaryContextCurrent() &&
-      !force_mode_switch_by_dv &&
+      !force_mode_switch_by_dv && !m_force_mode_switch &&
       (fractional_rate == cur_fractional_rate))
   {
     CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{}: No need to create a new window", __FUNCTION__);
@@ -700,6 +700,7 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
   if (link == AMLHDMILinkSample::CHANGED ||
       (link != AMLHDMILinkSample::SKIPPED && m_hdrRefreshPending.load()))
     RefreshHDRCapabilities();
+  PollHeadlessRecovery();
 
   if (m_delayDispReset && m_dispResetTimer.IsTimePast())
   {
