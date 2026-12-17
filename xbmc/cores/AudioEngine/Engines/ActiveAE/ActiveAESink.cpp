@@ -389,7 +389,14 @@ std::vector<std::vector<uint8_t>> EncodeSilence(const SilenceParams& p, unsigned
     ctx->sample_rate = rate;
     ctx->bit_rate = p.bitrate;
     av_channel_layout_from_mask(&ctx->ch_layout, p.layout);
-    if (avcodec_open2(ctx, codec, nullptr) == 0)
+    if (avcodec_open2(ctx, codec, nullptr) != 0)
+      CLog::Log(LOGWARNING, "ActiveAESink - startup silence encoder open failed");
+    else if (p.codec == AV_CODEC_ID_EAC3 && ctx->frame_size != 6 * 256)
+      CLog::Log(LOGWARNING,
+                "ActiveAESink - startup E-AC-3 silence encoder produced {} samples per frame; "
+                "six blocks are required",
+                ctx->frame_size);
+    else
     {
       frame->nb_samples = ctx->frame_size;
       frame->format = ctx->sample_fmt;
@@ -412,8 +419,6 @@ std::vector<std::vector<uint8_t>> EncodeSilence(const SilenceParams& p, unsigned
         }
       }
     }
-    else
-      CLog::Log(LOGWARNING, "ActiveAESink - startup silence encoder open failed");
   }
   av_packet_free(&pkt);
   av_frame_free(&frame);
