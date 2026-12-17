@@ -71,7 +71,8 @@ def parts(base, wrap, scroller):
         'void GetCacheOffsets(const CScroller& m_scroller, int m_cacheItems, int &cacheBefore, int &cacheAfter)')
     methods = [function(scroller, signature) for signature in (
         'CScroller::CScroller(unsigned int duration', 'void CScroller::ScrollTo(float endPos)',
-        'bool CScroller::Update(unsigned int time)', 'float CScroller::Tween(float progress)')]
+        'bool CScroller::Update(unsigned int time)', 'float CScroller::Tween(float progress)',
+        'void CScroller::TrackTo(float endPos)', 'float CScroller::GetTweenProgress(')]
     container = [process, function(base, 'void CGUIBaseContainer::BuildRenderItems('),
                  function(base, RANGE), function(base, SCROLL),
                  function(base, 'bool CGUIBaseContainer::GetOffsetRange('),
@@ -113,6 +114,9 @@ public:
   unsigned int GetDuration() const { return m_duration; }
   bool IsScrollingUp() const { return m_delta < 0; }
   bool IsScrollingDown() const { return m_delta > 0; }
+  void TrackTo(float endPos);
+  float GetTweenProgress(float progress) const;
+  bool IsTracking() const { return m_segment == Segment::TRACK; }
 private:
   float Tween(float progress);
   float m_scrollValue;
@@ -124,6 +128,11 @@ private:
   bool m_continues;
   unsigned int m_duration;
   std::shared_ptr<Tweener> m_pTweener;
+  enum class Segment { SKIN, TRACK, SETTLE };
+  Segment m_segment = Segment::SKIN;
+  unsigned int m_segmentDuration;
+  enum class SettleCurve { SKIN, SKIN_SECOND_HALF, CUBIC };
+  SettleCurve m_settleCurve = SettleCurve::SKIN;
 };
 '''
 
@@ -195,6 +204,10 @@ struct CGUIComponent
 {
   CGUILargeTextureManager images;
   CGUILargeTextureManager& GetLargeTextureManager() { return images; }
+};
+struct CTimeUtils
+{
+  static unsigned int GetFrameTime() { return g_now; }
 };
 struct CServiceBroker
 {
@@ -294,6 +307,16 @@ public:
   float m_lastScrollValue=0;
   std::vector<std::shared_ptr<CGUIListItem>> m_items;
   bool m_wasScrolling{false};
+  // a held move key (its own state, from the header): no key is held here
+  @HOLD@
+  HoldTick m_tick;
+  SkinTweens m_skinTweens;
+  HoldGlide m_glide;
+  bool m_tickMoves = false, m_glideMoves = false;
+  void UpdateHoldGlide(unsigned int) {}
+  void UpdateHoldTick(unsigned int) {}
+  void UpdateSkinTweens(unsigned int) {}
+  void EndHoldGlide() {}
   CStopWatch m_lastScrollStartTimer, m_scrollTimer;
 
   // observations of one frame
@@ -721,9 +744,17 @@ int main(int argc, char** argv)
 '''
 
 
+def hold_state():
+    # the header's state of a held move key, which ScrollToOffset and Process read
+    header = (ROOT / 'xbmc/guilib/GUIBaseContainer.h').read_text()
+    return '\n'.join(function(header, 'struct ' + name) + ';'
+                     for name in ('HoldTick', 'SkinTweens', 'HoldGlide'))
+
+
 def build(out, name, base, wrap, scroller):
     gap, methods, offsets, container = parts(base, wrap, scroller)
-    source = '\n'.join([PRELUDE.replace('@GAP@', gap), *methods, offsets, FAKES, *container, MAIN])
+    source = '\n'.join([PRELUDE.replace('@GAP@', gap), *methods, offsets,
+                        FAKES.replace('@HOLD@', hold_state()), *container, MAIN])
     path = out / (name + '.cpp')
     path.write_text(source)
     exe = out / name
@@ -778,7 +809,7 @@ MUTATIONS = {
                      'short wrap list keeps its layouts'),
     # Detect the removed guard at the clock-update boundary, before undefined arithmetic.
     'zero-size-guard': (PROCESS, r'if \(!\(size > 0\)\)\s*return;', '(void)0;', 'zero-size Process leaves scroll clock alone'),
-    'zero-duration-delay': (PROCESS, r' && m_scroller\.GetDuration\(\) > 1', '',
+    'zero-duration-delay': (PROCESS, r' &&\s+m_scroller\.GetDuration\(\) > 1', '',
                             'zero duration anchors in request frame'),
     'stale-stopped-state': (SCROLL, r'if \(!m_scroller\.IsScrolling\(\)\)\s*m_wasScrolling = false;', '(void)0;',
                             'stopped scroller request defers'),
