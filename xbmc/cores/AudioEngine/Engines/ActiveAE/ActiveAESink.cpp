@@ -441,7 +441,7 @@ std::vector<std::vector<uint8_t>> EncodeSilence(const SilenceParams& p, unsigned
       ++kept;
   }
   if (kept)
-    CLog::Log(LOGDEBUG, "ActiveAESink - {} of {} encoded silence frames keep dither", kept,
+    CLog::Log(LOGWARNING, "ActiveAESink - {} of {} encoded silence frames keep dither", kept,
               frames.size());
   return frames;
 }
@@ -1098,8 +1098,40 @@ bool ReadEarly(const std::string& path, EarlyPrimeData& d)
     }
   }
   fclose(f);
-  return ok && d.format.m_dataFormat == AE_FMT_RAW &&
-         AEStartupPrime::IsPrimeType(d.format.m_streamInfo.m_type);
+  if (!ok || d.format.m_dataFormat != AE_FMT_RAW ||
+      !AEStartupPrime::IsPrimeType(d.format.m_streamInfo.m_type))
+    return false;
+
+  const CAEStreamInfo& info = d.format.m_streamInfo;
+  if (info.m_type == CAEStreamInfo::STREAM_TYPE_AC3 ||
+      info.m_type == CAEStreamInfo::STREAM_TYPE_EAC3)
+  {
+    // Older caches can contain dither or short E-AC-3 frames. Never play them unchanged.
+    std::vector<uint8_t> silent;
+    for (auto& frame : d.silence)
+    {
+      if (!CAEBitstreamSilence::Generate(info, frame.data(),
+                                         static_cast<unsigned int>(frame.size()), silent))
+      {
+        CLog::Log(LOGWARNING, "ActiveAESink - early Dolby prime cache cannot be made silent");
+        return false;
+      }
+      frame.swap(silent);
+    }
+  }
+  return true;
+}
+
+bool ShouldWriteEarlyDefault(const std::string& path, const AEAudioFormat& format)
+{
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec))
+    return !ec;
+  const auto type = format.m_streamInfo.m_type;
+  if (type != CAEStreamInfo::STREAM_TYPE_AC3 && type != CAEStreamInfo::STREAM_TYPE_EAC3)
+    return false;
+  EarlyPrimeData existing;
+  return !ReadEarly(path, existing);
 }
 } // namespace
 
@@ -1205,8 +1237,7 @@ void CActiveAESink::SaveEarlyCache(std::vector<std::vector<uint8_t>> silence)
       std::lock_guard<std::mutex> lock(g_earlyFileMutex);
       const bool ok = WriteEarly(EarlyFile(EarlyKeyName(key)), format, silence);
       bool wroteDef = false;
-      std::error_code ec;
-      if (!def.empty() && !std::filesystem::exists(EarlyFile(def), ec))
+      if (!def.empty() && ShouldWriteEarlyDefault(EarlyFile(def), format))
         wroteDef = WriteEarly(EarlyFile(def), format, silence);
       PruneEarly();
       CLog::Log(LOGDEBUG, "ActiveAESink - early prime cache saved={} {} frames={} default={}{}",

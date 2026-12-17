@@ -20,7 +20,12 @@ driver = r"""
 #include <vector>
 enum AVCodecID { AV_CODEC_ID_NONE, AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3 };
 constexpr int AV_SAMPLE_FMT_FLTP = 1, LOGWARNING = 1, LOGDEBUG = 2;
-struct CLog { template<typename... T> static void Log(int, const char*, T...) {} };
+int warnings = 0;
+struct CLog {
+  template<typename... T> static void Log(int level, const char*, T...) {
+    if (level == LOGWARNING) ++warnings;
+  }
+};
 struct AVCodec {};
 struct Layout { int nb_channels = 2; };
 struct AVCodecContext {
@@ -42,9 +47,11 @@ struct CAEStreamInfo {
 };
 int frameSamples = 1536, sends = 0, queued = 0;
 bool rewrite = true, openFails = false;
+CAEStreamInfo::DataType expectedType = CAEStreamInfo::STREAM_TYPE_EAC3;
 struct CAEBitstreamSilence {
-  static bool Generate(const CAEStreamInfo&, const uint8_t*, unsigned int,
+  static bool Generate(const CAEStreamInfo& info, const uint8_t*, unsigned int,
                        std::vector<uint8_t>& out) {
+    assert(info.m_type == expectedType && info.m_repeat == 1);
     if (!rewrite) return false;
     out = {0};
     return true;
@@ -85,8 +92,15 @@ int main() {
   assert(silent.size() == 2 && silent[0] == std::vector<uint8_t>{0}
          && silent[1] == std::vector<uint8_t>{0});
   rewrite = false;
+  int beforeFallback = warnings;
   auto fallback = EncodeSilence(p, 48000, 2);
-  assert(fallback.size() == 2 && fallback[0] == std::vector<uint8_t>{7});
+  assert(fallback.size() == 2 && fallback[0] == std::vector<uint8_t>{7}
+         && warnings == beforeFallback + 1);
+  rewrite = true;
+  p.codec = AV_CODEC_ID_AC3;
+  expectedType = CAEStreamInfo::STREAM_TYPE_AC3;
+  auto ac3 = EncodeSilence(p, 48000, 2);
+  assert(ac3.size() == 2 && ac3[0] == std::vector<uint8_t>{0});
   openFails = true;
   assert(EncodeSilence(p, 48000, 2).empty());
 }
