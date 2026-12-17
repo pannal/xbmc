@@ -26196,6 +26196,36 @@ msgctxt "#60666"
 msgid "Try CMv4.0 tone mapping when converting Dolby Vision to SDR. If the newer Dolby library rejects a title, Kodi uses the original library. Applies from the next playback."
 msgstr ""
 
+#. "HDR10 metadata for player-led Dolby Vision"
+#: system/settings/settings.xml
+msgctxt "#60676"
+msgid "HDR10 metadata for player-led Dolby Vision"
+msgstr ""
+
+#. Help text for setting "HDR10 metadata for player-led Dolby Vision" of label #60676
+#: system/settings/settings.xml
+msgctxt "#60677"
+msgid "Player-led Dolby Vision to an HDR10 display is sent as HDR10 with static metadata, and the TV tone-maps on it. Target: mastering peak and MaxCLL equal to the Dolby Vision target, so the picture rises steadily with the target. Steps: the former 600/1000/2000/4000-nit mastering steps, the brightness drops at each step. None: no metadata, the TV uses its own default; brighter on TVs that compress their whole curve to the announced peak (target above the panel peak). Only shown when the kernel provides dv_ll_hdr10_drm_mode. Applies at once."
+msgstr ""
+
+#. Option of setting #60676
+#: system/settings/settings.xml
+msgctxt "#60686"
+msgid "Steps"
+msgstr ""
+
+#. Option of setting #60676
+#: system/settings/settings.xml
+msgctxt "#60687"
+msgid "Target"
+msgstr ""
+
+#. Option of setting #60676
+#: system/settings/settings.xml
+msgctxt "#60673"
+msgid "None"
+msgstr ""
+
 #. "Dolby Vision VS10 SDR Per-Frame Metadata"
 #: system/settings/settings.xml
 msgctxt "#60637"
