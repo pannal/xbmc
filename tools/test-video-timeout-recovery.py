@@ -450,6 +450,18 @@ def reset_display(body):
     return body[:body.index('  // Eligibility')] + inner + '}\n'
 
 
+def reset_display_reprime_tail(body):
+    # The re-prime path's shared tail, as reached when no restart is queued: the clock
+    # runs again first, then the same resume and reset-generation bump as above.
+    tail = body.rindex('  m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE')
+    return body[:body.index('  // Eligibility')] + '  m_clock.Pause(false);\n' + body[tail:]
+
+
+reset_body = f.block(parent, 'void CVideoPlayer::OnResetDisplay()')
+reprime_tail = None
+if 'bool reprime = false;' in reset_body:
+    reprime_tail = reset_display_reprime_tail(reset_body).replace('CVideoPlayer::', '')
+    nonreprime = reset_display(reset_body).replace('CVideoPlayer::', '')
 for marker, body in (
     ('@FIELDS@', fields), ('@GUARD@', wedge_guard), ('@WEDGE@', wedge),
     ('@LOST@', f.block(parent, 'void CVideoPlayer::OnLostDisplay()').replace('CVideoPlayer::', '')),
@@ -473,6 +485,13 @@ with tempfile.TemporaryDirectory(prefix='video-timeout-recovery-') as tmp:
     ):
         assert old in wedge_source, label
         f.run(wedge_source.replace(old, new, 1), Path(tmp), label, expect_failure=True)
+    if reprime_tail is not None:
+        assert nonreprime in wedge_source
+        tail_source = wedge_source.replace(nonreprime, reprime_tail, 1)
+        f.run(tail_source, Path(tmp), 'video-output-watchdog-reprime-tail')
+        assert tail_source.count('++m_displayResetGeneration;') == 1
+        f.run(tail_source.replace('++m_displayResetGeneration;', '', 1), Path(tmp),
+              'count-reprime-display-loss-as-wedge', expect_failure=True)
     f.run(source, Path(tmp), 'video-timeout-recovery')
     # Each mutant removes a specific safety/lifecycle side effect.
     for label, old, new in (
