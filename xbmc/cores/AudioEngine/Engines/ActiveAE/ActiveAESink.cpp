@@ -22,6 +22,7 @@
 #include "ActiveAE.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
 #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
+#include "cores/AudioEngine/Utils/AEBitstreamSilence.h"
 #include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
@@ -417,6 +418,26 @@ std::vector<std::vector<uint8_t>> EncodeSilence(const SilenceParams& p, unsigned
   av_packet_free(&pkt);
   av_frame_free(&frame);
   avcodec_free_context(&ctx);
+
+  // The encoder codes zero-bit mantissas with dither on, so decoders play its silence as
+  // low-level noise. The pause rewriter recodes each frame as digital silence with dither
+  // off; a frame it can't rewrite keeps the encoder's coding.
+  CAEStreamInfo info;
+  info.m_type = p.codec == AV_CODEC_ID_AC3 ? CAEStreamInfo::STREAM_TYPE_AC3
+                                           : CAEStreamInfo::STREAM_TYPE_EAC3;
+  info.m_repeat = 1;
+  std::vector<uint8_t> silent;
+  unsigned int kept = 0;
+  for (auto& f : frames)
+  {
+    if (CAEBitstreamSilence::Generate(info, f.data(), static_cast<unsigned int>(f.size()), silent))
+      f.swap(silent);
+    else
+      ++kept;
+  }
+  if (kept)
+    CLog::Log(LOGDEBUG, "ActiveAESink - {} of {} encoded silence frames keep dither", kept,
+              frames.size());
   return frames;
 }
 // TrueHD has no on-device encoder, so its silence is built from silent 48 kHz 5.1 TrueHD
