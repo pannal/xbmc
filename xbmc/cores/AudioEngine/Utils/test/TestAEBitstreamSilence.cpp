@@ -249,9 +249,10 @@ TEST(TestAEBitstreamSilence, DtsXHeightChannelsAreSilenced)
   ASSERT_TRUE(Silence(HD, packet, out));
   EXPECT_EQ(expected, out);
 
-  // A damaged height channel set header fails its CRC, and a tail that is not the DTS:X
-  // standard presentation (e.g. IMAX) cannot be checked. Both give the silent core.
-  for (const unsigned int pos : {tailStart + 22 + 2, tailStart + 3})
+  // A damaged DTS:X header, height channel set header or navigation table fails its
+  // CRC, and a tail that is not the DTS:X standard presentation (e.g. IMAX) cannot be
+  // checked. All give the silent core.
+  for (const unsigned int pos : {tailStart + 10, tailStart + 22 + 2, tailStart + 40, tailStart + 3})
   {
     exss = PaddedSilentDtsXExss;
     exss[pos] ^= 0x01;
@@ -260,6 +261,47 @@ TEST(TestAEBitstreamSilence, DtsXHeightChannelsAreSilenced)
     ASSERT_TRUE(Silence(HD, packet, out));
     EXPECT_EQ(silentCore, out) << "byte " << pos;
   }
+
+  // More than a few bytes after the height channels' band data is not a known layout,
+  // even with every size field and header CRC updated to match.
+  exss = PaddedSilentDtsXExss;
+  exss.insert(exss.end(), 4, 0);
+  const auto addAt = [&exss](unsigned int pos, unsigned int bits, unsigned int add) {
+    unsigned int value = 0;
+    for (unsigned int i = 0; i < bits; ++i)
+      value = value << 1 | ((exss[(pos + i) >> 3] >> (7 - ((pos + i) & 7))) & 1);
+    value += add;
+    for (unsigned int i = 0; i < bits; ++i)
+    {
+      const uint8_t mask = 0x80 >> ((pos + i) & 7);
+      if ((value >> (bits - 1 - i)) & 1)
+        exss[(pos + i) >> 3] |= mask;
+      else
+        exss[(pos + i) >> 3] &= ~mask;
+    }
+  };
+  const auto putCrc = [&exss](unsigned int start, unsigned int end) {
+    uint16_t crc = 0xFFFF;
+    for (unsigned int i = start; i < end; ++i)
+    {
+      crc ^= exss[i] << 8;
+      for (int bit = 0; bit < 8; ++bit)
+        crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+    }
+    exss[end] = crc >> 8;
+    exss[end + 1] = crc & 0xFF;
+  };
+  addAt(51, 16, 4); // EXSS size
+  addAt(90, 16, 4); // asset size
+  addAt(175, 16, 4); // XLL size
+  addAt(268, 13, 1); // DTS:X size, in 4-byte units
+  addAt(40 * 8 + 32 + 4 + 8 + 5, 8, 4); // XLL frame size
+  putCrc(5, 38); // EXSS header
+  putCrc(40 + 4, 40 + 11); // XLL header
+  packet = core;
+  packet.insert(packet.end(), exss.begin(), exss.end());
+  ASSERT_TRUE(Silence(HD, packet, out));
+  EXPECT_EQ(silentCore, out);
 }
 
 TEST(TestAEBitstreamSilence, DtsHdMaLsbSectionLargerThanItsSegmentIsRejected)
