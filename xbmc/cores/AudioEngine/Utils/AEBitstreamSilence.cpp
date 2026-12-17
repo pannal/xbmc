@@ -990,7 +990,8 @@ bool SilentDtsXHeights(uint8_t* data,
                        unsigned int segments)
 {
   if (size < DTSX_HEADER_SIZE ||
-      ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) != DTSX_SYNC)
+      ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) != DTSX_SYNC ||
+      DtsHDCrc16(data, DTSX_HEADER_SIZE - 1) != 0) // CRC in bytes 19-20, over 0-20
     return false;
   unsigned int pos = DTSX_HEADER_SIZE;
   XllChannelSet set;
