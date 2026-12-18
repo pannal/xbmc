@@ -154,6 +154,15 @@ install(FILES ${CMAKE_SOURCE_DIR}/LICENSE.md
         DESTINATION ${docdir}
         COMPONENT kodi)
 
+install(FILES ${CMAKE_SOURCE_DIR}/xbmc/cores/AudioEngine/Utils/AEBitstreamSilence-dca-NOTICE.txt
+        DESTINATION ${datarootdir}/${APP_NAME_LC}/licenses
+        COMPONENT kodi)
+
+install(FILES ${CMAKE_SOURCE_DIR}/LICENSES/GPL-2.0-or-later
+              ${CMAKE_SOURCE_DIR}/LICENSES/LGPL-2.1-or-later
+        DESTINATION ${datarootdir}/${APP_NAME_LC}/licenses/LICENSES
+        COMPONENT kodi)
+
 install(FILES ${CMAKE_SOURCE_DIR}/privacy-policy.txt
         DESTINATION ${datarootdir}/${APP_NAME_LC}
         COMPONENT kodi)
