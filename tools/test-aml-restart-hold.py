@@ -64,6 +64,7 @@ int fixture_poll(pollfd* fds,nfds_t n,int timeout){assert(n==1&&timeout==50);fds
 #define poll fixture_poll
 std::mutex pollSyncMutex;
 struct {void Set(){}} g_aml_sync_event;
+@PTS_BASE@
 class CAMLCodec {
 public:
  CAMLSession m_session;
@@ -267,6 +268,16 @@ int main(int argc,char** argv){
 }
 '''
 
+def decoder_pts_base(source):
+    """The production decoder pts base block, if the source has one."""
+    start = source.find('namespace\n{\n// The decoder takes 0 as no pts')
+    if start < 0:
+        return ''
+    end = source.index('} // namespace\n', start) + len('} // namespace\n')
+    # A fixture may not call every helper.
+    return source[start:end].replace('\ndouble ', '\n[[maybe_unused]] double ') + '\n'
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--negative-controls',action='store_true')
@@ -305,7 +316,7 @@ def main():
     idle=function(s,'bool CAMLCodec::ContinueLifecycle(')
     idle=function(idle,'if (m_lifecycle == Lifecycle::NONE)')
     idle=idle[idle.index('{')+1:-1]
-    prelude=PRELUDE.replace('@IDLE_SERVICE@',idle).replace('@STARTUP_HOLD@',startup).replace('@DQBUF@',dq).replace('@PRESENTATION_TYPES@',types).replace('@DV_TRANSITION@',dv)
+    prelude=PRELUDE.replace('@IDLE_SERVICE@',idle).replace('@STARTUP_HOLD@',startup).replace('@DQBUF@',dq).replace('@PRESENTATION_TYPES@',types).replace('@DV_TRANSITION@',dv).replace('@PTS_BASE@',decoder_pts_base(s))
     tests=TESTS
     if args.baseline_unsupported:
         prelude=prelude.replace('static bool ReadVideoPresentation(VideoPresentation&);','static bool ReadVideoPresentation(uint64_t&,uint64_t&);').replace('void ReleaseVideoHoldLocked(const char* reason="cancel");','void ReleaseVideoHoldLocked();')
