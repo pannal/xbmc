@@ -62,6 +62,16 @@ std::vector<uint8_t> DtsCoreFrame(unsigned int amode = 2,
   return frame;
 }
 
+std::vector<uint8_t> DtsXchFrame()
+{
+  auto frame = DtsCoreFrame(9, 2, true, 1008);
+  const size_t offset = frame.size() - 128;
+  const uint32_t header = (127u << 22) | (8u << 15);
+  for (unsigned int i = 0; i < 4; ++i)
+    frame[offset + 4 + i] = header >> (24 - 8 * i);
+  return frame;
+}
+
 // The first DTS-HD MA + DTS:X extension substream of a 7.1 encode, which the encoder
 // already made silent, with 8 filler bytes added to the first XLL segment. The asset
 // descriptor's DTS:X start moves with them (21 -> 23 four-byte units), so the silence
@@ -376,6 +386,127 @@ TEST(TestAEBitstreamSilence, DtsHdHraSilenceKeepsTheXbrExtension)
   packet[core.size() + 28 + 6] ^= 0x01;
   ASSERT_TRUE(Silence(HD, packet, out));
   EXPECT_EQ(silentCore, out);
+}
+
+TEST(TestAEBitstreamSilence, DtsXchCoreAndHraAreSilentOrRejected)
+{
+  const auto core = DtsXchFrame();
+  const size_t offset = core.size() - 128;
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(Silence(CORE, core, silentCore));
+  ASSERT_EQ(core.size(), silentCore.size());
+  EXPECT_TRUE(std::equal(core.begin() + offset, core.begin() + offset + 6,
+                         silentCore.begin() + offset));
+
+  for (unsigned int mutation = 0; mutation < 7; ++mutation)
+  {
+    auto invalid = core;
+    switch (mutation)
+    {
+      case 0: invalid[offset] ^= 1; break;
+      case 1: invalid[offset + 4] ^= 0x80; break;
+      case 2: invalid[offset + 5] ^= 0x20; break;
+      case 3: invalid[10] ^= 0x40; break;
+      case 4: invalid[8] ^= 0x40; break;
+      case 5: invalid[10] ^= 0x06; break;
+      case 6: invalid[10] ^= 0x04; break;
+    }
+    std::vector<uint8_t> out(5, 0x55);
+    EXPECT_FALSE(Silence(CORE, invalid, out)) << mutation;
+    EXPECT_TRUE(out.empty()) << mutation;
+  }
+
+  // Change the existing synthetic five-channel XBR header to six channels.
+  // The added band's field fits in its padding; only the XBR header CRC changes.
+  auto exss = PaddedSilentDtsHraXbrExss;
+  const size_t xbr = 28;
+  ASSERT_EQ(0x65, exss[xbr]);
+  auto putBits = [&exss](size_t pos, unsigned int count, unsigned int value)
+  {
+    for (; count > 0; --count, ++pos)
+    {
+      const uint8_t mask = 0x80 >> (pos & 7);
+      exss[pos >> 3] = ((value >> (count - 1)) & 1) ? (exss[pos >> 3] | mask)
+                                                    : (exss[pos >> 3] & ~mask);
+    }
+  };
+  putBits(xbr * 8 + 55, 3, 5); // six channels
+  putBits(xbr * 8 + 85, 5, 0); // one subband in the sixth channel
+  const unsigned int xbrHeaderSize = (exss[xbr + 4] >> 2) + 1;
+  uint16_t crc = 0xFFFF;
+  for (size_t i = xbr + 4; i < xbr + xbrHeaderSize - 2; ++i)
+  {
+    crc ^= exss[i] << 8;
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+  }
+  exss[xbr + xbrHeaderSize - 2] = crc >> 8;
+  exss[xbr + xbrHeaderSize - 1] = crc & 0xFF;
+  auto packet = core;
+  packet.insert(packet.end(), exss.begin(), exss.end());
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(Silence(HD, packet, out));
+  ASSERT_GT(out.size(), core.size() + xbr + 6);
+  const size_t outputXbr = core.size() + xbr;
+  EXPECT_GT((static_cast<unsigned int>(out[outputXbr + 5]) << 6 |
+             out[outputXbr + 6] >> 2) + 1,
+            1u);
+
+  // A valid but unsupported extension, not just malformed EXSS data, is rejected.
+  for (const auto* unsupported : {&PaddedSilentDtsXExss, &PaddedSilentDtsHraExss})
+  {
+    packet = core;
+    packet.insert(packet.end(), unsupported->begin(), unsupported->end());
+    EXPECT_FALSE(Silence(HD, packet, out));
+    EXPECT_TRUE(out.empty());
+  }
+}
+
+TEST(TestAEBitstreamSilence, DtsXchMarkerBounds)
+{
+  struct MarkerCase
+  {
+    unsigned int frameSize;
+    unsigned int offset;
+    unsigned int markerSize;
+    bool accepted;
+  };
+  const MarkerCase cases[] = {{1007, 912, 95, false}, {1008, 912, 95, false},
+                              {1008, 912, 96, true},
+                              {1008, 912, 97, true},  {1008, 912, 98, false},
+                              {1280, 256, 1024, true}, {1281, 256, 1024, false},
+                              {1280, 257, 1023, false}, {128, 16, 112, false}};
+  for (const auto& test : cases)
+  {
+    auto frame = DtsCoreFrame(9, 2, true, test.frameSize);
+    std::fill(frame.begin() + 14, frame.end(), 0xA5);
+    std::fill_n(frame.begin() + test.offset, 4, 0x5A);
+    const uint32_t header = ((test.markerSize - 1) << 22) | (8u << 15);
+    for (unsigned int i = 0; i < 4; ++i)
+      frame[test.offset + 4 + i] = header >> (24 - 8 * i);
+    std::vector<uint8_t> out;
+    EXPECT_EQ(test.accepted, Silence(CORE, frame, out))
+        << test.frameSize << " " << test.offset << " " << test.markerSize;
+    if (!test.accepted)
+    {
+      EXPECT_TRUE(out.empty());
+    }
+  }
+}
+
+TEST(TestAEBitstreamSilence, DtsXchSourcePayloadIsNotCopied)
+{
+  const auto original = DtsXchFrame();
+  auto changed = original;
+  const size_t marker = original.size() - 128;
+  std::fill(changed.begin() + 14, changed.begin() + marker, 0xA5);
+  std::fill(changed.begin() + marker + 8, changed.end(), 0xA5);
+
+  std::vector<uint8_t> first;
+  std::vector<uint8_t> second;
+  ASSERT_TRUE(Silence(CORE, original, first));
+  ASSERT_TRUE(Silence(CORE, changed, second));
+  EXPECT_EQ(first, second);
 }
 
 TEST(TestAEBitstreamSilence, DtsExtensionHeadersTooShortForTheirFieldsAreRejected)

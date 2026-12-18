@@ -612,12 +612,13 @@ bool GenerateDTSFrame(const uint8_t* src, uint8_t* dst, unsigned int size)
   bits.Read(2);
   bits.Zeros(2); // TIMEF, AUXF
   bits.Copy(1); // HDCD
-  bits.Copy(3); // EXT_AUDIO_ID
-  if (bits.Copy(1)) // EXT_AUDIO
+  const unsigned int extensionId = bits.Copy(3); // EXT_AUDIO_ID
+  const bool xch = bits.CopyFlag(); // EXT_AUDIO
+  if (xch && (extensionId != 0 || amode != 9))
     return false;
   const bool syncEverySubsubframe = bits.CopyFlag(); // ASPF
   const unsigned int lfe = bits.Copy(2); // LFF
-  if (lfe == 3)
+  if (lfe == 3 || (xch && lfe != 2))
     return false;
   bits.Copy(1); // HFLAG
   if (crcPresent)
@@ -668,6 +669,52 @@ bool GenerateDTSFrame(const uint8_t* src, uint8_t* dst, unsigned int size)
     }
   }
 
+  if (bits.Failed())
+    return false;
+  if (xch)
+  {
+    // XCH starts on a four-byte boundary, and its declared size reaches the core's end.
+    unsigned int offset = 0;
+    unsigned int xchSize = 0;
+    for (unsigned int p = (size - 8) & ~3u; p >= 4; p -= 4)
+    {
+      if (src[p] != 0x5A || src[p + 1] != 0x5A || src[p + 2] != 0x5A || src[p + 3] != 0x5A)
+        continue;
+      const uint32_t word = (uint32_t(src[p + 4]) << 24) | (uint32_t(src[p + 5]) << 16) |
+                            (uint32_t(src[p + 6]) << 8) | src[p + 7];
+      const unsigned int declared = (word >> 22) + 1;
+      const unsigned int distance = size - p;
+      if (declared >= 96 && (declared == distance || declared == distance + 1) &&
+          ((word >> 15) & 0x7F) == 0x08)
+      {
+        offset = p;
+        xchSize = declared;
+        break;
+      }
+    }
+    if (!offset || bits.WritePos() > offset * 8)
+      return false;
+    bits.Zeros(offset * 8 - bits.WritePos());
+    bits.Write(32, 0x5A5A5A5A);
+    bits.Write(10, xchSize - 1);
+    bits.Write(7, 0x08);
+    bits.Write(5, 0); // SUBS
+    bits.Write(5, 1); // VQSUB
+    bits.Zeros(3 + 2 + 3); // JOINX, THUFF, SHUFF
+    bits.Write(3, 5); // BHUFF
+    for (const unsigned int width : DTS_QUANT_INDEX_BITS)
+      bits.Write(width, (1u << width) - 1);
+    unsigned int remaining = blocks / 8;
+    while (remaining)
+    {
+      const unsigned int count = std::min(remaining, 4u);
+      remaining -= count;
+      bits.Zeros(2 + 8); // PMODE, ABITS
+      for (unsigned int ssf = 0; ssf < count; ++ssf)
+        if (syncEverySubsubframe || ssf == count - 1)
+          bits.Write(16, 0xFFFF);
+    }
+  }
   return !bits.Failed();
 }
 
@@ -1342,6 +1389,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
                               unsigned int coreBlocks,
                               bool coreSyncEverySubsubframe,
                               bool keepDtsX,
+                              bool coreHasXch,
                               std::vector<uint8_t>& out)
 {
   CBitReader bits(data, size);
@@ -1438,6 +1486,9 @@ bool SilentExtensionSubstream(const uint8_t* data,
     return false;
 
   const unsigned int hdExtensions = extensions & ~CORE_SUBSTREAM_COMPONENTS;
+  // XCH with other HD extensions has not been validated.
+  if (coreHasXch && hdExtensions != EXSS_XBR)
+    return false;
   if (hdExtensions == EXSS_XXCH || hdExtensions == EXSS_XBR)
   {
     // DTS-HD HRA. Data after the asset, such as DTS:X, can't be checked and falls back below.
@@ -1560,6 +1611,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
 // alone, some receivers drop an Auro-3D DTS-HD MA stream to plain DTS during the
 // pause and don't return to Auro-3D after it. Other extensions, or ones that can't
 // be parsed, give the silent core alone, which the packer still sends as DTS-HD.
+// XCH cores instead reject unsupported extensions, as they did before XCH support.
 bool GenerateDTSHD(const CAEStreamInfo& info,
                    const uint8_t* data,
                    unsigned int size,
@@ -1586,10 +1638,14 @@ bool GenerateDTSHD(const CAEStreamInfo& info,
   const bool coreSyncEverySubsubframe = (data[10] >> 3) & 1; // ASPF
   const unsigned int amode = ((data[7] & 0x0F) << 2) | (data[8] >> 6);
   std::vector<uint8_t> silentExss;
-  if (amode < 10 && SilentExtensionSubstream(exss, size - coreSize, DTS_CHANNELS[amode],
+  const bool coreHasXch = (data[10] & 0x10) != 0;
+  const unsigned int coreChannels = amode < 10 ? DTS_CHANNELS[amode] + coreHasXch : 0;
+  if (amode < 10 && SilentExtensionSubstream(exss, size - coreSize, coreChannels,
                                              coreBlocks, coreSyncEverySubsubframe, keepDtsX,
-                                             silentExss))
+                                             coreHasXch, silentExss))
     out.insert(out.end(), silentExss.begin(), silentExss.end());
+  else if (coreHasXch)
+    return false;
   return true;
 }
 } // namespace
