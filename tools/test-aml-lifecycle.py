@@ -25,6 +25,16 @@ ROOT = Path(__file__).resolve().parents[1]
 function = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
 
 
+def decoder_pts_base(source):
+    """The production decoder pts base block, if the source has one."""
+    start = source.find('namespace\n{\n// The decoder takes 0 as no pts')
+    if start < 0:
+        return ''
+    end = source.index('} // namespace\n', start) + len('} // namespace\n')
+    # A fixture may not call every helper.
+    return source[start:end].replace('\ndouble ', '\n[[maybe_unused]] double ') + '\n'
+
+
 def harness():
     codec = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp').read_text()
     header = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h').read_text()
@@ -59,7 +69,7 @@ def harness():
     prelude = prelude.replace('@DV_CANCEL@', transition + function(aml, 'void aml_dv_cancel_deferred_session('))
     owner = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h').read_text()
     prelude = prelude.replace('@LAYER@', function(owner, 'struct LayerPacket') + ';')
-    return prelude + methods + TESTS
+    return prelude + decoder_pts_base(codec) + methods + TESTS
 
 
 def compile_run(source, negative=False):
@@ -756,22 +766,24 @@ void FELInputBackpressure() {
   codec.m_hints.codec = AV_CODEC_ID_HEVC;
   codec.m_hints.dovi_el_type = DOVIELType::TYPE_FEL;
   uint8_t packet[8]{};
+  // Decoded pts are on the decoder base, like the input AddData checks in.
+  const double base = static_cast<double>(PTS_US64_BASE);
   const auto feed = [&](double dts) {
     return codec.AddData(packet, sizeof(packet), dts, dts);
   };
   assert(feed(0.0));
   assert(feed(1'000'000.0)); // Startup can feed until the first decoded picture.
-  codec.m_cur_pts = 42'000.0;
+  codec.m_cur_pts = base + 42'000.0;
   assert(!feed(1'042'000.0));
   assert(codec.storage.writes == 2);
-  codec.m_cur_pts = 83'000.0;
+  codec.m_cur_pts = base + 83'000.0;
   assert(feed(1'042'000.0));
   codec.freeBytes = 7;
   assert(!feed(1'082'000.0)); // This stays below the time and percentage limits.
   codec.freeBytes = 100;
   assert(feed(15'000'000.0)); // A DTS discontinuity does not wait for the old output timeline.
   assert(feed(15'042'000.0));
-  codec.m_cur_pts = 15'000'000.0;
+  codec.m_cur_pts = base + 15'000'000.0;
   assert(feed(15'950'000.0));
   assert(!feed(16'000'000.0));
   codec.m_hints.ptsinvalid = true;
@@ -784,6 +796,31 @@ void FELInputBackpressure() {
   codec.storage.gcodec.dec_mode = 0;
   codec.freeBytes = 7;
   assert(feed(16'125'000.0)); // Frame mode retains the existing admission rules.
+}
+void NegativeStartCheckIn() {
+  // Kodi's transport stream demuxer can start a stream below zero. The check-in and the
+  // FEL timeline must see the pts on the decoder base, never a negative value.
+  CAMLCodec codec;
+  assert(codec.OpenDecoder());
+  uint8_t packet[8]{};
+  const double base = static_cast<double>(PTS_US64_BASE);
+  for (double pts : {-499'000.0, -349'000.0, -1.0, 0.0, 41'708.0, 12'000'000.0}) {
+    double checkedPts = 0, checkedDts = 0;
+    writeHook = [&] {
+      checkedPts = codec.storage.am_pkt.avpts;
+      checkedDts = codec.storage.am_pkt.avdts;
+    };
+    assert(codec.AddData(packet, sizeof(packet), pts - 41'708.0, pts));
+    writeHook = {};
+    assert(checkedPts == base + pts && checkedDts == base + pts - 41'708.0);
+  }
+  // No timestamp stays no timestamp.
+  double checkedPts = 1;
+  writeHook = [&] { checkedPts = codec.storage.am_pkt.avpts; };
+  codec.m_hints.ptsinvalid = true;
+  assert(codec.AddData(packet, sizeof(packet), DVD_NOPTS_VALUE, DVD_NOPTS_VALUE));
+  writeHook = {};
+  assert(checkedPts != base + DVD_NOPTS_VALUE);
 }
 void CloseMaskOrder() {
   for (bool enabled : {false, true}) {
@@ -824,6 +861,7 @@ int main() {
   FreshReset(); PendingAndReopen(); CloseSupersedes(); FailedOpen();
   WaitPinsOriginalSession(); WrapperCleanup(false); WrapperCleanup(true); InternalRecovery();
   FELInputBackpressure();
+  NegativeStartCheckIn();
   WrapperFailure(false); WrapperFailure(true);
   CloseDeferredCleanup(false); CloseDeferredCleanup(true);
 }
