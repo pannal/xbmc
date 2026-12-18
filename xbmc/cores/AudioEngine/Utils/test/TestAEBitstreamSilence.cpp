@@ -62,6 +62,16 @@ std::vector<uint8_t> DtsCoreFrame(unsigned int amode = 2,
   return frame;
 }
 
+std::vector<uint8_t> DtsXchFrame()
+{
+  auto frame = DtsCoreFrame(9, 2, true, 1008);
+  const size_t offset = frame.size() - 128;
+  const uint32_t header = (127u << 22) | (8u << 15);
+  for (unsigned int i = 0; i < 4; ++i)
+    frame[offset + 4 + i] = header >> (24 - 8 * i);
+  return frame;
+}
+
 // The first DTS-HD MA + DTS:X extension substream of a 7.1 encode, which the encoder
 // already made silent, with 8 filler bytes added to the first XLL segment. The asset
 // descriptor's DTS:X start moves with them (21 -> 23 four-byte units), so the silence
@@ -137,6 +147,70 @@ const std::vector<uint8_t> SilentDtsHraXbrExss{
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x24, 0xFF, 0xFF, 0xFF, 0xFF, 0x80,
     0x00, 0x00};
+
+// A synthetic DTS:X IMAX Enhanced (D0) extension substream: the 7.1 bed above with its
+// DTS:X data replaced by an IMAX payload whose two channel sets (1 and 4 channels, 8
+// segments each) carry non-zero residuals, and the asset descriptor grown to hold the
+// IMAX fields. It is built from the layout of real streams, but none of their data.
+const std::vector<uint8_t> ImaxDtsXExss{
+    0x64, 0x58, 0x20, 0x25, 0x00, 0x05, 0x60, 0x23, 0xF8, 0x00, 0x80, 0x80, 0x3C, 0xC3, 0x40,
+    0x5F, 0x01, 0xEE, 0x84, 0xB0, 0x04, 0x02, 0x01, 0xE7, 0x80, 0x00, 0x00, 0x00, 0x30, 0x05,
+    0x41, 0x11, 0x51, 0x54, 0x44, 0x00, 0x05, 0x00, 0x11, 0x00, 0x20, 0x00, 0x19, 0xFD, 0x41,
+    0xA2, 0x95, 0x47, 0x00, 0xC3, 0xF9, 0x88, 0xC1, 0x8A, 0x80, 0x3A, 0xD3, 0x05, 0x94, 0x0B,
+    0xDF, 0x02, 0xF1, 0x3C, 0x86, 0xAC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x92, 0xE3, 0x08, 0x47, 0xBD, 0xF0, 0x1F, 0xB3, 0x00, 0x80, 0x76, 0x60,
+    0x10, 0x0E, 0xCC, 0x02, 0x01, 0xD9, 0x80, 0x40, 0x3B, 0x3D, 0x98, 0x07, 0x66, 0x01, 0xD9,
+    0x98, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2B, 0x2C, 0x02, 0x04, 0x00, 0x00, 0xB5, 0x68,
+    0x80, 0x00, 0x80, 0x00, 0x40, 0x40, 0x00, 0x00, 0xF1, 0x40, 0x00, 0xD0, 0xBB, 0xBF, 0x2C,
+    0xE0, 0x37, 0x53, 0xC9, 0xBD, 0xFA, 0x0F, 0xF0, 0x16, 0x9D, 0xC9, 0x57, 0x56, 0x74, 0x06,
+    0x66, 0x76, 0xCF, 0xB0, 0xB4, 0xEB, 0x89, 0x02, 0xC4, 0x42, 0x69, 0xDA, 0x1C, 0xF6, 0xBA,
+    0x66, 0xD3, 0xF8, 0xB6, 0xD4, 0xB1, 0x00, 0xA9, 0xEA, 0x36, 0xEB, 0x03, 0x34, 0x38, 0x8C,
+    0x4F, 0x00, 0xC4, 0x04, 0xC0, 0x6C, 0x50, 0x00, 0x93, 0x48, 0x02, 0x03, 0x7B, 0xE0, 0x02,
+    0x10, 0xF0, 0xA8, 0x52, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0xB1, 0x02, 0x05, 0x40,
+    0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x00, 0x02, 0x34, 0x38, 0x8C, 0x4F, 0x00, 0x00, 0x00,
+    0x00, 0x36, 0x28, 0x00, 0x00, 0x15, 0x29, 0x02, 0x8F, 0xEF, 0x7C, 0x00, 0x20, 0x00, 0xA9,
+    0x00, 0xB6, 0x8B, 0x14, 0x05, 0x40, 0x00, 0x00, 0x00, 0x5F, 0xFE, 0x00, 0x40, 0x00, 0x00,
+    0x00, 0x04, 0x40, 0x32, 0x80, 0x00, 0x00, 0x08, 0x5A, 0x24, 0x93, 0x3C, 0xC9, 0x67, 0x7E,
+    0xCC, 0xD9, 0x2F, 0x9E, 0x27, 0xE9, 0x7A, 0x52, 0xCC, 0x98, 0x40, 0x40, 0x40, 0x40, 0x40,
+    0x00, 0x00, 0x00};
+
+// Its silence: both sets' segments rewritten in place with zero residuals; nothing else
+// changes.
+const std::vector<uint8_t> SilentImaxDtsXExss{
+    0x64, 0x58, 0x20, 0x25, 0x00, 0x05, 0x60, 0x23, 0xF8, 0x00, 0x80, 0x80, 0x3C, 0xC3, 0x40,
+    0x5F, 0x01, 0xEE, 0x84, 0xB0, 0x04, 0x02, 0x01, 0xE7, 0x80, 0x00, 0x00, 0x00, 0x30, 0x05,
+    0x41, 0x11, 0x51, 0x54, 0x44, 0x00, 0x05, 0x00, 0x11, 0x00, 0x20, 0x00, 0x19, 0xFD, 0x41,
+    0xA2, 0x95, 0x47, 0x00, 0xC3, 0xF9, 0x88, 0xC1, 0x8A, 0x80, 0x3A, 0xD3, 0x05, 0x94, 0x0B,
+    0xDF, 0x02, 0xF1, 0x3C, 0x86, 0xAC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x92, 0xE3, 0x08, 0x47, 0xBD, 0xF0, 0x1F, 0xB3, 0x00, 0x80, 0x76, 0x60,
+    0x10, 0x0E, 0xCC, 0x02, 0x01, 0xD9, 0x80, 0x40, 0x3B, 0x3D, 0x98, 0x07, 0x66, 0x01, 0xD9,
+    0x98, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2B, 0x2C, 0x02, 0x04, 0x00, 0x00, 0xB5, 0x68,
+    0x80, 0x00, 0x80, 0x00, 0x40, 0x40, 0x00, 0x00, 0xF1, 0x40, 0x00, 0xD0, 0xBB, 0xBF, 0x2C,
+    0xE0, 0x37, 0x53, 0xC9, 0xBD, 0xFA, 0x0F, 0xF0, 0x16, 0x9D, 0xC9, 0x57, 0x56, 0x74, 0x06,
+    0x66, 0x76, 0xCF, 0xB0, 0xB4, 0xEB, 0x89, 0x02, 0xC4, 0x42, 0x69, 0xDA, 0x1C, 0xF6, 0xBA,
+    0x66, 0xD3, 0xF8, 0xB6, 0xD4, 0xB1, 0x00, 0xA9, 0xEA, 0x36, 0xEB, 0x03, 0x34, 0x38, 0x8C,
+    0x4F, 0x00, 0xC4, 0x04, 0xC0, 0x6C, 0x50, 0x00, 0x93, 0x48, 0x02, 0x03, 0x7B, 0xE0, 0x02,
+    0x10, 0xF0, 0xA8, 0x52, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0xB1, 0x80, 0x00, 0x40,
+    0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x00, 0x02, 0x34, 0x38, 0x8C, 0x4F, 0x00, 0x00, 0x00,
+    0x00, 0x36, 0x28, 0x00, 0x00, 0x15, 0x29, 0x02, 0x8F, 0xEF, 0x7C, 0x00, 0x20, 0x00, 0xA9,
+    0x00, 0xB6, 0x8B, 0x14, 0x05, 0x40, 0x00, 0x00, 0x00, 0x5F, 0xFE, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x40, 0x30, 0x10, 0x00, 0x00, 0x02, 0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF8, 0x40, 0x40, 0x40, 0x40, 0x40,
+    0x00, 0x00, 0x00};
+
+// Rewrites the CRC-16 after data[start, end) so the block checks again
+void PutCrc(std::vector<uint8_t>& data, unsigned int start, unsigned int end)
+{
+  uint16_t crc = 0xFFFF;
+  for (unsigned int i = start; i < end; ++i)
+  {
+    crc ^= data[i] << 8;
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+  }
+  data[end] = crc >> 8;
+  data[end + 1] = crc & 0xFF;
+}
 
 constexpr CAEStreamInfo::DataType CORE = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
 constexpr CAEStreamInfo::DataType HD = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
@@ -217,6 +291,85 @@ TEST(TestAEBitstreamSilence, DtsHdMaSilenceKeepsTheLosslessExtension)
   EXPECT_EQ(silentCore, out);
 }
 
+TEST(TestAEBitstreamSilence, DtsXHeightChannelsAreSilenced)
+{
+  // The DTS:X tail after the 7.1 bed carries four height channels. Copying it would
+  // repeat their audio on every pause packet, so their segment data must be rewritten.
+  const auto core = DtsCoreFrame();
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(Silence(CORE, core, silentCore));
+  auto expected = silentCore;
+  expected.insert(expected.end(), SilentDtsXExss.begin(), SilentDtsXExss.end());
+
+  const unsigned int tailStart = 132, heightData = tailStart + 42;
+  ASSERT_EQ(0x02000850u, static_cast<unsigned int>(PaddedSilentDtsXExss[tailStart] << 24 |
+                                                   PaddedSilentDtsXExss[tailStart + 1] << 16 |
+                                                   PaddedSilentDtsXExss[tailStart + 2] << 8 |
+                                                   PaddedSilentDtsXExss[tailStart + 3]));
+  auto exss = PaddedSilentDtsXExss;
+  for (unsigned int i = heightData; i < heightData + 3; ++i)
+    exss[i] = 0xA5;
+  auto packet = core;
+  packet.insert(packet.end(), exss.begin(), exss.end());
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(Silence(HD, packet, out));
+  EXPECT_EQ(expected, out);
+
+  // A damaged DTS:X header, height channel set header or navigation table fails its
+  // CRC, and a tail that is not the DTS:X standard presentation (e.g. IMAX) cannot be
+  // checked. All give the silent core.
+  for (const unsigned int pos : {tailStart + 10, tailStart + 22 + 2, tailStart + 40, tailStart + 3})
+  {
+    exss = PaddedSilentDtsXExss;
+    exss[pos] ^= 0x01;
+    packet = core;
+    packet.insert(packet.end(), exss.begin(), exss.end());
+    ASSERT_TRUE(Silence(HD, packet, out));
+    EXPECT_EQ(silentCore, out) << "byte " << pos;
+  }
+
+  // More than a few bytes after the height channels' band data is not a known layout,
+  // even with every size field and header CRC updated to match.
+  exss = PaddedSilentDtsXExss;
+  exss.insert(exss.end(), 4, 0);
+  const auto addAt = [&exss](unsigned int pos, unsigned int bits, unsigned int add) {
+    unsigned int value = 0;
+    for (unsigned int i = 0; i < bits; ++i)
+      value = value << 1 | ((exss[(pos + i) >> 3] >> (7 - ((pos + i) & 7))) & 1);
+    value += add;
+    for (unsigned int i = 0; i < bits; ++i)
+    {
+      const uint8_t mask = 0x80 >> ((pos + i) & 7);
+      if ((value >> (bits - 1 - i)) & 1)
+        exss[(pos + i) >> 3] |= mask;
+      else
+        exss[(pos + i) >> 3] &= ~mask;
+    }
+  };
+  const auto putCrc = [&exss](unsigned int start, unsigned int end) {
+    uint16_t crc = 0xFFFF;
+    for (unsigned int i = start; i < end; ++i)
+    {
+      crc ^= exss[i] << 8;
+      for (int bit = 0; bit < 8; ++bit)
+        crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+    }
+    exss[end] = crc >> 8;
+    exss[end + 1] = crc & 0xFF;
+  };
+  addAt(51, 16, 4); // EXSS size
+  addAt(90, 16, 4); // asset size
+  addAt(175, 16, 4); // XLL size
+  addAt(268, 13, 1); // DTS:X size, in 4-byte units
+  addAt(40 * 8 + 32 + 4 + 8 + 5, 8, 4); // XLL frame size
+  putCrc(5, 38); // EXSS header
+  putCrc(40 + 4, 40 + 11); // XLL header
+  packet = core;
+  packet.insert(packet.end(), exss.begin(), exss.end());
+  ASSERT_TRUE(Silence(HD, packet, out));
+  EXPECT_EQ(silentCore, out);
+}
+
 TEST(TestAEBitstreamSilence, DtsHdMaLsbSectionLargerThanItsSegmentIsRejected)
 {
   // A crafted LSB section size bigger than its segment would make the silent frame
@@ -291,6 +444,127 @@ TEST(TestAEBitstreamSilence, DtsHdHraSilenceKeepsTheXbrExtension)
   EXPECT_EQ(silentCore, out);
 }
 
+TEST(TestAEBitstreamSilence, DtsXchCoreAndHraAreSilentOrRejected)
+{
+  const auto core = DtsXchFrame();
+  const size_t offset = core.size() - 128;
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(Silence(CORE, core, silentCore));
+  ASSERT_EQ(core.size(), silentCore.size());
+  EXPECT_TRUE(std::equal(core.begin() + offset, core.begin() + offset + 6,
+                         silentCore.begin() + offset));
+
+  for (unsigned int mutation = 0; mutation < 7; ++mutation)
+  {
+    auto invalid = core;
+    switch (mutation)
+    {
+      case 0: invalid[offset] ^= 1; break;
+      case 1: invalid[offset + 4] ^= 0x80; break;
+      case 2: invalid[offset + 5] ^= 0x20; break;
+      case 3: invalid[10] ^= 0x40; break;
+      case 4: invalid[8] ^= 0x40; break;
+      case 5: invalid[10] ^= 0x06; break;
+      case 6: invalid[10] ^= 0x04; break;
+    }
+    std::vector<uint8_t> out(5, 0x55);
+    EXPECT_FALSE(Silence(CORE, invalid, out)) << mutation;
+    EXPECT_TRUE(out.empty()) << mutation;
+  }
+
+  // Change the existing synthetic five-channel XBR header to six channels.
+  // The added band's field fits in its padding; only the XBR header CRC changes.
+  auto exss = PaddedSilentDtsHraXbrExss;
+  const size_t xbr = 28;
+  ASSERT_EQ(0x65, exss[xbr]);
+  auto putBits = [&exss](size_t pos, unsigned int count, unsigned int value)
+  {
+    for (; count > 0; --count, ++pos)
+    {
+      const uint8_t mask = 0x80 >> (pos & 7);
+      exss[pos >> 3] = ((value >> (count - 1)) & 1) ? (exss[pos >> 3] | mask)
+                                                    : (exss[pos >> 3] & ~mask);
+    }
+  };
+  putBits(xbr * 8 + 55, 3, 5); // six channels
+  putBits(xbr * 8 + 85, 5, 0); // one subband in the sixth channel
+  const unsigned int xbrHeaderSize = (exss[xbr + 4] >> 2) + 1;
+  uint16_t crc = 0xFFFF;
+  for (size_t i = xbr + 4; i < xbr + xbrHeaderSize - 2; ++i)
+  {
+    crc ^= exss[i] << 8;
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+  }
+  exss[xbr + xbrHeaderSize - 2] = crc >> 8;
+  exss[xbr + xbrHeaderSize - 1] = crc & 0xFF;
+  auto packet = core;
+  packet.insert(packet.end(), exss.begin(), exss.end());
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(Silence(HD, packet, out));
+  ASSERT_GT(out.size(), core.size() + xbr + 6);
+  const size_t outputXbr = core.size() + xbr;
+  EXPECT_GT((static_cast<unsigned int>(out[outputXbr + 5]) << 6 |
+             out[outputXbr + 6] >> 2) + 1,
+            1u);
+
+  // A valid but unsupported extension, not just malformed EXSS data, is rejected.
+  for (const auto* unsupported : {&PaddedSilentDtsXExss, &PaddedSilentDtsHraExss})
+  {
+    packet = core;
+    packet.insert(packet.end(), unsupported->begin(), unsupported->end());
+    EXPECT_FALSE(Silence(HD, packet, out));
+    EXPECT_TRUE(out.empty());
+  }
+}
+
+TEST(TestAEBitstreamSilence, DtsXchMarkerBounds)
+{
+  struct MarkerCase
+  {
+    unsigned int frameSize;
+    unsigned int offset;
+    unsigned int markerSize;
+    bool accepted;
+  };
+  const MarkerCase cases[] = {{1007, 912, 95, false}, {1008, 912, 95, false},
+                              {1008, 912, 96, true},
+                              {1008, 912, 97, true},  {1008, 912, 98, false},
+                              {1280, 256, 1024, true}, {1281, 256, 1024, false},
+                              {1280, 257, 1023, false}, {128, 16, 112, false}};
+  for (const auto& test : cases)
+  {
+    auto frame = DtsCoreFrame(9, 2, true, test.frameSize);
+    std::fill(frame.begin() + 14, frame.end(), 0xA5);
+    std::fill_n(frame.begin() + test.offset, 4, 0x5A);
+    const uint32_t header = ((test.markerSize - 1) << 22) | (8u << 15);
+    for (unsigned int i = 0; i < 4; ++i)
+      frame[test.offset + 4 + i] = header >> (24 - 8 * i);
+    std::vector<uint8_t> out;
+    EXPECT_EQ(test.accepted, Silence(CORE, frame, out))
+        << test.frameSize << " " << test.offset << " " << test.markerSize;
+    if (!test.accepted)
+    {
+      EXPECT_TRUE(out.empty());
+    }
+  }
+}
+
+TEST(TestAEBitstreamSilence, DtsXchSourcePayloadIsNotCopied)
+{
+  const auto original = DtsXchFrame();
+  auto changed = original;
+  const size_t marker = original.size() - 128;
+  std::fill(changed.begin() + 14, changed.begin() + marker, 0xA5);
+  std::fill(changed.begin() + marker + 8, changed.end(), 0xA5);
+
+  std::vector<uint8_t> first;
+  std::vector<uint8_t> second;
+  ASSERT_TRUE(Silence(CORE, original, first));
+  ASSERT_TRUE(Silence(CORE, changed, second));
+  EXPECT_EQ(first, second);
+}
+
 TEST(TestAEBitstreamSilence, DtsExtensionHeadersTooShortForTheirFieldsAreRejected)
 {
   auto setBits = [](std::vector<uint8_t>& data, size_t pos, unsigned int bits, unsigned int value)
@@ -356,4 +630,73 @@ TEST(TestAEBitstreamSilence, DtsExtensionHeadersTooShortForTheirFieldsAreRejecte
                 out == silentCore)
         << size;
   }
+}
+
+TEST(TestAEBitstreamSilence, DtsXImaxObjectAudioIsSilenced)
+{
+  // The IMAX payload's channel sets are object audio; a copy would repeat it through a
+  // pause, so their segments must be rewritten while the stream stays DTS:X IMAX.
+  const auto core = DtsCoreFrame();
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(Silence(CORE, core, silentCore));
+  auto packet = core;
+  packet.insert(packet.end(), ImaxDtsXExss.begin(), ImaxDtsXExss.end());
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(Silence(HD, packet, out));
+  auto expected = silentCore;
+  expected.insert(expected.end(), SilentImaxDtsXExss.begin(), SilentImaxDtsXExss.end());
+  EXPECT_EQ(expected, out);
+  ASSERT_NE(ImaxDtsXExss, SilentImaxDtsXExss);
+}
+
+TEST(TestAEBitstreamSilence, DtsXImaxPayloadsOutsideTheSeenLayoutGiveTheSilentCore)
+{
+  const auto core = DtsCoreFrame();
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(Silence(CORE, core, silentCore));
+  const unsigned int header = 44, tail = 128, prefixEnd = tail + 48, control = prefixEnd + 6,
+                     inner = tail + 89;
+  ASSERT_EQ(0xD0, ImaxDtsXExss[tail + 3]);
+  ASSERT_EQ(3, ImaxDtsXExss[prefixEnd]);
+  ASSERT_EQ(0xC4, ImaxDtsXExss[control]);
+  ASSERT_EQ(2, ImaxDtsXExss[inner]);
+
+  const auto check = [&](const char* what, const auto& change) {
+    auto exss = ImaxDtsXExss;
+    change(exss);
+    auto packet = core;
+    packet.insert(packet.end(), exss.begin(), exss.end());
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(Silence(HD, packet, out)) << what;
+    EXPECT_EQ(silentCore, out) << what;
+  };
+  // Damage caught by the payload's CRCs
+  check("prefix", [&](auto& e) { e[tail + 12] ^= 0x10; });
+  check("outer control", [&](auto& e) { e[control + 5] ^= 0x01; });
+  check("inner control", [&](auto& e) { e[inner + 7] ^= 0x20; });
+  check("first set NAVI", [&](auto& e) { e[tail + 71] ^= 0x01; });
+  // Valid CRCs, but a layout that hasn't been seen
+  check("D3 profile", [&](auto& e) {
+    e[tail + 3] = 0xD3;
+    PutCrc(e, tail, tail + 46);
+  });
+  check("one channel set", [&](auto& e) { e[prefixEnd] = 1; });
+  check("control tag", [&](auto& e) {
+    e[control] = 0xC6;
+    PutCrc(e, prefixEnd + 5, control + 6);
+  });
+  const unsigned int set2 = tail + 104;
+  ASSERT_EQ(10, ImaxDtsXExss[set2 + 1] >> 6 | ImaxDtsXExss[set2] << 2); // header size 11
+  ASSERT_EQ(23, ImaxDtsXExss[set2 + 2] >> 1 & 0x1F); // 24-bit samples
+  check("mixed sample depths", [&](auto& e) {
+    e[set2 + 2] ^= 0x08; // 20-bit samples
+    PutCrc(e, set2, set2 + 9);
+  });
+  check("non-zero trailer", [&](auto& e) { e.back() = 1; });
+  // A descriptor that doesn't describe the payload: first span 10 -> 11 four-byte units
+  check("descriptor span", [&](auto& e) {
+    const unsigned int span1Lsb = 283 + 13;
+    e[span1Lsb / 8] ^= 0x80 >> (span1Lsb % 8);
+    PutCrc(e, 5, header - 2);
+  });
 }
