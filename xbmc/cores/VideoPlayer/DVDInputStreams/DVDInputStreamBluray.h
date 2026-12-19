@@ -118,6 +118,7 @@ public:
   MenuType GetSupportedMenuType() override;
 
   bool IsInMenu() override;
+  bool IsStandaloneStillMenu();
   bool ConsumeTerminalMenuStill();
   bool IsMenuDomainSegment() const;
   bool IsReadInDataPhase() const

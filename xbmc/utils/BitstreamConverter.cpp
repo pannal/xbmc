@@ -912,6 +912,9 @@ void CBitstreamConverter::Close(void)
 bool CBitstreamConverter::Convert(uint8_t *pData, int iSize, double pts)
 {
   m_is_dt_dl = false;
+  // A base submitted alone can open the decoder before the first pair.
+  if ((m_hints.codecOptions & CODEC_DV_MENU_STILL) && pData)
+    m_hints.codecOptions &= ~CODEC_DV_MENU_STILL;
 
   if (m_convertBuffer)
   {
@@ -1098,6 +1101,10 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
     if (m_convert_bitstream)
       buf = pData_el;
 
+    // Save the end of the base picture before wrapping any enhancement slices.
+    const int menuBaseSize = m_first_frame && (m_hints.codecOptions & CODEC_DV_MENU_STILL)
+                                 ? static_cast<int>(offset)
+                                 : -1;
     // process el frame data
     end = buf + el_frame_nal_buf_size;
     while (end - buf > 4)
@@ -1113,7 +1120,10 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
         case HEVC_NAL_UNSPEC62: // DoVi RPU
           if (!m_removeDovi && !convert_hdr10plus_meta)
           {
-            ProcessDoViRpuWrap(buf, size, &m_convertBuffer, offset, pts);
+            int outputSize = static_cast<int>(offset);
+            ProcessDoViRpu(buf, size, &m_convertBuffer, &outputSize, pts, false,
+                           au_has_rpu ? -1 : menuBaseSize);
+            offset = static_cast<uint32_t>(outputSize);
             au_has_rpu = true;
           }
           break;
@@ -1124,8 +1134,8 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
           break;
       }
 
-      // Make sure el_present_flag is set.
-      m_hints.dovi.el_present_flag = true;
+      if (m_convert_dovi == DOVIMode::MODE_NONE)
+        m_hints.dovi.el_present_flag = true;
 
       CLog::Log(LOGDEBUG, LOGVIDEO, "CBitstreamConverter::Convert: DT-DL EL nal_type: [{}], size: [{}]", nal_type, size);
 
@@ -1588,15 +1598,9 @@ void CBitstreamConverter::ProcessSeiPrefix(uint8_t *buf, int32_t nal_size, uint8
   if (copy) BitstreamAllocAndCopy(poutbuf, poutbuf_size, NULL, 0, buf, nal_size, HEVC_NAL_SEI_PREFIX);   
 }
 
-void CBitstreamConverter::ProcessDoViRpuWrap(uint8_t *nal_buf, int32_t nal_size, uint8_t **poutbuf, uint32_t& poutbuf_size, double pts) {
-  
-  int int_poutbuf_size = poutbuf_size;
-  ProcessDoViRpu(nal_buf, nal_size, poutbuf, &int_poutbuf_size, pts);
-  poutbuf_size = static_cast<uint32_t>(int_poutbuf_size);
-}
-
 void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uint8_t **poutbuf,
-                                        int *poutbuf_size, double pts, bool missingEl)
+                                        int *poutbuf_size, double pts, bool missingEl,
+                                        int menuBaseSize)
 {
 
 #ifdef HAVE_LIBDOVI
@@ -1627,6 +1631,21 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
     if (opaque && (m_convert_dovi != DOVIMode::MODE_NONE))
       ConvertDoVi(m_convert_dovi, m_first_frame, opaque, header, vdrDmData,
                   m_hints, m_dataCacheCore, nal_buf, nal_size, rpuData);
+    else if (menuBaseSize >= 0 && header && header->guessed_profile == 7 && header->el_type &&
+             StringUtils::EqualsNoCase(header->el_type, "FEL"))
+    {
+      // The Amlogic FEL decoders can drain different numbers of pictures,
+      // leaving an unpaired base on screen indefinitely. Only discard the
+      // already wrapped EL after the first RPU converts successfully.
+      ConvertDoVi(DOVIMode::MODE_TO81, true, opaque, header, vdrDmData,
+                  m_hints, m_dataCacheCore, nal_buf, nal_size, rpuData);
+      if (rpuData)
+      {
+        CLog::Log(LOGINFO, "DV: using Profile 8.1 for a Blu-ray FEL still menu");
+        m_convert_dovi = DOVIMode::MODE_TO81;
+        *poutbuf_size = menuBaseSize;
+      }
+    }
 
     bool stripped = false;
     if (m_strip_cmv40)

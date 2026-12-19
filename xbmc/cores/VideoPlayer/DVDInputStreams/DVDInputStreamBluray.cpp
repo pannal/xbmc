@@ -60,6 +60,15 @@
 namespace
 {
 constexpr int64_t END_OF_TITLE_SPIN_TIMEOUT_MS = 5000;
+constexpr uint64_t MENU_DOMAIN_MAX_PLAYLIST_DURATION = 600ULL * 90000ULL;
+
+bool IsStandaloneDvStill(const BLURAY_TITLE_INFO* title, const BLURAY_CLIP_INFO* clip)
+{
+  return title && title->clip_count == 1 && title->duration <= MENU_DOMAIN_MAX_PLAYLIST_DURATION &&
+         clip && clip == title->clips && clip->dv_stream_count && !clip->audio_stream_count &&
+         clip->still_mode == BLURAY_STILL_INFINITE;
+}
+
 // END_OF_TITLE and NONE may alternate indefinitely. Only real navigation/data
 // progress or an explicit libbluray user-wait state restarts this deadline.
 bool EndOfTitleReadStalled(uint32_t event,
@@ -1415,6 +1424,13 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
               tdReason = "xpl_audio_set_changed";
             else if (pending && !AreClipPgStreamsEqual(cur, nextClip))
               tdReason = "xpl_pg_changed";
+#if defined(HAS_LIBAMCODEC) && defined(HAVE_LIBDOVI)
+            // A seamless join skips OpenVideoStream and its decoder policy check.
+            else if (pending && m_currentTitleIsBdj &&
+                     IsStandaloneDvStill(m_prevTitleInfo, cur) !=
+                         IsStandaloneDvStill(m_titleInfo, nextClip))
+              tdReason = "xpl_dv_still_changed";
+#endif
             else if (pending && m_prevWasMVC != m_bMVCPlayback)
               tdReason = "xpl_mvc_changed";
             else if (pending && m_bMVCPlayback && m_prevFlipEyes != m_bFlipEyes)
@@ -2269,6 +2285,17 @@ void CDVDInputStreamBluray::GetStreamInfo(int pid, std::string& language) const
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::GetStreamInfo - unhandled pid {}", pid);
 }
 
+bool CDVDInputStreamBluray::IsStandaloneStillMenu()
+{
+  // Decide before opening the decoder. A popup over a feature or a still at
+  // the end of a seamless chain must never change how that video is decoded.
+  if (!m_currentTitleIsBdj || !IsInMenu() || m_bMVCPlayback)
+    return false;
+
+  std::lock_guard lock(m_clipTableMutex);
+  return IsStandaloneDvStill(m_titleInfo, m_clip);
+}
+
 bool CDVDInputStreamBluray::ConsumeTerminalMenuStill()
 {
   if (!std::exchange(m_stillDrainPending, false) || m_hold != HOLD_STILL ||
@@ -2542,11 +2569,6 @@ bool CDVDInputStreamBluray::IsInMenu()
   // PLAYLIST_STOP cleared m_menu, even with time search allowed.
   return m_hasMenuOverlay && ((m_currentTitleIsBdj && (m_isInMainMenu || m_bdjPopupVisible)) ||
                               (m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK));
-}
-
-namespace
-{
-constexpr uint64_t MENU_DOMAIN_MAX_PLAYLIST_DURATION = 600ULL * 90000ULL;
 }
 
 bool CDVDInputStreamBluray::PlaylistWithinMenuDurationBound() const

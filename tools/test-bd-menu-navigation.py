@@ -71,6 +71,9 @@ preamble=r'''
 #define HAVE_LIBBLURAY_BDJ 1
 constexpr int LOGDEBUG=0, LOGWARNING=1, BD_EVENT_MENU_OVERLAY=1000, BD_EVENT_MENU_OVERLAY_REPOST=1001;
 struct CLog {template<class...T>static void Log(T&&...) {}};
+#define HAS_LIBAMCODEC
+#define HAVE_LIBDOVI
+constexpr uint64_t MENU_DOMAIN_MAX_PLAYLIST_DURATION=600ull*90000;
 constexpr int64_t END_OF_TITLE_SPIN_TIMEOUT_MS=5000;
 constexpr uint32_t MAX_PLAYLIST_ID=99999;
 #define EMPTY_QUEUE(x) { while(!x.empty()) x.pop(); }
@@ -182,6 +185,7 @@ public:
  void ResetBdjPopup();
  bool TogglePopup(bool);
  bool m_bdStillActive=false,m_stillDrainPending=false;
+ bool IsStandaloneStillMenu();
  bool ConsumeTerminalMenuStill();
  bool CanSeek();
  void MenuEvent(uint32_t event,uint32_t param);
@@ -223,7 +227,7 @@ assert ids and len({v for _,v in ids})==len(ids),f'duplicate BD event ids: {ids}
 read=get(s,'CDVDInputStreamBluray::Read')
 repost=read[read.index('reposting retained menu overlay'):]
 assert repost.index('OverlayFlush(REPOST_PTS);')<repost.index('}'),'the repost must keep the queued composition time'
-functions=[tag,get(s,'EndOfTitleReadStalled')]+[get(s,'CDVDInputStreamBluray::'+name) for name in ['OverlayClose','OverlayInit','OverlayClear','OverlayFlush','DeliverParkedOverlayIfDue','DeliverMenuComposition','OverlayCallback','OverlayCallbackARGB','ReadBlocks','UpdateSeamTimeOffset','ResetSeamTimeOffset','AreClipVideoStreamsCompatible','AreClipPgStreamsEqual','IsClipCodecCompatible']]
+functions=[tag,get(s,'IsStandaloneDvStill'),get(s,'EndOfTitleReadStalled')]+[get(s,'CDVDInputStreamBluray::'+name) for name in ['OverlayClose','OverlayInit','OverlayClear','OverlayFlush','DeliverParkedOverlayIfDue','DeliverMenuComposition','OverlayCallback','OverlayCallbackARGB','ReadBlocks','UpdateSeamTimeOffset','ResetSeamTimeOffset','AreClipVideoStreamsCompatible','AreClipPgStreamsEqual','IsClipCodecCompatible']]
 session=(root/'xbmc/cores/VideoPlayer/DVDInputStreams/BlurayDiscSession.cpp').read_text()
 functions += [get(session,'CBlurayDiscSession::'+name) for name in ['ReadAt','ReadBlocks']]
 a=s.index('if (m_atTitleEnd.exchange(false))');b=balance(s,s.index('{',a))
@@ -238,7 +242,7 @@ pe=get(s,'CDVDInputStreamBluray::ProcessEvent')
 def case(name):
     i=pe.index('  case '+name+':');j=pe.index('\n  case ',i+1);return pe[i:j]
 # Exercise the actual navigation cases together, independently of the clip-table stand-in.
-functions += [get(s,'CDVDInputStreamBluray::'+name) for name in ('IsInMenu','CanSeek','ConsumeTerminalMenuStill')]
+functions += [get(s,'CDVDInputStreamBluray::'+name) for name in ('IsInMenu','CanSeek','IsStandaloneStillMenu','ConsumeTerminalMenuStill')]
 onmenu=get(s,'CDVDInputStreamBluray::OnMenu')
 onmenu=re.sub(r'CServiceBroker::GetSettingsComponent\(\)->GetSettings\(\)->GetBool\(\s*CSettings::SETTING_DISC_ALLOW_BDJ_TOP_MENU\)','allowBdj',onmenu)
 assert 'allowBdj' in onmenu
@@ -297,6 +301,59 @@ int main(){
   m.m_lastReadEvent.param=0;m.DeliverParkedOverlayIfDue();assert(!m.m_pendingOverlayGroup);
   std::thread old(draw);old.join();assert(m.m_pendingOverlayGroup);
   m.OverlayClose();assert(!m.m_pendingOverlayGroup&&!m.m_hasOverlay);
+ }
+ { // Decide decoder policy at open, before STILL_TIME. A popup over ordinary
+   // playback and an infinite hold at the end of a chain keep native decoding.
+  CDVDInputStreamBluray m;m.m_currentTitleIsBdj=m.m_menu=true;
+  assert(!m.IsStandaloneStillMenu());
+  m.ReplaceTitleInfo(NewTitle(0,1));assert(!m.IsStandaloneStillMenu());
+  m.m_clip=m.m_titleInfo->clips;
+  m.m_clip->still_mode=BLURAY_STILL_INFINITE;
+  assert(!m.IsStandaloneStillMenu()); // audio
+  m.m_clip->audio_stream_count=0;
+  assert(!m.IsStandaloneStillMenu()); // no DV
+  m.m_clip->dv_stream_count=1;
+  m.m_titleInfo->duration=MENU_DOMAIN_MAX_PLAYLIST_DURATION+1;
+  assert(!m.IsStandaloneStillMenu());
+  m.m_titleInfo->duration=450450;
+  assert(m.IsStandaloneStillMenu());
+  m.m_clip->still_mode=BLURAY_STILL_TIME;assert(!m.IsStandaloneStillMenu());
+  m.m_clip->still_mode=BLURAY_STILL_NONE;assert(!m.IsStandaloneStillMenu());
+  m.m_clip->still_mode=BLURAY_STILL_INFINITE;
+  m.m_navmode=false;assert(!m.IsStandaloneStillMenu());m.m_navmode=true;
+  m.m_menu=false;assert(!m.IsStandaloneStillMenu());m.m_menu=true;
+  m.m_currentTitleIsBdj=false;assert(!m.IsStandaloneStillMenu());m.m_currentTitleIsBdj=true;
+  m.m_bMVCPlayback=true;assert(!m.IsStandaloneStillMenu());m.m_bMVCPlayback=false;
+  assert(m.IsStandaloneStillMenu());
+  m.ReplaceTitleInfo(NewTitle(73,2));m.m_clip=m.m_titleInfo->clips+1;
+  m.m_clip->audio_stream_count=0;m.m_clip->dv_stream_count=1;m.m_clip->still_mode=BLURAY_STILL_INFINITE;
+  assert(!m.IsStandaloneStillMenu());
+  m.ReplaceTitleInfo(nullptr);
+ }
+ { // Cross-playlist continuation skips decoder selection. Recheck only
+   // transitions into or out of a standalone DV hold.
+  auto join=[](bool fromStill,bool toStill,bool dv,bool bdj) {
+   CDVDInputStreamBluray m;m.m_currentTitleIsBdj=bdj;m.m_menu=true;
+   BLURAY_STREAM_INFO enhancement{};enhancement.pid=0x1015;
+   auto title=[&](unsigned playlist,bool still){
+    auto* t=NewTitle(playlist,1);auto& c=t->clips[0];
+    c.audio_stream_count=0;c.still_mode=still?BLURAY_STILL_INFINITE:BLURAY_STILL_NONE;
+    if(dv){c.dv_stream_count=1;c.dv_streams=&enhancement;}
+    return t;
+   };
+   m.m_prevTitleInfo=title(900,fromStill);m.m_prevClip=m.m_prevTitleInfo->clips;
+   m.m_titleInfo=title(901,toStill);m.m_crossPlaylistPending=true;
+   m.m_event={BD_EVENT_PLAYITEM,0};
+   const int action=m.HoldGate(0);
+   assert(!m.m_crossPlaylistPending&&!m.m_prevTitleInfo);
+   if(action==0)assert(m.m_hold==m.HOLD_HELD&&m.m_videoCompatBoundary);
+   else assert(action==-1000&&m.m_seamlessPlayItem);
+   m.ReplaceTitleInfo(nullptr);
+   return action==0;
+  };
+  assert(join(false,true,true,true)&&join(true,false,true,true));
+  assert(!join(false,false,true,true)&&!join(true,true,true,true));
+  assert(!join(false,true,false,true)&&!join(false,true,true,false));
  }
  { // Only a terminal infinite menu still can end input. No STILL 1 required.
   Player player;CDVDInputStreamBluray m;m.m_player=&player;

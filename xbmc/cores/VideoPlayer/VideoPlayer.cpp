@@ -6077,6 +6077,17 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
   if(pMenus && pMenus->IsInMenu())
     hint.stills = true;
 
+#if defined(HAVE_LIBBLURAY) && defined(HAS_LIBAMCODEC) && defined(HAVE_LIBDOVI)
+  // A compatible playlist can otherwise reuse the menu decoder after selection.
+  if (hint.stills && hint.codec == AV_CODEC_ID_HEVC && hint.is_dual_track &&
+      hint.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && hint.dovi.dv_profile == 7)
+  {
+    if (auto disc = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream);
+        disc && disc->IsStandaloneStillMenu())
+      hint.codecOptions |= CODEC_DV_MENU_STILL;
+  }
+#endif
+
   if (hint.stereo_mode.empty())
   {
     CGUIComponent *gui = CServiceBroker::GetGUI();
