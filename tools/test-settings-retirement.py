@@ -161,6 +161,7 @@ bool aml_display_support_hdr10plus(){capability();return capPlus;}
 bool aml_display_support_hdr_pq(){capability();return capPQ;}
 bool aml_display_support_dv_std(){capability();return capStd;}
 bool aml_display_support_dv_ll(){capability();return capLL;}
+bool force_modes(){return false;}
 struct CSettings {
 @IDS@
   CSettingsManager manager;
@@ -168,7 +169,7 @@ struct CSettings {
   std::map<std::string,int> values;
   std::function<void(const std::string&)> onWrite;
   auto* GetSettingsManager(){return &manager;}
-  int GetInt(const std::string& key){std::lock_guard<std::mutex> lock(mutex);return values[key];}
+  int GetInt(const std::string& key){std::lock_guard<std::mutex> lock(mutex);auto it=values.find(key);return it==values.end()?0:it->second;}
   void SetInt(const std::string& key,int value){
     {std::lock_guard<std::mutex> lock(mutex);values[key]=value;}
     if(onWrite)onWrite(key);
@@ -190,6 +191,7 @@ struct CDolbyVisionAML: ISettingCallback {
   std::atomic<bool> m_applying_tv_preset{false},m_tv_preset_apply_scheduled{false},m_vsvdb_apply_scheduled{false},m_applying_vsvdb{false};
   std::mutex m_tvPresetMutex;
   int m_tv_preset_pending{0};
+  std::atomic<unsigned int> m_tv_preset_generation{0};
   std::atomic<bool> m_retiring{false};
   std::shared_ptr<CAMLSession::NativeRequest> m_nativeRequest;
   void apply_tv_preset(int);
