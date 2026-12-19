@@ -25,7 +25,7 @@ start = window.rindex('  if (', start, end)
 force = window[start:end]
 start = base.index('  const bool modeChanging =')
 changing = base[start:base.index('  const bool resolutionSet =', start)]
-start = base.index('  if (modeChanging || !aml_native_gui_size_changing())')
+start = base.index('  if (!placeholder && (modeChanging || !aml_native_gui_size_changing()))')
 trigger = base[start:base.index('  m_bWindowCreated = true;', start)]
 preamble = r'''
 #include <cstdio>
@@ -58,6 +58,7 @@ static void check(const Case& c) {
              c.physicalChange ? 1080:2160,60.0f};
     StreamHdrType hdrType=c.afterHdr,m_hdrType=c.beforeHdr;
     bool bypass_dv_mode_switch_gui=c.bypass;
+    const bool placeholder=false;
     bool m_force_mode_switch=false;
     int fractional_rate=0,cur_fractional_rate=c.fractionalChange ? 1:0;
     int m_stereo_mode=0,stereo_mode=c.stereoChange ? 1:0;
