@@ -249,6 +249,7 @@ JsonRpcMethodMap CJSONServiceDescription::m_methodMaps[] = {
   { "Application.SetMute",                          CApplicationOperations::SetMute },
   { "Application.Quit",                             CApplicationOperations::Quit },
   { "Application.TraceDisplay",                     CApplicationOperations::TraceDisplay },
+  { "Application.DisplayReady",                     CApplicationOperations::DisplayReady },
 
 // Favourites operations
   { "Favourites.GetFavourites",                     CFavouritesOperations::GetFavourites },

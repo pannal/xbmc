@@ -1,8 +1,10 @@
-set(SOURCES WinSystemAmlogic.cpp
+set(SOURCES AMLDisplayReadyProbe.cpp
+            WinSystemAmlogic.cpp
             VideoSyncAML.cpp
             DolbyVisionAML.cpp)
 
 set(HEADERS AMLDeferredWork.h
+            AMLDisplayReadyProbe.h
             AMLNativeTransaction.h
             WinSystemAmlogic.h
             VideoSyncAML.h
