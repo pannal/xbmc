@@ -28,6 +28,7 @@
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -126,6 +127,23 @@ public:
   int changes; // remembered counter from stream to track codec changes
   bool inited;
   bool demuxDisabled; // disabled in the demuxer since it was opened
+  bool replaying; // Demuxer re-reads what was already delivered, up to replayDts
+  double replayDts; // last dts delivered before the re-read
+  bool replayPasses; // a packet that can't be told apart went on during the replay
+  bool dtsFromPts; // dts isn't a decode timestamp, the packet had none
+  // pts and size of the last packets delivered since the last flush, a ring, to find replayed
+  // packets the re-read can't order by dts
+  struct RecentPacket
+  {
+    double pts;
+    int size;
+  };
+  std::array<RecentPacket, 64> recentPackets;
+  size_t recentPacketsNext;
+  double recentPacketsEvictedPts; // highest pts overwritten in recentPackets
+  RecentPacket lastPacket; // last packet delivered
+  RecentPacket replayEnd; // lastPacket before the re-read, the replay ends with it
+  size_t replayEndCount; // delivered packets with the pts and size of replayEnd still to come
   unsigned int packets;
   IDVDStreamPlayer::ESyncState syncState;
   double starttime;
@@ -164,6 +182,15 @@ public:
     changes = 0;
     inited = false;
     demuxDisabled = false;
+    replaying = false;
+    replayDts = DVD_NOPTS_VALUE;
+    replayPasses = false;
+    dtsFromPts = false;
+    recentPackets.fill({DVD_NOPTS_VALUE, 0});
+    recentPacketsNext = 0;
+    recentPacketsEvictedPts = DVD_NOPTS_VALUE;
+    lastPacket = replayEnd = {DVD_NOPTS_VALUE, 0};
+    replayEndCount = 0;
     packets = 0;
     syncState = IDVDStreamPlayer::SYNC_STARTING;
     starttime = DVD_NOPTS_VALUE;
@@ -429,6 +456,7 @@ protected:
   bool CloseStream(CCurrentStream& current, bool bWaitForBuffers);
 
   bool CheckIsCurrent(const CCurrentStream& current, CDemuxStream* stream, DemuxPacket* pkg);
+  bool IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet);
   void ProcessPacket(CDemuxStream* pStream, DemuxPacket* pPacket);
   void ProcessAudioData(CDemuxStream* pStream, DemuxPacket* pPacket);
   void ProcessVideoData(CDemuxStream* pStream, DemuxPacket* pPacket);
@@ -464,6 +492,17 @@ protected:
 
   void SetSubtitleVisibleInternal(bool bVisible);
   bool ReopenSubtitleStream(int64_t demuxerId, int id, int source);
+  bool RereadSubtitleData();
+  void SeekForSubtitleData();
+  // A re-read that can't tell replayed packets seeks instead; its flush ends the replay.
+  // Only read while replaying, a re-read starts it at NONE.
+  enum class SubtitleReplaySeek
+  {
+    NONE,
+    QUEUED,
+    SKIPPED, // the seek ended without a flush, the demuxer replays on
+  };
+  SubtitleReplaySeek m_subtitleReplaySeek{SubtitleReplaySeek::NONE};
 
   enum SubtitleChange
   {
