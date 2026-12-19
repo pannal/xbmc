@@ -19,6 +19,7 @@ HARNESS = r'''
 #include <cassert>
 #include <iostream>
 #include <cmath>
+#include <random>
 using namespace std::chrono_literals;
 struct TestClock {
  static inline std::chrono::steady_clock::time_point now{};
@@ -203,6 +204,78 @@ void gui_refresh_selection()
  assert(gui()==next->pts); // Start of a cue in a previously empty batch.
  next->epoch=2;
  assert(gui()==958333);
+}
+int half_ratio_breaks(double halfUnit, double* adjust, CAMLPresenter** keep=nullptr)
+{
+ // 23.976 fps at 60 Hz, speed-locked (clock speed 1.001): 2.5 refreshes per
+ // picture in the clock domain. Start 0.2 ms from a 3:2 tie with jitter.
+ const double speed=1.001,refresh=60,F=1001000.0/24,T=1e6/refresh*speed;
+ const double unit=1e6/(24000.0/1001*5);
+ CAMLPresenter::Hooks h;h.adjustClock=[adjust](double v){*adjust=v;};
+ auto* q=new CAMLPresenter(16,h);q->Show(true);
+ std::mt19937 rng(7);std::normal_distribution<double> jitter(0,400);
+ long produced=0;double lastPts=-1;int run=0,prev=-1,breaks=0;
+ for(int k=0;k<1800;++k)
+ {
+  const double clock=F+unit*0.025+k*T+jitter(rng);
+  while(produced*F<clock+6*F){auto f=std::make_shared<Frame>();f->pts=produced++*F;q->m_queue.push_back(f);}
+  CAMLPresenter::Timing t{clock,speed,refresh,0,false};t.halfSyncUnit=halfUnit;
+  q->Select(t);q->m_retired.clear();
+  const double pts=q->m_current?q->m_current->pts:-1;
+  if(pts==lastPts)++run;
+  else{if(k>120&&prev>0&&run==prev)++breaks;prev=run;run=1;lastPts=pts;}
+ }
+ if(keep)*keep=q;else{q->TakeFrames();delete q;}
+ return breaks;
+}
+void half_ratio_cadence()
+{
+ double adjust=0;
+ assert(half_ratio_breaks(0,&adjust)>0); // the lottery this test guards against
+ assert(adjust==0);
+ CAMLPresenter* q=nullptr;
+ const double unit=1e6/(24000.0/1001*5);
+ assert(half_ratio_breaks(unit,&adjust,&q)==0);
+ // Audio gets the same mean delay as video and stays in whole-picture mode.
+ assert(adjust<0&&adjust>-1.5*unit-1&&adjust<-unit/2+1);
+ assert(q->m_halfLocked&&std::abs(q->m_halfShift)<=unit/2+1);
+ // Leaving the half ratio clears the lock, so nothing stale reaches the GUI.
+ CAMLPresenter::Timing t{q->m_current->pts,1.001,60,0,false};
+ q->Select(t);
+ assert(!q->m_halfLocked&&q->m_halfUnit==0&&q->m_halfShift==0);
+ q->TakeFrames();delete q;
+}
+void half_ratio_resume()
+{
+ // Lock, pause with a picture on screen, then resume 0.2 ms from a tie.
+ const double speed=1.001,refresh=60,F=1001000.0/24,T=1e6/refresh*speed;
+ const double unit=1e6/(24000.0/1001*5);
+ double adjust=0;
+ CAMLPresenter::Hooks h;h.adjustClock=[&adjust](double v){adjust=v;};
+ CAMLPresenter q(16,h);q.Show(true);
+ std::mt19937 rng(11);std::normal_distribution<double> jitter(0,400);
+ long produced=0;double lastPts=-1;int run=0,prev=-1,breaks=0;
+ double base=F+unit*0.5;
+ auto feed=[&](double clock){while(produced*F<clock+6*F){auto f=std::make_shared<Frame>();f->pts=produced++*F;q.m_queue.push_back(f);}};
+ int k=0;
+ for(;k<300;++k){const double c=base+k*T+jitter(rng);feed(c);CAMLPresenter::Timing t{c,speed,refresh,0,false};t.halfSyncUnit=unit;q.Select(t);q.m_retired.clear();}
+ assert(q.m_halfLocked);
+ const double frozen=base+k*T;
+ for(int i=0;i<60;++i){CAMLPresenter::Timing t{frozen,speed,refresh,0,false,true};t.halfSyncUnit=unit;q.Select(t);q.m_retired.clear();}
+ assert(q.m_halfPaused); // the early paused return must still mark the pause
+ // New clock phase after resume: put the old lock right on a tie.
+ base=frozen-k*T+unit*(0.5+q.m_halfShift/unit)+unit*0.025;
+ const int resume=k;
+ for(;k<resume+600;++k)
+ {
+  const double c=base+k*T+jitter(rng);feed(c);
+  CAMLPresenter::Timing t{c,speed,refresh,0,false};t.halfSyncUnit=unit;q.Select(t);q.m_retired.clear();
+  const double pts=q.m_current?q.m_current->pts:-1;
+  if(pts==lastPts)++run;
+  else{if(k>resume+36&&prev>0&&run==prev)++breaks;prev=run;run=1;lastPts=pts;}
+ }
+ assert(!q.m_halfPaused&&breaks==0);
+ q.TakeFrames();
 }
 void paused_selection()
 {
@@ -894,6 +967,8 @@ int main(){
   PLAYBACK_DIAGNOSTICS::SetEnabled(true);
  trace_equivalence();
  paused_selection();
+ half_ratio_cadence();
+ half_ratio_resume();
  step_credits();
  for(double rate : {24000./1001,24.,25.,30000./1001,30.,50.,60000./1001,60.})
   for(bool sync : {false,true})
