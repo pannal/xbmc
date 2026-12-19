@@ -51,7 +51,7 @@ struct CDemuxStreamVideo {
 };
 struct CDVDDemuxFFmpeg {
   bool disc=false, m_fileInfo=false;
-  int m_dvElStream=-1;
+  int m_dvElStream=-1, m_dv_preferred_video_stream=-1;
   unsigned m_program=0, nb_programs=1;
   struct Program {int program_num=8;} pg;
   Program* programs[1]={&pg};
@@ -64,6 +64,15 @@ struct CDVDDemuxFFmpeg {
   AVStream* GetAVStream(unsigned i) {return i<3 ? tracks+i : nullptr;}
   CDemuxStreamVideo* GetStream(int i) {return m_streams.count(i) ? m_streams.at(i) : nullptr;}
   void UpdateDolbyVisionPair();
+  int preferredForPair() {
+    assert(m_dvElStream>=0);
+    compute();
+    return m_dv_preferred_video_stream;
+  }
+  void compute() {
+    m_dv_preferred_video_stream=-1;
+    @PAIRED_SELECTION@
+  }
   void check(bool paired) {
     UpdateDolbyVisionPair();
     assert(m_dvElStream==(paired ? 1 : -1));
@@ -86,11 +95,13 @@ int main() {
   d.check(false); // metadata alone
   el.config=&config;
   d.check(true);
+  assert(d.preferredForPair()==0);
   link.value="3"; d.check(false);
   link.value="-1"; d.check(false);
   el.metadata=nullptr; d.check(true); // unambiguous older demuxer
   d.m_streams[2]=&d.video[2]; d.check(false);
   link.value="1"; el.metadata=&link; d.check(true);
+  assert(d.preferredForPair()==-1);
   d.tracks[2].config=&config; d.check(false);
   d.m_streams.erase(2);
   config.bl_present_flag=1; d.check(false); // separate, playable DV
@@ -117,7 +128,9 @@ int main() {
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / 'pair.cpp'
     method = function(source, 'void CDVDDemuxFFmpeg::UpdateDolbyVisionPair(')
-    path.write_text(FIXTURE + method + TESTS)
+    preferred = function(source, 'void CDVDDemuxFFmpeg::ComputePreferredVideoStream(')
+    paired = function(preferred, 'if (m_dvElStream >= 0)')
+    path.write_text(FIXTURE.replace('@PAIRED_SELECTION@', paired) + method + TESTS)
     exe = path.with_suffix('')
     subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++17', '-Wall', '-Wextra',
                     '-Werror', '-fsanitize=address,undefined', '-fno-pie', '-no-pie',

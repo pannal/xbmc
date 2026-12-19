@@ -2099,9 +2099,15 @@ void CDVDDemuxFFmpeg::ComputePreferredVideoStream()
 {
   m_dv_preferred_video_stream = -1;
 
-  // BL+EL dependency layers are merged into one logical stream — nothing to pick.
+  // Keep the base selected over its EL, but leave independent renditions
+  // to the normal saved-stream and container-default selection.
   if (m_dvElStream >= 0)
   {
+    for (const auto& [index, stream] : m_streams)
+    {
+      if (index != 0 && index != m_dvElStream && stream->type == STREAM_VIDEO)
+        return;
+    }
     m_dv_preferred_video_stream = 0;
     return;
   }
