@@ -16,6 +16,8 @@ extern "C" {
 }
 
 class IAudioCallback;
+struct AEDelayStatus;
+
 namespace PLAYBACK_DIAGNOSTICS
 {
 struct SyncTrace;
@@ -38,6 +40,9 @@ public:
   virtual double GetClock() = 0;
   virtual double GetClockSpeed() { return 1.0; }
   virtual double GetPlaySpeed() { return 1.0; } // as set by the player (tempo), without sync trim
+  virtual bool WantsStartupSync() const { return false; }
+  virtual bool SyncStartupClock(double pts, const AEDelayStatus& status) { return false; }
+  virtual void CancelStartupSync() {}
   PLAYBACK_DIAGNOSTICS::SyncTrace* GetSyncTrace() const { return m_syncTrace; }
 
 protected:
@@ -57,7 +62,8 @@ public:
     SYNC_INSYNC,
     SYNC_START,
     SYNC_MUTE,
-    SYNC_ADJUST
+    SYNC_ADJUST,
+    SYNC_STARTUP
   };
   AESyncState state;
 };

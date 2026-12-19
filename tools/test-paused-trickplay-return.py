@@ -62,7 +62,8 @@ def harness(root):
       }
     }
     void SetSpeed(int value) {
-      auto pMsg=std::make_shared<CDVDMsgInt>(CDVDMsg::PLAYER_SETSPEED,value);
+      auto pMsg=std::make_shared<CDVDMsgType<SpeedMsg>>(CDVDMsg::PLAYER_SETSPEED,
+                                                    SpeedMsg{value,m_audioSink.GetPlayArmSerial()});
       @AUDIO_SPEED@
     }""".replace("@AUDIO_SPEED@", f.body(audio, "else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))"))
                      .replace("@AUDIO_RESYNC_GATE@", audio[
@@ -96,6 +97,7 @@ def harness(root):
                      "  void SetCaching(ECacheState);")
     source = replace(source, "  CDVDMessageQueue queue;", PARENT_FIELDS + "\n  CDVDMessageQueue queue;")
     source += "\n" + f.block(parent, "void CVideoPlayer::SetCaching(").replace("CVideoPlayer::", "Parent::")
+    source += "\n" + f.seek_queue_state_locked(parent)
     source += "\n" + f.block(parent, "CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState()").replace("CVideoPlayer::", "Parent::")
     if "void CVideoPlayer::QueueRewindResync(" in parent:
         # An FF/RW return may owe its resync to a queued user seek; use the production helper.
@@ -105,6 +107,8 @@ def harness(root):
         source += "\n" + f.block(parent, "void CVideoPlayer::QueueRewindResync(").replace("CVideoPlayer::", "Parent::")
     speed = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))")
     seek = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||")
+    # The startup restart clock guard names the production player type.
+    seek = seek.replace("        CVideoPlayer* player;", "        Parent* player;")
     source += """
 void Parent::DrainControls() {
   std::shared_ptr<CDVDMsg> pMsg; int lifecyclePriority=0;
@@ -141,7 +145,11 @@ AUDIO_FIELDS = r"""
       bool paused=false; int resumes=0,flushes=0;
       void Flush(){++flushes;}
       void Pause(){paused=true;} void Resume(bool=false){paused=false;++resumes;}
+      // No startup hold in this fixture, so a speed pause is never superseded
+      bool PauseForSpeed(uint64_t){Pause();return true;}
+      uint64_t GetPlayArmSerial() const {return 0;}
     } m_audioSink;
+    struct SpeedMsg {int speed; uint64_t armSerial;};
     struct Codec{int resets=0;void Reset(){++resets;}};
     std::unique_ptr<Codec> m_pAudioCodec=std::make_unique<Codec>();
     struct {void SetAudioDialNorm(){}} m_dataCacheCore;

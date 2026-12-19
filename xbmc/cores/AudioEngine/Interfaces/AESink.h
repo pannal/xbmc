@@ -66,6 +66,7 @@ public:
    * @param status structure filled with sink status
   */
   virtual void GetDelay(AEDelayStatus& status) = 0;
+  virtual bool GetStartupDelay(AEDelayStatus& status) { return false; }
 
   /*
     Drain the sink

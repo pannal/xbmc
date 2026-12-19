@@ -588,6 +588,20 @@ public:
   static constexpr auto SETTING_COREELEC_AUDIO_EAC3_ATMOS_DIALNORM = "coreelec.audio.eac3.atmos.dialnorm";
   static constexpr auto SETTING_COREELEC_AUDIO_TRUEHD_ATMOS_DIALNORM = "coreelec.audio.truehd.atmos.dialnorm";
   static constexpr auto SETTING_COREELEC_AUDIO_DTS_DIALNORM = "coreelec.audio.dts.dialnorm";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME = "coreelec.audio.startupprime";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS = "coreelec.audio.startupprimems";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_AC3 =
+      "coreelec.audio.startupprimems.ac3";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_EAC3 =
+      "coreelec.audio.startupprimems.eac3";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTS =
+      "coreelec.audio.startupprimems.dts";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSHD =
+      "coreelec.audio.startupprimems.dtshd";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSX =
+      "coreelec.audio.startupprimems.dtsx";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_TRUEHD =
+      "coreelec.audio.startupprimems.truehd";
   static constexpr auto SETTING_COREELEC_AUDIO_DDR_PRIORITY = "coreelec.audio.ddr_priority";
   static constexpr auto SETTING_COREELEC_AUDIO_CORRECT_5060HZ_SYNC = "coreelec.audio.correct_5060hz_sync";
 

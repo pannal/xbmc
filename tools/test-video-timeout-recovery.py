@@ -30,9 +30,9 @@ constexpr int CACHESTATE_FULL=6,DVDSTATE_NORMAL=0;
 namespace StreamFlags {constexpr unsigned FLAG_STILL_IMAGES=1;}
 struct CDVDInputStream {struct IMenus {virtual ~IMenus()=default;virtual bool IsTimeSearchAllowed() const=0;};};
 struct CCurrentStream {''')
-source = source.replace('struct {std::shared_ptr<const void> subtitleProbeSource;} hint;',
-                        'struct {std::shared_ptr<const void> subtitleProbeSource;unsigned flags=0;} hint;')
-source = source.replace('struct ProcessInfo { double', 'struct ProcessInfo {float speed=1; float GetNewSpeed() const {return speed;} double')
+source = source.replace('struct {std::shared_ptr<const void> subtitleProbeSource; int codec=0;} hint;',
+                        'struct {std::shared_ptr<const void> subtitleProbeSource; int codec=0;unsigned flags=0;} hint;')
+source = source.replace('struct ProcessInfo { double', 'struct ProcessInfo {float speed=1; float GetNewSpeed() const {return speed;} void SetStateSeeking(bool) {} double')
 source = source.replace('struct Input {bool realtime=false,bluray=false; bool IsRealtime() const {return realtime;} bool IsStreamType(int) const {return bluray;} } input;\n  Input* m_pInputStream=&input;', '''
 struct Input: CDVDInputStream::IMenus {
   bool realtime=false, timeSearch=true, posTime=false;
@@ -70,6 +70,9 @@ source = source.replace('  CDVDMessageQueue queue;\n  bool m_bAbortRequest', '''
   void EnterEndOfStream();
   void DrainControls();
   bool m_bAbortRequest''')
+# This fixture models menus itself; drop the lifecycle fixture's menu-less default.
+source = source.replace('  bool IsInMenuInternal() const {return false;}\n', '', 1)
+source += f.seek_queue_state_locked(parent)
 source += '\n'.join(f.block(parent, marker).replace('CVideoPlayer::', 'Parent::') for marker in (
     'std::optional<double> CVideoPlayer::GetVideoRecoveryStartupPosition() const',
     'std::chrono::milliseconds CVideoPlayer::GetVideoRecoveryPosition() const',
@@ -88,6 +91,8 @@ source += 'void Parent::EnterEndOfStream() {\n' + eof + '}\n'
 
 request = f.body(parent, 'else if (pMsg->IsType(CDVDMsg::PLAYER_VIDEO_RECOVERY))')
 seek = f.body(parent, 'else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||')
+# The startup restart clock guard names the production player type.
+seek = seek.replace('        CVideoPlayer* player;', '        Parent* player;')
 admission = seek[:seek.index('      if (!m_State.canseek)')]
 execute = seek[seek.index('      if (msg.IsVideoRecovery())\n        m_videoRecoveryGate.OnExecute('):seek.index('      const ECacheState cacheStateBeforeSeek')]
 # The rewind resync owed by an executing seek is used outside these slices.
@@ -434,12 +439,41 @@ int main() {
   }
 }
 '''
+def reset_display(body):
+    # The startup re-prime path needs player state this fixture does not model, and the
+    # fixture never owns a startup prime; keep the production non-reprime path only.
+    if 'bool reprime = false;' not in body:
+        return body
+    start = body.index('  if (!reprime)\n  {\n') + len('  if (!reprime)\n  {\n')
+    end = body.index('    return;\n  }\n', start)
+    inner = ''.join(line[2:] + '\n' for line in body[start:end].splitlines())
+    return body[:body.index('  // Eligibility')] + inner + '}\n'
+
+
+def reset_display_reprime_tail(body):
+    # The re-prime path's shared tail, as reached when no restart is queued: the clock
+    # runs again first, then the same resume and reset-generation bump as above.
+    tail = body.rindex('  m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE')
+    return body[:body.index('  // Eligibility')] + '  m_clock.Pause(false);\n' + body[tail:]
+
+
+reset_body = f.block(parent, 'void CVideoPlayer::OnResetDisplay()')
+reprime_tail = None
+if 'bool reprime = false;' in reset_body:
+    reprime_tail = reset_display_reprime_tail(reset_body).replace('CVideoPlayer::', '')
+    nonreprime = reset_display(reset_body).replace('CVideoPlayer::', '')
 for marker, body in (
     ('@FIELDS@', fields), ('@GUARD@', wedge_guard), ('@WEDGE@', wedge),
     ('@LOST@', f.block(parent, 'void CVideoPlayer::OnLostDisplay()').replace('CVideoPlayer::', '')),
-    ('@RESET@', f.block(parent, 'void CVideoPlayer::OnResetDisplay()').replace('CVideoPlayer::', '')),
+    ('@RESET@', reset_display(f.block(parent, 'void CVideoPlayer::OnResetDisplay()')).replace('CVideoPlayer::', '')),
 ):
     wedge_source = wedge_source.replace(marker, body)
+if 'g_startupReprimeMutex' in wedge_source:
+    # OnLostDisplay's startup re-prime hooks; the fixture never owns a prime.
+    wedge_source = wedge_source.replace('struct Watchdog {', '''struct Watchdog {
+  int64_t GetTime() const {return 39926;}''', 1).replace(
+        '    void SendMessage(std::shared_ptr<CDVDMsg>, int) {}\n',
+        '    void SendMessage(std::shared_ptr<CDVDMsg>, int) {}\n    void NoteDisplayPause() {}\n    void WakeForMessages() {}\n', 1)
 wedge_source = queue + wedge_source.replace('std::chrono::steady_clock::now()', 'FakeClock::Now()')
 with tempfile.TemporaryDirectory(prefix='video-timeout-recovery-') as tmp:
     f.run(wedge_source, Path(tmp), 'video-output-watchdog')
@@ -451,6 +485,13 @@ with tempfile.TemporaryDirectory(prefix='video-timeout-recovery-') as tmp:
     ):
         assert old in wedge_source, label
         f.run(wedge_source.replace(old, new, 1), Path(tmp), label, expect_failure=True)
+    if reprime_tail is not None:
+        assert nonreprime in wedge_source
+        tail_source = wedge_source.replace(nonreprime, reprime_tail, 1)
+        f.run(tail_source, Path(tmp), 'video-output-watchdog-reprime-tail')
+        assert tail_source.count('++m_displayResetGeneration;') == 1
+        f.run(tail_source.replace('++m_displayResetGeneration;', '', 1), Path(tmp),
+              'count-reprime-display-loss-as-wedge', expect_failure=True)
     f.run(source, Path(tmp), 'video-timeout-recovery')
     # Each mutant removes a specific safety/lifecycle side effect.
     for label, old, new in (

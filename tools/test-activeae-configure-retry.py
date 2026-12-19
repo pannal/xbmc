@@ -45,6 +45,7 @@ void CActiveAE::RetryAfterError(){
 
 PREFIX = r'''
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstring>
@@ -57,6 +58,8 @@ PREFIX = r'''
 #include <vector>
 using namespace std::chrono_literals;
 using CCriticalSection=std::mutex;
+// Production bumps this before synchronous sink commands to stop a running startup prime.
+std::atomic<unsigned int> g_startupPrimeCancel{0};
 constexpr int AE_FMT_FLOAT=1,AE_FMT_FLOATP=2,AE_FMT_RAW=3;
 constexpr int AE_CH_LAYOUT_2_0=2,AE_CH_FC=1,AV_CODEC_ID_AC3=1,AV_CODEC_ID_EAC3=2;
 constexpr int LOGERROR=1,LOGWARNING=2,AE_SOUND_ALWAYS=1,AE_SOUND_IDLE=2;
@@ -95,7 +98,7 @@ struct CAESinkFactory {
 };
 struct Packet {int nb_samples=0;};
 struct CSampleBuffer {int returns=0;Packet packet;Packet* pkt=&packet;void Return(){++returns;}};
-struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC};};
+struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC,SYNC_STARTUP};};
 struct CActiveAEBufferPool {
   AEAudioFormat m_format;
   explicit CActiveAEBufferPool(AEAudioFormat f={}):m_format(f){}
@@ -195,6 +198,9 @@ struct CActiveAE {
   AEAudioFormat GetInputFormat(AEAudioFormat*);
   bool CompareFormat(const AEAudioFormat&,const AEAudioFormat&);
   bool FlushEngine();
+  // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
+  void CancelStartupSync(CActiveAEStream* s, bool = true){assert(s->m_syncState!=CAESyncInfo::SYNC_STARTUP);}
+  uint64_t m_earlyForwardedGen=0; // no early prime is forwarded with the prime off
   std::deque<CSampleBuffer*> m_pausedSinkSamples;
   bool m_pausePreserved=false,m_resumeEpoch=false,m_trueHDPauseHeld=false;
   void ReleasePausedSinkSamples();

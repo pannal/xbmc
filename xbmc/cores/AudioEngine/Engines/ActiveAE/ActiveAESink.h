@@ -18,7 +18,9 @@
 #include "threads/Thread.h"
 #include "utils/ActorProtocol.h"
 
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <utility>
 
 class CAEBitstreamPacker;
@@ -28,6 +30,22 @@ namespace ActiveAE
 using namespace Actor;
 
 class CEngineStats;
+
+// Passthrough format and codec silence to start the startup prime before the media opens.
+struct EarlyPrimeData
+{
+  AEAudioFormat format;
+  std::string device;
+  std::vector<std::vector<uint8_t>> silence;
+  std::string source;
+  std::string file; //!< cache file it came from, dropped if the stream does not match
+  uint64_t generation{0}; //!< playback that requested it, see SetEarlyPrimeKey
+};
+bool LoadEarlyPrime(const std::string& key, const std::string& defName, EarlyPrimeData& data);
+//! Publish the cache key of the playback being opened; returns its generation. Only streams
+//! created after this call may save under the key.
+uint64_t SetEarlyPrimeKey(const std::string& key, const std::string& defName);
+uint64_t EarlyPrimeKeyGeneration();
 
 struct SinkConfig
 {
@@ -42,6 +60,21 @@ struct SinkReply
   float cacheTotal;
   float latency;
   bool hasVolume;
+};
+
+struct StartupRequest
+{
+  uint64_t epoch;
+  unsigned int streamId;
+  double pts;
+  uint64_t earlyGen; //!< early prime key generation when the stream was created
+  bool dtsX{false}; //!< DTS:X, which a sink kept from an earlier stream may not know
+};
+
+struct StartupCommit
+{
+  StartupRequest request;
+  AEDelayStatus status;
 };
 
 class CSinkControlProtocol : public Protocol
@@ -62,6 +95,10 @@ public:
     TIMEOUT,
     SETSILENCETIMEOUT,
     SETNOISETYPE,
+    STARTUPDELAY,
+    CANCELSTARTUP,
+    BRIDGE,
+    EARLYPRIME,
     PAUSE,
     PAUSED,
   };
@@ -70,6 +107,8 @@ public:
     ACC,
     ERR,
     STATS,
+    STARTUPCOMMIT,
+    STARTUPFAILED,
   };
 };
 
@@ -120,6 +159,7 @@ protected:
   void OpenSink();
   void ReturnBuffers(bool preserve = false);
   void SetPaused(bool paused);
+  void ResetStreamState();
   void SetSilenceTimer();
   bool NeedIECPacking();
 
@@ -138,6 +178,10 @@ protected:
   std::chrono::milliseconds m_extSilenceTimeout;
   bool m_extAppFocused;
   bool m_extStreaming;
+  bool m_startupHold{false};
+  void FailStartupHandoff();
+  StartupRequest m_startupRequest{};
+  XbmcThreads::EndTime<> m_startupDeadline;
   bool m_extPaused{false};
   bool m_pauseBridge{false};
   CAEQueuedAudioTracker m_queuedAudio;
@@ -161,8 +205,92 @@ protected:
   float m_volume;
   int m_sinkLatency;
   std::unique_ptr<CAEBitstreamPacker> m_packer;
+  struct TrueHDPause;
+  std::unique_ptr<TrueHDPause> m_thdPause;
+  bool PackTrueHDPauseSilence();
+  void InitPauseSilence(bool formatMatched);
+  void TrackPausePacket(const uint8_t* data, unsigned int size);
   bool m_needIecPack{false};
   bool m_streamNoise;
+
+  // Codec silence that carries the passthrough sink, reopened after the display mode was
+  // set, across the delayed display reset so the receiver sees a bitstream during the wait.
+  // It comes from a startup prime cut short by the display loss, or from the first native
+  // frame, and is used only for the same stream info. A bridge the reset keeps is credited
+  // against the prime of the restarted startup by the silence it wrote after the reset, from
+  // the last time the device ran dry;
+  // TrueHD and bridges the reset didn't keep get no credit. The bridge runs until the reset, at most
+  // max(8 s, videoscreen.delayrefreshchange + 2 s).
+  bool StartBridge(unsigned int streamId);
+  bool WriteBridgeBurst();
+  void CloseUnkeptBridge(const char* reason);
+  void StopBridge(const char* reason);
+  void ClearBridgeSource()
+  {
+    m_bridgeSilence.clear();
+    m_bridgeFrame.clear();
+  }
+  SinkReply MakeConfigureReply();
+  static bool SameBridgeInfo(const CAEStreamInfo& a, const CAEStreamInfo& b);
+  void ReturnKeptBridgeEmpty(Message* msg, CSampleBuffer* samples);
+  // OpenSink() fell back to the first device instead of the requested one.
+  bool m_sinkFallback{false};
+  std::chrono::milliseconds m_bridgeCap{8000};
+  bool m_bridgeKept{false};
+  uint64_t m_bridgeFramesAtKeep{0};
+  unsigned int m_bridgeCreditMs{0};
+  // Engine stream whose startup the saved silence and frame came from.
+  unsigned int m_bridgeStreamId{0};
+  std::vector<std::vector<uint8_t>> m_bridgeSilence;
+  CAEStreamInfo m_bridgeInfo;
+  std::chrono::steady_clock::time_point m_bridgeSaved;
+  std::chrono::steady_clock::time_point m_bridgeStart;
+  bool m_bridgeActive{false};
+  size_t m_bridgeIndex{0};
+  uint64_t m_bridgeFrames{0};
+  // First native frame of the last primed start.
+  std::vector<uint8_t> m_bridgeFrame;
+  CAEStreamInfo m_bridgeFrameInfo;
+  std::chrono::steady_clock::time_point m_bridgeFrameSaved;
+  std::vector<std::vector<uint8_t>> MakeBridgeSilence(std::string& source);
+
+  // Early prime: codec silence saved by an earlier start carries the passthrough sink from
+  // play press until the player configures the stream. A stream with the same codec, rate,
+  // channels, DTS period, E-AC-3 repeat and byte order keeps the sink; any other reopens
+  // it. The silence it wrote since the device last ran dry is credited against the startup
+  // prime, which writes only the rest of the configured length, possibly none; after a library
+  // default's silence it still writes its minimum. TrueHD gets no credit.
+  bool StartEarlyPrime();
+  bool WriteEarlyBurst();
+  void StopEarlyPrime(const char* reason);
+  void SaveEarlyCache(std::vector<std::vector<uint8_t>> silence);
+  static bool SameEarlyInfo(const CAEStreamInfo& a, const CAEStreamInfo& b);
+  enum class EarlyCache
+  {
+    NONE, //!< no key for this stream's playback
+    SAVE, //!< save this start's silence under the key
+    FRESH, //!< the early prime played the key's own file; keep it
+  };
+  EarlyCache GetEarlyCacheState() const;
+  void DropEarlyFile();
+  std::vector<std::vector<uint8_t>> m_earlySilence;
+  std::chrono::steady_clock::time_point m_earlyStart;
+  bool m_earlyActive{false};
+  // Set until a CONFIGURE confirms that the stream matches.
+  bool m_earlyUnconfirmed{false};
+  size_t m_earlyIndex{0};
+  uint64_t m_earlyFrames{0};
+  unsigned int m_earlyCreditMs{0};
+  // The early prime's own stream info: its cached bursts are packed with it even after a
+  // matching stream replaced m_sinkFormat's.
+  CAEStreamInfo m_earlyInfo;
+  std::string m_earlyFile;
+  // Item file a matching early prime played, until this start's cache save.
+  std::string m_earlyMatchedFile;
+  // Cache writes run off the sink thread; Dispose joins the last one.
+  std::thread m_earlySaver;
+  std::atomic<bool> m_earlySaving{false};
+  AEAudioFormat m_lastConfigFormat;
 };
 
 }

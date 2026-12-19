@@ -185,8 +185,10 @@ struct CDVDClock {
   double GetClockSpeed() const {return 1;}
   bool IsPaused() const {return false;}
   PLAYBACK_DIAGNOSTICS::SyncTrace* GetSyncTrace() const {return nullptr;}
-  double GetClock(bool& paused,int64_t& advanceCount,bool=true,uint64_t* serial=nullptr) const {
-    paused=IsPaused();advanceCount=advances;if(serial)*serial=0;return GetClock();
+  std::atomic<bool> presentationHeld{false};
+  bool IsStartupPresentationHeld() const {return presentationHeld;}
+  double GetClock(bool& paused,int64_t& advanceCount,bool=true,uint64_t* serial=nullptr,bool* held=nullptr) const {
+    paused=IsPaused();advanceCount=advances;if(serial)*serial=0;if(held)*held=presentationHeld;return GetClock();
   }
   bool GetClockInfo(int& missed,double& speed,double& refresh) {missed=0;speed=1;refresh=1000;return false;}
   void SetVsyncAdjust(double) {}
@@ -490,10 +492,35 @@ void LiveClockStepRemeasures() {
   assert(session.Stop());
   assert(buffers==0);
 }
+
+void StartupPresentationHold() {
+  auto codec=std::make_shared<CAMLCodec>(); CDVDClock clock;
+  CAMLPresenterSession session(codec,clock,4,std::make_shared<int>(1));
+  session.Authorize();
+  session.SetTiming(1000,25,0); session.queue->Show(true);
+  clock.presentationHeld=true;
+  {
+  auto slot=session.queue->Reserve(2s); assert(slot);
+  VideoPicture picture;
+  auto* buffer=new CAMLVideoBuffer(7); buffer->Set(codec,7,40,7,1);
+  picture.videoBuffer=buffer; picture.pts=clock.GetClock()-100000;
+  auto content=std::make_shared<CAMLPresenterSession::OverlayObservation>();
+  content->overlays.push_back(7);
+  auto frame=std::make_shared<CAMLPresenterSession::Frame>(picture,content);
+  frame->force=true; // the player's startup first picture
+  assert(session.queue->Publish(slot,frame));
+  }
+  std::this_thread::sleep_for(50ms);
+  assert(!session.queue->PendingControl().frame && codec->polls==0); // buffering screen stays up
+  clock.presentationHeld=false;
+  Acknowledge(session);
+  Await([&] {return codec->polls>0;});
+  assert(session.Stop()); auto frames=session.queue->TakeFrames(); frames.clear(); assert(buffers==0);
+}
 void RouteProgress();
 int main(int argc,char**) {
   PLAYBACK_DIAGNOSTICS::SetEnabled(argc>1);
-  AdapterPacing(); UnapprovedStartup(); RouteProgress(); IndependentProgress(); OverlayDuringNativePoll(); ControlsAndEpochs(); HeldBobDrain(); PendingHandoffAndDrain(); CancelAfterSubmit(); LateFramesAndNativeFence(); LiveClockStepRemeasures();
+  AdapterPacing(); UnapprovedStartup(); StartupPresentationHold(); RouteProgress(); IndependentProgress(); OverlayDuringNativePoll(); ControlsAndEpochs(); HeldBobDrain(); PendingHandoffAndDrain(); CancelAfterSubmit(); LateFramesAndNativeFence(); LiveClockStepRemeasures();
   std::cout<<"production presenter scenarios passed\n";
 }
 '''
@@ -508,6 +535,7 @@ public:
   void LogAMLPresenter(const char*,bool=false);
   @RESERVATION@
   std::shared_ptr<CAMLPresenterSession> m_amlPresenter;
+  CDVDClock m_dvdClock;
   CCriticalSection m_presentlock;
   std::array<uint64_t,16> m_reservations{};
   std::deque<int> m_free;
@@ -526,7 +554,7 @@ void RouteProgress() {
   auto session=manager.m_amlPresenter;
   session->Authorize();
   session->SetTiming(1000,25,0); session->queue->Show(true);
-  auto publish=[&](int n) {
+  auto publish=[&](int n,bool wait=false) {
     std::atomic_bool stop{false};
     CRenderManager::BufferReservation reservation;
     assert(manager.WaitForBuffer(reservation,stop,2s)>=0);
@@ -534,7 +562,7 @@ void RouteProgress() {
     picture.amlFrameL5=std::array<uint16_t,4>{static_cast<uint16_t>(n),static_cast<uint16_t>(n),0,0};
     auto* buffer=new CAMLVideoBuffer(n); buffer->Set(codec,n,40,static_cast<uint32_t>(n),1);
     picture.videoBuffer=buffer;
-    assert(manager.AddVideoPicture(reservation,picture,{n},stop,VS_INTERLACEMETHOD_NONE,false));
+    assert(manager.AddVideoPicture(reservation,picture,{n},stop,VS_INTERLACEMETHOD_NONE,wait));
   };
   publish(1); Acknowledge(*session);
   manager.LogAMLPresenter("test-start",true);
@@ -547,6 +575,12 @@ void RouteProgress() {
   auto content=std::static_pointer_cast<const CAMLPresenterSession::OverlayObservation>(observed.payload);
   assert((content->liveL5==AML_FRAME_L5::Bounds{{129,129,0,0}}));
   assert(session->queue->Stats().queued==0); // current frame cannot block EOS/drain
+  // A held startup picture stays unselected: the forced publish must not wait for it.
+  clock.presentationHeld=true; manager.m_dvdClock.presentationHeld=true;
+  const auto heldStart=std::chrono::steady_clock::now();
+  publish(130,true);
+  assert(std::chrono::steady_clock::now()-heldStart<150ms);
+  clock.presentationHeld=false; manager.m_dvdClock.presentationHeld=false;
   CRenderManager::BufferReservation old;
   std::atomic_bool stop{false};
   assert(manager.WaitForBuffer(old,stop,1s)>=0);

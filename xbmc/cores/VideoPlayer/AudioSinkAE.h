@@ -14,6 +14,7 @@
 #include "threads/CriticalSection.h"
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 
 #include "PlatformDefs.h"
@@ -35,6 +36,16 @@ public:
   void SetVolume(float fVolume);
   void SetDynamicRangeCompression(long drc);
   void Pause();
+  // Records the holds armed before a display loss; only those are cancelled by the
+  // display pause, which PauseForDisplay() handles on the audio thread.
+  void NoteDisplayPause();
+  void PauseForDisplay();
+  // A speed pause is queued on the player thread and handled later on the audio
+  // thread. Taken when it is queued, the serial lets PauseForSpeed() skip a pause
+  // superseded by a hold armed since for play. Only arms that also queue normal
+  // speed count; the display-reset re-arm does not.
+  uint64_t GetPlayArmSerial() const;
+  bool PauseForSpeed(uint64_t queuedArmSerial);
   void Resume(AEStreamResume reason = AEStreamResume::NORMAL);
   //! \brief A stream exists and plays nothing: it was created paused or Pause()d
   //! since, and neither Resume() nor Drain() has started it
@@ -68,10 +79,18 @@ public:
   double GetClock() override;
   double GetClockSpeed() override;
   double GetPlaySpeed() override;
+  bool ArmStartupSync(bool forPlay = false);
+  bool ConsumeStartupResync();
+  double GetFirstSourcePts() const { return m_firstSourcePts.load(); }
+  bool WantsStartupSync() const override;
+  bool SyncStartupClock(double pts, const AEDelayStatus& status) override;
+  void CancelStartupSync() override;
 
   CAEStreamInfo::DataType GetPassthroughStreamType(AVCodecID codecId, int samplerate, int profile);
 
 protected:
+  bool IsStartupSyncPending() const;
+
   IAE::StreamPtr m_pAudioStream;
   double m_playingPts;
   double m_playingFramePts;
@@ -91,5 +110,15 @@ protected:
   bool m_bPaused;
 
   std::atomic_bool m_bAbort{false};
+  mutable std::atomic_bool m_startupSync{false};
+  void PauseStream();
+  void CancelStartupSyncLocked();
+  mutable std::mutex m_startupMutex;
+  mutable std::atomic_bool m_startupResync{false};
+  uint64_t m_startupHoldGeneration{0};
+  uint64_t m_startupArmSerial{0};
+  uint64_t m_playArmSerial{0};
+  uint64_t m_displayPauseArmSerial{UINT64_MAX};
+  std::atomic<double> m_firstSourcePts;
   CDVDClock *m_pClock;
 };

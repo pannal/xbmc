@@ -64,16 +64,22 @@ template<class T = std::chrono::milliseconds> struct EndTime {
     expires=value==std::chrono::milliseconds::max()?value:now+value;
   }
   bool IsTimePast() const {return now >= expires;}
+  std::chrono::milliseconds GetTimeLeft() const {return expires > now ? expires - now : 0ms;}
 };
 }
 @ENUMS@
 @PARENTS@
-constexpr int LOGWARNING=0, LOGERROR=1, AE_FMT_RAW=1, AE_FMT_FLOAT=2;
+constexpr int LOGWARNING=0, LOGERROR=1, LOGINFO=2, AE_FMT_RAW=1, AE_FMT_FLOAT=2;
 struct CLog {template<class... T> static void Log(int,T...) {}};
 struct CThread {static void Sleep(std::chrono::milliseconds) {}};
-struct Protocol {std::string portName="test";};
+// Startup prime is off: the sink never holds a startup handoff, so it never reports one.
+struct Protocol {std::string portName="test";void SendInMessage(int,void*,size_t){assert(false);}};
+// Early prime payloads travel in a CPayloadWrap; no test sends EARLYPRIME, so payloadObj stays empty.
+struct CPayloadWrapBase {virtual ~CPayloadWrapBase()=default;};
+template<class T> struct CPayloadWrap : CPayloadWrapBase {T* GetPlayload(){return nullptr;}};
 struct Message {
   void* data=nullptr;
+  std::unique_ptr<CPayloadWrapBase> payloadObj;
   int reply=-1, returns=0;
   void Reply(int value) {reply=value;}
   void Reply(int value, void*, size_t) {reply=value;++returns;}
@@ -81,16 +87,33 @@ struct Message {
 struct CAEStreamInfo {
   enum {STREAM_TYPE_TRUEHD, STREAM_TYPE_AC3};
   int m_type=STREAM_TYPE_TRUEHD;
+  unsigned int m_sampleRate=48000, m_channels=8;
+  bool m_hasAtmos=false, m_dtsX=false;
+  // The early prime reads the duration; a display-switch bridge the reset kept rearms with it too.
+  double GetDuration() const {return 20;}
+};
+// A reconfigure checks whether saved bridge silence still fits; without prime there is none.
+struct CAEBitstreamPacker {
+  struct Map {unsigned int Count() const {return 8;}};
+  static unsigned int GetOutputRate(const CAEStreamInfo&) {return 192000;}
+  static Map GetOutputChannelMap(const CAEStreamInfo&) {return {};}
 };
 struct Format {
-  int m_dataFormat=AE_FMT_RAW, m_frames=61440, m_sampleRate=192000;
+  int m_dataFormat=AE_FMT_RAW, m_frames=61440;
+  unsigned int m_sampleRate=192000;
   CAEStreamInfo m_streamInfo;
 };
 struct Stats {};
+struct AEDelayStatus {double delay=0;};
+@STARTUP@
+static bool g_startupPrimePending=false;
 struct SinkConfig {Format format;Stats* stats;std::string* device;};
 struct SinkReply {Format format;double cacheTotal,latency;bool hasVolume;};
+struct EarlyPrimeData {
+  Format format;std::string device,file,source;std::vector<std::vector<uint8_t>> silence;
+};
 struct Packet {
-  int nb_samples=0;
+  int nb_samples=0, pause_burst_ms=0;
   struct {int sample_rate=192000;} config;
 };
 struct CSampleBuffer {std::unique_ptr<Packet> pkt=std::make_unique<Packet>();};
@@ -99,6 +122,8 @@ struct Transport {
   TransportStats* stats;
   void Drain(){++stats->drains;}
   void Deinitialize(){++stats->closes;}
+  // Startup prime is off, so no STARTUPDELAY request asks for the native queue position.
+  bool GetStartupDelay(AEDelayStatus&){assert(false);return false;}
   double GetCacheTotal(){return .1;}
   double GetLatency(){return 0;}
   bool HasVolume(){return false;}
@@ -109,6 +134,40 @@ struct CActiveAESink {
   int m_state=S_TOP_CONFIGURED_PLAY,m_sinkLatency=0;
   bool m_extError=false,m_extStreaming=true,m_extPaused=false,m_extAppFocused=true;
   bool m_pauseBridge=false;
+  bool m_startupHold=false;
+  StartupRequest m_startupRequest{};
+  XbmcThreads::EndTime<> m_startupDeadline;
+  void FailStartupHandoff();
+  // Startup prime is off, so no early prime starts: it is never active or awaiting a match.
+  bool m_earlyActive=false,m_earlyUnconfirmed=false;
+  unsigned int m_earlyCreditMs=0;
+  uint64_t m_earlyFrames=0;
+  std::chrono::steady_clock::time_point m_earlyStart{};
+  std::string m_earlyFile,m_earlyMatchedFile;
+  std::vector<std::vector<uint8_t>> m_earlySilence;
+  Format m_lastConfigFormat;
+  // Production returns at once when no early prime is active.
+  void StopEarlyPrime(const char*){assert(!m_earlyActive);}
+  static bool SameEarlyInfo(const CAEStreamInfo&,const CAEStreamInfo&){assert(false);return false;}
+  void DropEarlyFile(){assert(false);}
+  bool StartEarlyPrime(){assert(false);return false;}
+  bool WriteEarlyBurst(){assert(false);return false;}
+  bool NeedIECPacking(){assert(false);return true;}
+  // Without startup prime no TrueHD pause tracker exists to reset.
+  void ResetStreamState(){}
+  // Startup prime is off, so no display-switch bridge starts, is kept or credits a prime.
+  bool m_sinkFallback=false,m_bridgeActive=false,m_bridgeKept=false;
+  std::chrono::steady_clock::time_point m_bridgeKeptAt;
+  uint64_t m_bridgeFrames=0,m_bridgeFramesAtKeep=0;
+  unsigned int m_bridgeCreditMs=0;
+  bool StartBridge(unsigned int){assert(false);return false;}
+  bool WriteBridgeBurst(){assert(false);return false;}
+  void CloseUnkeptBridge(const char*){assert(false);}
+  void StopBridge(const char*){assert(!m_bridgeActive);}
+  void ClearBridgeSource(){}
+  static bool SameBridgeInfo(const CAEStreamInfo&,const CAEStreamInfo&){assert(false);return false;}
+  void ReturnKeptBridgeEmpty(Message*,CSampleBuffer*){assert(false);}
+  SinkReply MakeConfigureReply();
   bool m_streamNoise=false,m_needIecPack=true,m_bStateMachineSelfTrigger=false;
   std::chrono::milliseconds m_extTimeout{0},m_extSilenceTimeout{0};
   std::chrono::minutes m_silenceTimeOut{1};
@@ -158,9 +217,11 @@ struct CActiveAESink {
   }
 };
 @TIMER@
+@CONFIGURE_REPLY@
+@FAIL_STARTUP@
 @SET_PAUSED@
 @STATES@
-struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC};};
+struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC,SYNC_STARTUP};};
 @REASON@;
 struct CActiveAEStream {
   bool m_paused=false,m_drain=false;
@@ -183,6 +244,8 @@ struct CActiveAE {
     bool NeedIecPack() const {return m_controlPort.sink->m_needIecPack;}
   } m_sink{{&sink}};
   void SPreservePausedPackets(CActiveAEStream*){}
+  // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
+  void CancelStartupSync(CActiveAEStream* s, bool = true){assert(s->m_syncState!=CAESyncInfo::SYNC_STARTUP);}
   void FlushEngine(){}
   // SPreservePausedPackets is a no-op here, so there is never preserved audio to release.
   void ReleasePausedSinkSamples(){}
@@ -299,7 +362,11 @@ int main(){
 }
 '''.replace("@ENUMS@", enums).replace("@PARENTS@", parents).replace(
         "@STATES@", block(sink, "void CActiveAESink::StateMachine(")).replace(
+        "@STARTUP@", block(header, "struct StartupRequest") + ";").replace(
+        "@FAIL_STARTUP@", block(sink, "void CActiveAESink::FailStartupHandoff(")).replace(
         "@TIMER@", block(sink, "void CActiveAESink::SetSilenceTimer(")).replace(
+        "@CONFIGURE_REPLY@", block(sink, "SinkReply CActiveAESink::MakeConfigureReply(")
+        if "SinkReply CActiveAESink::MakeConfigureReply(" in sink else "").replace(
         "@SET_PAUSED@", block(sink, "void CActiveAESink::SetPaused(")).replace(
         "@PAUSE@", pause).replace("@RESUME@", resume).replace("@FREE@", free).replace(
         "@REASON@", block((AE.parents[1] / "Interfaces/AEStream.h").read_text(),
