@@ -14,6 +14,7 @@
 #include "threads/CriticalSection.h"
 #include "threads/SystemClock.h"
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <vector>
@@ -159,7 +160,7 @@ protected:
   void GetL16Parameters(int& channels, int& samplerate);
   double SelectAspect(AVStream* st, bool& forced);
 
-  bool IsDoViP7DualLayer() const;
+  void ProbeDolbyVisionPair();
   void UpdateDolbyVisionPair();
   StreamHdrType DetermineHdrType(AVStream* pStream);
   void ComputePreferredVideoStream();
@@ -205,6 +206,19 @@ protected:
   bool m_seekToKeyFrame = false;
   bool m_seekRejectedWithoutChange = false;
   double m_startTime = 0;
+  struct PacketDeleter
+  {
+    void operator()(AVPacket* packet) const { av_packet_free(&packet); }
+  };
+  using ProbePacket = std::unique_ptr<AVPacket, PacketDeleter>;
+  std::deque<ProbePacket> m_probePackets;
+  struct
+  {
+    const AVStream* base = nullptr;
+    const AVStream* enhancement = nullptr;
+    int program = -1;
+  } m_probedDv;
+  bool m_fileInfo = false;
   int m_dvElStream = -1;
   int m_dv_preferred_video_stream = -1;
 
