@@ -70,6 +70,7 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
   if (!m_pAudioStream)
     return false;
 
+  m_bPaused = true; // AESTREAM_PAUSED
   m_dataFormat = audioframe.format.m_dataFormat;
   m_sampleRate = audioframe.format.m_sampleRate;
   m_iBitsPerSample = audioframe.bits_per_sample;
@@ -184,7 +185,10 @@ void CAudioSinkAE::Drain()
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
+  {
     m_pAudioStream->Drain(true);
+    m_bPaused = false; // a waiting drain resumes the stream
+  }
 }
 
 void CAudioSinkAE::SetVolume(float volume)
@@ -206,6 +210,7 @@ void CAudioSinkAE::Pause()
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
     m_pAudioStream->Pause();
+  m_bPaused = true;
   CLog::Log(LOGDEBUG,"CDVDAudio::Pause - pausing audio stream");
   m_playingPts = DVD_NOPTS_VALUE;
   m_playingFramePts = DVD_NOPTS_VALUE;
@@ -215,8 +220,17 @@ void CAudioSinkAE::Resume(AEStreamResume reason)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
+  {
     m_pAudioStream->Resume(reason);
+    m_bPaused = false;
+  }
   CLog::Log(LOGDEBUG,"CDVDAudio::Resume - resume audio stream");
+}
+
+bool CAudioSinkAE::IsPaused()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  return m_pAudioStream && m_bPaused;
 }
 
 double CAudioSinkAE::GetDelay()
