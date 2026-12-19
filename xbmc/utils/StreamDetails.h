@@ -117,6 +117,8 @@ public:
   int GetVideoWidth(int idx = 0) const;
   int GetVideoHeight(int idx = 0) const;
   std::string GetVideoHdrType (int idx = 0) const;
+  //! HDR badge for the title. Indexed stream metadata stays unchanged.
+  std::string GetVideoHdrTypeForFile(const std::string& path) const;
   std::string GetVideoHdrTypeAlt(int idx = 0) const;
   std::string GetVideoDvProfile(int idx = 0) const;
   int GetVideoDuration(int idx = 0) const;
