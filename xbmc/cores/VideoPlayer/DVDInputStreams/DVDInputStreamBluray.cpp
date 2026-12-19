@@ -47,6 +47,7 @@
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <utility>
 
 #include "utils/PlaybackDiagnostics.h"
 
@@ -566,6 +567,7 @@ void CDVDInputStreamBluray::Close()
   m_endOfTitleSpinStart = {};
   m_atTitleEnd = false;
   m_bdStillActive = false;
+  m_stillDrainPending = false;
   if (m_dvDiscHold)
   {
     m_dvDiscHold = false;
@@ -917,6 +919,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
   case BD_EVENT_STILL_TIME:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_STILL_TIME {}", m_event.param);
     pid = m_event.param;
+    if (m_hold != HOLD_STILL)
+      m_stillDrainPending = pid == 0;
     m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL_TIME);
     m_hold = HOLD_STILL;
     break;
@@ -931,9 +935,12 @@ void CDVDInputStreamBluray::ProcessEvent() {
       m_bdStillActive = true;
       m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL);
     }
-    else if (pid == 0 && m_bdStillActive)
+    // STILL_TIME can arrive without STILL 1. Forward the matching end
+    // even then. The player ignores it unless it is waiting for a still.
+    else if (pid == 0)
     {
       m_bdStillActive = false;
+      m_stillDrainPending = false;
       m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL);
     }
     break;
@@ -1240,7 +1247,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
       result = bd_read_ext (m_bd, buf, buf_size, &m_event);
       if (m_aborted)
         return -1;
-      m_lastReadEvent = m_event.event;
+      m_lastReadEvent = m_event;
 
       if(result < 0)
       {
@@ -1465,6 +1472,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
       if(result > 0)
       {
         m_hold = HOLD_NONE;
+        m_stillDrainPending = false;
         m_atTitleEnd = false;
         m_wrapSeekExempt = false;
         m_videoCompatBoundary = false;
@@ -1574,6 +1582,7 @@ void CDVDInputStreamBluray::OverlayInit(SPlane& plane, int w, int h)
   plane.o.clear();
   plane.w = w;
   plane.h = h;
+  plane.argb = false;
 #endif
 }
 
@@ -1618,12 +1627,20 @@ void CDVDInputStreamBluray::OverlayClear(SPlane& plane, int x, int y, int w, int
 
 void CDVDInputStreamBluray::DeliverParkedOverlayIfDue()
 {
-  const bool eventsDrained = m_lastReadEvent == BD_EVENT_NONE || m_lastReadEvent == BD_EVENT_IDLE;
-  if ((IsNaturalChainBoundaryInFlight() || !eventsDrained) && m_hold != HOLD_STILL)
+  const bool idle = m_lastReadEvent.event == BD_EVENT_IDLE;
+  const bool eventsDrained = m_lastReadEvent.event == BD_EVENT_NONE || idle;
+  if (!eventsDrained && m_hold != HOLD_STILL)
     return;
 
   std::lock_guard lock(m_overlayLock);
   if (!m_pendingOverlayGroup)
+    return;
+
+  // IDLE 0 means the Java app has no playlist playing. It can wait for
+  // input forever. IDLE 1 is prefetch, with the new video still to come.
+  const bool idleMenu = m_planes[BD_OVERLAY_IG].argb && idle && m_lastReadEvent.param == 0 &&
+                        !m_crossPlaylistPending && !m_naturalChainBoundary;
+  if (IsNaturalChainBoundaryInFlight() && m_hold != HOLD_STILL && !idleMenu)
     return;
 
   std::shared_ptr<CDVDOverlay> pending;
@@ -1701,13 +1718,19 @@ void CDVDInputStreamBluray::OverlayFlush(int64_t pts)
   if (menuOverlayCount > 0)
     m_overlayCloseDeferred = false;
 
-  if (m_readingThread.load(std::memory_order_relaxed) == std::this_thread::get_id())
+  // BD-J draws from a Java thread, without a PTS. The next playlist's
+  // highlight can arrive while the player is still showing the intro.
+  // Keep the newest full composition until the incoming read, even after
+  // the player has consumed the boundary flag to drain the outgoing clip.
+  const bool ahead = m_planes[BD_OVERLAY_IG].argb && m_hold != HOLD_STILL &&
+                     IsNaturalChainBoundaryInFlight();
+  if (ahead || m_readingThread.load(std::memory_order_relaxed) == std::this_thread::get_id())
   {
     // A repost of a page still parked keeps that page's time.
     if (pts != REPOST_PTS || !m_pendingOverlayGroup)
       m_pendingOverlayPts = pts;
     m_pendingOverlayGroup = group;
-    CLog::Log(LOGDEBUG, "OverlayFlush parked during demux read, boundaryInFlight={}",
+    CLog::Log(LOGDEBUG, "OverlayFlush parked, boundaryInFlight={}",
               IsNaturalChainBoundaryInFlight());
   }
   else
@@ -1918,6 +1941,7 @@ void CDVDInputStreamBluray::OverlayCallbackARGB(const struct bd_argb_overlay_s *
   if (ov->cmd == BD_ARGB_OVERLAY_INIT)
   {
     OverlayInit(plane, ov->w, ov->h);
+    plane.argb = true;
     return;
   }
 
@@ -2197,6 +2221,20 @@ void CDVDInputStreamBluray::GetStreamInfo(int pid, std::string& language) const
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::GetStreamInfo - unhandled pid {}", pid);
 }
 
+bool CDVDInputStreamBluray::ConsumeTerminalMenuStill()
+{
+  if (!std::exchange(m_stillDrainPending, false) || m_hold != HOLD_STILL ||
+      !m_currentTitleIsBdj || !IsInMenu() || m_bMVCPlayback)
+    return false;
+
+  // Never end the decoder input between playitems that may continue
+  // seamlessly. An infinite wait on the final item ends this playlist.
+  std::lock_guard lock(m_clipTableMutex);
+  return m_titleInfo && m_titleInfo->clip_count && m_clip &&
+         m_clip == &m_titleInfo->clips[m_titleInfo->clip_count - 1] &&
+         m_clip->still_mode == BLURAY_STILL_INFINITE;
+}
+
 CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
 {
   if(!m_navmode || m_hold == HOLD_EXIT || m_hold == HOLD_ERROR)
@@ -2209,8 +2247,11 @@ CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
   while(bd_get_event(m_bd, &m_event))
     ProcessEvent();
 
-  if(m_hold == HOLD_STILL)
+  if (m_hold == HOLD_STILL)
+  {
+    DeliverParkedOverlayIfDue();
     return NEXTSTREAM_RETRY;
+  }
 
   m_crossPlaylistPending = false;
   RestoreTitleOnlyStash();

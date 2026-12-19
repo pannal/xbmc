@@ -2313,6 +2313,21 @@ void CVideoPlayer::Process()
       // input stream asked us to just retry
       if(next == CDVDInputStream::NEXTSTREAM_RETRY)
       {
+#if defined(HAVE_LIBBLURAY) && defined(HAS_LIBAMCODEC)
+        // The demuxer has now handed off the last packets of the menu.
+        // Queue EOS behind both HEVC layers so the decoder releases the
+        // reordered tail before still-frame repetition. A single picture
+        // keeps its own EOS NAL path, and ordinary starvation never gets EOS.
+        if (auto disc = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream);
+            disc && disc->ConsumeTerminalMenuStill() && m_CurrentVideo.inited &&
+            m_CurrentVideo.hint.codec == AV_CODEC_ID_HEVC && m_CurrentVideo.packets > 1 &&
+            m_processInfo->IsVideoHwDecoder())
+        {
+          CLog::Log(LOGDEBUG, "Blu-ray: draining {} video packets into an infinite menu still",
+                    m_CurrentVideo.packets);
+          m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::VIDEO_DRAIN, true), 0);
+        }
+#endif
         CThread::Sleep(100ms);
         continue;
       }

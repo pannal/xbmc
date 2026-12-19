@@ -118,6 +118,7 @@ public:
   MenuType GetSupportedMenuType() override;
 
   bool IsInMenu() override;
+  bool ConsumeTerminalMenuStill();
   bool IsMenuDomainSegment() const;
   bool IsReadInDataPhase() const
   {
@@ -270,6 +271,7 @@ protected:
   double m_seamTimeOffsetPrev = 0.0;
   std::atomic<uint32_t> m_uoMask{0};
   bool m_bdStillActive = false;
+  bool m_stillDrainPending = false;
   // aml_dv_set_disc_hold() taken at Open, released at Close.
   bool m_dvDiscHold = false;
   bool m_topMenuIsBdj = false;
@@ -301,6 +303,7 @@ protected:
     SOverlays o;
     int w = 0;
     int h = 0;
+    bool argb = false;
   };
 
   mutable CCriticalSection m_overlayLock;
@@ -320,7 +323,7 @@ protected:
   };
   std::atomic<EHoldState> m_hold{HOLD_NONE};
   BD_EVENT m_event;
-  uint32_t m_lastReadEvent = BD_EVENT_NONE;
+  BD_EVENT m_lastReadEvent{};
 #ifdef HAVE_LIBBLURAY_BDJ
   struct bd_argb_buffer_s m_argb;
 #endif
