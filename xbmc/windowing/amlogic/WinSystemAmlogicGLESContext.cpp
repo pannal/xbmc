@@ -705,9 +705,10 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
     RefreshHDRCapabilities();
   PollHeadlessRecovery();
 
+  aml_refresh_preblack_expire();
   if (m_delayDispReset && m_dispResetTimer.IsTimePast())
   {
-    m_delayDispReset = false;
+    SetDelayDispReset(false);
     ObserveEndDisplay("delay-expired", true);
     std::unique_lock<CCriticalSection> lock(m_resourceSection);
     // tell any shared resources

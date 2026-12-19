@@ -18,6 +18,7 @@
 #include "DolbyVisionAML.h"
 
 #include <atomic>
+#include <memory>
 #include <chrono>
 #include <optional>
 #include <mutex>
@@ -53,6 +54,11 @@ protected:
 
   bool m_delayDispReset;
   XbmcThreads::EndTime<> m_dispResetTimer;
+  // Black (VENC mute, no HDMI AVMUTE) held for the user's "delay after refresh
+  // rate change": the sink, or an external processor fed by this box, then locks
+  // onto the new rate on a black picture instead of the frozen first video frame.
+  std::shared_ptr<const void> m_delayMuteOwner;
+  void SetDelayDispReset(bool active);
 
   CCriticalSection m_resourceSection;
   std::vector<IDispResource*> m_resources;
