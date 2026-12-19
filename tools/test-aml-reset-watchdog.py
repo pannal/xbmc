@@ -38,6 +38,7 @@ PREFIX = r'''
 #include <cstdio>
 #include <utility>
 #include <vector>
+#include <mutex>
 struct CLog {template<class... T> static void Log(T&&...) {}};
 constexpr int LOGDEBUG=0, DVD_PLAYSPEED_NORMAL=1000, TRICKMODE_NONE=0;
 constexpr int VIDEO_BUFFER_DELAY_MS=1000;
@@ -109,7 +110,12 @@ struct CAMLCodec {
   uint8_t m_vc1DtsRecoveryRemaining=2;
   uint32_t m_vc1DtsVerifyFrames=1;
   int vc1SkipClears=0;
-  void ClearVc1SkipSlots() { ++vc1SkipClears; }
+  std::mutex m_vc1SkipMutex;
+  std::vector<int> m_vc1SkipSlots{1};
+  unsigned m_vc1DtsOutputs=32;
+  double m_vc1DtsRemainder=0.3;
+  uint64_t m_vc1PendingAnchor=7, m_vc1InputIndex=8, m_vc1LastReorderIndex=1;
+  void ClearVc1SkipSlots();
   bool m_stream_eof=true, m_buffer_level_ready=true, m_no_data_since_reset=false;
   bool m_resetHoldsVideo=true, m_inputEnded=false;
   struct {int frames=1;} m_stillFrameDrain;
@@ -146,7 +152,9 @@ int main() {
   assert(sdr.m_repairStartAnchorPts == static_cast<uint64_t>(DVD_NOPTS_VALUE));
   assert(!sdr.m_repairStartBehind);
   assert(!sdr.m_repairStartAnchored && !sdr.m_repairCatchup && sdr.m_repairStartVerifyRun == 0);
-  assert(sdr.vc1SkipClears == 1);
+  assert(sdr.vc1SkipClears == 1 && sdr.m_vc1SkipSlots.empty());
+  assert(!sdr.m_vc1DtsOutputs && sdr.m_vc1PendingAnchor == UINT64_MAX);
+  assert(sdr.m_vc1DtsRemainder == 0.0);
   sdr.m_hints.colorRange = AVCOL_RANGE_MPEG;
   sdr.priv.liveBorderToken = 1;
   sdr.ResetInternal();
@@ -188,7 +196,8 @@ def harness(root):
     reset = body(aml, 'void CAMLCodec::ResetInternal()')
     assert 'aml_dv_detect_active_area_start();' in reset
     reset = reset.replace('std::chrono::system_clock::now()', 'FakeClock::now()')
-    return PREFIX + 'void CAMLCodec::ResetInternal() {' + reset + '}\n' + TESTS
+    clear = body(aml, 'void CAMLCodec::ClearVc1SkipSlots()')
+    return PREFIX + 'void CAMLCodec::ClearVc1SkipSlots() { ++vc1SkipClears;' + clear + '}' + 'void CAMLCodec::ResetInternal() {' + reset + '}\n' + TESTS
 
 
 def run(source, directory, label, expect_failure=False):

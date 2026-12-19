@@ -320,7 +320,7 @@ int main() {
   // each raw timestamp can match the previous output for `lag` pictures
   // before returning to the grid. Only progressive VC-1 with explicit PTS
   // moves back a frame, and only after five matches. It moves forward again
-  // if the decoder returns to the grid. Every other input keeps dev output.
+  // if the decoder returns to the grid. DTS-only carries sub-microsecond fractions without a lag correction.
   struct LateSkip
   {
     uint64_t rate = kRate4004;
@@ -456,7 +456,14 @@ int main() {
     c.skips = 2;
     unchanged(c);
     c = LateSkip{};
-    c.hasPts = false; // DTS only
+    c.hasPts = false;
+    // 4004 ticks are 41708 + 1/3 us. Count the skipped step as well.
+    const auto errors = lateSkip(c, c.late + 40).first;
+    for (unsigned i = 0; i < errors.size(); ++i) {
+      const unsigned steps = i <= 16 ? 0 : i - 16 + (i >= c.late);
+      assert(errors[i] == std::llround(steps / 3.0));
+    }
+    c.rate = 3840; // no fractional part
     unchanged(c);
     c = LateSkip{};
     c.fields = true; // interlaced
@@ -502,6 +509,26 @@ int main() {
       assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
       near(picture.pts, expected[i]);
       near(picture.iDuration, kFrameDur);
+    }
+  }
+
+  // Fractional microseconds must not accumulate across an entire feature.
+  for (int rate : {4004, 4000, 3840, 3203}) {
+    CAMLCodec d;
+    d.m_hints.codec = AV_CODEC_ID_VC1;
+    d.m_vc1Interlace = 0;
+    d.m_repairTimestamps = d.m_vc1DtsOnly = true;
+    d.storage.video_rate = rate;
+    const double frame = static_cast<double>(rate) * DVD_TIME_BASE / static_cast<double>(UNIT_FREQ);
+    double base = 0;
+    for (unsigned i = 0; i <= 180000; ++i) {
+      d.incoming.push_back({static_cast<uint64_t>(i * frame), i, false});
+      VideoPicture p;
+      assert(d.GetPicture(p) == CDVDVideoCodec::VC_PICTURE);
+      if (i == 16)
+        base = p.pts;
+      if (i > 16)
+        assert(std::abs(p.pts - base - (i - 16) * frame) <= 0.501);
     }
   }
 
