@@ -2286,6 +2286,9 @@ bool CAMLCodec::OpenDecoderInternal()
   m_reorderQueue.clear();
   m_repairExcursionRun = 0;
   m_repairStartPictures = 0;
+  m_vc1SkipConfirm = 0;
+  m_vc1SkipRevert = false;
+  m_vc1SkipHalf = 0;
   m_repairStartAnchorRun = 0;
   m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   m_repairStartAnchored = false;
@@ -3080,6 +3083,9 @@ void CAMLCodec::ResetInternal()
   m_reorderQueue.clear();
   m_repairExcursionRun = 0;
   m_repairStartPictures = 0;
+  m_vc1SkipConfirm = 0;
+  m_vc1SkipRevert = false;
+  m_vc1SkipHalf = 0;
   m_repairStartAnchorRun = 0;
   m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   m_repairStartAnchored = false;
@@ -3621,7 +3627,6 @@ void CAMLCodec::RestoreVc1ForceFrameint() noexcept
 // Called once per VC-1 packet the decoder accepted, in decode order.
 void CAMLCodec::NoteVc1Input(int picture, double dts, double pts)
 {
-  constexpr size_t MAX_SKIP_SLOTS = 256;
   const auto type = static_cast<Vc1Picture>(picture);
   std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
   const uint64_t index = m_vc1InputIndex++;
@@ -3653,7 +3658,13 @@ void CAMLCodec::NoteVc1Input(int picture, double dts, double pts)
       return;
   }
   const bool reordered = m_vc1Interlace != 0 || m_vc1LastReorderIndex != UINT64_MAX;
-  if (m_vc1SkipSlots.size() >= MAX_SKIP_SLOTS)
+  // Low-bitrate progressive VC-1 can queue a long sequence of repeats
+  // before its first picture is displayed. A 32 s sequence with 354 skips
+  // lost its first 98 slots at the old limit. Allow about 85 s at 12 skips/s
+  // while bounding the queue and the work under the lock.
+  const size_t maxSlots =
+      m_hints.codec == AV_CODEC_ID_VC1 && m_vc1HasPts && !reordered ? 1024 : 256;
+  while (m_vc1SkipSlots.size() >= maxSlots)
     m_vc1SkipSlots.pop_front();
   m_vc1SkipSlots.push_back({slotPts, index, reordered});
 }
@@ -3962,13 +3973,20 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       // opening steps +4 at its sixth picture); a drop of pictures is a
       // second or more. Eight unexplained frames keep clear of the first.
       constexpr uint32_t START_PICTURES = 8;
+      constexpr uint32_t SKIP_START_WINDOW = 32;
+      constexpr uint32_t SKIP_LAG_CONFIRM = 5;
+      constexpr double SKIP_LAG_TOLERANCE = 0.1;
       constexpr double START_REANCHOR_FRAMES = 8.0;
       constexpr uint32_t START_REANCHOR_CONFIRM = 2;
       // Recorded skips explain their part of a step first: Three Kings opens
       // with an I picture and 23 skips, three times over, and those steps are
       // the skips. Only what is left over counts as dropped pictures.
       const bool startWindow = m_repairStartPictures < START_PICTURES || m_repairStartAnchorRun > 0;
-      if (m_repairStartPictures < START_PICTURES)
+      // Only progressive VC-1 with explicit PTS counts on for the skip lag check.
+      const bool vc1SkipLag = m_hints.codec == AV_CODEC_ID_VC1 && m_vc1HasPts &&
+                              m_vc1Interlace == 0 && !interlaced;
+      if (m_repairStartPictures < START_PICTURES ||
+          (vc1SkipLag && m_repairStartPictures <= SKIP_START_WINDOW))
         m_repairStartPictures++;
 
       const uint64_t raw_pts = m_cur_pts;
@@ -4005,6 +4023,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       if (!handledCatchup)
       {
       uint32_t skipsKept = 0;
+      uint64_t keptSlot = static_cast<uint64_t>(DVD_NOPTS_VALUE);
       if (repair_speed && step_frames > -REANCHOR_FRAMES && step_frames < REANCHOR_FRAMES)
       {
         std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
@@ -4048,6 +4067,8 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
                                    { return !s.reordered && inWindow(want, s.pts); });
             if (it == m_vc1SkipSlots.end())
               break;
+            if (skipsKept == 0)
+              keptSlot = it->pts;
             m_vc1SkipSlots.erase(it);
             skipsKept++;
           }
@@ -4350,6 +4371,81 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         m_vc1DtsRecoveryRemaining = 0;
       }
 
+      if (vc1SkipLag)
+      {
+        // The decoder can return a picture for a skip, with a stale timestamp
+        // or the skip's own. The chain keeps the gap and counts the picture,
+        // so each later raw timestamp matches the previous output. Five matches move the chain back one frame over two
+        // shortened intervals. The move stays provisional until the next
+        // open or reset. If five raw timestamps run a whole frame ahead with
+        // no skip to explain them, the decoder is back on the old grid, so
+        // move forward again the same way. Output stays monotonic either way.
+        const auto rebuilt = [&](uint32_t frames)
+        { return m_cur_pts == m_last_pts + static_cast<uint64_t>(rate_duration * frames); };
+        const bool checkSkip = m_speed == DVD_PLAYSPEED_NORMAL && !startReanchor &&
+                               !enterCatchup && step_frames > -REANCHOR_FRAMES &&
+                               step_frames < REANCHOR_FRAMES;
+        const uint64_t firstHalf = static_cast<uint64_t>(rate_duration * 0.5);
+        if (m_vc1SkipHalf)
+        {
+          // Only finish on a rebuilt step. A seek or re-anchor replaces the grid.
+          if (repair_speed && !startReanchor && !enterCatchup && rebuilt(1 + skipsKept))
+          {
+            const uint64_t secondHalf = static_cast<uint64_t>(rate_duration) - firstHalf;
+            if (m_vc1SkipHalf < 0)
+              m_cur_pts -= secondHalf;
+            else
+              m_cur_pts += secondHalf;
+          }
+          else
+          {
+            m_vc1SkipConfirm = 0;
+            m_vc1SkipRevert = false;
+          }
+          m_vc1SkipHalf = 0;
+        }
+        else if (m_vc1SkipRevert)
+        {
+          if (checkSkip && !skipsKept && std::abs(step_frames - 2.0) < SKIP_LAG_TOLERANCE &&
+              rebuilt(1))
+          {
+            if (--m_vc1SkipConfirm == 0)
+            {
+              m_cur_pts += firstHalf;
+              m_vc1SkipHalf = 1;
+              m_vc1SkipRevert = false;
+              CLog::Log(LOGDEBUG, LOGVIDEO,
+                        "CAMLCodec::GetPicture: VC-1 reverting startup skip lag correction at "
+                        "pts {:.3f}",
+                        static_cast<double>(raw_pts) / DVD_TIME_BASE);
+            }
+          }
+          else
+            m_vc1SkipConfirm = SKIP_LAG_CONFIRM;
+        }
+        else if (checkSkip && m_repairStartPictures <= SKIP_START_WINDOW && skipsKept == 1 &&
+                 (step_frames <= -TRUE_REORDER_FRAMES ||
+                  std::abs(static_cast<double>(raw_pts) - static_cast<double>(keptSlot)) <
+                      SKIP_STEP_TOLERANCE_FRAMES * rate_duration))
+          m_vc1SkipConfirm = SKIP_LAG_CONFIRM;
+        else if (checkSkip && m_vc1SkipConfirm && !skipsKept &&
+                 std::abs(step_frames) < SKIP_LAG_TOLERANCE)
+        {
+          if (--m_vc1SkipConfirm == 0 && rebuilt(1))
+          {
+            m_cur_pts -= firstHalf;
+            m_vc1SkipHalf = -1;
+            m_vc1SkipRevert = true;
+            m_vc1SkipConfirm = SKIP_LAG_CONFIRM;
+            CLog::Log(LOGDEBUG, LOGVIDEO,
+                      "CAMLCodec::GetPicture: VC-1 correcting startup skip lag at pts {:.3f}",
+                      static_cast<double>(raw_pts) / DVD_TIME_BASE);
+          }
+        }
+        else
+          m_vc1SkipConfirm = 0;
+      }
+
       if (m_vc1DtsVerifyRemaining && !shiftedThisFrame)
       {
         // I/P frames can still carry earlier DTS. Require two later samples
@@ -4450,6 +4546,9 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       m_reorderQueue.clear();
       m_repairExcursionRun = 0;
       m_repairStartPictures = 0;
+      m_vc1SkipConfirm = 0;
+      m_vc1SkipRevert = false;
+      m_vc1SkipHalf = 0;
       m_repairStartAnchorRun = 0;
       m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
       m_repairStartAnchored = false;

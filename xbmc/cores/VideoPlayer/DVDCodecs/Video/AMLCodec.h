@@ -292,8 +292,15 @@ private:
   // Consecutive timeline-rebuild steps outside the true-reorder band; a run
   // long enough means the timeline really moved and the chain re-anchors.
   size_t m_repairExcursionRun = 0;
-  // Pictures since the repaired VC-1 chain started (capped), see GetPicture.
+  // Pictures since the repaired VC-1 chain started or was reset (capped), see
+  // GetPicture.
   uint32_t m_repairStartPictures = 0;
+  // Progressive VC-1 skip lag check, see GetPicture: confirmations left,
+  // whether a correction can still be reverted, and the pending half frame
+  // (-1 back, +1 forward).
+  uint32_t m_vc1SkipConfirm = 0;
+  bool m_vc1SkipRevert = false;
+  int8_t m_vc1SkipHalf = 0;
   // Consecutive startup pictures confirming a sustained forward shift before
   // re-basing the repaired chain, and the previous candidate's raw decoder PTS.
   uint32_t m_repairStartAnchorRun = 0;

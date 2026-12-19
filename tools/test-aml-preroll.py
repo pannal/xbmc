@@ -132,6 +132,10 @@ public:
   uint32_t m_bufferIndex = 0;
   std::array<uint64_t, 8> m_outPtsRing{};
   size_t m_outPtsRingPos = 0, m_outPtsRingCount = 0, m_repairExcursionRun = 0;
+  int m_vc1Interlace = -1;
+  uint32_t m_vc1SkipConfirm = 0;
+  bool m_vc1SkipRevert = false;
+  int8_t m_vc1SkipHalf = 0;
   uint32_t m_repairStartPictures = 0, m_repairStartAnchorRun = 0;
   uint64_t m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   bool m_repairStartAnchored = false, m_repairCatchup = false;

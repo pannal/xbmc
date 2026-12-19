@@ -95,6 +95,9 @@ struct CAMLCodec {
   double m_felInputDts=1;
   std::vector<int> m_reorderQueue{1};
   int m_repairExcursionRun=1, m_outPtsRingPos=1, m_outPtsRingCount=1, m_state=1;
+  uint32_t m_vc1SkipConfirm = 1;
+  bool m_vc1SkipRevert = true;
+  int8_t m_vc1SkipHalf = 1;
   uint32_t m_repairStartPictures=1, m_repairStartAnchorRun=1;
   uint64_t m_repairStartAnchorPts=1;
   bool m_repairStartAnchored=true, m_repairCatchup=true;
@@ -137,6 +140,7 @@ int main() {
   sdr.ResetInternal();
   assert(liveStarts == 0);
   assert(sdr.m_vc1DtsVerifyRemaining == 0 && sdr.m_vc1DtsVerifyFrames == 0);
+  assert(!sdr.m_vc1SkipConfirm && !sdr.m_vc1SkipRevert && !sdr.m_vc1SkipHalf);
   assert(sdr.m_repairStartPictures == 0);
   assert(sdr.m_repairStartAnchorRun == 0);
   assert(sdr.m_repairStartAnchorPts == static_cast<uint64_t>(DVD_NOPTS_VALUE));
