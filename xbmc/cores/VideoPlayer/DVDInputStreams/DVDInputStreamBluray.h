@@ -208,6 +208,8 @@ protected:
   void DeliverParkedOverlayIfDue();
   void DeliverMenuComposition(std::shared_ptr<CDVDOverlay> composition, int64_t pts);
   void OverlayClose(bool deferrable = false, int closingPlane = -1);
+  bool TogglePopup(bool closing);
+  void ResetBdjPopup();
   static void OverlayClear(SPlane& plane, int x, int y, int w, int h);
   static void OverlayInit (SPlane& plane, int w, int h);
   bool ProcessItem(int playitem);
@@ -304,9 +306,13 @@ protected:
     int w = 0;
     int h = 0;
     bool argb = false;
+    // Images preceding the first popup draw, including any surviving cutouts.
+    size_t prePopupImages = 0;
   };
 
   mutable CCriticalSection m_overlayLock;
+  std::chrono::steady_clock::time_point m_bdjPopupUntil{};
+  std::atomic_bool m_bdjPopupVisible{false};
   SPlane m_planes[2];
   std::shared_ptr<CDVDOverlay> m_pendingOverlayGroup;
   int64_t m_pendingOverlayPts = -1; // libbluray pts of m_pendingOverlayGroup

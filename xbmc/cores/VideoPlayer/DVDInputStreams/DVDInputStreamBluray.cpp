@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -998,6 +999,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
     ApplyUHDCapabilities();
 
+    if (m_titleNumber != m_event.param)
+      ResetBdjPopup();
     m_isInMainMenu = false;
 
     const BLURAY_TITLE* title = nullptr;
@@ -1046,6 +1049,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
                 m_event.param);
       break;
     }
+    ResetBdjPopup();
     if (!m_crossPlaylistPending)
       ResetSeamTimeOffset("playlist");
     m_playlist = m_event.param;
@@ -1108,6 +1112,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
   case BD_EVENT_MENU:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_MENU {}", m_event.param);
     m_menu = (m_event.param != 0);
+    ResetBdjPopup();
     m_menuRestorePlaylist = MAX_PLAYLIST_ID + 1;
     if (!m_menu)
       m_isInMainMenu = false;
@@ -1155,6 +1160,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_PLAYLIST_STOP:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PLAYLIST_STOP: flush buffers");
+    ResetBdjPopup();
     m_menuRestorePlaylist = (m_menu && m_hasMenuOverlay) ? m_playlist : MAX_PLAYLIST_ID + 1;
     m_menu = false;
     ReplaceTitleInfo(nullptr);
@@ -1551,6 +1557,8 @@ void CDVDInputStreamBluray::OverlayClose(bool deferrable, int closingPlane)
   }
   m_overlayCloseDeferred = false;
   m_pendingOverlayGroup.reset();
+  if (closingPlane < 0 || closingPlane == BD_OVERLAY_IG)
+    ResetBdjPopup();
 
   if (closingPlane >= 0 && closingPlane < 2)
   {
@@ -1583,6 +1591,7 @@ void CDVDInputStreamBluray::OverlayInit(SPlane& plane, int w, int h)
   plane.w = w;
   plane.h = h;
   plane.argb = false;
+  plane.prePopupImages = 0;
 #endif
 }
 
@@ -1595,7 +1604,9 @@ void CDVDInputStreamBluray::OverlayClear(SPlane& plane, int x, int y, int w, int
           , y + h);
 
   /* fixup existing overlays */
-  for (auto it = plane.o.begin(); it != plane.o.end();)
+  size_t index = 0;
+  const size_t prePopupImages = plane.prePopupImages;
+  for (auto it = plane.o.begin(); it != plane.o.end(); ++index)
   {
     CRectInt old((*it)->x
             , (*it)->y
@@ -1619,6 +1630,10 @@ void CDVDInputStreamBluray::OverlayClear(SPlane& plane, int x, int y, int w, int
       add.push_back(overlay);
     }
 
+    // Cutouts replace the original image in place. Keep the boundary
+    // between retained feature graphics and new popup artwork intact.
+    if (index < prePopupImages)
+      plane.prePopupImages = plane.prePopupImages - 1 + add.size();
     it = plane.o.erase(it);
     plane.o.insert(it, add.begin(), add.end());
   }
@@ -1770,6 +1785,8 @@ void CDVDInputStreamBluray::OverlayCallback(const BD_OVERLAY * const ov)
 
   if (ov->cmd == BD_OVERLAY_CLEAR)
   {
+    if (ov->plane == BD_OVERLAY_IG)
+      ResetBdjPopup();
     plane.o.clear();
     return;
   }
@@ -1783,6 +1800,8 @@ void CDVDInputStreamBluray::OverlayCallback(const BD_OVERLAY * const ov)
   if (ov->cmd == BD_OVERLAY_HIDE)
   {
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - overlay HIDE plane {}", ov->plane);
+    if (ov->plane == BD_OVERLAY_IG)
+      ResetBdjPopup();
     plane.o.clear();
     // libbluray sends HIDE without a time (pts 0).
     OverlayFlush(-1);
@@ -1982,6 +2001,35 @@ void CDVDInputStreamBluray::OverlayCallbackARGB(const struct bd_argb_overlay_s *
     overlay->m_menuVisible = overlay->m_isPqMenuGraphics && overlay->HasVisiblePixels();
 
     OverlayClear(plane, ov->x, ov->y, ov->w, ov->h);
+    using Clock = std::chrono::steady_clock;
+    if (ov->plane == BD_OVERLAY_IG && (m_bdjPopupVisible || m_bdjPopupUntil != Clock::time_point{}))
+    {
+      // libbluray passes one dirty rectangle per Java update. Only a
+      // newly painted pixel can open the popup. A partial clear must
+      // leave navigation active if another part of the menu remains.
+      const auto visible = [](const SOverlay& image)
+      {
+        return image->m_isPqMenuGraphics ? image->m_menuVisible : image->HasVisiblePixels();
+      };
+      if (m_bdjPopupVisible)
+      {
+        if (!visible(overlay))
+        {
+          auto first = plane.o.begin();
+          std::advance(first, plane.prePopupImages);
+          if (std::none_of(first, plane.o.end(), visible))
+            ResetBdjPopup();
+        }
+      }
+      else if (Clock::now() >= m_bdjPopupUntil)
+        ResetBdjPopup();
+      else if (visible(overlay))
+      {
+        m_bdjPopupVisible = true;
+        m_bdjPopupUntil = {};
+        CLog::Log(LOGDEBUG, "Blu-ray: routing input to BD-J popup on retained menu plane");
+      }
+    }
     plane.o.push_back(overlay);
   }
 
@@ -2364,6 +2412,35 @@ bool CDVDInputStreamBluray::OnColorKey(int key)
   return bd_user_input(m_bd, -1, vk) >= 0;
 }
 
+void CDVDInputStreamBluray::ResetBdjPopup()
+{
+  std::lock_guard lock(m_overlayLock);
+  m_bdjPopupVisible = false;
+  m_bdjPopupUntil = {};
+  m_planes[BD_OVERLAY_IG].prePopupImages = 0;
+}
+
+bool CDVDInputStreamBluray::TogglePopup(bool closing)
+{
+  // MENU is sent on plane initialization, not on popup visibility changes.
+  // Arm before calling Java, which can draw before bd_user_input returns.
+  // Bound the wait so an ignored key cannot claim unrelated graphics later.
+  const bool opening = !closing && m_currentTitleIsBdj && !m_isInMainMenu && !m_menu;
+  if (opening)
+  {
+    std::lock_guard lock(m_overlayLock);
+    SPlane& plane = m_planes[BD_OVERLAY_IG];
+    plane.prePopupImages = plane.o.size();
+    m_bdjPopupUntil = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  }
+  const bool accepted = bd_user_input(m_bd, -1, BD_VK_POPUP) >= 0;
+  // Dispatch alone doesn't mean Java dismissed the popup. Its clear or
+  // close callback releases input, including when Enter dismissed it.
+  if (opening && !accepted)
+    ResetBdjPopup();
+  return accepted;
+}
+
 bool CDVDInputStreamBluray::OnMenu(MenuCall call)
 {
   if(m_bd == nullptr || !m_navmode)
@@ -2385,7 +2462,12 @@ bool CDVDInputStreamBluray::OnMenu(MenuCall call)
   const bool bdjMenuAllowed =
       !m_topMenuIsBdj || CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
                              CSettings::SETTING_DISC_ALLOW_BDJ_TOP_MENU);
-  const bool popupUoMasked = (m_uoMask.load() & BLURAY_UO_POPUP_ON_MASK) != 0;
+  const bool closing = m_bdjPopupVisible;
+  const auto popupMask = closing ? BLURAY_UO_POPUP_OFF_MASK : BLURAY_UO_POPUP_ON_MASK;
+  const bool popupUoMasked = (m_uoMask.load() & popupMask) != 0;
+  // Back on a visible popup must never fall through to the top menu.
+  if (closing && call == MenuCall::Auto)
+    call = MenuCall::Popup;
 
   auto popupBlockedUo = [this]()
   {
@@ -2423,7 +2505,7 @@ bool CDVDInputStreamBluray::OnMenu(MenuCall call)
         popupBlockedUo();
         return false;
       }
-      return bd_user_input(m_bd, -1, BD_VK_POPUP) >= 0;
+      return TogglePopup(closing);
     case MenuCall::Top:
       if (uoBlocked())
         return false;
@@ -2435,7 +2517,7 @@ bool CDVDInputStreamBluray::OnMenu(MenuCall call)
       return tryTop();
     case MenuCall::Auto:
     default:
-      if (bdjMenuAllowed && !popupUoMasked && bd_user_input(m_bd, -1, BD_VK_POPUP) >= 0)
+      if (bdjMenuAllowed && !popupUoMasked && TogglePopup(false))
         return true;
       CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OnMenu - popup unavailable, trying root");
       if (uoBlocked())
@@ -2456,9 +2538,9 @@ bool CDVDInputStreamBluray::IsInMenu()
   if (m_menu)
     return true;
 
-  // BD-J sends MENU on plane initialization. A top menu can redraw the same
-  // plane after PLAYLIST_STOP cleared m_menu, even with time search allowed.
-  return m_hasMenuOverlay && ((m_currentTitleIsBdj && m_isInMainMenu) ||
+  // A BD-J top menu or requested popup can reuse the Java plane after
+  // PLAYLIST_STOP cleared m_menu, even with time search allowed.
+  return m_hasMenuOverlay && ((m_currentTitleIsBdj && (m_isInMainMenu || m_bdjPopupVisible)) ||
                               (m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK));
 }
 
