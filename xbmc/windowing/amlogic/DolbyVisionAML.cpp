@@ -633,6 +633,16 @@ void vs10_dv_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOp
   if (cap.SupportsDV()) add_vs10_dv_bypass(list);
 }
 
+void hdr10_seamless_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOption>& list, int& current, void* data)
+{
+  list.clear();
+  list.emplace_back(g_localizeStrings.Get(351), HDR10_SEAMLESS_OFF);
+  list.emplace_back(g_localizeStrings.Get(60656), HDR10_SEAMLESS_ON);
+  // A value saved by an earlier build (2: keep SDR as BT.709) is applied as off.
+  if (current != HDR10_SEAMLESS_ON)
+    current = HDR10_SEAMLESS_OFF;
+}
+
 void vsvdb_colour_space_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOption>& list, int& current, void* data)
 {
   CLog::Log(LOGDEBUG, "CDolbyVisionAML - vsvdb_colour_space_filler: list construction");
@@ -971,6 +981,7 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10HDRHLG", vs10_hdr_hlg_filler);
   settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10DV", vs10_dv_filler);
   settingsManager->RegisterSettingOptionsFiller("DolbyVisionVSVDBColourSpace", vsvdb_colour_space_filler);
+  settingsManager->RegisterSettingOptionsFiller("HDR10SeamlessSwitching", hdr10_seamless_filler);
 
   // Register for ui dv mode change - to change on the fly.
   std::set<std::string> settingSet;
@@ -1011,6 +1022,8 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_LIMITER);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING);
   settingsManager->RegisterCallback(this, settingSet);
 
   // These controls also work with native HDR10 on devices without DV support.
@@ -1019,6 +1032,12 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE, hdr10Limits);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL, hdr10Limits);
   aml_apply_hdr10_metadata_limits();
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH,
+              aml_seamless_mode_refresh_supported());
+  aml_apply_seamless_mode_refresh();
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING,
+              aml_sdr_bt2020_out_supported());
+  aml_apply_hdr10_seamless_transitions();
 
   // Override EDID is always visible (no DV mode dependency) so users can enable DV on non-DV displays
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID, true);
@@ -1124,6 +1143,14 @@ void CDolbyVisionAML::apply_native_setting(const std::string& settingId)
   {
     aml_apply_hdr10_metadata_limits();
   }
+  else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH)
+  {
+    aml_apply_seamless_mode_refresh();
+  }
+  else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING)
+  {
+    aml_apply_hdr10_seamless_transitions();
+  }
   else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_MODE_ON_LUMINANCE)
   {
     int max(settings()->GetInt(settingId));
@@ -1214,7 +1241,9 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
       setting->GetId() == CSettings::SETTING_COREELEC_AUDIO_DDR_PRIORITY ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_LIMITER ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE ||
-      setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL)
+      setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL ||
+      setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH ||
+      setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING)
   {
     schedule_native_setting_apply(setting->GetId());
     return;

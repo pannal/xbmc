@@ -15,6 +15,7 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -379,6 +380,31 @@ void aml_dv_send_hdr10_data();
 unsigned int aml_gui_dv_output_mode();
 bool aml_hdr10_metadata_limits_supported();
 void aml_apply_hdr10_metadata_limits();
+// The kernel can refresh infoframes instead of a modeset when the HDMI timing is unchanged.
+bool aml_seamless_mode_refresh_supported();
+void aml_apply_seamless_mode_refresh();
+// Values of SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING.
+enum HDR10_SEAMLESS_MODE
+{
+  HDR10_SEAMLESS_OFF = 0,
+  // SDR is sent as BT.2020 so both directions can stay native. Other saved values are off.
+  HDR10_SEAMLESS_ON = 1,
+};
+bool aml_hdr10_seamless_transitions_supported();
+// The BT.2020 SDR output that seamless switching needs (am_vecm sdr_bt2020_out) is available.
+bool aml_sdr_bt2020_out_supported();
+void aml_apply_hdr10_seamless_transitions();
+// Signal HDR10 before the first frame. The kernel keeps the screen black (and HDMI audio muted)
+// for its legacy HDR entry hold, hdr_mute_frame frames, after the HDR10 video starts.
+// Whether the stream's output stays plain HDR10, never DV, VS10 or HDR10+ to DV conversion.
+bool aml_hdr10_prearm_plain_route(StreamHdrType hdrType);
+// Seamless switching sends SDR as BT.2020 and the kernel has the pre-arm node.
+bool aml_hdr10_prearm_enabled();
+// Returns an ownership token (0: not armed) for aml_hdr10_prearm_cancel(token).
+uint64_t aml_hdr10_prearm();
+void aml_hdr10_prearm_cancel(uint64_t token);
+// Unconditional cancel, e.g. when the setting is turned off.
+void aml_hdr10_prearm_cancel();
 void aml_dv_send_el_type();
 void aml_dv_send_profile(int dvprofile);
 void aml_set_chroma_loc_type(int type);

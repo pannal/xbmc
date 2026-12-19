@@ -27509,6 +27509,31 @@ msgctxt "#60627"
 msgid "For Player-Led output on projectors whose automatic dynamic-range detection flip-flops between SDR and HDR. Re-applies the Dolby Vision / VS10 output after the resolution switches at playback start (the same effect as manually toggling the VS10 mode). May cause a brief blip at playback start, so leave this off unless you actually see SDR/HDR flickering."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#60628"
+msgid "Switch between SDR and HDR10 without blanking"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60629"
+msgid "Experimental. Lets the display change between SDR and HDR10 without going black and resyncing. When on, SDR video and the menus are sent labelled as wide colour (BT.2020), converted so they look the same, so switching to or from HDR10 only changes the HDR flag, which many displays handle instantly. Works in both directions, and HDR10 is signalled while the video loads so the display can switch before the picture appears (not when the display mode changes for playback, during a codec change within a stream, when another video is started during playback, or on HDR10+ displays). Applies only to plain HDR10 (or a Dolby Vision base layer when Dolby Vision output is off) at the same resolution, refresh rate and colour format; Dolby Vision, HDR10+ and HLG still switch normally. Only shown when the kernel can send SDR as BT.2020. When Kodi re-applies the display mode, the display still resyncs unless \"Avoid HDMI resync on mode changes\" is also on. Turn off if SDR colours look wrong, the display gets stuck in or fails to enter HDR, or the picture is corrupted."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60659"
+msgid "Avoid HDMI resync on mode changes"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60660"
+msgid "Experimental. When Kodi re-applies a display mode whose resolution, refresh rate, colour format, colour depth and HDMI timing are unchanged, updates the HDMI signalling instead of resetting the link, so the display may not blank and resync. This can help when Dolby Vision VS10 processing turns on or off between videos but the output format stays the same (for example VS10 converting to SDR, followed by plain SDR). Changes to the timing, colour format or colour depth, and 3D, still resync, and Dolby Vision and other transition mutes are not affected. It can also skip the full reset Kodi normally makes after Dolby Vision ends, and can stop \"Re-assert HDR output after resolution change\" from resyncing the display. Turn off if the display shows the wrong picture mode, banding or wrong colours after starting or stopping a video."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60656"
+msgid "On"
+msgstr ""
+
 #. "Dolby Vision HDR Bypass"
 #: system/settings/settings.xml
 msgctxt "#60644"

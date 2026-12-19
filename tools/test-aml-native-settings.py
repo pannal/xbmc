@@ -103,6 +103,8 @@ void effect(const std::string& name,int value=0){
 AMLDVCapability aml_read_dv_cap(){assert(!inCallback);assert(session&&!session->AcquireDecoder());return {};}
 void aml_set_audio_ddr_urgent(bool v){effect("ddr",v);}
 void aml_apply_hdr10_metadata_limits(){effect("limits");}
+void aml_apply_seamless_mode_refresh(){effect("moderefresh");}
+void aml_apply_hdr10_seamless_transitions(){effect("seamless");}
 void aml_dv_apply_graphics_stability(){effect("stable",settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE));}
 void aml_dv_apply_source_format(){effect("source",settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_SOURCE_FORMAT));}
 void aml_dv_set_osd_max(int v){effect("gui",v);}
@@ -241,17 +243,21 @@ void policy_cases(){
  }
 }
 void hdr10_independent_policy(){
- for(const auto* key:{CSettings::SETTING_COREELEC_AMLOGIC_HDR10_LIMITER,
-                     CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE,
-                     CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL}){
+ const std::vector<std::pair<const char*,std::string>> cases={
+  {CSettings::SETTING_COREELEC_AMLOGIC_HDR10_LIMITER,"limits"},
+  {CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE,"limits"},
+  {CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL,"limits"},
+  {CSettings::SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH,"moderefresh"},
+  {CSettings::SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING,"seamless"}};
+ for(const auto& [key,effectName]:cases){
   CDolbyVisionAML dv;CAMLSession s;init(dv,s);enabled=false;playing=false;
   settings()->Put(KEY(TV_PRESET),TV_PRESET_AUTO);
   auto permit=std::make_unique<CAMLSession::Permit>(s.AcquireDecoder());assert(*permit);
   changed(key,1);until([&]{return !s.AcquireDecoder();});assert(snapshot().empty());
   std::promise<void> done;auto completed=done.get_future();
-  effectHook=[&](const std::string& name,int){if(name=="limits")done.set_value();};
+  effectHook=[&](const std::string& name,int){if(name==effectName)done.set_value();};
   permit.reset();assert(completed.wait_for(3s)==std::future_status::ready);drain(dv);
-  const std::vector<std::pair<std::string,int>> expected={{"limits",0}};
+  const std::vector<std::pair<std::string,int>> expected={{effectName,0}};
   assert(snapshot()==expected&&!dv.m_deferredWork.Failure());
   assert(settings()->GetInt(KEY(TV_PRESET))==TV_PRESET_AUTO);
  }
