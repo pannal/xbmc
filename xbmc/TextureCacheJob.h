@@ -94,15 +94,21 @@ private:
   static std::string GetImageHash(const std::string& url,
                                   const std::function<bool()>& interrupt = {});
 
-  /*! \brief Decode an image URL to the underlying image, width, height and orientation
+  /*! \brief Decode an image URL to the underlying image, width, height, orientation and blur
    \param url wrapped URL of the image
    \param width width derived from URL
    \param height height derived from URL
    \param scalingAlgorithm scaling algorithm derived from URL
    \param additional_info additional information, such as "flipped" to flip horizontally
+   \param blur optional Gaussian-approximating blur radius derived from URL (0 for none)
    \return URL of the underlying image file.
    */
-  static std::string DecodeImageURL(const std::string &url, unsigned int &width, unsigned int &height, CPictureScalingAlgorithm::Algorithm& scalingAlgorithm, std::string &additional_info);
+  static std::string DecodeImageURL(const std::string& url,
+                                    unsigned int& width,
+                                    unsigned int& height,
+                                    CPictureScalingAlgorithm::Algorithm& scalingAlgorithm,
+                                    std::string& additional_info,
+                                    unsigned int& blur);
 
   /*! \brief Load an image at a given target size and orientation.
 
@@ -113,7 +119,9 @@ private:
    \param width the desired maximum width.
    \param height the desired maximum height.
    \param additional_info extra info for loading, such as whether to flip horizontally.
+   \param requirePixels whether the caller needs CPU pixel access.
    \param interrupt if set and it returns true, reading the image file stops and the load fails.
+   \param blur optional blur radius in pixels (0 for no blur).
    \return a pointer to a CTexture object, NULL if failed.
    */
   static std::unique_ptr<CTexture> LoadImage(const std::string& image,
@@ -121,7 +129,8 @@ private:
                                              unsigned int height,
                                              const std::string& additional_info,
                                              bool requirePixels = false,
-                                             const std::function<bool()>& interrupt = {});
+                                             const std::function<bool()>& interrupt = {},
+                                             unsigned int blur = 0);
 
   std::string    m_cachePath;
 };

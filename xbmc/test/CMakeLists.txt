@@ -1,6 +1,7 @@
 set(SOURCES TestBackgroundInfoLoader.cpp
             TestBasicEnvironment.cpp
             TestFileItem.cpp
+            TestImageBlur.cpp
             TestTextureUtils.cpp
             TestURL.cpp
             TestUtil.cpp
