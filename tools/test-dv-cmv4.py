@@ -194,7 +194,7 @@ def main():
 constexpr int LOGINFO=1, LOGDEBUG=2, HEVC_NAL_UNSPEC62=62;
 #define __MODULE_NAME__ "host"
 struct CLog { template<class... T> static void Log(T...) {} };
-enum DOVIMode {MODE_NONE=0,MODE_TOMEL=1,MODE_TO81=2};
+enum DOVIMode {MODE_NONE=0,MODE_TOMEL=1};
 enum DOVIELType {TYPE_NONE=0,TYPE_FEL=1};
 ''' + enums + constants + function(pq, 'int max_pq_to_nits(') + r'''
 struct DoviRpuDataHeader {int guessed_profile=7; const char* el_type="FEL";};
@@ -212,11 +212,9 @@ int dovi_convert_rpu_with_mode(DoviRpuOpaque* p,DOVIMode mode) {
 struct DoviData {const uint8_t* data; size_t len;};
 int parses=0, additions=0, removals=0;
 bool parseFailure=false, headerFailure=false, dataFailure=false, appendFailure=false;
-DoviRpuDataHeader inputHeader;
 DoviRpuOpaque* dovi_parse_unspec62_nalu(uint8_t* buf,int len) {
   ++parses;if(parseFailure)return nullptr;assert(len==7);
   auto* p=new DoviRpuOpaque;p->bytes.assign(buf,buf+len);
-  p->header=inputHeader;
   p->dm.source_max_pq=(buf[0]<<8)|buf[1];p->level1.max_pq=(buf[2]<<8)|buf[3];
   p->dm.dm_data.level1=buf[6]?&p->level1:nullptr;p->dm.dm_data.level2.len=buf[4];
   p->dm.dm_data.level254=buf[5]?p:nullptr;return p;
@@ -242,13 +240,7 @@ struct Cache {
  void SetVideoDoViStreamMetadata(const DOVIStreamMetadata& m) {meta=m;}
 };
 struct Hints {DOVIELType dovi_el_type=TYPE_NONE;int dovi=0;bool is_dual_track=false;};
-bool menuTest=false;
-void ConvertDoVi(DOVIMode mode,bool,DoviRpuOpaque* p,const DoviRpuDataHeader*,const DoviVdrDmData*,
-                 Hints&,Cache&,uint8_t*& nal,int32_t&,const DoviData*& data) {
- assert(menuTest && mode==MODE_TO81);
- data=dovi_write_unspec62_nalu(p);
- if(data)nal=const_cast<uint8_t*>(data->data);
-}
+void ConvertDoVi(DOVIMode,bool,DoviRpuOpaque*,const DoviRpuDataHeader*,const DoviVdrDmData*,Hints&,Cache&,uint8_t*&,int32_t&,const DoviData*&) {assert(false);}
 template<class... T> void PopulateDoviRpuInfo(T...) {}
 bool IsValidPtsForInjection(double) {return false;}
 bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>&,uint64_t) {assert(false);return false;}
@@ -261,11 +253,10 @@ struct CBitstreamConverter {
  Hints m_hints;Cache m_dataCacheCore;DOVIFrameMetadata m_cached_dovi_frame_metadata;
  std::vector<uint8_t> m_cached_dovi_rpu_in_nal,m_cached_dovi_rpu_out_nal;
  bool m_cachedMissingEl=false;
- void ProcessDoViRpu(uint8_t*,int32_t,uint8_t**,int*,double,bool=false,int=-1);
+ void ProcessDoViRpu(uint8_t*,int32_t,uint8_t**,int*,double,bool=false);
  void SetLevel5Override(bool,uint16_t,uint16_t,uint16_t,uint16_t) {}
  static void BitstreamAllocAndCopy(uint8_t** out,int* size,const uint8_t*,uint32_t,const uint8_t* input,uint32_t len,uint8_t) {
-  *out=static_cast<uint8_t*>(std::realloc(*out,*size+len));assert(*out);
-  std::copy(input,input+len,*out+*size);*size+=len;
+  *out=static_cast<uint8_t*>(std::malloc(len));assert(*out);*size=len;std::copy(input,input+len,*out);
  }
 ''' + setters + invalidation + r'''
 };
@@ -318,29 +309,6 @@ void changed(CDVDVideoCodecAmlogic& codec,const char* id,int value) {
  component.settings->values[id]=value;codec.OnSettingChanged(std::make_shared<CSetting>(CSetting{id}));codec.ApplyDynamicDoViSettings();
 }
 int main() {
- // A DT-DL RPU may follow wrapped enhancement slices. Keep the two base
- // bytes and discard the EL prefix only when the RPU actually converts.
- auto menuPicture=[](int profile,const char* el,int baseSize,bool fail,bool expectConversion) {
-  CBitstreamConverter c;c.m_first_frame=true;c.m_is_dt_dl=true;
-  menuTest=expectConversion||fail;
-  writeFailure=fail;
-  inputHeader={profile,el};
-  auto in=rpu(3079);
-  int size=5;auto* out=static_cast<uint8_t*>(std::malloc(size));
-  std::fill_n(out,size,0xaa);
-  c.ProcessDoViRpu(in.data(),in.size(),&out,&size,1.0,false,baseSize);
-  int prefix=expectConversion?baseSize:5;
-  assert(c.m_convert_dovi==(expectConversion?MODE_TO81:MODE_NONE));
-  assert(size==prefix+int(in.size()) && std::all_of(out,out+prefix,[](auto b){return b==0xaa;}));
-  assert(std::equal(in.begin(),in.end(),out+prefix));
-  std::free(out);menuTest=writeFailure=false;inputHeader={};
- };
- menuPicture(7,"FEL",2,false,true);
- menuPicture(7,"FEL",2,true,false);
- menuPicture(7,"MEL",2,false,false);
- menuPicture(8,"FEL",2,false,false);
- menuPicture(7,nullptr,2,false,false);
- menuPicture(7,"FEL",-1,false,false);
  // Identical RPU bytes can require opposite outputs. Never poison the native
  // cache after a missing EL, or cache a failed conversion as a success.
  {

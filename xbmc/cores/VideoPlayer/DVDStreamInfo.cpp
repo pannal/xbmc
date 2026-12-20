@@ -107,7 +107,6 @@ bool CDVDStreamInfo::Equal(const CDVDStreamInfo& right, int compare)
   || height != right.height
   || width != right.width
   || stills != right.stills
-  || ((codecOptions ^ right.codecOptions) & CODEC_DV_MENU_STILL)
   || level != right.level
   || profile != right.profile
   || ptsinvalid != right.ptsinvalid

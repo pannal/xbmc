@@ -99,7 +99,7 @@ struct CBitstreamConverter {
   bool IsSlice(uint8_t);
   bool BitstreamConvert(uint8_t*,int,uint8_t**,int*,double);
   void BitstreamAllocAndCopy(uint8_t**,int*,const uint8_t*,uint32_t,const uint8_t*,uint32_t,uint8_t);
-  void ProcessDoViRpu(uint8_t*,int32_t,uint8_t**,int*,double,bool,int=-1);
+  void ProcessDoViRpu(uint8_t*,int32_t,uint8_t**,int*,double,bool);
   template<class... T> void ProcessSeiPrefix(T...) {assert(false);}
   template<class... T> void AddDoViRpuNalu(T...) {assert(false);}
 };
@@ -112,8 +112,7 @@ struct CBitstreamConverter {
     else:
         source += r'''
 void CBitstreamConverter::ProcessDoViRpu(uint8_t* p,int32_t n,uint8_t** out,int* size,
-                                        double pts,bool missing,int menuBaseSize) {
-  assert(menuBaseSize==-1);
+                                        double pts,bool missing) {
   m_dataCacheCore.pts = pts;
   if (missing) p[n-1] = 2;
   BitstreamAllocAndCopy(out,size,nullptr,0,p,n,62);

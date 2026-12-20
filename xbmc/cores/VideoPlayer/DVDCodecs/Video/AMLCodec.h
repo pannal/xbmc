@@ -139,7 +139,10 @@ public:
   void          SetDrain(bool drain){if (drain && !m_drain) m_tp_drain_start = std::chrono::system_clock::now(); m_drain = drain;};
   void          SetStreamEOF(bool eof){m_stream_eof = eof;};
   void          SetInputEnded();
-  bool          InputEnded() const { return m_inputEnded; }
+  bool InputEnded() const
+  {
+    return m_inputEnded || m_stillFrameDrain.state == StillFrameDrain::State::FEL_WRITING;
+  }
   void          SetVideoRect(const CRect &SrcRect, const CRect &DestRect, uint64_t generation, const CAMLSession::Permit& permit);
   void          SetVideoRate(int videoRate);
   void RefreshDecoderRate(const CAMLSession::Permit& permit);
@@ -216,6 +219,7 @@ private:
   float         GetBufferLevel(int new_chunk, int &data_len, int &free_len);
   int           DequeueBuffer();
   bool DrainHevcStill(float bufferLevel);
+  bool WriteHevcEnd(bool fel);
   void ClearVc1SkipSlots();
   void NoteVc1Input(int picture, double dts, double pts);
   unsigned int  GetDecoderVideoRate();
@@ -249,6 +253,7 @@ private:
     {
       IDLE,
       WRITING,
+      FEL_WRITING,
       WAITING,
       DONE
     };

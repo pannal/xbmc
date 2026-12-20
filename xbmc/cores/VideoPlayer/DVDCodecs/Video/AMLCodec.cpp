@@ -3021,6 +3021,15 @@ void CAMLCodec::SetInputEnded()
     return;
   if (!m_opened)
     return;
+  // The shared HEVC parser needs read-ahead past the last EL access unit.
+  // Only a real end of input permits stuffing. A seam or a temporary drain
+  // can still be followed by packets without a decoder reset.
+  if (!m_abort && !m_no_data_since_reset && m_hints.codec == AV_CODEC_ID_HEVC &&
+      am_private->gcodec.dec_mode == STREAM_TYPE_STREAM && am_private->gcodec.dv_enable &&
+      m_hints.dovi.dv_profile == 7 && m_hints.dovi_el_type == DOVIELType::TYPE_FEL &&
+      !am_private->convertProfile7 && WriteHevcEnd(true))
+    return;
+
   CLog::Log(LOGDEBUG, "CAMLCodec::SetInputEnded");
   m_dll->codec_set_eos(&am_private->vcodec, 1);
   m_inputEnded = true;
@@ -3695,67 +3704,84 @@ bool CAMLCodec::DrainHevcStill(float bufferLevel)
 {
   using State = StillFrameDrain::State;
   auto& still = m_stillFrameDrain;
+  // ContinueDrain normally retries SetInputEnded before each output poll.
+  // If that drain was interrupted, bound the wait here too. Keep the state
+  // so new input still resets a parser that may contain part of the EOS.
+  if (still.state == State::FEL_WRITING)
+    return std::chrono::steady_clock::now() < still.deadline;
   if (!m_hints.stills || m_hints.codec != AV_CODEC_ID_HEVC || still.pictureEmitted)
     return false;
 
-  const auto now = std::chrono::steady_clock::now();
-  if (still.state == State::IDLE)
-  {
-    if (bufferLevel > 0.0f)
-      return false;
-    still.state = State::WRITING;
-    still.deadline = now + std::chrono::milliseconds(100);
-  }
-  if (still.state == State::WRITING)
-  {
-    static constexpr uint8_t eosNal[] = {0x00, 0x00, 0x00, 0x01, 0x48, 0x01};
-    if (now >= still.deadline || still.attempts >= 32)
-    {
-      CLog::Log(LOGWARNING, "CAMLCodec::DrainHevcStill: EOS write timed out ({}/{} bytes)",
-                still.bytesWritten, sizeof(eosNal));
-      still.state = State::DONE;
-      return false;
-    }
-    ++still.attempts;
-    const unsigned int remaining = sizeof(eosNal) - still.bytesWritten;
-    // Normal codec input can be blocking. Change only this EOS write; codec
-    // feeding and draining run on the same video thread.
-    const int handle = am_private->vcodec.handle;
-    const int flags = fcntl(handle, F_GETFL);
-    if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl(handle, F_SETFL, flags | O_NONBLOCK) < 0))
-    {
-      CLog::Log(LOGWARNING, "CAMLCodec::DrainHevcStill: cannot make EOS write nonblocking");
-      still.state = State::DONE;
-      return false;
-    }
-    const int written = m_dll->codec_write(
-        &am_private->vcodec, const_cast<uint8_t*>(eosNal) + still.bytesWritten, remaining);
-    const int writeError = errno;
-    if (!(flags & O_NONBLOCK) && fcntl(handle, F_SETFL, flags) < 0)
-    {
-      CLog::Log(LOGWARNING, "CAMLCodec::DrainHevcStill: cannot restore codec write flags");
-      still.state = State::DONE;
-      return false;
-    }
-    if (written < 0 && writeError != EAGAIN && writeError != EINTR)
-    {
-      CLog::Log(LOGWARNING, "CAMLCodec::DrainHevcStill: EOS write failed ({})", writeError);
-      still.state = State::DONE;
-      return false;
-    }
-    if (written > 0)
-      still.bytesWritten += std::min(static_cast<unsigned int>(written), remaining);
-    if (still.bytesWritten == sizeof(eosNal))
-    {
-      still.state = State::WAITING;
-      still.deadline = now + std::chrono::milliseconds(250);
-    }
-    return true;
-  }
-  if (still.state == State::WAITING && now < still.deadline)
+  if (still.state == State::IDLE && bufferLevel > 0.0f)
+    return false;
+  if (still.state == State::IDLE || still.state == State::WRITING)
+    return WriteHevcEnd(false);
+  if (still.state == State::WAITING && std::chrono::steady_clock::now() < still.deadline)
     return true;
   still.state = State::DONE;
   return false;
+}
+
+bool CAMLCodec::WriteHevcEnd(bool fel)
+{
+  using State = StillFrameDrain::State;
+  auto& still = m_stillFrameDrain;
+  const auto writing = fel ? State::FEL_WRITING : State::WRITING;
+  const auto now = std::chrono::steady_clock::now();
+  if (still.state != writing)
+  {
+    still.state = writing;
+    still.attempts = still.bytesWritten = 0;
+    still.deadline = now + std::chrono::milliseconds(100);
+  }
+
+  // Match the Amlogic HEVC input padding size. The single-picture path
+  // still writes just the original six-byte end-of-sequence NAL.
+  static constexpr uint8_t eosNal[16 * 1024] = {0, 0, 0, 1, 0x48, 1, 0x80};
+  const unsigned int size = fel ? sizeof(eosNal) : 6;
+  if (now >= still.deadline || still.attempts >= 32)
+  {
+    CLog::Log(LOGWARNING, "CAMLCodec::WriteHevcEnd: EOS write timed out ({}/{} bytes)",
+              still.bytesWritten, size);
+    still.state = State::DONE;
+    return false;
+  }
+  ++still.attempts;
+  const unsigned int remaining = size - still.bytesWritten;
+  // Normal codec input can be blocking. Change only this EOS write; codec
+  // feeding and draining run on the same video thread.
+  const int handle = am_private->vcodec.handle;
+  const int flags = fcntl(handle, F_GETFL);
+  if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl(handle, F_SETFL, flags | O_NONBLOCK) < 0))
+  {
+    CLog::Log(LOGWARNING, "CAMLCodec::WriteHevcEnd: cannot make EOS write nonblocking");
+    still.state = State::DONE;
+    return false;
+  }
+  const int written = m_dll->codec_write(
+      &am_private->vcodec, const_cast<uint8_t*>(eosNal) + still.bytesWritten, remaining);
+  const int writeError = errno;
+  if (!(flags & O_NONBLOCK) && fcntl(handle, F_SETFL, flags) < 0)
+  {
+    CLog::Log(LOGWARNING, "CAMLCodec::WriteHevcEnd: cannot restore codec write flags");
+    still.state = State::DONE;
+    return false;
+  }
+  if (written < 0 && writeError != EAGAIN && writeError != EINTR)
+  {
+    CLog::Log(LOGWARNING, "CAMLCodec::WriteHevcEnd: EOS write failed ({})", writeError);
+    still.state = State::DONE;
+    return false;
+  }
+  if (written > 0)
+    still.bytesWritten += std::min(static_cast<unsigned int>(written), remaining);
+  if (still.bytesWritten < size)
+    return true;
+
+  // FEL uses the normal post-codec_set_eos output wait.
+  still.state = fel ? State::DONE : State::WAITING;
+  still.deadline = now + std::chrono::milliseconds(250);
+  return !fel;
 }
 
 CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
