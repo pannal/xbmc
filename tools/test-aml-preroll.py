@@ -65,7 +65,7 @@ PREFIX = r'''
 #include <mutex>
 #include <string>
 #include <vector>
-#include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "utils/AMLDecoderPts.h"
 constexpr int UNIT_FREQ = 96000;
 constexpr int STREAM_TYPE_STREAM = 1;
 constexpr int AV_CODEC_ID_HEVC = 1, AV_CODEC_ID_VC1 = 2, AV_CODEC_ID_WMV3 = 3;

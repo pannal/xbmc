@@ -846,7 +846,7 @@ int main() {
 
 
   // Kodi's transport stream demuxer can start a stream below zero. AddData carries every
-  // timestamp on the decoder base (PTS_US64_BASE) and GetPicture takes it off, so each picture
+  // timestamp on the decoder base (AML::PTS::BASE) and GetPicture takes it off, so each picture
   // keeps its own time on both sides of zero, for every codec and with VC-1 repair on or off.
   for (int id : formats) {
     for (bool repair : {false, true}) {
@@ -860,7 +860,7 @@ int main() {
         double previous = -1e18;
         for (unsigned i = 0; i < 40; ++i) {
           const int64_t source = start + static_cast<int64_t>(i) * 41708;
-          const double checkedIn = static_cast<double>(source) + static_cast<double>(PTS_US64_BASE);
+          const double checkedIn = static_cast<double>(source) + static_cast<double>(AML::PTS::BASE);
           assert(checkedIn >= 1.0);
           decoder.incoming.push_back({static_cast<uint64_t>(checkedIn), i, false});
           VideoPicture picture;
@@ -875,7 +875,7 @@ int main() {
   // The base is nine full wraps of the decoder's 32-bit 90 kHz copy, so amvideo's displayed
   // vpts, which the live TV lag measurement reads, is unchanged.
   for (int64_t us = -2000000; us <= 2000000; us += 100)
-    assert(static_cast<uint32_t>((static_cast<uint64_t>(us + static_cast<int64_t>(PTS_US64_BASE)) * 9) / 100) ==
+    assert(static_cast<uint32_t>((static_cast<uint64_t>(us + static_cast<int64_t>(AML::PTS::BASE)) * 9) / 100) ==
            static_cast<uint32_t>(us * 9 / 100));
   // A pts the decoder counted up from 0 for a missed lookup, and the no-pts value, are not
   // moved by the base.

@@ -23,6 +23,7 @@
 #include "ServiceBroker.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/AMLDecoderPts.h"
 #include "utils/StringUtils.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
@@ -31,7 +32,9 @@
 #endif
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <fmt/format.h>
 
 extern "C"
@@ -299,13 +302,6 @@ static bool has_sei_recovery_point(const uint8_t *p, const uint8_t *end)
 namespace
 {
 
-constexpr char PTS_MARKER[] = "PTS_US64=";
-
-bool IsValidPtsForInjection(double pts)
-{
-  return std::isfinite(pts) && pts >= 0.0;
-}
-
 /* Append a "PTS_US64=<16 hex>;" trailer into the DV RPU NAL's payload, right
  * before the final rbsp_trailing_bits byte (0x80).  The kernel hevc decoder
  * parses this out of the aux data and uses it to recover the correct PTS for
@@ -313,20 +309,18 @@ bool IsValidPtsForInjection(double pts)
  * on DV P7 FEL DT-DL after a seek — BL output zigzags in decode order with
  * invalid PTS until the next seek/reset).  Injection is gated to DT-DL FEL at
  * the call site so single-stream P7 and MEL never see it. */
-bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>& nalu, uint64_t ptsUs64)
+bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>& nalu, double pts)
 {
-  if (nalu.empty() || nalu.back() != 0x80)
+  const double decoderPts = AML::PTS::ToDecoder(pts);
+  if (decoderPts == DVD_NOPTS_VALUE || nalu.empty() || nalu.back() != 0x80)
     return false;
 
-  std::vector<uint8_t> trailer;
-  trailer.reserve(sizeof(PTS_MARKER) - 1 + 16 + 1);
-  trailer.insert(trailer.end(), reinterpret_cast<const uint8_t*>(PTS_MARKER),
-                 reinterpret_cast<const uint8_t*>(PTS_MARKER) + (sizeof(PTS_MARKER) - 1));
-  const std::string ptsHex = fmt::format("{:016X}", ptsUs64);
-  trailer.insert(trailer.end(), ptsHex.begin(), ptsHex.end());
-  trailer.push_back(static_cast<uint8_t>(';'));
-
-  nalu.insert(nalu.end() - 1, trailer.begin(), trailer.end());
+  char trailer[sizeof("PTS_US64=0000000000000000;")];
+  const int length = std::snprintf(trailer, sizeof(trailer), "PTS_US64=%016" PRIX64 ";",
+                                   static_cast<uint64_t>(decoderPts));
+  if (length != static_cast<int>(sizeof(trailer) - 1))
+    return false;
+  nalu.insert(nalu.end() - 1, trailer, trailer + length);
   return true;
 }
 
@@ -1763,23 +1757,19 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
    * the EL's RPU payload so the kernel hevc decoder can recover BL PTS post-
    * seek.  Gated tight so everything else is untouched:
    *   - DOVIMode::MODE_NONE: never inject during a P7→P8/MEL conversion
-   *   - m_is_dt_dl: only the 4-arg Convert(BL, EL, pts) overload, not the
-   *     single-stream path (which handles P7 via MKV side data — untested,
-   *     no reported issue)
-   *   - dovi_el_type == FEL: MEL doesn't need this (its pipeline isn't
-   *     affected by the seek-induced zigzag)
-   *   - finite, non-negative pts
+   *   - m_is_dt_dl: only the two-layer Convert overload
+   *   - dovi_el_type == FEL: MEL does not use this recovery path
+   *   - a valid timestamp, including negative starts on the decoder base
    * Cache stores the pre-injection NAL so repeat frames still hit the cache,
    * and each frame gets a fresh PTS trailer appended below. */
   std::vector<uint8_t> injectedNal;
   if (m_convert_dovi == DOVIMode::MODE_NONE &&
       m_is_dt_dl &&
       m_hints.dovi_el_type == DOVIELType::TYPE_FEL &&
-      IsValidPtsForInjection(pts) &&
       nal_buf && nal_size > 0)
   {
     injectedNal.assign(nal_buf, nal_buf + nal_size);
-    if (AppendPtsToDoviRpuNalu(injectedNal, static_cast<uint64_t>(pts)))
+    if (AppendPtsToDoviRpuNalu(injectedNal, pts))
     {
       nal_buf = injectedNal.data();
       nal_size = static_cast<int32_t>(injectedNal.size());

@@ -38,7 +38,7 @@ PRELUDE = r'''
 #include <string>
 #include <thread>
 #include <sstream>
-#include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "utils/AMLDecoderPts.h"
 constexpr int DVP_FLAG_DROPPED=4,DVP_FLAG_INTERLACED=8;
 enum class MPEG2OutputMode {UNKNOWN,INTERLACED_FIELD,PROGRESSIVE};
 constexpr int LOGDEBUG=0, LOGVIDEO=0, LOGERROR=0, LOGAVTIMING=0;
@@ -289,6 +289,7 @@ def main():
     dq=s
     if args.baseline_dqbuf:
         dq=subprocess.check_output(['git','show',f'{args.baseline_dqbuf}:{CODEC}'],cwd=ROOT,text=True)
+    pts_base=decoder_pts_base(dq)
     body=function(dq,'CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(')
     dq=body[body.index('    m_prev_last_pts ='):body.index('    // Frame mode:')]
     # The eligibility call now follows finalized PTS and preroll classification.
@@ -316,7 +317,7 @@ def main():
     idle=function(s,'bool CAMLCodec::ContinueLifecycle(')
     idle=function(idle,'if (m_lifecycle == Lifecycle::NONE)')
     idle=idle[idle.index('{')+1:-1]
-    prelude=PRELUDE.replace('@IDLE_SERVICE@',idle).replace('@STARTUP_HOLD@',startup).replace('@DQBUF@',dq).replace('@PRESENTATION_TYPES@',types).replace('@DV_TRANSITION@',dv).replace('@PTS_BASE@',decoder_pts_base(s))
+    prelude=PRELUDE.replace('@IDLE_SERVICE@',idle).replace('@STARTUP_HOLD@',startup).replace('@DQBUF@',dq).replace('@PRESENTATION_TYPES@',types).replace('@DV_TRANSITION@',dv).replace('@PTS_BASE@',pts_base)
     tests=TESTS
     if args.baseline_unsupported:
         prelude=prelude.replace('static bool ReadVideoPresentation(VideoPresentation&);','static bool ReadVideoPresentation(uint64_t&,uint64_t&);').replace('void ReleaseVideoHoldLocked(const char* reason="cancel");','void ReleaseVideoHoldLocked();')
