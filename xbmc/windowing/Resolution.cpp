@@ -215,7 +215,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
                   "[WHITELIST] Matched an exact resolution with double the refresh rate {} ({})",
                   info.strMode, i);
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen <= penalty)
+        if (pen < penalty)
         {
           resolution = i;
           found = true;
@@ -317,7 +317,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
           MathUtils::FloatEquals(info.fRefreshRate, fps * 2, 0.01f))
       {
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen <= penalty)
+        if (pen < penalty)
         {
           CLog::Log(LOGDEBUG,
                     "[WHITELIST] Matched a closest resolution with double refresh rate {} ({}), penalty {}",
