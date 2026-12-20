@@ -136,6 +136,9 @@ bool CTextureCacheJob::CacheTexture(std::unique_ptr<CTexture>* out_texture)
   std::string image =
       DecodeImageURL(m_url, width, height, scalingAlgorithm, additional_info, blur);
 
+  if (image.empty())
+    return false;
+
   m_details.updateable = ShouldCheckForChanges(additional_info, image);
 
   if (m_details.updateable)
@@ -154,6 +157,8 @@ bool CTextureCacheJob::CacheTexture(std::unique_ptr<CTexture>* out_texture)
 
   std::unique_ptr<CTexture> texture =
       LoadImage(image, width, height, additional_info, true, m_readInterrupt, blur);
+  if (blur > 0 && m_readInterrupt && m_readInterrupt())
+    return false;
   if (texture)
   {
     if (texture->HasAlpha())
@@ -332,15 +337,19 @@ std::unique_ptr<CTexture> CTextureCacheJob::LoadImage(const std::string& image,
       texture->SetOrientation(texture->GetOrientation() ^ 1);
   }
 
-  if (blur > 0 && texture->GetPixels() && texture->GetWidth() > 0 && texture->GetHeight() > 0)
+  if (blur > 0)
   {
+    // A padded pitch alone doesn't establish the pixel format. Never publish
+    // the sharp source or a partially filtered image under a blur URL.
+    if ((interrupt && interrupt()) || !texture->EnsureBGRA())
+      return nullptr;
+
     const unsigned int effective = KODI::PICTURES::EffectiveBlurRadius(
         blur, texture->GetWidth(), texture->GetHeight(), width, height);
-    if (KODI::PICTURES::BlurBGRA(texture->GetPixels(), texture->GetWidth(), texture->GetHeight(),
-                                 texture->GetPitch(), effective))
-    {
-      texture->ClampToEdge();
-    }
+    if (!KODI::PICTURES::BlurBGRA(texture->GetPixels(), texture->GetWidth(), texture->GetHeight(),
+                                  texture->GetPitch(), effective, interrupt))
+      return nullptr;
+    texture->ClampToEdge();
   }
 
   return texture;

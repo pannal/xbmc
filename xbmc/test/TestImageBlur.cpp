@@ -268,3 +268,35 @@ TEST(TestImageBlur, BlurBGRAHandlesInvalidAndDegenerateInputs)
   EXPECT_EQ(onePixel[2], 30);
   EXPECT_EQ(onePixel[3], 255);
 }
+
+TEST(TestImageBlur, BlurBGRADrainsShortRowsAndWrapsWindows)
+{
+  // Radius 2 has box widths 3, 3 and 5. Blurring a column must match
+  // blurring the same pixels as a row, even across several ring wraps.
+  for (const unsigned int length : {2U, 3U, 4U, 5U, 31U})
+  {
+    for (const bool transparent : {false, true})
+    {
+      std::vector<uint8_t> row(length * 4);
+      for (unsigned int i = 0; i < length; ++i)
+      {
+        row[i * 4] = static_cast<uint8_t>(i * 43);
+        row[i * 4 + 1] = static_cast<uint8_t>(i * 127);
+        row[i * 4 + 2] = 255;
+        row[i * 4 + 3] = transparent ? static_cast<uint8_t>(i * 93) : 255;
+      }
+      auto column = row;
+      ASSERT_TRUE(BlurBGRA(row.data(), length, 1, length * 4, 2));
+      ASSERT_TRUE(BlurBGRA(column.data(), 1, length, 4, 2));
+      EXPECT_EQ(column, row);
+    }
+  }
+}
+
+TEST(TestImageBlur, BlurBGRACancellation)
+{
+  std::vector<uint8_t> pixels(32 * 32 * 4, 255);
+  int checks = 0;
+  EXPECT_FALSE(BlurBGRA(pixels.data(), 32, 32, 128, 2, [&checks] { return ++checks == 20; }));
+  EXPECT_EQ(checks, 20);
+}

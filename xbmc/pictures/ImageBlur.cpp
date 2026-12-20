@@ -12,6 +12,8 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <vector>
 
 namespace KODI::PICTURES
@@ -43,86 +45,154 @@ std::array<int, 3> BoxesForGauss(double sigma)
   return boxes;
 }
 
+// A pass consumes one row at a time. Keep only the horizontal results still
+// needed by the vertical window, including repeated edge rows in the sum.
 template<typename T>
-void BoxBlurHorizontal(const T* src, T* dst, int width, int height, int radius)
+class BoxPass
 {
-  const int window = radius * 2 + 1;
-  const int half = window / 2;
-
-  for (int y = 0; y < height; ++y)
+public:
+  BoxPass(size_t width, size_t height, size_t window)
+    : m_width(width),
+      m_height(height),
+      m_window(window),
+      m_rows(std::min(height, window) * width * 4),
+      m_sum(width * 4)
   {
-    const T* rowSrc = src + static_cast<size_t>(y) * width * 4;
-    T* rowDst = dst + static_cast<size_t>(y) * width * 4;
+  }
 
-    int acc[4] = {0, 0, 0, 0};
-    for (int c = 0; c < 4; ++c)
-      acc[c] = (radius + 1) * static_cast<int>(rowSrc[c]);
+  // At input y we can emit output y - radius. After the last input, reuse
+  // the bottom row to drain the remaining outputs without reading the image.
+  void Process(T* row, size_t y)
+  {
+    if (m_window == 1 || y >= m_height + m_window / 2)
+      return;
 
-    for (int x = 1; x <= radius; ++x)
+    const size_t radius = m_window / 2;
+    if (y > radius)
     {
-      const int clamped = std::min(x, width - 1);
-      const T* p = rowSrc + static_cast<size_t>(clamped) * 4;
-      for (int c = 0; c < 4; ++c)
-        acc[c] += static_cast<int>(p[c]);
+      const T* leaving = Slot(y > m_window ? y - m_window : 0);
+      for (size_t i = 0; i < m_sum.size(); ++i)
+        m_sum[i] -= leaving[i];
     }
 
-    for (int x = 0; x < width; ++x)
-    {
-      T* out = rowDst + static_cast<size_t>(x) * 4;
-      for (int c = 0; c < 4; ++c)
-        out[c] = static_cast<T>((acc[c] + half) / window);
+    T* entering = Slot(std::min(y, m_height - 1));
+    if (y < m_height)
+      Horizontal(row, entering);
 
-      const int leaveIdx = std::clamp(x - radius, 0, width - 1);
-      const int enterIdx = std::clamp(x + radius + 1, 0, width - 1);
-      const T* pLeave = rowSrc + static_cast<size_t>(leaveIdx) * 4;
-      const T* pEnter = rowSrc + static_cast<size_t>(enterIdx) * 4;
-      for (int c = 0; c < 4; ++c)
-        acc[c] += static_cast<int>(pEnter[c]) - static_cast<int>(pLeave[c]);
+    const unsigned int copies = y == 0 ? radius + 1 : 1;
+    for (size_t i = 0; i < m_sum.size(); ++i)
+      m_sum[i] += entering[i] * copies;
+    if (y >= radius)
+    {
+      for (size_t i = 0; i < m_sum.size(); ++i)
+        row[i] = static_cast<T>((m_sum[i] + radius) / m_window);
     }
   }
-}
 
-template<typename T>
-void BoxBlurVertical(const T* src, T* dst, int width, int height, int radius)
-{
-  const int window = radius * 2 + 1;
-  const int half = window / 2;
-  const size_t rowElems = static_cast<size_t>(width) * 4;
+private:
+  T* Slot(size_t y) { return m_rows.data() + (y % m_window) * m_width * 4; }
 
-  for (int x = 0; x < width; ++x)
+  void Horizontal(const T* src, T* dst) const
   {
-    const size_t colOffset = static_cast<size_t>(x) * 4;
-
-    int acc[4] = {0, 0, 0, 0};
-    const T* top = src + colOffset;
-    for (int c = 0; c < 4; ++c)
-      acc[c] = (radius + 1) * static_cast<int>(top[c]);
-
-    for (int y = 1; y <= radius; ++y)
+    const size_t radius = m_window / 2;
+    unsigned int sum[4]{};
+    for (size_t c = 0; c < 4; ++c)
+      sum[c] = (radius + 1) * src[c];
+    for (size_t x = 1; x <= radius; ++x)
     {
-      const int clamped = std::min(y, height - 1);
-      const T* p = src + static_cast<size_t>(clamped) * rowElems + colOffset;
-      for (int c = 0; c < 4; ++c)
-        acc[c] += static_cast<int>(p[c]);
+      const T* p = src + std::min(x, m_width - 1) * 4;
+      for (size_t c = 0; c < 4; ++c)
+        sum[c] += p[c];
     }
 
-    for (int y = 0; y < height; ++y)
+    for (size_t x = 0; x < m_width; ++x)
     {
-      T* out = dst + static_cast<size_t>(y) * rowElems + colOffset;
-      for (int c = 0; c < 4; ++c)
-        out[c] = static_cast<T>((acc[c] + half) / window);
-
-      const int leaveIdx = std::clamp(y - radius, 0, height - 1);
-      const int enterIdx = std::clamp(y + radius + 1, 0, height - 1);
-      const T* pLeave = src + static_cast<size_t>(leaveIdx) * rowElems + colOffset;
-      const T* pEnter = src + static_cast<size_t>(enterIdx) * rowElems + colOffset;
-      for (int c = 0; c < 4; ++c)
-        acc[c] += static_cast<int>(pEnter[c]) - static_cast<int>(pLeave[c]);
+      const T* leave = src + (x > radius ? x - radius : 0) * 4;
+      const T* enter = src + std::min(x + radius + 1, m_width - 1) * 4;
+      for (size_t c = 0; c < 4; ++c)
+      {
+        dst[x * 4 + c] = static_cast<T>((sum[c] + radius) / m_window);
+        sum[c] = sum[c] - leave[c] + enter[c];
+      }
     }
   }
+
+  const size_t m_width;
+  const size_t m_height;
+  const size_t m_window;
+  std::vector<T> m_rows;
+  std::vector<unsigned int> m_sum;
+};
+
+template<typename T>
+bool BlurRows(uint8_t* pixels,
+              size_t width,
+              size_t height,
+              size_t pitch,
+              const std::array<int, 3>& boxes,
+              const std::function<bool()>& interrupt)
+{
+  BoxPass<T> passes[] = {{width, height, static_cast<size_t>(boxes[0])},
+                         {width, height, static_cast<size_t>(boxes[1])},
+                         {width, height, static_cast<size_t>(boxes[2])}};
+  std::vector<T> row(width * 4);
+  const size_t delay = boxes[0] / 2 + boxes[1] / 2 + boxes[2] / 2;
+  for (size_t y = 0; y < height + delay; ++y)
+  {
+    if (interrupt && interrupt())
+      return false;
+    if (y < height)
+    {
+      const uint8_t* src = pixels + y * pitch;
+      if constexpr (sizeof(T) == 1)
+        std::memcpy(row.data(), src, row.size());
+      else
+      {
+        // Keep premultiplied components and alpha in [0,65025] across all passes.
+        for (size_t i = 0; i < row.size(); i += 4)
+        {
+          const unsigned int alpha = src[i + 3];
+          for (size_t c = 0; c < 3; ++c)
+            row[i + c] = src[i + c] * alpha;
+          row[i + 3] = 255 * alpha;
+        }
+      }
+    }
+
+    size_t input = y;
+    for (size_t pass = 0; pass < 3; ++pass)
+    {
+      passes[pass].Process(row.data(), input);
+      const size_t radius = boxes[pass] / 2;
+      if (input < radius)
+        break;
+      input -= radius;
+    }
+    if (y < delay)
+      continue;
+
+    // The original row is already in the first window and can be overwritten.
+    uint8_t* dst = pixels + (y - delay) * pitch;
+    if constexpr (sizeof(T) == 1)
+      std::memcpy(dst, row.data(), row.size());
+    else
+    {
+      for (size_t i = 0; i < row.size(); i += 4)
+      {
+        const unsigned int alpha = row[i + 3];
+        dst[i + 3] = (alpha + 127) / 255;
+        for (size_t c = 0; c < 3; ++c)
+          dst[i + c] = dst[i + 3] ? std::min(255U, (row[i + c] * 255U + alpha / 2) / alpha) : 0;
+      }
+    }
+  }
+  return true;
 }
 
-bool HasTransparency(const uint8_t* pixels, unsigned int width, unsigned int height, unsigned int pitch)
+bool HasTransparency(const uint8_t* pixels,
+                     unsigned int width,
+                     unsigned int height,
+                     unsigned int pitch)
 {
   for (unsigned int y = 0; y < height; ++y)
   {
@@ -183,107 +253,29 @@ bool BlurBGRA(uint8_t* pixels,
               unsigned int width,
               unsigned int height,
               unsigned int pitch,
-              unsigned int radius)
+              unsigned int radius,
+              const std::function<bool()>& interrupt)
 {
   if (!pixels || width == 0 || height == 0 || radius == 0)
     return false;
-  const size_t rowBytes = static_cast<size_t>(width) * 4;
-  if (static_cast<size_t>(pitch) < rowBytes)
+  if (interrupt && interrupt())
+    return false;
+  if (width > pitch / 4 || height > std::numeric_limits<size_t>::max() / pitch)
     return false;
   if (width == 1 && height == 1)
     return true;
 
-  const unsigned int clampedRadius = std::min(radius, MAX_BLUR_RADIUS);
-  const auto boxes = BoxesForGauss(static_cast<double>(clampedRadius));
-  const int w = static_cast<int>(width);
-  const int h = static_cast<int>(height);
-
-  if (!HasTransparency(pixels, width, height, pitch))
+  const auto boxes = BoxesForGauss(std::min(radius, MAX_BLUR_RADIUS));
+  try
   {
-    const size_t tightBytes = rowBytes * static_cast<size_t>(height);
-    std::vector<uint8_t> bufA(tightBytes);
-    std::vector<uint8_t> bufB(tightBytes);
-
-    for (unsigned int y = 0; y < height; ++y)
-      std::memcpy(bufA.data() + static_cast<size_t>(y) * rowBytes,
-                  pixels + static_cast<size_t>(y) * pitch, rowBytes);
-
-    for (int boxWidth : boxes)
-    {
-      const int r = (boxWidth - 1) / 2;
-      if (r <= 0)
-        continue;
-      BoxBlurHorizontal(bufA.data(), bufB.data(), w, h, r);
-      BoxBlurVertical(bufB.data(), bufA.data(), w, h, r);
-    }
-
-    for (unsigned int y = 0; y < height; ++y)
-      std::memcpy(pixels + static_cast<size_t>(y) * pitch,
-                  bufA.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
-
-    return true;
+    if (HasTransparency(pixels, width, height, pitch))
+      return BlurRows<uint16_t>(pixels, width, height, pitch, boxes, interrupt);
+    return BlurRows<uint8_t>(pixels, width, height, pitch, boxes, interrupt);
   }
-
-  // Straight-alpha pixels: premultiply RGB by alpha in exact uint16_t range (0..65025) so
-  // transparent pixels do not bleed dark fringes into adjacent colored regions.
-  const size_t elemCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
-  std::vector<uint16_t> bufA(elemCount);
-  std::vector<uint16_t> bufB(elemCount);
-
-  for (unsigned int y = 0; y < height; ++y)
+  catch (const std::bad_alloc&)
   {
-    const uint8_t* srcRow = pixels + static_cast<size_t>(y) * pitch;
-    uint16_t* dstRow = bufA.data() + static_cast<size_t>(y) * width * 4;
-    for (unsigned int x = 0; x < width; ++x)
-    {
-      const size_t idx = static_cast<size_t>(x) * 4;
-      const uint16_t a = srcRow[idx + 3];
-      dstRow[idx + 0] = static_cast<uint16_t>(srcRow[idx + 0] * a);
-      dstRow[idx + 1] = static_cast<uint16_t>(srcRow[idx + 1] * a);
-      dstRow[idx + 2] = static_cast<uint16_t>(srcRow[idx + 2] * a);
-      dstRow[idx + 3] = static_cast<uint16_t>(a * 255U);
-    }
+    return false;
   }
-
-  for (int boxWidth : boxes)
-  {
-    const int r = (boxWidth - 1) / 2;
-    if (r <= 0)
-      continue;
-    BoxBlurHorizontal(bufA.data(), bufB.data(), w, h, r);
-    BoxBlurVertical(bufB.data(), bufA.data(), w, h, r);
-  }
-
-  for (unsigned int y = 0; y < height; ++y)
-  {
-    const uint16_t* srcRow = bufA.data() + static_cast<size_t>(y) * width * 4;
-    uint8_t* dstRow = pixels + static_cast<size_t>(y) * pitch;
-    for (unsigned int x = 0; x < width; ++x)
-    {
-      const size_t idx = static_cast<size_t>(x) * 4;
-      const unsigned int aScaled = srcRow[idx + 3];
-      const unsigned int aOut = (aScaled + 127U) / 255U;
-      if (aOut == 0 || aScaled == 0)
-      {
-        dstRow[idx + 0] = 0;
-        dstRow[idx + 1] = 0;
-        dstRow[idx + 2] = 0;
-        dstRow[idx + 3] = 0;
-      }
-      else
-      {
-        const unsigned int half = aScaled / 2U;
-        for (int c = 0; c < 3; ++c)
-        {
-          const unsigned int straight = (static_cast<unsigned int>(srcRow[idx + c]) * 255U + half) / aScaled;
-          dstRow[idx + c] = static_cast<uint8_t>(std::min(255U, straight));
-        }
-        dstRow[idx + 3] = static_cast<uint8_t>(std::min(255U, aOut));
-      }
-    }
-  }
-
-  return true;
 }
 
 } // namespace KODI::PICTURES

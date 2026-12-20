@@ -6,6 +6,7 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "TextureCache.h"
 #include "TextureDatabase.h"
 #include "URL.h"
 
@@ -50,4 +51,17 @@ TEST_P(TestTextureUtils, GetWrappedImageURL)
 }
 
 INSTANTIATE_TEST_SUITE_P(SampleFiles, TestTextureUtils, ValuesIn(test_files));
+}
+
+TEST(TestTextureCache, BlurFilesAreSeparateFromLegacyAndIgnoredOptions)
+{
+  const std::string base = "image://%2fpath%2fto%2fimage.webp/transform?";
+  const auto blur = CTextureCache::GetCacheFile(base + "blur=16");
+  const auto ignored = CTextureCache::GetCacheFile(base + "BLUR=16");
+  EXPECT_NE(blur, ignored);
+  EXPECT_NE(blur, CTextureCache::GetCacheFile(base + "blur=17"));
+  EXPECT_EQ(CTextureCache::GetCacheFile(base + "blur=0"),
+            CTextureCache::GetCacheFile(base + "BLUR=0"));
+  EXPECT_EQ(CTextureCache::GetCacheFile(base + "blur=16px"),
+            CTextureCache::GetCacheFile(base + "BLUR=16px"));
 }

@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace KODI::PICTURES
@@ -43,12 +44,14 @@ unsigned int EffectiveBlurRadius(unsigned int radius,
  \param height active image height in pixels
  \param pitch row stride in bytes (must be >= width * 4)
  \param radius blur radius (sigma) in pixels; clamped to MAX_BLUR_RADIUS
- \return true if pixels were blurred, false on invalid arguments or zero radius
+ \param interrupt optional cancellation check
+ \return false on invalid input, allocation failure or cancellation. Discard partial output.
  */
 bool BlurBGRA(uint8_t* pixels,
               unsigned int width,
               unsigned int height,
               unsigned int pitch,
-              unsigned int radius);
+              unsigned int radius,
+              const std::function<bool()>& interrupt = {});
 
 } // namespace KODI::PICTURES
