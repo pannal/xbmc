@@ -242,8 +242,7 @@ struct Cache {
 struct Hints {DOVIELType dovi_el_type=TYPE_NONE;int dovi=0;bool is_dual_track=false;};
 void ConvertDoVi(DOVIMode,bool,DoviRpuOpaque*,const DoviRpuDataHeader*,const DoviVdrDmData*,Hints&,Cache&,uint8_t*&,int32_t&,const DoviData*&) {assert(false);}
 template<class... T> void PopulateDoviRpuInfo(T...) {}
-bool IsValidPtsForInjection(double) {return false;}
-bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>&,uint64_t) {assert(false);return false;}
+bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>&,double) {assert(false);return false;}
 ''' + production + r'''
 struct CBitstreamConverter {
  DOVIMode m_convert_dovi=MODE_NONE;DOVICMv40Mode m_append_cmv40=CMV40_NONE,m_smart_last_effective=CMV40_SMART;

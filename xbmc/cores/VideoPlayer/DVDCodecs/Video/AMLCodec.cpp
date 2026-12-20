@@ -24,6 +24,7 @@
 #include "settings/MediaSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/AMLDecoderPts.h"
 #include "utils/AMLUtils.h"
 #include "utils/AMLVideoMute.h"
 #include "utils/StreamDetails.h"
@@ -3156,6 +3157,12 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
   // The driver accounts for up to 127 bytes of alignment and padding in an int.
   if (iSize > INT_MAX - 127)
     return true;
+  const double kodiDts = dts, kodiPts = pts; // for logging
+  // Kodi's transport stream demuxer can start a stream up to half a second below zero. Carry every
+  // timestamp on the decoder base from here, so the check-in, the decoder output and the repair
+  // code below all work on the same timeline.
+  dts = AML::PTS::ToDecoder(dts);
+  pts = AML::PTS::ToDecoder(pts);
   // Classify before the extradata prepend below changes pData/iSize. Counted
   // only once the packet is fully written, so a rejected or resumed packet is
   // never counted twice.
@@ -3207,8 +3214,8 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
       static_cast<unsigned int>(iSize),
       chunk_size,
       new_buffer_level,
-      dts / DVD_TIME_BASE,
-      pts / DVD_TIME_BASE
+      kodiDts / DVD_TIME_BASE,
+      kodiPts / DVD_TIME_BASE
     );
     return false;
   }
@@ -3389,7 +3396,7 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
     else if (now - m_tpWrFailStart > std::chrono::milliseconds(2000))
     {
       CLog::Log(LOGERROR, "CAMLCodec::{}: persistent codec write failure, dropping packet pts:{:.3f}",
-        __FUNCTION__, pts / DVD_TIME_BASE);
+        __FUNCTION__, kodiPts / DVD_TIME_BASE);
       m_wrFailActive = false;
       m_inputPending = false;
       return true;
@@ -3439,8 +3446,8 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
       static_cast<unsigned int>(iSize),
       chunk_size,
       new_buffer_level,
-      dts / DVD_TIME_BASE,
-      pts / DVD_TIME_BASE
+      kodiDts / DVD_TIME_BASE,
+      kodiPts / DVD_TIME_BASE
     );
   return true;
 }
@@ -3586,7 +3593,7 @@ int CAMLCodec::DequeueBuffer()
     pts += static_cast<uint32_t>(vbuf.timestamp.tv_usec);
 
     CLog::Log(LOGDEBUG, LOGAVTIMING, "CAMLCodec::DequeueBuffer: pts:{:.3f} idx:{:d}",
-  			static_cast<double>(pts) /  DVD_TIME_BASE, vbuf.index);
+              AML::PTS::FromDecoder(pts) / DVD_TIME_BASE, vbuf.index);
 
     // The pts history advances when a frame is handed over in GetPicture,
     // not here.
@@ -3899,8 +3906,8 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
           CLog::Log(LOGWARNING,
                     "CAMLCodec::GetPicture: corrupt stream: pts {:.3f} stepped backwards onto an "
                     "already-output timestamp (last {:.3f})",
-                    static_cast<double>(m_cur_pts) / DVD_TIME_BASE,
-                    static_cast<double>(m_last_pts) / DVD_TIME_BASE);
+                    AML::PTS::FromDecoder(m_cur_pts) / DVD_TIME_BASE,
+                    AML::PTS::FromDecoder(m_last_pts) / DVD_TIME_BASE);
           videoPicture.iFlags |= DVP_FLAG_STREAM_CORRUPTION;
           break;
         }
@@ -3923,8 +3930,8 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
           CLog::Log(LOGWARNING,
                     "CAMLCodec::GetPicture: corrupt stream: pts {:.3f} stepped backwards inside "
                     "a {:.0f}ms forward excursion (last {:.3f})",
-                    static_cast<double>(m_cur_pts) / DVD_TIME_BASE, static_cast<double>(prevDelta) / 1000.0,
-                    static_cast<double>(m_last_pts) / DVD_TIME_BASE);
+                    AML::PTS::FromDecoder(m_cur_pts) / DVD_TIME_BASE, static_cast<double>(prevDelta) / 1000.0,
+                    AML::PTS::FromDecoder(m_last_pts) / DVD_TIME_BASE);
           videoPicture.iFlags |= DVP_FLAG_STREAM_CORRUPTION;
         }
       }
@@ -4311,7 +4318,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         CLog::Log(LOGDEBUG, LOGVIDEO,
                   "CAMLCodec::GetPicture: VC-1 start re-anchored on a {:.1f}-frame step to pts "
                   "{:.3f}",
-                  step_frames, static_cast<double>(m_cur_pts) / DVD_TIME_BASE);
+                  step_frames, AML::PTS::FromDecoder(m_cur_pts) / DVD_TIME_BASE);
       }
       else if (m_vc1DtsRecoveryRemaining && skipsKept == 0 && repair_speed &&
                step_frames > -REANCHOR_FRAMES && step_frames < REANCHOR_FRAMES)
@@ -4349,7 +4356,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         CLog::Log(LOGDEBUG, LOGVIDEO,
                   "CAMLCodec::GetPicture: VC-1 kept a {}-frame gap for skipped frame(s) at "
                   "pts {:.3f}",
-                  skipsKept, static_cast<double>(m_cur_pts) / DVD_TIME_BASE);
+                  skipsKept, AML::PTS::FromDecoder(m_cur_pts) / DVD_TIME_BASE);
       }
       else if (repair_speed &&
           (step_frames > -REANCHOR_FRAMES) && (step_frames < REANCHOR_FRAMES) &&
@@ -4392,7 +4399,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
               CLog::Log(LOGDEBUG, LOGVIDEO,
                         "CAMLCodec::GetPicture: VC-1 DTS anchor aligned +{:.1f}ms at pts {:.3f}",
                         static_cast<double>(shift) / 1000.0,
-                        static_cast<double>(m_cur_pts) / DVD_TIME_BASE);
+                        AML::PTS::FromDecoder(m_cur_pts) / DVD_TIME_BASE);
             }
             else
             {
@@ -4477,7 +4484,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
               CLog::Log(LOGDEBUG, LOGVIDEO,
                         "CAMLCodec::GetPicture: VC-1 reverting startup skip lag correction at "
                         "pts {:.3f}",
-                        static_cast<double>(raw_pts) / DVD_TIME_BASE);
+                        AML::PTS::FromDecoder(raw_pts) / DVD_TIME_BASE);
             }
           }
           else
@@ -4499,7 +4506,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
             m_vc1SkipConfirm = SKIP_LAG_CONFIRM;
             CLog::Log(LOGDEBUG, LOGVIDEO,
                       "CAMLCodec::GetPicture: VC-1 correcting startup skip lag at pts {:.3f}",
-                      static_cast<double>(raw_pts) / DVD_TIME_BASE);
+                      AML::PTS::FromDecoder(raw_pts) / DVD_TIME_BASE);
           }
         }
         else
@@ -4537,7 +4544,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
     }
 
     videoPicture.dts = DVD_NOPTS_VALUE;
-    videoPicture.pts = static_cast<double>(m_cur_pts);
+    videoPicture.pts = AML::PTS::FromDecoder(m_cur_pts);
 
     // Input DROP describes the packet currently being fed, not this asynchronous
     // output. Keep decoding references, but reject decoded preroll even after

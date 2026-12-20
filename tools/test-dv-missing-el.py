@@ -69,8 +69,8 @@ extern "C" {
 struct CLog { template<class... T> static void Log(T...) {} };
 namespace StringUtils {bool EqualsNoCase(const char* x,const char* y) {return strcasecmp(x,y)==0;}}
 int max_pq_to_nits(int v) { return v; }
-bool IsValidPtsForInjection(double) { return false; }
-bool AppendPtsToDoviRpuNalu(Bytes&, uint64_t) { assert(false); }
+// Compare repair output before trailer injection. test-aml-lifecycle exercises the writer.
+bool AppendPtsToDoviRpuNalu(Bytes&, double) { return false; }
 template<class... T> void ConvertDoVi(T...) { assert(false); }
 template<class... T>
 void PopulateDoviRpuInfo(DoviRpuOpaque*,bool,DOVIELType&,int,double pts,Cache& cache,

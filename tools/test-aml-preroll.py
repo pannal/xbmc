@@ -18,7 +18,21 @@ CODEC = 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp'
 DEFAULT = ROOT / CODEC
 
 
+def decoder_pts_base(source):
+    """The production decoder pts base block, if the source has one."""
+    start = source.find('namespace\n{\n// The decoder takes 0 as no pts')
+    if start < 0:
+        return ''
+    end = source.index('} // namespace\n', start) + len('} // namespace\n')
+    # A fixture may not call every helper.
+    return source[start:end].replace('\ndouble ', '\n[[maybe_unused]] double ') + '\n'
+
+
 def method(source):
+    return decoder_pts_base(source) + get_picture(source)
+
+
+def get_picture(source):
     marker = 'CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)'
     start = source.index(marker)
     begin = source.index('{', start)
@@ -51,7 +65,7 @@ PREFIX = r'''
 #include <mutex>
 #include <string>
 #include <vector>
-#include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "utils/AMLDecoderPts.h"
 constexpr int UNIT_FREQ = 96000;
 constexpr int STREAM_TYPE_STREAM = 1;
 constexpr int AV_CODEC_ID_HEVC = 1, AV_CODEC_ID_VC1 = 2, AV_CODEC_ID_WMV3 = 3;
