@@ -24757,6 +24757,119 @@ msgctxt "#39379"
 msgid "{0} can no longer be used as an HRTF set. Choose one again in the settings."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#39390"
+msgid "Custom scrolling when holding a key"
+msgstr ""
+
+#. Description of setting with label #39390 "Custom scrolling when holding a key"
+#: system/settings/settings.xml
+msgctxt "#39391"
+msgid "When you hold an arrow key, lists scroll equally fast and smoothly with every remote. Off: Kodi's normal scrolling, where the speed depends on the remote. Single presses are not affected."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39392"
+msgid "Scrolling speed"
+msgstr ""
+
+#. Description of setting with label #39392 "Scrolling speed"
+#: system/settings/settings.xml
+msgctxt "#39393"
+msgid "Speeds up: the longer you hold the key, the faster the list scrolls. Constant: the list scrolls at the top speed the whole time."
+msgstr ""
+
+#. Option of setting #39392 "Scrolling speed"
+#: system/settings/settings.xml
+msgctxt "#39394"
+msgid "Speeds up"
+msgstr ""
+
+#. Option of setting #39392 "Scrolling speed"
+#: system/settings/settings.xml
+msgctxt "#39395"
+msgid "Constant"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39396"
+msgid "Top speed"
+msgstr ""
+
+#. Description of setting with label #39396 "Top speed"
+#: system/settings/settings.xml
+msgctxt "#39397"
+msgid "The fastest a list scrolls while you hold a key; long lists can go faster. Default and Skin use the nearest speed the screen can show evenly: 10, 12, 15, 20 or 30 at 60 Hz."
+msgstr ""
+
+#. Value format of setting #39396 "Top speed", {0:d} is the number of items
+#: system/settings/settings.xml
+msgctxt "#39398"
+msgid "{0:d} items/s"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39399"
+msgid "Scrolling animation"
+msgstr ""
+
+#. Description of setting with label #39399 "Scrolling animation"
+#: system/settings/settings.xml
+msgctxt "#39400"
+msgid "Default: one item after another, like Kodi's normal fast scrolling. Glide: one even movement that slows down gently at the end. Skin: one item after another, with the skin's own scroll animation."
+msgstr ""
+
+#. Option of setting #39399 "Scrolling animation"
+#: system/settings/settings.xml
+msgctxt "#39401"
+msgid "Default"
+msgstr ""
+
+#. Option of setting #39399 "Scrolling animation"
+#: system/settings/settings.xml
+msgctxt "#39402"
+msgid "Glide"
+msgstr ""
+
+#. Option of setting #39399 "Scrolling animation"
+#: system/settings/settings.xml
+msgctxt "#39403"
+msgid "Skin"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39404"
+msgid "Time to top speed"
+msgstr ""
+
+#. Description of setting with label #39404 "Time to top speed"
+#: system/settings/settings.xml
+msgctxt "#39405"
+msgid "How long you have to hold the key until the list scrolls at its top speed."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39406"
+msgid "Starting speed"
+msgstr ""
+
+#. Description of setting with label #39406 "Starting speed"
+#: system/settings/settings.xml
+msgctxt "#39407"
+msgid "How fast the list scrolls when you start holding a key. A lower speed starts more gently."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39408"
+msgid "Faster in long lists (200+ items)"
+msgstr ""
+
+#. Description of setting with label #39408 "Faster in long lists (200+ items)"
+#: system/settings/settings.xml
+msgctxt "#39409"
+msgid "Lists with 200 or more items, including a single row of posters, scroll faster: at full speed, the whole list passes in about 7 seconds. Posters may stay empty meanwhile. In a wall view, each line counts as one item."
+msgstr ""
+
 #. Dolby Vision RPU Conversion
 #: system/settings/settings.xml
 msgctxt "#39300"
