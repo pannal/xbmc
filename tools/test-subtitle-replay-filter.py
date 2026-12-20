@@ -44,22 +44,24 @@ constexpr int DVD_PLAYSPEED_NORMAL = 1000, DVD_PLAYSPEED_PAUSE = 0;
 enum StreamType { STREAM_NONE, STREAM_AUDIO, STREAM_VIDEO };
 struct CLog { template<typename... A> static void LogF(int, const char*, A&&...) {} };
 struct IDVDStreamPlayer { enum ESyncState { SYNC_STARTING, SYNC_WAITSYNC, SYNC_INSYNC }; };
-struct DemuxPacket { int iStreamId; double pts, dts, duration; int dispTime; std::string name; int iSize = 0; };
+struct DemuxPacket { int iStreamId; double pts, dts, duration; int dispTime; std::string name; int iSize = 0; int64_t filePosition = -1; };
 struct CDemuxStream { int64_t demuxerId = 0; int source = 0; StreamType type; };
 struct Hint { bool is_dual_track = false; };
 struct CCurrentStream {
   int id = -1; int64_t demuxerId = 0; int source = 0; StreamType type;
   double dts = DVD_NOPTS_VALUE, dur = DVD_NOPTS_VALUE; int dispTime = 0;
   bool replaying = false, dtsFromPts = false; double replayDts = DVD_NOPTS_VALUE; bool replayPasses = false;
-  struct RecentPacket { double pts; int size; };
+  bool evictedMissingPts = false;
+  struct RecentPacket { double pts; int size; int64_t position = -1; };
   std::array<RecentPacket, 64> recentPackets = Unused(); size_t recentPacketsNext = 0; double recentPacketsEvictedPts = DVD_NOPTS_VALUE;
   RecentPacket lastPacket{DVD_NOPTS_VALUE, 0}, replayEnd{DVD_NOPTS_VALUE, 0}; size_t replayEndCount = 0, lastPacketRun = 0;
   // Fields of earlier revisions, so --source-root runs them as negative controls
   double maxPts = DVD_NOPTS_VALUE, replayMaxPts = DVD_NOPTS_VALUE, lostPts = DVD_NOPTS_VALUE; bool untimedPts = false;
-  static std::array<RecentPacket, 64> Unused() { std::array<RecentPacket, 64> a; a.fill({DVD_NOPTS_VALUE, 0}); return a; }
+  static std::array<RecentPacket, 64> Unused() { std::array<RecentPacket, 64> a; a.fill({DVD_NOPTS_VALUE, -1}); return a; }
   IDVDStreamPlayer::ESyncState syncState = IDVDStreamPlayer::SYNC_INSYNC;
   double startpts = DVD_NOPTS_VALUE; Hint hint;
-  explicit CCurrentStream(StreamType t) : type(t) {}
+  @RESET@
+  explicit CCurrentStream(StreamType t) : type(t) { ResetReplayHistory(); }
 };
 struct ProcessInfo { bool IsTempoAllowed(float) { return false; } };
 struct Demuxer { int seeks = 0; bool SeekTime(double, bool) { ++seeks; return true; } };
@@ -223,7 +225,7 @@ int main() {
             d.find("B2:deliver") != std::string::npos, "older dropped, new delivered");
   }
   {
-    // A first packet without any timestamp leaves dts unset, so the next one resets the history
+    // A leading untimed packet of another size cannot match the replay end.
     std::puts("leading packet without timestamps gets one on the reread, the seek ends without a flush");
     Fixture fx; Audio(fx);
     fx.Deliver(V("X", N, N)); fx.Deliver(V("I0", 960000, 920000)); fx.Deliver(V("P3", 1080000, 960000)); fx.Deliver(V("B1", 1000000, 1000000));
@@ -282,6 +284,75 @@ int main() {
     std::printf("    replay: %s\n", d.c_str());
     check(again.empty() && fx.p.syncSeeks == 0, "no packet twice, no seek (again: " + Join(again) + ")");
     check(d.find("v29:deliver") != std::string::npos && !fx.p.m_CurrentVideo.replaying, "new v29 delivered, replay ended");
+  }
+  for (bool withDts : {true, false}) {
+    Fixture fx; Audio(fx);
+    auto first = V("v26", 1080000, 960000, 12);
+    auto last = V("v28", 1040000, 1040000, 12);
+    first.filePosition = 200;
+    last.filePosition = 400;
+    fx.Deliver(first); fx.Deliver(V("v27", 960000, 960000, 13)); fx.Deliver(last);
+    check(fx.p.RereadSubtitleData(), "distinct packet positions allow the reread");
+    first.pts = last.pts;
+    if (!withDts) first.dts = last.dts = N;
+    std::string d;
+    auto again = fx.Replay({first, V("v27", 960000, withDts ? 960000 : N, 13),
+                            last, V("v29", 1200000, 1040000, 20)}, d, false);
+    check(again.empty() && fx.p.syncSeeks == 0 && d.find("v29:deliver") != std::string::npos,
+          "changed PTS at an earlier file position cannot consume the end marker");
+  }
+  for (bool timestamp : {true, false}) {
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("v26", timestamp ? 1080000 : 1040000, 960000, timestamp ? 12 : 14));
+    fx.Deliver(V("v27", 960000, 960000, 13));
+    fx.Deliver(V("v28", 1040000, 1040000, 12));
+    check(!fx.p.RereadSubtitleData() && fx.p.demuxer.seeks == 0,
+          "without positions a changed PTS or size can create a false marker");
+  }
+  for (double originalDts : {960000.0, N}) {
+    // v26 can gain v28's PTS on reread, with or without a DTS. Decline
+    // before seeking so neither v27 nor v28 can be delivered twice.
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("v26", N, originalDts, 12));
+    fx.Deliver(V("v27", 960000, 960000, 13));
+    fx.Deliver(V("v28", 1040000, 1040000, 12));
+    check(!fx.p.RereadSubtitleData() && fx.p.demuxer.seeks == 0 &&
+          !fx.p.m_CurrentVideo.replaying && !fx.p.m_CurrentAudio.replaying,
+          "ambiguous end marker uses the synchronized seek");
+  }
+  {
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("v26", N, 960000, 12));
+    for (int i=0; i<64; ++i) fx.Deliver(V("other", 980000+i, 980000+i, 13));
+    fx.Deliver(V("v28", 1040000, 1040000, 12));
+    check(!fx.p.RereadSubtitleData() && fx.p.demuxer.seeks == 0,
+          "a missing PTS evicted from history cannot shorten the count");
+    fx.p.m_CurrentVideo.ResetReplayHistory();
+    fx.Deliver(V("fresh", 1200000, 1200000, 12));
+    check(fx.p.RereadSubtitleData(), "a real flush clears the ambiguity");
+  }
+  {
+    Fixture fx; Audio(fx);
+    fx.Deliver(V("v28", 1040000, 1040000, 12));
+    DemuxPacket missing = A("unknown", 1080000);
+    missing.pts = N;
+    missing.iSize = SizeOf("end");
+    fx.Deliver(missing);
+    fx.Deliver(A("end", 1100000));
+    check(!fx.p.RereadSubtitleData() && fx.p.demuxer.seeks == 0,
+          "an ambiguous audio marker also prevents the demuxer seek");
+  }
+  for (int position : {-1, 200}) {
+    Fixture fx;
+    fx.Deliver(V("v28", 1040000, 1040000, 12));
+    for (const int time : {1040000, 1060000, 1080000}) {
+      auto packet = A("audio", time);
+      packet.filePosition = position;
+      packet.iSize = 512;
+      fx.Deliver(packet);
+    }
+    check(!fx.p.RereadSubtitleData() && fx.p.demuxer.seeks == 0,
+          "same-sized audio at a shared position could acquire the marker PTS");
   }
   for (int split : {0, 144}) {
     // Astra: 192 kHz PCM, one sample per packet: more packets with the last one's pts than
@@ -522,7 +593,9 @@ def harness(root):
     parts = [f.block(player, sig) for sig in (
         'bool CVideoPlayer::CheckIsCurrent(', 'bool CVideoPlayer::IsReplayedPacket(',
         'void CVideoPlayer::UpdateTimestamps(', 'bool CVideoPlayer::RereadSubtitleData()')]
-    return PREFIX + '\n'.join(parts) + MAIN
+    header = (ROOT / 'xbmc/cores/VideoPlayer/VideoPlayer.h').read_text()
+    reset = f.block(header, 'void ResetReplayHistory()')
+    return PREFIX.replace('@RESET@', reset) + '\n'.join(parts) + MAIN
 
 
 def main():

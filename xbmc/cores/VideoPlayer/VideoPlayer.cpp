@@ -2474,9 +2474,10 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
 
     // The demuxer reads a stream in order: up to the last packet delivered before the re-read
     // the packets are replayed, after it they are new. With a dts that is the cutoff, without
-    // one the pts. The last packet itself is found by its pts and size after as many matches
-    // as were delivered: packets may share both, like TrueHD frames in one block, or a frame
-    // and an earlier one with the same pts. Any other dts past the cutoff ends the replay too.
+    // one the pts. Match position as well as PTS and size: an earlier packet
+    // can acquire the same timestamp on reread. Count matches at that position
+    // because several TrueHD frames can share one block. Any other DTS
+    // past the cutoff ends the replay too.
     const double cutoff{current->replayDts};
     if (cutoff == DVD_NOPTS_VALUE)
     {
@@ -2485,7 +2486,8 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
     }
     if ((packet->dts == DVD_NOPTS_VALUE || packet->dts <= cutoff) &&
         packet->pts != DVD_NOPTS_VALUE && packet->pts == current->replayEnd.pts &&
-        packet->iSize == current->replayEnd.size && current->replayEndCount > 0 &&
+        packet->iSize == current->replayEnd.size &&
+        packet->filePosition == current->replayEnd.position && current->replayEndCount > 0 &&
         --current->replayEndCount == 0)
     {
       current->replaying = false;
@@ -3824,23 +3826,21 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
     dts = pPacket->pts;
   current.dtsFromPts = pPacket->dts == DVD_NOPTS_VALUE;
 
-  // dts is cleared by a flush
-  if (current.dts == DVD_NOPTS_VALUE)
+  // A demuxer can fill in a missing PTS on reread. Keep the original size
+  // even when both timestamps are absent. Only a real flush clears history.
+  auto& slot = current.recentPackets[current.recentPacketsNext];
+  if (slot.pts == DVD_NOPTS_VALUE)
   {
-    current.recentPackets.fill({DVD_NOPTS_VALUE, 0});
-    current.recentPacketsNext = 0;
-    current.recentPacketsEvictedPts = DVD_NOPTS_VALUE;
+    if (slot.size >= 0)
+      current.evictedMissingPts = true;
   }
-  if (pPacket->pts != DVD_NOPTS_VALUE)
-  {
-    const double evicted{current.recentPackets[current.recentPacketsNext].pts};
-    if (evicted != DVD_NOPTS_VALUE && (current.recentPacketsEvictedPts == DVD_NOPTS_VALUE ||
-                                       evicted > current.recentPacketsEvictedPts))
-      current.recentPacketsEvictedPts = evicted;
-    current.recentPackets[current.recentPacketsNext] = {pPacket->pts, pPacket->iSize};
-    current.recentPacketsNext = (current.recentPacketsNext + 1) % current.recentPackets.size();
-  }
-  current.lastPacket = {pPacket->pts, pPacket->iSize};
+  else if (current.recentPacketsEvictedPts == DVD_NOPTS_VALUE ||
+           slot.pts > current.recentPacketsEvictedPts)
+    current.recentPacketsEvictedPts = slot.pts;
+
+  slot = {pPacket->pts, pPacket->iSize, pPacket->filePosition};
+  current.lastPacket = slot;
+  current.recentPacketsNext = (current.recentPacketsNext + 1) % current.recentPackets.size();
 
   /* calculate some average duration */
   if(pPacket->duration != DVD_NOPTS_VALUE)
@@ -5811,6 +5811,30 @@ bool CVideoPlayer::RereadSubtitleData()
         (current->dts == DVD_NOPTS_VALUE || current->dtsFromPts ||
          current->dts < clock + DVD_MSEC_TO_TIME(1000)))
       return false;
+    // A formerly untimed packet of the same size could acquire the end
+    // marker's PTS and consume its count early, even with a valid DTS.
+    // Once such a packet leaves the ring we no longer know its size. Use
+    // the synchronized seek before moving the demuxer in either case.
+    if (current->id >= 0 &&
+        (current->lastPacket.pts == DVD_NOPTS_VALUE || current->evictedMissingPts ||
+         std::any_of(current->recentPackets.begin(), current->recentPackets.end(),
+                     [current, this](const CCurrentStream::RecentPacket& recent) {
+                       if (recent.size < 0)
+                         return false;
+                       const auto& end = current->lastPacket;
+                       if (recent.pts == DVD_NOPTS_VALUE)
+                         return recent.size == end.size;
+                       if (recent.position != end.position)
+                         return false;
+                       // At a shared or unknown position, a new PTS on
+                       // a same-sized packet could consume the marker.
+                       if (recent.size == end.size)
+                         return recent.pts != end.pts;
+                       // Also guard a video packet changing size. Laced
+                       // audio can legitimately mix sizes at one PTS.
+                       return current == &m_CurrentVideo && recent.pts == end.pts;
+                     })))
+      return false;
     // The replay ends after as many packets with the pts and size of the last one as were
     // delivered. If one with a pts as high was forgotten, the count may be short (hundreds of
     // PCM packets can share a pts, reordered video can interleave older ones).
@@ -5838,7 +5862,8 @@ bool CVideoPlayer::RereadSubtitleData()
                             [current](const CCurrentStream::RecentPacket& recent)
                             {
                               return recent.pts == current->replayEnd.pts &&
-                                     recent.size == current->replayEnd.size;
+                                     recent.size == current->replayEnd.size &&
+                                     recent.position == current->replayEnd.position;
                             });
     current->replayPasses = false;
   }
@@ -6148,11 +6173,14 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
   if (res)
   {
     int oldId = current.id;
+    // A stream-info refresh can reopen the same stream during replay.
+    // Only a new identity invalidates the remembered packet sequence.
+    if (current.id != iStream || current.demuxerId != demuxerId || current.source != source)
+      current.ResetReplayHistory();
     current.id = iStream;
     current.demuxerId = demuxerId;
     current.source = source;
     current.demuxDisabled = false;
-    current.replaying = false;
     current.hint = hint;
     current.stream = (void*)stream;
     current.lastdts = DVD_NOPTS_VALUE;
@@ -6634,12 +6662,12 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, std::funct
   m_videoPrerollTarget = startpts;
 
   m_CurrentAudio.dts         = DVD_NOPTS_VALUE;
-  m_CurrentAudio.replaying = false;
+  m_CurrentAudio.ResetReplayHistory();
   m_CurrentAudio.startpts    = startpts;
   m_CurrentAudio.packets = 0;
 
   m_CurrentVideo.dts         = DVD_NOPTS_VALUE;
-  m_CurrentVideo.replaying = false;
+  m_CurrentVideo.ResetReplayHistory();
   m_CurrentVideo.startpts    = startpts;
   m_CurrentVideo.packets = 0;
   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;

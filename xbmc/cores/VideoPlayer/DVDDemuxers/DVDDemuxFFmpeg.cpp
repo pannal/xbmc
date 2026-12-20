@@ -1259,6 +1259,7 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
 
           // copy contents into our own packet
           pPacket->iSize = m_pkt.pkt.size;
+          pPacket->filePosition = m_pkt.pkt.pos;
 
           // maybe we can avoid a memcpy here by detecting where pkt.destruct is pointing too?
           if (m_pkt.pkt.data)

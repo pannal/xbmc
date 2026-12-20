@@ -137,9 +137,11 @@ public:
   {
     double pts;
     int size;
+    int64_t position{-1};
   };
   std::array<RecentPacket, 64> recentPackets;
   size_t recentPacketsNext;
+  bool evictedMissingPts;
   double recentPacketsEvictedPts; // highest pts overwritten in recentPackets
   RecentPacket lastPacket; // last packet delivered
   RecentPacket replayEnd; // lastPacket before the re-read, the replay ends with it
@@ -170,6 +172,21 @@ public:
     Clear();
   }
 
+  void ResetReplayHistory()
+  {
+    replaying = false;
+    replayDts = DVD_NOPTS_VALUE;
+    replayPasses = false;
+    dtsFromPts = false;
+    // A negative size distinguishes unused slots from packets without a PTS.
+    recentPackets.fill({DVD_NOPTS_VALUE, -1});
+    evictedMissingPts = false;
+    recentPacketsNext = 0;
+    recentPacketsEvictedPts = DVD_NOPTS_VALUE;
+    lastPacket = replayEnd = {DVD_NOPTS_VALUE, 0};
+    replayEndCount = 0;
+  }
+
   void Clear()
   {
     id = -1;
@@ -182,15 +199,7 @@ public:
     changes = 0;
     inited = false;
     demuxDisabled = false;
-    replaying = false;
-    replayDts = DVD_NOPTS_VALUE;
-    replayPasses = false;
-    dtsFromPts = false;
-    recentPackets.fill({DVD_NOPTS_VALUE, 0});
-    recentPacketsNext = 0;
-    recentPacketsEvictedPts = DVD_NOPTS_VALUE;
-    lastPacket = replayEnd = {DVD_NOPTS_VALUE, 0};
-    replayEndCount = 0;
+    ResetReplayHistory();
     packets = 0;
     syncState = IDVDStreamPlayer::SYNC_STARTING;
     starttime = DVD_NOPTS_VALUE;
