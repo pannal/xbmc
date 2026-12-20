@@ -169,6 +169,9 @@ struct CVariant{
   CVariant(const std::string& mode):value(mode){}
   const std::string& asString() const{return value;}
 };
+// This fixture has a stable HDMI sink. test-aml-display-modes exercises the
+// production filter during a temporary fallback.
+namespace AML::HDMI { void FilterPlaybackModes(std::vector<CVariant>&) {} }
 constexpr int TMSG_SETVIDEORESOLUTION=1,GUI_MSG_NOTIFY_ALL=2,GUI_MSG_WINDOW_RESIZE=3;
 enum RENDER_STEREO_MODE{RENDER_STEREO_MODE_OFF,RENDER_STEREO_MODE_HARDWAREBASED,RENDER_STEREO_MODE_MONO,RENDER_STEREO_MODE_SPLIT_VERTICAL,RENDER_STEREO_MODE_SPLIT_HORIZONTAL,RENDER_STEREO_MODE_UNDEFINED};
 constexpr int RENDER_STEREO_VIEW_OFF=0;
@@ -312,7 +315,7 @@ class CWinSystemAmlogic{
 public:
   std::atomic<bool> m_hdrRefreshPending{false};
   int hdrRefreshes=0;
-  void PollHeadlessRecovery() {}
+  void PollDisplayRecovery() {}
   bool m_headlessDesktop=false;
   bool IsHeadlessPlaceholder(const RESOLUTION_INFO&) const;
   void RefreshHDRCapabilities(){++hdrRefreshes;}

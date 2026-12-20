@@ -21,6 +21,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h"
 #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h"
+#include "filesystem/SpecialProtocol.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/Resolution.h"
 #include "platform/linux/powermanagement/LinuxPowerSyscall.h"
@@ -35,6 +36,7 @@
 #include "utils/PlaybackDiagnostics.h"
 #include "utils/PlaybackEndDiagnostics.h"
 #include "utils/StringUtils.h"
+#include "utils/Variant.h"
 #include "utils/log.h"
 #include "threads/SingleLock.h"
 #include "DolbyVisionAML.h"
@@ -309,7 +311,78 @@ bool IsPlaybackActive()
   return player && (player->IsPlaying() || player->IsPlayingOpenedVideo() ||
                     player->HasPendingVideoOpen() || player->HasCurrentOpen());
 }
+
+// Only the driver's timings are evidence of sink support. The enumeration
+// used by the whitelist also contains disp_add, custom and 3D modes.
+std::string SinkModes()
+{
+  auto modes = CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/disp_cap"}.Get<std::string>().value_or("");
+  modes.erase(std::remove(modes.begin(), modes.end(), '*'), modes.end());
+  return modes.empty() ? modes : "\n" + modes + "\n";
+}
+
+bool Advertises(const std::string& modes, const std::string& id)
+{
+  // Both fractional policies use the same HDMI timing ID. A 420-only VIC
+  // still advertises this timing; colour selection belongs to hdmitx.
+  const auto timing = StringUtils::EndsWith(id, "hz420") ? id.substr(0, id.size() - 3) : id;
+  return !timing.empty() && (modes.find("\n" + timing + "\n") != std::string::npos ||
+                             modes.find("\n" + timing + "420\n") != std::string::npos);
+}
+
+RESOLUTION CommonGuiMode(const std::string& modes)
+{
+  auto& display = CDisplaySettings::GetInstance();
+  for (const char* id : {"1080p60hz", "1080p50hz", "720p60hz", "720p50hz"})
+  {
+    if (!Advertises(modes, id))
+      continue;
+    for (size_t i = RES_CUSTOM; i < display.ResolutionInfoSize(); ++i)
+    {
+      const auto& info = display.GetResolutionInfo(i);
+      if (info.strId == id && (info.fRefreshRate == 60.0f || info.fRefreshRate == 50.0f))
+        return static_cast<RESOLUTION>(i);
+    }
+  }
+  return RES_INVALID;
+}
 } // namespace
+
+RESOLUTION AML::HDMI::TemporaryGuiMode()
+{
+  const auto* window = dynamic_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem());
+  return window ? window->m_recovery.fallback.load() : RES_INVALID;
+}
+
+void AML::HDMI::FilterPlaybackModes(std::vector<CVariant>& choices)
+{
+  if (TemporaryGuiMode() == RES_INVALID)
+    return;
+
+  // Filter the local copy before ranking so a supported refresh match at
+  // another resolution can still win. Never edit the user's whitelist.
+  const auto modes = SinkModes();
+  auto& display = CDisplaySettings::GetInstance();
+  choices.erase(std::remove_if(choices.begin(), choices.end(), [&](const CVariant& choice) {
+                  const auto index = display.GetResFromString(choice.asString());
+                  return !Advertises(modes, display.GetResolutionInfo(index).strId);
+                }),
+                choices.end());
+}
+
+RESOLUTION AML::HDMI::PlaybackMode(RESOLUTION selected)
+{
+  const auto temporary = TemporaryGuiMode();
+  if (temporary == RES_INVALID)
+    return selected;
+
+  // Advanced settings can bypass whitelist selection entirely.
+  const auto modes = SinkModes();
+  auto& display = CDisplaySettings::GetInstance();
+  if (Advertises(modes, display.GetResolutionInfo(selected).strId))
+    return selected;
+  return temporary;
+}
 
 void CWinSystemAmlogic::UpdateResolutions()
 {
@@ -326,9 +399,13 @@ void CWinSystemAmlogic::UpdateResolutions()
     return;
   }
 
-  /* ProbeResolutions includes already all resolutions.
-   * Only get desktop resolution so we can replace xbmc's desktop res
-   */
+  // A full enumeration replaces the indices used by any temporary mode.
+  m_recovery.fallback = RES_INVALID;
+  m_recovery.knownModes = SinkModes();
+  m_recovery.candidate.clear();
+  m_recovery.attempted.clear();
+  m_recovery.verify = false;
+
   bool haveDesktop = false;
   // After a start without a sink, the display mode was never set for this
   // sink (it reads "null" or a stale mode). Use the mode the kernel would set
@@ -439,14 +516,20 @@ void CWinSystemAmlogic::SetHeadlessDesktop()
               __FUNCTION__, res.iWidth, res.iHeight);
 }
 
-void CWinSystemAmlogic::PollHeadlessRecovery()
+void CWinSystemAmlogic::PollDisplayRecovery()
 {
-  if (!m_headlessDesktop || m_headlessRecoveryQueued)
+  if (m_headlessRecoveryQueued || m_recovery.queued)
     return;
   const auto now = std::chrono::steady_clock::now();
   if (now - m_headlessPollTime < std::chrono::seconds(1))
     return;
   m_headlessPollTime = now;
+
+  if (!m_headlessDesktop)
+  {
+    CheckRuntimeDisplay(false);
+    return;
+  }
 
   // Leave any playing or opening media alone; polling resumes after it stops.
   if (IsPlaybackActive() ||
@@ -473,6 +556,148 @@ void CWinSystemAmlogic::PollHeadlessRecovery()
     if (auto* winSystem = dynamic_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem()))
       winSystem->RecoverFromHeadless();
   });
+}
+
+void CWinSystemAmlogic::CheckRuntimeDisplay(bool apply)
+{
+  auto& state = m_recovery;
+  auto& gfx = GetGfxContext();
+  auto& display = CDisplaySettings::GetInstance();
+  const auto preferred = display.GetCurrentResolution();
+  const auto current = gfx.GetVideoResolution();
+  if (preferred != state.preferred)
+  {
+    state.preferred = preferred;
+    state.fallback = RES_INVALID;
+    state.candidate.clear();
+    state.attempted.clear();
+    state.verify = false;
+  }
+
+  // Never compete with a player, pending modeset, calibration or the mode
+  // retained by "adjust refresh rate on start". Repeat all checks at dispatch.
+  if (m_headlessDesktop || IsPlaybackActive() || gfx.IsFullScreenVideo() || gfx.IsCalibrating() ||
+      IsDisplayChangePending() || !IsDisplayReadyForVideo() || preferred < RES_DESKTOP ||
+      !gfx.IsValidResolution(preferred) || current < RES_DESKTOP ||
+      (current != preferred && current != state.fallback))
+  {
+    state.candidate.clear();
+    return;
+  }
+  const auto hpd = CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/hpd_state"}.Get<int>();
+  if (hpd != 1)
+  {
+    if (hpd == 0)
+      state.verify = true;
+    state.candidate.clear();
+    return;
+  }
+
+  // A short HPD pulse can fall between polls. Look for an actual capability
+  // change even when both sampled link levels were high.
+  const auto modes = SinkModes();
+  if (!state.verify && state.fallback == RES_INVALID && modes == state.knownModes)
+  {
+    state.candidate.clear();
+    return;
+  }
+  const auto& gui = display.GetResolutionInfo(preferred);
+  const bool restore = Advertises(modes, gui.strId);
+  if (modes.empty() || (!restore && !Advertises(state.knownModes, gui.strId)) ||
+      CSysfsPath{CSpecialProtocol::TranslatePath("special://home/userdata/disp_cap")}.Exists() ||
+      CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/edid_parsing"}.Get<std::string>() != "ok")
+  {
+    state.candidate.clear();
+    return;
+  }
+  const auto edid = CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/rawedid"}.Get<std::string>();
+  if (!edid || !AML::HDR::ReadyEDID(*edid))
+  {
+    state.candidate.clear();
+    return;
+  }
+  const auto snapshot = *edid + modes;
+  if (snapshot != state.candidate)
+  {
+    state.candidate = snapshot;
+    state.generation = GetDisplayGeneration();
+    return;
+  }
+  if (state.generation != GetDisplayGeneration())
+  {
+    state.generation = GetDisplayGeneration();
+    return;
+  }
+
+  const auto target = restore ? preferred : CommonGuiMode(modes);
+  if (target == RES_INVALID)
+    return;
+  const auto& info = display.GetResolutionInfo(target);
+  if (current == target)
+  {
+    // Framebuffer success alone doesn't confirm the HDMI timing.
+    RESOLUTION_INFO native;
+    if (aml_get_native_resolution(&native) &&
+        native.iScreenWidth == info.iScreenWidth && native.iScreenHeight == info.iScreenHeight &&
+        (native.dwFlags & D3DPRESENTFLAG_MODEMASK) == (info.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
+        std::abs(native.fRefreshRate - info.fRefreshRate) < 0.01f &&
+        CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/disp_mode"}.Get<std::string>() != "VIC:0")
+    {
+      state.verify = false;
+      state.attempted.clear();
+      if (restore)
+      {
+        state.fallback = RES_INVALID;
+        state.knownModes = modes;
+      }
+      return;
+    }
+  }
+  // A modeset may itself cause HPD loss or a delayed display reset. Those
+  // interrupt debounce, but must not replenish the retry budget.
+  if (state.attempted != snapshot)
+  {
+    state.attempted = snapshot;
+    state.attempts = 0;
+  }
+  if (state.attempts >= 2 ||
+      CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/hpd_state"}.Get<int>() != 1)
+    return;
+  if (!apply)
+  {
+    state.queued = true;
+    CServiceBroker::GetAppMessenger()->PostCallback([] {
+      auto* window = dynamic_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem());
+      if (window && window->m_recovery.queued)
+      {
+        window->m_recovery.queued = false;
+        window->CheckRuntimeDisplay(true);
+      }
+    });
+    return;
+  }
+
+  ++state.attempts;
+  CLog::Log(LOGINFO, "{}: {} GUI mode {} at {} Hz (attempt {})", __FUNCTION__,
+            restore ? "restoring" : "temporary", info.strId, info.fRefreshRate, state.attempts);
+  // Publish before the synchronous settings-window resize notification.
+  const RESOLUTION previous = state.fallback;
+  if (!restore)
+    state.fallback = target;
+  m_force_mode_switch = true;
+  const bool switched = gfx.SetVideoResolution(target, true, false);
+  m_force_mode_switch = false;
+  if (switched)
+  {
+    state.verify = true;
+    if (restore)
+      state.fallback = RES_INVALID;
+  }
+  else
+  {
+    state.fallback = previous;
+    CLog::Log(LOGWARNING, "{}: failed to switch GUI to {}", __FUNCTION__, info.strId);
+  }
 }
 
 void CWinSystemAmlogic::RecoverFromHeadless()

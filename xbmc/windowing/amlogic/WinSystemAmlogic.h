@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "AMLHDMIRecovery.h"
 #include "platform/linux/input/LibInputHandler.h"
 #include "rendering/gles/RenderSystemGLES.h"
 #include "threads/CriticalSection.h"
@@ -68,9 +69,7 @@ protected:
   void RefreshHDRCapabilities();
   bool m_force_mode_switch;
 
-  // Main thread, once per frame: after a start with no sink modes, watch for
-  // the sink and queue the resolution re-probe once it reports modes.
-  void PollHeadlessRecovery();
+  void PollDisplayRecovery();
   bool IsHeadlessPlaceholder(const RESOLUTION_INFO& res) const;
 
 protected:
@@ -82,6 +81,10 @@ protected:
   bool RetireNativeTransactions();
 
 private:
+  friend RESOLUTION AML::HDMI::TemporaryGuiMode();
+  void CheckRuntimeDisplay(bool apply);
+  AML::HDMI::Recovery m_recovery;
+
   void SetHeadlessDesktop();
   void RecoverFromHeadless();
 

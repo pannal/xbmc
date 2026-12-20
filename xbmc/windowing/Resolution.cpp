@@ -17,6 +17,9 @@
 #include "utils/MathUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
+#if defined(HAS_LIBAMCODEC)
+#include "amlogic/AMLHDMIRecovery.h"
+#endif
 
 #include <cstdlib>
 #include <limits>
@@ -81,6 +84,9 @@ RESOLUTION CResolutionUtils::ChooseBestResolution(float fps, int width, int heig
     }
   }
 
+#if defined(HAS_LIBAMCODEC)
+  res = AML::HDMI::PlaybackMode(res);
+#endif
   CLog::Log(LOGDEBUG, "Display resolution ADJUST : {} ({}) (weight: {:.3f})",
             CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res).strMode, res, weight);
   return res;
@@ -147,6 +153,9 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
     }
   }
 
+#if defined(HAS_LIBAMCODEC)
+  AML::HDMI::FilterPlaybackModes(indexList);
+#endif
   CLog::Log(LOGDEBUG, "[WHITELIST] Searching for an exact resolution with an exact refresh rate");
 
   unsigned int penalty = std::numeric_limits<unsigned int>::max();

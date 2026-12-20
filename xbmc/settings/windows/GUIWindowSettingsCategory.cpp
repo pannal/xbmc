@@ -21,6 +21,9 @@
 #include "settings/windows/GUIControlSettings.h"
 #include "utils/log.h"
 #include "view/ViewStateSettings.h"
+#if defined(HAS_LIBAMCODEC)
+#include "windowing/amlogic/AMLHDMIRecovery.h"
+#endif
 
 #include <string>
 
@@ -100,9 +103,17 @@ bool CGUIWindowSettingsCategory::OnMessage(CGUIMessage &message)
     {
       if (message.GetParam1() == GUI_MSG_WINDOW_RESIZE)
       {
-        if (IsActive() && CDisplaySettings::GetInstance().GetCurrentResolution() != CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution())
+        if (!IsActive())
+          break;
+        const auto resolution = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
+#if defined(HAS_LIBAMCODEC)
+        // A resize during HDMI recovery is not a user preference change.
+        if (resolution == AML::HDMI::TemporaryGuiMode())
+          break;
+#endif
+        if (CDisplaySettings::GetInstance().GetCurrentResolution() != resolution)
         {
-          CDisplaySettings::GetInstance().SetCurrentResolution(CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution(), true);
+          CDisplaySettings::GetInstance().SetCurrentResolution(resolution, true);
           CreateSettings();
         }
       }

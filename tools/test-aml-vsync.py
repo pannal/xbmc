@@ -76,7 +76,7 @@ struct IDispResource{int resets=0;void OnResetDisplay(){++resets;}};
 using CCriticalSection=std::mutex;
 struct CWinSystemAmlogic{
  std::atomic<bool> m_hdrRefreshPending{false};
- void PollHeadlessRecovery() {}
+ void PollDisplayRecovery() {}
  bool IsHeadlessPlaceholder(const RESOLUTION_INFO&) const {return false;}
  void RefreshHDRCapabilities(){}
  void SetNativeGuiWait(bool enabled){assert(!enabled);}

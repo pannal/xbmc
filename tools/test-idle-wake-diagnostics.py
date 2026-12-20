@@ -117,7 +117,7 @@ struct CWinSystemAmlogicGLESContext: CWinSystemBase {
  void TakeAFBCOutcome(){} // No asynchronous scanout completions in this fixture.
  void AbandonAFBCScanoutFrame(){m_afbcFrame=false;}
  void MarkGuiDirty(){throw std::runtime_error("unexpected AFBC frame loss");}
- void PollHeadlessRecovery() {}
+ void PollDisplayRecovery() {}
  void RefreshHDRCapabilities(){}void GuiABPresented(bool){}void GuiABFinish(const char*){}bool GuiABDraw(){return false;}void ApplyPendingKernelSwitch(){++fixture::applySwitches;}
  uint64_t GetDisplayGeneration()const override{return m_displayLifecycle.Serial();}
  std::string GetDisplayDiagnosticState()const override;void ObserveEndDisplay(const char*,bool=false);void PresentRenderImpl(bool);

@@ -27,6 +27,7 @@
 #include "utils/log.h"
 #if defined(HAS_LIBAMCODEC)
 #include "utils/AMLUtils.h"
+#include "windowing/amlogic/AMLHDMIRecovery.h"
 #endif
 
 #include <cassert>
@@ -361,6 +362,11 @@ void CGraphicContext::SetFullScreenVideo(bool bOnOff)
 
     if (allowResolutionChangeOnStop && !bTriggerUpdateRes)
     {
+#if defined(HAS_LIBAMCODEC)
+      const auto temporary = AML::HDMI::TemporaryGuiMode();
+      if (temporary != RES_INVALID)
+        targetResolutionOnStop = temporary;
+#endif
       SetVideoResolution(targetResolutionOnStop, false);
     }
 #if defined(HAS_LIBAMCODEC)

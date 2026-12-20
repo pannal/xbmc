@@ -703,7 +703,7 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
   if (link == AMLHDMILinkSample::CHANGED ||
       (link != AMLHDMILinkSample::SKIPPED && m_hdrRefreshPending.load()))
     RefreshHDRCapabilities();
-  PollHeadlessRecovery();
+  PollDisplayRecovery();
 
   if (m_delayDispReset && m_dispResetTimer.IsTimePast())
   {
