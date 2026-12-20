@@ -44,6 +44,15 @@ public:
       "lookandfeel.delaybackgroundimages";
   static constexpr auto SETTING_LOOKANDFEEL_DELAYSELECTIONIMAGES =
       "lookandfeel.delayselectionimages";
+  static constexpr auto SETTING_LOOKANDFEEL_SMOOTHHOLDSCROLL = "lookandfeel.smoothholdscroll";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLSTYLE = "lookandfeel.holdscrollstyle";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLMODE = "lookandfeel.holdscrollmode";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLSPEED = "lookandfeel.holdscrollspeed";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLLONGLISTS =
+      "lookandfeel.holdscrolllonglists";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLRAMPTIME = "lookandfeel.holdscrollramptime";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLSTARTSPEED =
+      "lookandfeel.holdscrollstartspeed";
   static constexpr auto SETTING_LOCALE_LANGUAGE = "locale.language";
   static constexpr auto SETTING_LOCALE_COUNTRY = "locale.country";
   static constexpr auto SETTING_LOCALE_CHARSET = "locale.charset";

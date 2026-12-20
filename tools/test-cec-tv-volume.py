@@ -105,14 +105,20 @@ struct Messenger {
  void Drain(){while(true){std::function<void()> cb;{std::lock_guard<std::mutex> lock(mutex);if(pending.empty())return;cb=std::move(pending.front());pending.pop();}cb();}}
 };
 namespace PERIPHERALS {class CPeripherals;}
+struct CSettings {
+ static constexpr const char* SETTING_LOOKANDFEEL_SMOOTHHOLDSCROLL="lookandfeel.smoothholdscroll";
+ bool holdScroll=false;bool GetBool(const std::string&)const{return holdScroll;}
+};
+struct SettingsComponent {CSettings settings;CSettings* GetSettings(){return &settings;}};
 struct CServiceBroker {
+ static SettingsComponent* GetSettingsComponent(){static SettingsComponent s;return &s;}
  static Components& GetAppComponents(){static Components c;return c;}
  static Messenger* GetAppMessenger(){static Messenger m;return &m;}
  static IAE* GetActiveAE(){static IAE ae;return &ae;}
  static PERIPHERALS::CPeripherals& GetPeripherals();
 };
 namespace PERIPHERALS {
-struct CecButtonPress { int iButton;unsigned int iDuration; };
+struct CecButtonPress { int iButton;unsigned int iDuration;bool bHoldRepeat=false;bool bHoldRelease=false; };
 enum CecVolumeChange { VOLUME_CHANGE_NONE,VOLUME_CHANGE_UP,VOLUME_CHANGE_DOWN,VOLUME_CHANGE_MUTE };
 class CPeripheralCecAdapterUpdateThread;
 class CPeripheralCecAdapter:public std::enable_shared_from_this<CPeripheralCecAdapter> {
@@ -124,8 +130,9 @@ public:
  std::vector<CecButtonPress> m_buttonQueue;CecButtonPress m_currentButton{};
  bool m_bHasButton=false,m_bIsReady=true;
  std::chrono::steady_clock::time_point m_lastCecKeypressTime{};
- struct Config {unsigned int iButtonRepeatRateMs=0;} m_configuration;
+ struct Config {unsigned int iButtonRepeatRateMs=0;unsigned int iButtonReleaseDelayMs=CEC_BUTTON_TIMEOUT;} m_configuration;
  CPeripheralCecAdapterUpdateThread* m_queryThread=nullptr;
+ /*HELD*/
  /*STATE*/
  CPeripheralCecAdapter(){m_lastChange=VOLUME_CHANGE_NONE;m_bIsMuted=false;}
  bool IsRunning()const{return !m_bStop;}
@@ -137,6 +144,7 @@ public:
  bool QueueVolumeChange(CecVolumeChange);bool VolumeUp();bool VolumeDown();bool ToggleMute();bool IsMuted();
  bool SuppressCecVolumeKey(cec_user_control_code)const;
  void PushCecKeypress(const cec_keypress&);void PushCecKeypress(const CecButtonPress&);
+ bool TrackHeldKey(CecButtonPress&,bool);bool TakeHoldRelease();
  void GetNextKey();int GetButton();unsigned int GetHoldTime();void ResetButton();
 };
 class CPeripheralCecAdapterUpdateThread {
@@ -370,6 +378,23 @@ int main(){
  {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;f.a->ProcessVolumeChange(true);
  check(CGUIDialogKaiToast::notices==0,"shutdown release failure shows no notice");}
  {Fixture f;f.avr();f.a->m_volumeConnectionLost=true;f.seen();check(!f.a->HasAudioControl(),"frame cannot reopen a lost connection");}
+ // A held direction key, with a TV's repeat timing: its repeats carry the time held, its
+ // release is a stop signal, and a press after a hold without a release is a new press.
+ for(const bool custom:{true,false}){Fixture f;CServiceBroker::GetSettingsComponent()->settings.holdScroll=custom;
+ const auto key=[&](int after,unsigned duration){TestClock::ms+=after;cec_keypress k;k.keycode=CEC_USER_CONTROL_CODE_UP;k.duration=duration;f.a->PushCecKeypress(k);};
+ const auto next=[&](unsigned hold,bool repeat,const char* label){
+ check(f.a->GetButton()==XINPUT_IR_REMOTE_UP&&f.a->GetHoldTime()==hold&&f.a->m_currentButton.bHoldRepeat==repeat,label);f.a->ResetButton();};
+ key(0,0);next(0,false,"first press of a held key is a press");
+ key(490,0);next(custom?490:0,custom,"a repeat of a held key carries its hold time");
+ key(107,0);next(custom?597:0,custom,"the next repeat of a held key carries its hold time");
+ key(107,0);next(custom?704:0,custom,"a third repeat of a held key carries its hold time");
+ if(custom){
+ key(300,0);next(0,false,"a late press after a hold without a release is a new press");
+ key(490,0);next(490,true,"the new press can be held");
+ key(60,550);check(f.a->GetButton()==0,"the release of a held key is no key");
+ check(f.a->TakeHoldRelease()&&!f.a->TakeHoldRelease(),"the release of a held key stops it once");
+ key(2000,0);key(150,150);next(1,false,"a tap released before it was handled is no hold");}
+ CServiceBroker::GetSettingsComponent()->settings.holdScroll=false;}
  {Fixture f;f.tv();for(int i=0;i<200;i++) {if(i%2)f.up();else f.down();}
  check(f.a->m_volumeChangeQueue.size()<=32,"bounded alternating producer backlog");}
  std::cout<<"PASS "<<checks<<" CEC routing/queue/discovery/feedback/lifecycle assertions\n";
@@ -400,6 +425,8 @@ def source_text():
         'bool CPeripheralCecAdapter::SuppressCecVolumeKey(',
         'void CPeripheralCecAdapter::PushCecKeypress(const cec_keypress&',
         'void CPeripheralCecAdapter::PushCecKeypress(const CecButtonPress&',
+        'bool CPeripheralCecAdapter::TrackHeldKey(',
+        'bool CPeripheralCecAdapter::TakeHoldRelease(',
         'void CPeripheralCecAdapter::GetNextKey(',
         'int CPeripheralCecAdapter::GetButton(',
         'unsigned int CPeripheralCecAdapter::GetHoldTime(',
@@ -409,6 +436,7 @@ def source_text():
         'void CPeripheralCecAdapterUpdateThread::RecoverAudioControl(',
     ]
     state = header[header.index('  std::queue<CecVolumeChange>'):header.index('  bool m_bGoingToStandby;')]
+    held = header[header.index('  // Direction key last pressed'):header.index('  std::queue<CecVolumeChange>')]
     bodies = '\n'.join(block(adapter, m) for m in methods)
     app = (ROOT / 'xbmc/application/ApplicationVolumeHandling.cpp').read_text()
     for method in ['SetLocalMute(bool', 'SetMute(bool', 'ToggleMute(void', 'Mute()', 'UnMute()']:
@@ -435,7 +463,7 @@ def source_text():
     assert command.index('m_volumeTargetSeen = true') < command.index('if (adapter->m_bIsReady)')
     query = block(adapter, 'void CPeripheralCecAdapterUpdateThread::Process(')
     assert query.index('SetInitialConfiguration()') < query.index('RecoverAudioControl()')
-    return PRELUDE.replace('/*STATE*/', state) + bodies.replace('std::chrono::steady_clock::now()', 'TestClock::now()') + TEST
+    return PRELUDE.replace('/*HELD*/', held).replace('/*STATE*/', state) + bodies.replace('std::chrono::steady_clock::now()', 'TestClock::now()') + TEST
 
 
 CONTROLS = {
@@ -472,6 +500,10 @@ CONTROLS = {
     'notice-every-failure': ('if (m_volumeTargetUnresponsive)\n    return;', '/* unsafe: notice every failure */'),
     'keep-mute-estimate-on-failure': ('  m_bIsMuted = false;\n  if (m_volumeTargetUnresponsive)', '  if (m_volumeTargetUnresponsive)'),
     'notice-at-shutdown': ('if (m_bStop || !m_volumeEnabled)\n    return;', '/* unsafe: notice at shutdown */'),
+    'held-key-as-presses': ('key.bHoldRepeat = true;', '/* unsafe: repeats stay presses */'),
+    'late-press-continues-hold': ('m_heldInterval > 0 && gap > 2 * m_heldInterval', 'false'),
+    'queued-tap-as-hold': ('    key.iDuration = 1;\n', ''),
+    'hold-release-as-key': ('  key.bHoldRelease = true;\n', ''),
     'consume-local-fallback': ('if (action.GetID() == ACTION_VOLUME_UP ? cecDevice->VolumeUp() : cecDevice->VolumeDown())', 'if (true)'),
 }
 
