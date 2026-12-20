@@ -3,6 +3,7 @@ set(SOURCES ExifParse.cpp
             GUIViewStatePictures.cpp
             GUIWindowPictures.cpp
             GUIWindowSlideShow.cpp
+            ImageBlur.cpp
             IptcParse.cpp
             JpegParse.cpp
             libexif.cpp
@@ -20,6 +21,7 @@ set(HEADERS interfaces/ISlideShowDelegate.h
             GUIViewStatePictures.h
             GUIWindowPictures.h
             GUIWindowSlideShow.h
+            ImageBlur.h
             Picture.h
             PictureFolderImageFileLoader.h
             PictureInfoLoader.h

@@ -2201,6 +2201,14 @@ const infomap weather[] =        {{ "isfetched",        WEATHER_IS_FETCHED },
 ///     @skinning_v19 **[New Boolean Condition]** \link  System_SupportsCPUUsage `
 ///     System.SupportsCPUUsage`\endlink <p>
 ///   }
+///   \table_row3{   <b>`System.SupportsImageBlur`</b>,
+///                  \anchor System_SupportsImageBlur
+///                  _boolean_,
+///     @return **True** if `image://` transform URLs support the <b>`blur`</b> query option.
+///     <p><hr>
+///     @skinning_v21 **[New Boolean Condition]** \link System_SupportsImageBlur
+///     `System.SupportsImageBlur`\endlink <p>
+///   }
 ///   \table_row3{   <b>`System.SupportedHDRTypes`</b>,
 ///                  \anchor System_SupportedHDRTypes
 ///                  _string_,
@@ -2297,6 +2305,7 @@ const infomap system_labels[] = {
     {"haspvraddon", SYSTEM_HAS_PVR_ADDON},
     {"addonupdatecount", SYSTEM_ADDON_UPDATE_COUNT},
     {"supportscpuusage", SYSTEM_SUPPORTS_CPU_USAGE},
+    {"supportsimageblur", SYSTEM_SUPPORTS_IMAGE_BLUR},
     {"supportedhdrtypes", SYSTEM_SUPPORTED_HDR_TYPES},
     {"isscreensaverinhibited", SYSTEM_IS_SCREENSAVER_INHIBITED}};
 

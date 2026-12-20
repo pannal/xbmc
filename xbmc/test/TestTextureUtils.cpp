@@ -25,6 +25,8 @@ typedef struct
 
 const TestFiles test_files[] = {{ "/path/to/image/file.jpg", "", "", "image://%2fpath%2fto%2fimage%2ffile.jpg/" },
                                 { "/path/to/image/file.jpg", "", "size=thumb", "image://%2fpath%2fto%2fimage%2ffile.jpg/transform?size=thumb" },
+                                { "/path/to/image/file.webp", "", "blur=16", "image://%2fpath%2fto%2fimage%2ffile.webp/transform?blur=16" },
+                                { "/path/to/image/file.webp", "", "width=512&height=288&blur=16", "image://%2fpath%2fto%2fimage%2ffile.webp/transform?width=512&height=288&blur=16" },
                                 { "/path/to/video/file.mkv", "video", "", "image://video@%2fpath%2fto%2fvideo%2ffile.mkv/" },
                                 { "/path/to/music/file.mp3", "music", "", "image://music@%2fpath%2fto%2fmusic%2ffile.mp3/" },
                                 { "image://%2fpath%2fto%2fimage%2ffile.jpg/", "", "", "image://%2fpath%2fto%2fimage%2ffile.jpg/" },

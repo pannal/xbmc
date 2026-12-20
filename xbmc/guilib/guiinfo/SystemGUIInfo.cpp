@@ -664,6 +664,9 @@ bool CSystemGUIInfo::GetBool(bool& value, const CGUIListItem *gitem, int context
     case SYSTEM_SUPPORTS_CPU_USAGE:
       value = CServiceBroker::GetCPUInfo()->SupportsCPUUsage();
       return true;
+    case SYSTEM_SUPPORTS_IMAGE_BLUR:
+      value = true;
+      return true;
     case SYSTEM_GET_BOOL:
       value = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(info.GetData3());
       return true;
