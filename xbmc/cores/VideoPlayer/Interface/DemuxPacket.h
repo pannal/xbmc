@@ -58,6 +58,8 @@ extern "C"
     double dvPairPts{DVD_NOPTS_VALUE};
     /// @brief The 3D MVC subtitle plane
     int subtitlePlane;
+    //! Byte position reported by the demuxer. Laced packets can share one position.
+    int64_t filePosition{-1};
   };
 
 #ifdef __cplusplus

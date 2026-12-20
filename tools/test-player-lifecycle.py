@@ -295,6 +295,8 @@ struct CRenderLifecycle {
 struct CCurrentStream {
   enum {AV_SYNC_NONE,AV_SYNC_CONT,AV_SYNC_FORCE};
   int id=0,syncState=IDVDStreamPlayer::SYNC_STARTING,avsync=AV_SYNC_FORCE;
+  bool replaying=false;
+  void ResetReplayHistory() { replaying=false; }
   bool inited=false; unsigned packets=0;
   struct {std::shared_ptr<const void> subtitleProbeSource;} hint;
   double dts=0,startpts=0,lastdts=0,starttime=DVD_NOPTS_VALUE,cachetime=0,cachetotal=0;
