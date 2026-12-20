@@ -15,6 +15,7 @@
 #include "filesystem/File.h"
 #include "filesystem/IFileTypes.h"
 #include "guilib/Texture.h"
+#include "pictures/ImageBlur.h"
 #include "profiles/ProfileManager.h"
 #include "settings/SettingsComponent.h"
 #include "utils/Crc32.h"
@@ -30,6 +31,22 @@
 
 using namespace XFILE;
 using namespace std::chrono_literals;
+
+namespace
+{
+// An older Kodi may already have cached sharp pixels under this exact URL.
+// Keep the database URL stable for invalidation and observers, but version
+// the file and preserve case: "BLUR" and "blur" are different option keys.
+std::string BlurCacheFile(const std::string& url)
+{
+  if (!StringUtils::StartsWith(url, "image://") || url.find('?') == std::string::npos ||
+      KODI::PICTURES::ParseBlurRadius(CURL(url).GetOption("blur")) == 0)
+    return {};
+
+  const auto hex = StringUtils::Format("{:08x}", Crc32::Compute(url));
+  return StringUtils::Format("{}/{}-blur1", hex[0], hex);
+}
+} // namespace
 
 CTextureCache::CTextureCache() : CJobQueue(false, 1, CJob::PRIORITY_LOW_PAUSABLE)
 {
@@ -89,6 +106,14 @@ std::string CTextureCache::GetCachedImage(const std::string &image, CTextureDeta
   {
     if (details.file.empty())
       return {};
+
+    const std::string blurFile = BlurCacheFile(url);
+    if (!blurFile.empty() && !StringUtils::StartsWith(details.file, blurFile + "."))
+    {
+      // A stale local hash would let the background job revalidate the sharp file.
+      details = {};
+      return {};
+    }
 
     if (trackUsage)
       IncrementUseCount(details);
@@ -360,6 +385,10 @@ bool CTextureCache::ClearCachedTexture(int id, std::string &cachedURL)
 
 std::string CTextureCache::GetCacheFile(const std::string &url)
 {
+  const std::string blurFile = BlurCacheFile(url);
+  if (!blurFile.empty())
+    return blurFile;
+
   auto crc = Crc32::ComputeFromLowerCase(url);
   std::string hex = StringUtils::Format("{:08x}", crc);
   std::string hash = StringUtils::Format("{}/{}", hex[0], hex.c_str());
