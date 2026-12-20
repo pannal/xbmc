@@ -33,7 +33,10 @@
 #include "xbmc/interfaces/legacy/configini.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <fstream>
 #include <mutex>
+#include <string_view>
 
 #include <libcec/cec.h>
 
@@ -80,6 +83,24 @@ using namespace XBMCAddon;
 
 namespace
 {
+// CoreELEC matches the restart job across ExecStop and ExecStartPre.
+// Each half applies only to its own systemd service invocation.
+bool IsCecServiceRestart(std::string_view phase)
+{
+  const char* invocation = std::getenv("INVOCATION_ID");
+  if (!invocation || !*invocation)
+    return false;
+
+  std::ifstream marker("/run/kodi-cec-restart");
+  std::string action, owner;
+  if (!(marker >> action >> owner) || action != phase || owner != invocation)
+    return false;
+
+  // Reopening a native adapter later is independent of service startup.
+  static std::atomic<bool> started{false};
+  return phase != "start" || !started.exchange(true);
+}
+
 void DrainCecCallbacks(ICECAdapter* adapter)
 {
   if (!adapter)
@@ -2293,28 +2314,34 @@ bool CPeripheralCecAdapterUpdateThread::SetInitialConfiguration(void)
     bIsColdBoot = true;
   }
 
-  bool bIsActiveSource = false;
-
-  // On cold boot, respect the GUI setting.
-  // On soft restart, respect our previous state (bStealFocus) regardless of the setting.
-  // This prevents libcec's internal blast and gives us control over active source behavior
-  if ((bIsColdBoot && m_adapter->GetSettingBool("activate_source")) || (!bIsColdBoot && bStealFocus))
+  const bool serviceRestart = IsCecServiceRestart("start");
+  bool activate = bIsColdBoot ? m_adapter->GetSettingBool("activate_source") : bStealFocus;
+  if (serviceRestart)
   {
-    m_adapter->m_cecAdapter->SetActiveSource();
-    bIsActiveSource = true;
+    // SetActiveSource can itself wake the TV and request system audio.
+    // Reclaim a previously active route only when its receivers are on.
+    activate = !bIsColdBoot && bStealFocus &&
+               m_adapter->m_cecAdapter->GetDevicePowerStatus(CECDEVICE_TV) == CEC_POWER_STATUS_ON &&
+               (!m_configuration.bAutoWakeAVR ||
+                m_adapter->m_cecAdapter->GetDevicePowerStatus(CECDEVICE_AUDIOSYSTEM) ==
+                    CEC_POWER_STATUS_ON);
   }
 
-  // devices to wake are set
-  cec_logical_addresses tvOnly;
-  tvOnly.Clear();
-  tvOnly.Set(CECDEVICE_TV);
-  if (!m_configuration.wakeDevices.IsEmpty() &&
-      (m_configuration.wakeDevices != tvOnly || !bIsActiveSource))
-    m_adapter->m_cecAdapter->PowerOnDevices(CECDEVICE_BROADCAST);
+  if (activate)
+    m_adapter->m_cecAdapter->SetActiveSource();
 
-  // wait until devices are powered up
-  if (!WaitReady())
-    return false;
+  if (!serviceRestart)
+  {
+    cec_logical_addresses tvOnly;
+    tvOnly.Clear();
+    tvOnly.Set(CECDEVICE_TV);
+    if (!m_configuration.wakeDevices.IsEmpty() &&
+        (m_configuration.wakeDevices != tvOnly || !activate))
+      m_adapter->m_cecAdapter->PowerOnDevices(CECDEVICE_BROADCAST);
+
+    if (!WaitReady())
+      return false;
+  }
 
   UpdateMenuLanguage();
 
@@ -2549,7 +2576,8 @@ void CPeripheralCecAdapter::UnregisterDevice(void)
 {
   {
     std::unique_lock<CCriticalSection> lock(m_critSection);
-    if (m_iExitCode == EXITCODE_RESTARTAPP || m_iExitCode == EXITCODE_REBOOT || m_bDeviceRemoved)
+    if (m_iExitCode == EXITCODE_RESTARTAPP || m_iExitCode == EXITCODE_REBOOT || m_bDeviceRemoved ||
+        (m_iExitCode == EXITCODE_QUIT && IsCecServiceRestart("stop")))
       return;
   }
 
