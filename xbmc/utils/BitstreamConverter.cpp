@@ -1589,7 +1589,7 @@ void CBitstreamConverter::ProcessSeiPrefix(uint8_t *buf, int32_t nal_size, uint8
 }
 
 void CBitstreamConverter::ProcessDoViRpuWrap(uint8_t *nal_buf, int32_t nal_size, uint8_t **poutbuf, uint32_t& poutbuf_size, double pts) {
-  
+
   int int_poutbuf_size = poutbuf_size;
   ProcessDoViRpu(nal_buf, nal_size, poutbuf, &int_poutbuf_size, pts);
   poutbuf_size = static_cast<uint32_t>(int_poutbuf_size);

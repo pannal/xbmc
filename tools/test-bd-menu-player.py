@@ -45,6 +45,11 @@ def main():
                                                'if (HoldBoundaryForVideoStart())',
                                                'm_pInputStream->NextStream();')]
     assert order == sorted(order), 'Process() call order changed around the boundary hold'
+    retry = process.index('if(next == CDVDInputStream::NEXTSTREAM_RETRY)')
+    assert retry > order[-1]
+    methods += ('\nvoid CVideoPlayer::Retry() {\n#define HAS_LIBAMCODEC 1\n' +
+                process[process.index('{', retry)+1:process.index('CThread::Sleep', retry)] +
+                '\n#undef HAS_LIBAMCODEC\n}\n')
     still = player[player.index('    case BD_EVENT_STILL_TIME:', player.index('int CVideoPlayer::OnDiscNavResult')):]
     still = still[:still.index('    case BD_EVENT_MENU_ERROR:')]
     methods += '\nvoid CVideoPlayer::HandleStill(int iMessage, int* pData) { switch(iMessage) {\n' + still + '\n} }\n'
@@ -97,6 +102,7 @@ using namespace std::chrono_literals;
 constexpr int STREAM_VIDEO=1, STREAM_AUDIO=2, STREAM_SUBTITLE=3, STREAM_SOURCE_DEMUX=1;
 constexpr int DVDSTREAM_TYPE_BLURAY=1, LOGDEBUG=0, LOGWARNING=1, DVDSTATE_NORMAL=0, DVDSTATE_STILL=1;
 constexpr int BD_EVENT_STILL_TIME=1, BD_EVENT_STILL=2;
+constexpr int AV_CODEC_ID_HEVC=173;
 struct TestClock {
   using duration=std::chrono::nanoseconds;
   using rep=duration::rep; using period=duration::period;
@@ -130,6 +136,8 @@ struct CDVDInputStreamBluray : CDVDInputStream {
   bool domain=true, data=true, naturalBoundary=false;
   CDVDInputStreamBluray() {bd=true;}
   bool HasNaturalChainBoundary() const {return naturalBoundary;}
+  bool terminal=false;
+  bool ConsumeTerminalMenuStill() {bool was=terminal;terminal=false;return was;}
   bool IsMenuDomainSegment() const {return domain;}
   bool IsReadInDataPhase() const {return data;}
 };
@@ -153,9 +161,12 @@ struct TestStream : IDVDStreamPlayer {
   bool HasData() const {return data;}
   bool IsEOS() const {return eos;}
   bool AcceptsData() const {return accepts;}
-  void SendMessage(std::shared_ptr<CDVDMsg> msg,int) {++drainMessages; drainEndsInput=std::static_pointer_cast<CDVDMsgBool>(msg)->m_value;}
+  void SendMessage(std::shared_ptr<CDVDMsg> msg,int priority) {assert(priority==0);++drainMessages; drainEndsInput=std::static_pointer_cast<CDVDMsgBool>(msg)->m_value;}
 };
 struct CCurrentStream {
+  bool inited=false;
+  int packets=0;
+  struct {int codec=AV_CODEC_ID_HEVC;} hint;
   int type=STREAM_VIDEO,id=1,source=STREAM_SOURCE_DEMUX,player=0;
   int syncState=IDVDStreamPlayer::SYNC_INSYNC;
   int64_t demuxerId=10;
@@ -184,7 +195,11 @@ struct SelectionStreams {
   std::vector<SelectionStream> Get(int,PredicateAudioFilter) const {return preferred;}
 };
 struct VideoSettings {int m_AudioStream=0;};
-struct ProcessInfo { VideoSettings GetVideoSettings() const {return {};} };
+struct ProcessInfo {
+  bool hardware=true;
+  bool IsVideoHwDecoder() const {return hardware;}
+  VideoSettings GetVideoSettings() const {return {};}
+};
 struct Messenger {
   std::vector<CDVDMsg::Message> queued;
   bool HasMessages() const {return !queued.empty();}
@@ -237,6 +252,7 @@ struct CVideoPlayer {
   void DrainStreamsAtBoundary();
   bool HoldBoundaryForVideoStart();
   void HandleStill(int,int*);
+  void Retry();
 };
 using CCriticalSection=std::recursive_mutex;
 struct CDVDOverlayLibass : CDVDOverlay {
@@ -535,6 +551,20 @@ int main() {
     interrupt([&] {p.m_CurrentVideo.id=-1;},[&] {p.m_CurrentVideo.id=1;});
     interrupt([&] {advanced.m_videoBdBoundaryDrain=false;},[&] {advanced.m_videoBdBoundaryDrain=true;});
     p.m_pInputStream=std::make_shared<CDVDInputStream>();assert(!p.HoldBoundaryForVideoStart());
+  }
+  // An animated menu can reach the indefinite wait before its first picture.
+  { CVideoPlayer p;auto disc=std::make_shared<CDVDInputStreamBluray>();p.m_pInputStream=disc;
+    p.m_CurrentVideo.syncState=IDVDStreamPlayer::SYNC_STARTING;
+    p.m_CurrentVideo.packets=120;disc->terminal=true;p.Retry();
+    p.m_CurrentVideo.inited=true;p.Retry();assert(!p.video.drainMessages);
+    p.m_CurrentVideo.packets=1;disc->terminal=true;p.Retry();assert(!p.video.drainMessages);
+    p.m_CurrentVideo.packets=120;p.m_CurrentVideo.hint.codec=0;
+    disc->terminal=true;p.Retry();assert(!p.video.drainMessages);
+    p.m_CurrentVideo.hint.codec=AV_CODEC_ID_HEVC;
+    p.info.hardware=false;disc->terminal=true;p.Retry();assert(!p.video.drainMessages);
+    p.info.hardware=true;
+    disc->terminal=true;p.Retry();p.Retry();
+    assert(p.video.drainMessages==1&&p.video.drainEndsInput&&!p.audio.drainMessages);
   }
   // A timed still after a generic still initializes once; duplicates cannot extend it.
   { CVideoPlayer p;int on=1,seconds=3,off=0;p.HandleStill(BD_EVENT_STILL,&on);

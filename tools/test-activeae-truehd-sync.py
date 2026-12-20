@@ -164,6 +164,7 @@ using CCriticalSection = std::mutex;
 struct CAudioSinkAE {
   CCriticalSection m_critSection;
   CActiveAEStream* m_pAudioStream;
+  bool m_bPaused = true;
   void Resume(AEStreamResume);
 };
 struct AEDelayStatus {double delay = 0; double GetDelay() const {return delay;}};

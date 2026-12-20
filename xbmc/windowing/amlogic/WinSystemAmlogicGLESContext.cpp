@@ -488,7 +488,8 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
   // aml_dv_restore_gui_ipt() UNDER the DV-core lock — atomic vs a concurrent
   // aml_dv_open() on the codec thread.
   aml_dv_wait_for_pipeline();
-  if (aml_dv_restore_gui_ipt("SetFullScreen"))
+  const bool placeholder = IsHeadlessPlaceholder(res);
+  if (!placeholder && aml_dv_restore_gui_ipt("SetFullScreen"))
   {
     // Re-write the display mode to trigger VPP reconfiguration for the
     // new DV output mode, matching what CWinSystemAmlogic::CreateNativeWindow
@@ -502,11 +503,12 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
       m_bFullScreen == fullScreen && current_resolution.fRefreshRate == res.fRefreshRate &&
       (current_resolution.dwFlags & D3DPRESENTFLAG_MODEMASK) == (res.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
       m_stereo_mode == stereo_mode && m_bWindowCreated && IsPrimaryContextCurrent() &&
-      !force_mode_switch_by_dv &&
+      !force_mode_switch_by_dv && !m_force_mode_switch &&
       (fractional_rate == cur_fractional_rate))
   {
     CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{}: No need to create a new window", __FUNCTION__);
-    EngageDolbyVisionAtStartup();
+    if (!placeholder)
+      EngageDolbyVisionAtStartup();
     display.Finish(m_displayGeometryReady && !m_delayDispReset && CanRender()
                        ? CAMLDisplayLifecycle::Phase::READY
                        : CAMLDisplayLifecycle::Phase::WAITING_FOR_RESET);
@@ -559,7 +561,8 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
     return false;
   }
 
-  EngageDolbyVisionAtStartup();
+  if (!placeholder)
+    EngageDolbyVisionAtStartup();
 
   InvalidateRenderTarget(); // Replacement surface is now bound; callbacks do not establish readiness.
   ResetVSync(); // A newly bound EGL surface needs its own interval initialization.
@@ -700,6 +703,7 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
   if (link == AMLHDMILinkSample::CHANGED ||
       (link != AMLHDMILinkSample::SKIPPED && m_hdrRefreshPending.load()))
     RefreshHDRCapabilities();
+  PollHeadlessRecovery();
 
   if (m_delayDispReset && m_dispResetTimer.IsTimePast())
   {

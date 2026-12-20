@@ -367,6 +367,7 @@ public:
 struct CWinSystemAmlogic
 {
   std::atomic<bool> m_hdrRefreshPending{false};
+  void PollHeadlessRecovery() {}
   void RefreshHDRCapabilities() {}
   void SetNativeGuiWait(bool enabled) {assert(!enabled);}
   bool DestroyWindow() {record("destroy-window");return true;}

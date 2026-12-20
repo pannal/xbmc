@@ -140,6 +140,7 @@ struct CDVDDemux{
 struct CDVDDemuxFFmpeg:CDVDDemux{
  AVFormatContext* m_pFormatContext=nullptr;std::shared_ptr<CDVDInputStream> m_pInput;
  struct{AVPacket pkt;int result=0;}m_pkt;
+ std::vector<int> m_probePackets{1,2};
  bool m_seekRejectedWithoutChange=false,m_bAVI=true,m_bSup=false,m_checkTransportStream=false;
  bool m_brokenFileDetected=false,m_seekToKeyFrame=false,aborted=false;
  int m_seekStream=-1;double m_startTime=0,m_currentPts=94776000;
@@ -227,6 +228,7 @@ void unchangedDemux(){
  assert(!f.demux.SeekTime(50,true,&start));
  assert(f.demux.WasSeekRejectedWithoutChange() && "early indexed-key gap must be rejected unchanged");
  assert(ioSeeks==0&&frameReads==0&&ffFlushes==0&&unrefs==0);
+ assert(f.demux.m_probePackets.size()==2);
  assert(f.demux.m_pkt.result==0&&f.demux.m_pkt.pkt.owned==1&&f.demux.m_currentPts==94776000);
  assert(f.ast.packet_size==42&&f.ast.remaining==42&&f.ast.frame_offset==2375&&f.ast.seek_pos==123);
  assert(f.io.pos==95000&&!f.input->closed&&start==DVD_NOPTS_VALUE&&!f.demux.m_seekToKeyFrame);
@@ -338,6 +340,7 @@ void adjacent(){
  // A repeated rejected request followed by success/unsafe failure cannot inherit the disposition.
  {Fixture f;assert(!f.demux.SeekTime(50,true,nullptr)&&f.demux.WasSeekRejectedWithoutChange());
   f.index[0].flags=AVINDEX_KEYFRAME;assert(f.demux.SeekTime(50,true,nullptr));
+  assert(f.demux.m_probePackets.empty());
   assert(!f.demux.WasSeekRejectedWithoutChange());rejectIO=true;
   assert(!f.demux.SeekTime(50,true,nullptr)&&!f.demux.WasSeekRejectedWithoutChange());}
  // Explicitly document policy tradeoff: the excluded early gap *could* be repaired by generic search.

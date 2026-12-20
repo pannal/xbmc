@@ -41,6 +41,7 @@
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +49,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <utility>
@@ -70,6 +72,9 @@ extern "C"
 #include <libavutil/dovi_meta.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
+#ifdef HAVE_LIBDOVI
+#include <libdovi/rpu_parser.h>
+#endif
 }
 
 using namespace std::chrono_literals;
@@ -263,6 +268,7 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
 {
   const AVInputFormat* iformat = nullptr;
   std::string strFile;
+  m_fileInfo = fileinfo;
   m_streaminfo = streaminfo;
   m_currentPts = DVD_NOPTS_VALUE;
   m_speed = DVD_PLAYSPEED_NORMAL;
@@ -702,6 +708,8 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
       }
     }
     CreateStreams(nProgram);
+    if (fileinfo || aml_dolby_vision_enabled())
+      ProbeDolbyVisionPair();
   }
 
   m_newProgram = m_program;
@@ -720,6 +728,8 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
 
 void CDVDDemuxFFmpeg::Dispose()
 {
+  m_probedDv = {};
+  m_probePackets.clear();
   m_seekRejectedWithoutChange = false;
   m_seamReadOffsets.clear();
   m_seamReadEnd = 0;
@@ -758,11 +768,12 @@ bool CDVDDemuxFFmpeg::Reset()
 {
   std::shared_ptr<CDVDInputStream> pInputStream = m_pInput;
   Dispose();
-  return Open(pInputStream, m_streaminfo);
+  return Open(pInputStream, m_streaminfo, m_fileInfo);
 }
 
 void CDVDDemuxFFmpeg::Flush()
 {
+  m_probePackets.clear();
   m_seekRejectedWithoutChange = false;
   m_seamReadOffsets.clear();
   m_seamReadEnd = 0;
@@ -1165,10 +1176,18 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
         m_pkt.pkt.size = 0;
         m_pkt.pkt.data = NULL;
 
-        // timeout reads after 100ms
-        m_timeout.Set(20s);
-        m_pkt.result = av_read_frame(m_pFormatContext, &m_pkt.pkt);
-        m_timeout.SetInfinite();
+        if (!m_probePackets.empty())
+        {
+          av_packet_move_ref(&m_pkt.pkt, m_probePackets.front().get());
+          m_probePackets.pop_front();
+          m_pkt.result = 0;
+        }
+        else
+        {
+          m_timeout.Set(20s);
+          m_pkt.result = av_read_frame(m_pFormatContext, &m_pkt.pkt);
+          m_timeout.SetInfinite();
+        }
       }
 
       if (m_pkt.result == AVERROR(EINTR) || m_pkt.result == AVERROR(EAGAIN))
@@ -1597,6 +1616,7 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
 
     if (ret >= 0)
     {
+      m_probePackets.clear();
       if (!(m_pFormatContext->iformat->flags & AVFMT_NOTIMESTAMPS))
         m_seekToKeyFrame = true;
       m_currentPts = DVD_NOPTS_VALUE;
@@ -1652,7 +1672,10 @@ bool CDVDDemuxFFmpeg::SeekByte(int64_t pos)
   int ret = av_seek_frame(m_pFormatContext, -1, pos, AVSEEK_FLAG_BYTE);
 
   if (ret >= 0)
+  {
+    m_probePackets.clear();
     m_currentPts = DVD_NOPTS_VALUE;
+  }
 
   m_pkt.result = -1;
   av_packet_unref(&m_pkt.pkt);
@@ -1857,50 +1880,209 @@ static const AVDOVIDecoderConfigurationRecord* GetDoviConfig(const AVStream* str
   return reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(side->data);
 }
 
-// The dependency layer is merged only with HEVC video on track zero.
-// Resolve against registered streams so either registration order works.
+#ifdef HAVE_LIBDOVI
+// A standalone M2TS may lack the PMT Dolby Vision descriptor. A type 62
+// NAL alone is ambiguous. Require an actual Profile 7 RPU on an HEVC
+// picture and reject single-track DV with wrapped EL (type 63).
+static bool HasDolbyVisionEnhancement(const AVPacket& packet)
+{
+  if (packet.size < 6 || !packet.data)
+    return false;
+
+  static constexpr uint8_t prefix[] = {0, 0, 1};
+  const auto* end = packet.data + packet.size;
+  auto findPrefix = [end](const uint8_t* p)
+  {
+    return std::search(p, end, std::begin(prefix), std::end(prefix));
+  };
+  bool picture = false;
+  bool rpu = false;
+  for (auto* start = findPrefix(packet.data); start != end;)
+  {
+    const auto* nal = start + sizeof(prefix);
+    start = findPrefix(nal);
+    if (start - nal < 3)
+      continue;
+
+    const int type = (nal[0] >> 1) & 63;
+    if (type == 63)
+      return false;
+    if (type <= 31)
+      picture = true;
+    if (type != 62)
+      continue;
+
+    auto* tail = start;
+    while (tail > nal + 2 && tail[-1] == 0)
+      --tail;
+    auto* opaque = dovi_parse_unspec62_nalu(nal, tail - nal);
+    const auto* header = opaque ? dovi_rpu_get_header(opaque) : nullptr;
+    rpu = header && header->guessed_profile == 7 && header->el_type;
+    if (header)
+      dovi_rpu_free_header(header);
+    if (opaque)
+      dovi_rpu_free(opaque);
+    if (!rpu)
+      return false;
+  }
+  return picture && rpu;
+}
+#endif
+
+void CDVDDemuxFFmpeg::ProbeDolbyVisionPair()
+{
+#ifdef HAVE_LIBDOVI
+  if (m_dvElStream >= 0 || m_pSSIF || m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY) ||
+      m_pInput->IsRealtime() || !m_pFormatContext->pb ||
+      !(m_pFormatContext->pb->seekable & AVIO_SEEKABLE_NORMAL) ||
+      strcmp(m_pFormatContext->iformat->name, "mpegts") != 0 ||
+      m_program >= m_pFormatContext->nb_programs)
+    return;
+
+  int64_t size = 0;
+  if (av_opt_get_int(m_pFormatContext->priv_data, "ts_packetsize", 0, &size) < 0 || size != 192)
+    return;
+
+  const auto* bl = GetAVStream(0);
+  if (!bl || !GetStream(0) || bl->id != 0x1011 || bl->codecpar->codec_id != AV_CODEC_ID_HEVC ||
+      GetDoviConfig(bl))
+    return;
+  const AVStream* el = nullptr;
+  for (const auto& [index, stream] : m_streams)
+  {
+    if (index == 0 || stream->type != STREAM_VIDEO)
+      continue;
+    const auto* st = GetAVStream(index);
+    if (el || !st || st->id != 0x1015 || st->codecpar->codec_id != AV_CODEC_ID_HEVC ||
+        GetDoviConfig(st))
+      return;
+    el = st;
+  }
+  if (!el)
+    return;
+
+  // Read only at open, normally out of find_stream_info's packet buffer.
+  // Replay every packet in order, including audio, subtitles and leading EL.
+  // MPEG-TS uses a common 90 kHz clock even with different decode orders.
+  const int program = m_pFormatContext->programs[m_program]->program_num;
+  std::set<int64_t> bases;
+  std::set<int64_t> enhancements;
+  size_t bytes = 0;
+  unsigned int matches = 0;
+  m_timeout.Set(2s);
+  while (m_probePackets.size() < 256 && bytes < 8 * 1024 * 1024 && !m_timeout.IsTimePast())
+  {
+    ProbePacket pkt{av_packet_alloc()};
+    if (!pkt || av_read_frame(m_pFormatContext, pkt.get()) < 0)
+      break;
+    const auto& packet = *m_probePackets.emplace_back(std::move(pkt));
+    bytes += packet.size;
+    if (packet.pts == AV_NOPTS_VALUE || (packet.flags & AV_PKT_FLAG_CORRUPT))
+      continue;
+
+    if (packet.stream_index == el->index)
+    {
+      if (!HasDolbyVisionEnhancement(packet) || !enhancements.insert(packet.pts).second ||
+          !bases.count(packet.pts))
+        continue;
+    }
+    else if (packet.stream_index != 0 || !bases.insert(packet.pts).second ||
+             !enhancements.count(packet.pts))
+      continue;
+
+    if (++matches == 2)
+    {
+      m_probedDv = {bl, el, program};
+      UpdateDolbyVisionPair();
+      ComputePreferredVideoStream();
+      break;
+    }
+  }
+  m_timeout.SetInfinite();
+#endif
+}
+
+// Both file inspection and playback use this decision. The player merges
+// against stream zero only. Never reinterpret an arbitrary track ID as a PID.
 void CDVDDemuxFFmpeg::UpdateDolbyVisionPair()
 {
+  if (auto* previous = dynamic_cast<CDemuxStreamVideo*>(GetStream(m_dvElStream)))
+  {
+    if (auto* st = GetAVStream(m_dvElStream))
+      previous->hdr_type = DetermineHdrType(st);
+  }
   m_dvElStream = -1;
   auto* base = dynamic_cast<CDemuxStreamVideo*>(GetStream(0));
-  if (base && base->codec == AV_CODEC_ID_HEVC && m_pFormatContext->nb_streams &&
-      m_pFormatContext->streams[0] && m_pFormatContext->streams[0]->codecpar)
+  auto* bl = GetAVStream(0);
+  if (!base || !bl || base->codec != AV_CODEC_ID_HEVC)
+    return;
+
+  const auto* config = GetDoviConfig(bl);
+  base->is_dual_track = false;
+  base->dovi = config ? *config : AVDOVIDecoderConfigurationRecord{};
+  base->hdr_type = DetermineHdrType(bl);
+  if ((!m_fileInfo && !aml_dolby_vision_enabled()) ||
+      (bl->disposition & AV_DISPOSITION_ATTACHED_PIC) ||
+      (config && (!config->bl_present_flag || config->rpu_present_flag)))
+    return;
+
+  const bool disc = m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY);
+  const AVStream* candidate = nullptr;
+  unsigned int videos = 0;
+  bool linked = false;
+  for (const auto& [index, stream] : m_streams)
   {
-    auto* bl = m_pFormatContext->streams[0];
-    const auto* config = GetDoviConfig(bl);
-    base->is_dual_track = false;
-    base->dovi = config ? *config : AVDOVIDecoderConfigurationRecord{};
-    base->hdr_type = DetermineHdrType(bl);
-    if (aml_dolby_vision_enabled() && bl->id != 0x1015 &&
-        !(config && config->el_present_flag && !config->bl_present_flag))
+    const auto* el = GetAVStream(index);
+    if (index <= 0 || !stream || stream->type != STREAM_VIDEO || !el ||
+        (el->disposition & AV_DISPOSITION_ATTACHED_PIC))
+      continue;
+    ++videos;
+    if (stream->codec != AV_CODEC_ID_HEVC)
+      continue;
+
+    const auto* ref = av_dict_get(el->metadata, "dovi_dependency_id", nullptr, 0);
+    if (ref && (bl->id <= 0 || std::to_string(bl->id) != ref->value))
+      continue;
+
+    const bool discPair = disc && bl->id == 0x1011 && el->id == 0x1015;
+    const auto* dv = GetDoviConfig(el);
+    if (dv)
     {
-      for (const auto& [index, stream] : m_streams)
-      {
-        if (index <= 0 || static_cast<unsigned>(index) >= m_pFormatContext->nb_streams ||
-            !stream || stream->type != STREAM_VIDEO || stream->codec != AV_CODEC_ID_HEVC)
-          continue;
-        const auto* el = m_pFormatContext->streams[index];
-        if (!el || !el->codecpar)
-          continue;
-        const auto* elConfig = GetDoviConfig(el);
-        if (el->id != 0x1015 && !(elConfig && elConfig->el_present_flag && !elConfig->bl_present_flag))
-          continue;
-        m_dvElStream = index;
-        base->is_dual_track = true;
-        base->hdr_type = StreamHdrType::HDR_TYPE_DOLBYVISION;
-        if (elConfig)
-          base->dovi = *elConfig;
-        else
-        {
-          base->dovi.dv_version_major = 1;
-          base->dovi.dv_profile = 7;
-          base->dovi.dv_level = 6;
-          base->dovi.rpu_present_flag = base->dovi.el_present_flag = base->dovi.bl_present_flag = 1;
-          base->dovi.dv_bl_signal_compatibility_id = 6;
-        }
-        break;
-      }
+      if (!dv->el_present_flag || dv->bl_present_flag || !dv->rpu_present_flag ||
+          (dv->dv_profile != 7 && dv->dv_profile != 4))
+        continue;
     }
+    else if (!discPair)
+    {
+      // Stream maps can be rebuilt for unrelated changes such as audio.
+      // Keep the proof only for the same program and elementary streams.
+      if (m_probedDv.base != bl || m_probedDv.enhancement != el || bl->id != 0x1011 ||
+          el->id != 0x1015 || m_program >= m_pFormatContext->nb_programs ||
+          m_pFormatContext->programs[m_program]->program_num != m_probedDv.program)
+        continue;
+    }
+
+    if (candidate)
+      return;
+    candidate = el;
+    linked = ref || discPair;
+  }
+  if (!candidate || (!linked && videos != 1))
+    return;
+
+  m_dvElStream = candidate->index;
+  base->is_dual_track = true;
+  base->hdr_type = StreamHdrType::HDR_TYPE_DOLBYVISION;
+  static_cast<CDemuxStreamVideo*>(GetStream(m_dvElStream))->hdr_type = base->hdr_type;
+  if (const auto* elConfig = GetDoviConfig(candidate))
+    base->dovi = *elConfig;
+  else
+  {
+    base->dovi.dv_version_major = 1;
+    base->dovi.dv_profile = 7;
+    base->dovi.dv_level = 6;
+    base->dovi.rpu_present_flag = base->dovi.el_present_flag = base->dovi.bl_present_flag = 1;
+    base->dovi.dv_bl_signal_compatibility_id = 6;
   }
 }
 
@@ -1917,8 +2099,19 @@ void CDVDDemuxFFmpeg::ComputePreferredVideoStream()
 {
   m_dv_preferred_video_stream = -1;
 
-  // BL+EL dependency layers are merged into one logical stream — nothing to pick.
-  if (m_dvElStream >= 0 || !aml_dolby_vision_enabled())
+  // Keep the base selected over its EL, but leave independent renditions
+  // to the normal saved-stream and container-default selection.
+  if (m_dvElStream >= 0)
+  {
+    for (const auto& [index, stream] : m_streams)
+    {
+      if (index != 0 && index != m_dvElStream && stream->type == STREAM_VIDEO)
+        return;
+    }
+    m_dv_preferred_video_stream = 0;
+    return;
+  }
+  if (!aml_dolby_vision_enabled())
     return;
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
@@ -1955,6 +2148,10 @@ void CDVDDemuxFFmpeg::ComputePreferredVideoStream()
         (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0)
       continue;
 
+    // A dependent track with an unresolved reference cannot play on its own.
+    const auto* config = GetDoviConfig(st);
+    if (config && config->el_present_flag && !config->bl_present_flag)
+      continue;
     ++videoStreams;
     if (!matchesPreferred(st))
       continue;
@@ -2258,7 +2455,13 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         const AVPacketSideData* sideData = nullptr;
 
         if (const auto* config = GetDoviConfig(pStream))
+        {
           st->dovi = *config;
+          // Even a default or cached EL cannot be opened independently.
+          // Its packets still reach the decoder through the paired base.
+          if (config->el_present_flag && !config->bl_present_flag)
+            st->disabled = true;
+        }
 
         sideData = av_packet_side_data_get(pStream->codecpar->coded_side_data,
                                            pStream->codecpar->nb_coded_side_data,
@@ -2550,7 +2753,7 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
     {
       // UHD BD have a secondary video stream called by Dolby as enhancement layer.
       // This is not used by streaming services and devices (ATV, Nvidia Shield, XONE).
-      if (pStream->id == 0x1015 && !aml_dolby_vision_enabled())
+      if (pStream->id == 0x1015 && !m_fileInfo && !aml_dolby_vision_enabled())
       {
         CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::AddStream - discarding Dolby Vision stream");
         pStream->discard = AVDISCARD_ALL;
@@ -3248,42 +3451,11 @@ void CDVDDemuxFFmpeg::GetL16Parameters(int &channels, int &samplerate)
   }
 }
 
-// Dolby Vision Profile 7 dual-layer heuristic (BL + EL)
-bool CDVDDemuxFFmpeg::IsDoViP7DualLayer() const
-{
-  if ((m_pFormatContext == nullptr) ||
-      (m_pFormatContext->nb_streams < 2) ||
-      (m_pFormatContext->streams == nullptr)) return false;
-
-  // BL: index 0, HEVC video, PID != 0x1015.
-  const AVStream* bl = m_pFormatContext->streams[0];
-  if (bl == nullptr || bl->codecpar == nullptr)       return false;
-  if (bl->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) return false;
-  if (bl->codecpar->codec_id != AV_CODEC_ID_HEVC)     return false;
-  if (bl->id == 0x1015)                               return false;
-
-  // EL: can be on any other stream index, HEVC video, PID == 0x1015.
-  for (unsigned int i = 1; i < m_pFormatContext->nb_streams; ++i)
-  {
-    const AVStream* el = m_pFormatContext->streams[i];
-    if (el == nullptr || el->codecpar == nullptr)       continue;
-    if (el->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) continue;
-    if (el->codecpar->codec_id != AV_CODEC_ID_HEVC)     continue;
-    if (el->id != 0x1015)                               continue;
-
-    return true;
-  }
-
-  return false;
-}
-
 StreamHdrType CDVDDemuxFFmpeg::DetermineHdrType(AVStream* pStream)
 {
   auto hdrType = StreamHdrType::HDR_TYPE_NONE;
 
   if (GetDoviConfig(pStream))
-    hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
-  else if ((pStream == m_pFormatContext->streams[0] || pStream->id == 0x1015) && IsDoViP7DualLayer()) // DoVi P7 Dual Layer
     hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
   else if (pStream->codecpar->color_trc == AVCOL_TRC_SMPTE2084) // HDR10
     hdrType = StreamHdrType::HDR_TYPE_HDR10;

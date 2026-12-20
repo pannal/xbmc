@@ -250,6 +250,27 @@ public:
   float GetValue() const { return m_scrollValue; }
   void SetValue(float scrollValue) { m_scrollValue = scrollValue; }
 
+  /**
+   * Hand the value to the caller: until the next ScrollTo, SettleTo or EndTrack
+   * Update() leaves it alone, and IsScrolling() is true until it reaches endPos.
+   */
+  void TrackTo(float endPos);
+  /** Set the value while tracking (see TrackTo). */
+  void SetTrackValue(float value);
+  /** Leave track mode: the skin's tween takes the value from where it is to the target. */
+  void EndTrack();
+  /**
+   * Slow down from speed (units per ms) to a stop at endPos, starting from the current value,
+   * with the skin's tween. Its duration is chosen so the tween starts at that speed. A tween
+   * that eases in uses the second half of its in-and-out form, or a cubic ease-out.
+   */
+  void SettleTo(float endPos, float speed, unsigned int now);
+  /** The part of its distance the skin's tween has covered at progress (0 to 1) of its time */
+  float GetTweenProgress(float progress) const;
+  bool IsTracking() const { return m_segment == Segment::TRACK; }
+  /** The value the running scroll ends at */
+  float GetTarget() const { return m_startPosition + m_delta; }
+
   bool IsScrolling() const { return m_delta != 0; }
   bool IsScrollingUp() const { return m_delta < 0; }
   bool IsScrollingDown() const { return m_delta > 0; }
@@ -269,4 +290,23 @@ private:
 
   unsigned int m_duration;                //!< Brief duration of scroll
   std::shared_ptr<Tweener> m_pTweener;
+
+  enum class Segment
+  {
+    SKIN, //!< the skin's tween over m_duration
+    TRACK, //!< the value is set by the caller
+    SETTLE //!< a slow-down to a stop, see SettleTo
+  };
+  Segment m_segment = Segment::SKIN;
+  unsigned int m_segmentDuration; //!< duration of the current segment
+
+  enum class SettleCurve
+  {
+    SKIN, //!< the skin's tween
+    SKIN_SECOND_HALF, //!< the second half of the skin's in-and-out tween
+    CUBIC //!< a cubic ease-out, for a tween that starts slowly
+  };
+  /** The curve SettleTo uses, and its speed at the start in distances per duration */
+  SettleCurve GetSettleCurve(float& startSpeed) const;
+  SettleCurve m_settleCurve = SettleCurve::SKIN;
 };

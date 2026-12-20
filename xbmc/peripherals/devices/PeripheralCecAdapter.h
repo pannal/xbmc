@@ -76,6 +76,8 @@ typedef struct
 {
   int iButton;
   unsigned int iDuration;
+  bool bHoldRepeat = false; // a repeat of a held key, iDuration = time held
+  bool bHoldRelease = false; // the release of a held key: no key, only a stop signal
 } CecButtonPress;
 
 typedef enum
@@ -136,6 +138,7 @@ public:
   int GetButton(void);
   unsigned int GetHoldTime(void);
   void ResetButton(void);
+  bool TakeHoldRelease(void);
 
   // public CEC methods
   void ActivateSource(void);
@@ -190,6 +193,7 @@ private:
 
   void PushCecKeypress(const CEC::cec_keypress& key);
   void PushCecKeypress(const CecButtonPress& key);
+  bool TrackHeldKey(CecButtonPress& key, bool smoothHold);
   void GetNextKey(void);
   void ProcessInactiveView(void);
 
@@ -216,6 +220,13 @@ private:
   CDateTime m_standbySent;
   std::vector<CecButtonPress> m_buttonQueue;
   CecButtonPress m_currentButton;
+  // Direction key last pressed (repeat rate 0), to tell its repeats from new presses
+  int m_heldButton{0};
+  bool m_heldRepeating{false};
+  unsigned int m_heldInterval{0}; // ms between its repeats, smoothed, 0 before the second
+  bool m_holdReleasePending{false};
+  std::chrono::time_point<std::chrono::steady_clock> m_heldStart;
+  std::chrono::time_point<std::chrono::steady_clock> m_heldLastPress;
   std::queue<CecVolumeChange> m_volumeChangeQueue;
   // Only the adapter worker sends keys. This lock protects brief admission/state
   // updates and is always released across native sends; callbacks never take it.

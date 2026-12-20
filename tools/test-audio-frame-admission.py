@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Exercise production audio admission after an interrupted frame submission.
 
-Extract Process's queue selection and hint reset unchanged. Queue, clock and
-reusable decoder storage are host stand-ins; no sink or hardware is modeled.
+Extract Process's queue selection and hint reset unchanged, with the
+WaitsForResync test it calls. Queue, clock, sink levels and reusable decoder
+storage are host stand-ins; no sink or hardware is modeled. The frames here
+carry no duration, so WaitsForResync never holds one: that is covered by
+test-audio-startup-resync-wait.py.
 """
 import os
 from pathlib import Path
@@ -16,7 +19,10 @@ start = audio.index("    auto timeout =", process)
 reset = "    onlyPrioMsgs = false;"
 end = audio.index(reset, start) + len(reset)
 selection = audio[start:end]
-assert "if (!sinkPaused && ProcessDecoderOutput(audioframe))" in audio[end:]
+assert "if (!sinkPaused && !waitForResync && ProcessDecoderOutput(audioframe))" in audio[end:]
+wait_start = audio.index("bool WaitsForResync(")
+wait_end = audio.index("\n}\n", wait_start) + 3
+waits = audio[wait_start:wait_end].replace("IDVDStreamPlayer::ESyncState syncState", "int syncState")
 harness = r'''
 #include <algorithm>
 #include <array>
@@ -27,6 +33,7 @@ harness = r'''
 #include <memory>
 using namespace std::chrono_literals;
 constexpr int DVD_PLAYSPEED_NORMAL = 1000, DVD_PLAYSPEED_PAUSE = 0;
+constexpr double DVD_TIME_BASE = 1000000.0;
 enum MsgQueueReturnCode { MSGQ_OK, MSGQ_TIMEOUT };
 struct CDVDMsg { enum Type { PLAYER_REQUEST_STATE, DEMUXER_PACKET } type; };
 struct IDVDStreamPlayer { enum { SYNC_STARTING, SYNC_WAITSYNC, SYNC_INSYNC }; };
@@ -55,7 +62,15 @@ struct Queue {
 };
 struct Clock { double GetClock() { return 0; } };
 struct ProcessInfo { bool allowed = true; bool IsTempoAllowed(float) { return allowed; } };
-struct Sink { double cache=0.1; double GetCacheTime() { return cache; } };
+struct Sink {
+  double cache=0.1;
+  double GetCacheTime() { return cache; }
+  double GetCacheTotal() { return 0.4; }
+  bool IsPaused() { return true; }
+};
+struct DVDAudioFrame { int nb_frames = 4, framesOut = 0; bool passthrough = false; double duration = 0; };
+using CAudioSinkAE = Sink;
+@WAITS@
 struct Player {
   int m_syncState = IDVDStreamPlayer::SYNC_STARTING;
   bool canDrain=false;
@@ -67,7 +82,7 @@ struct Player {
   ProcessInfo m_processInfo;
   Sink m_audioSink;
   Queue m_messageQueue;
-  struct Frame { int nb_frames = 4, framesOut = 0; } audioframe;
+  DVDAudioFrame audioframe;
   MsgQueueReturnCode next(std::shared_ptr<CDVDMsg>& pMsg) {
 @SELECTION@
     canDrain = !sinkPaused;
@@ -173,7 +188,7 @@ int main() {
   std::cout << "audio retained-frame admission and control interruption: PASS\n";
 }
 '''
-harness = harness.replace("@SELECTION@", selection)
+harness = harness.replace("@SELECTION@", selection).replace("@WAITS@", waits)
 with tempfile.TemporaryDirectory(prefix="audio-frame-admission-") as temp:
     source = Path(temp) / "test.cpp"
     binary = Path(temp) / "test"

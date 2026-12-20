@@ -257,8 +257,12 @@ public:
   bool m_vc1RestoreForceFrameint = false;
   int m_vc1PrevForceFrameint = 0;
   int m_vc1Interlace = -1;
+  bool m_vc1HasPts = false, m_vc1DtsOnly = false;
   uint32_t m_state = 0;
-  struct Vc1SkipSlot {{ uint64_t pts; uint64_t index; bool reordered; }};
+  unsigned m_vc1DtsOutputs = 0;
+  uint64_t m_vc1PendingAnchor = UINT64_MAX;
+  double m_vc1DtsRemainder = 0.0;
+  struct Vc1SkipSlot {{ uint64_t pts; uint64_t index; bool reordered; uint64_t inputTime = 0; }};
   std::mutex m_vc1SkipMutex;
   std::deque<Vc1SkipSlot> m_vc1SkipSlots;
   uint64_t m_vc1InputIndex = 0;
@@ -327,6 +331,63 @@ int main() {{
     assert(g_written_avpts[0] == 1000000ULL);
     assert(g_written_avpts[1] == UINT64_0);
     assert(g_written_avpts[2] == 1083416ULL);
+  }}
+
+  // Read-ahead can queue 354 skipped pictures before the first is due.
+  // Check both retention and the hard bound, including duplicate packets.
+  auto checkQueue = [](int codec, int interlace, bool hasPts, unsigned limit) {{
+    CAMLCodec c;
+    c.m_hints.codec = codec;
+    c.am_private->video_rate = 4004;
+    c.m_vc1Interlace = interlace;
+    c.m_vc1HasPts = hasPts;
+    const auto skip = static_cast<int>(Vc1Picture::SKIPPED);
+    for (unsigned i = 0; i < 1100; ++i) {{
+      const double t = 23314956.0 + i * 83416.0;
+      c.NoteVc1Input(skip, t, hasPts ? t : DVD_NOPTS_VALUE);
+      c.NoteVc1Input(skip, t, hasPts ? t : DVD_NOPTS_VALUE);
+      assert(c.m_vc1SkipSlots.size() == std::min(i + 1, limit));
+      if (i == 353 && limit > 353)
+        assert(c.m_vc1SkipSlots.front().pts == 23314956);
+    }}
+    assert(c.m_vc1SkipSlots.front().pts == 23314956ULL + (1100 - limit) * 83416ULL);
+  }};
+  checkQueue(AV_CODEC_ID_VC1, 0, true, 1024);
+  checkQueue(AV_CODEC_ID_VC1, 1, true, 256);
+  checkQueue(AV_CODEC_ID_VC1, 0, false, 1024);
+  checkQueue(AV_CODEC_ID_VC1, 1, false, 256);
+  checkQueue(AV_CODEC_ID_WMV3, 0, false, 256);
+  checkQueue(AV_CODEC_ID_H264, 0, false, 256);
+  checkQueue(AV_CODEC_ID_WMV3, 0, true, 256);
+  checkQueue(AV_CODEC_ID_H264, 0, true, 256);
+
+  // A skip can fall on the next input key. Keep both, even on resubmission.
+  auto anchor = [](unsigned outputs, unsigned distance, int error, bool eligible) {{
+    CAMLCodec c;
+    c.m_hints.codec = AV_CODEC_ID_VC1;
+    c.am_private->video_rate = 3840;
+    c.m_vc1Interlace = 0;
+    c.m_vc1DtsOnly = true;
+    c.m_vc1DtsOutputs = outputs;
+    const int skip = static_cast<int>(Vc1Picture::SKIPPED);
+    c.NoteVc1Input(skip, 1000000, DVD_NOPTS_VALUE);
+    for (unsigned i = 1; i < distance; ++i)
+      c.NoteVc1Input(static_cast<int>(Vc1Picture::B), 1000000 + i * 40000, DVD_NOPTS_VALUE);
+    const double next = 1000000.0 + distance * 40000 + error;
+    c.NoteVc1Input(skip, next, DVD_NOPTS_VALUE);
+    c.NoteVc1Input(skip, next, DVD_NOPTS_VALUE);
+    assert(c.m_vc1SkipSlots.size() == 2);
+    assert(c.m_vc1SkipSlots.front().pts == (eligible ? next : 1000000.0));
+    assert(c.m_vc1SkipSlots.back().pts == next);
+  }};
+  anchor(31, 2, 0, false);
+  anchor(32, 1, 0, true);
+  anchor(32, 2, 0, true);
+  anchor(32, 4, 0, true);
+  anchor(32, 5, 0, false);
+  for (int sign : {{-1, 1}}) {{
+    anchor(32, 2, sign * 9999, true);
+    anchor(32, 2, sign * 10000, false);
   }}
 
   // 2. Raw Annex-B 00 00 01 0F vs ASF-prefixed headers + Annex-E EBDUs

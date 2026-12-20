@@ -68,6 +68,11 @@ protected:
   void RefreshHDRCapabilities();
   bool m_force_mode_switch;
 
+  // Main thread, once per frame: after a start with no sink modes, watch for
+  // the sink and queue the resolution re-probe once it reports modes.
+  void PollHeadlessRecovery();
+  bool IsHeadlessPlaceholder(const RESOLUTION_INFO& res) const;
+
 protected:
   // Native mode work requires the exact active display parent. The concrete
   // window owner retains pending creation and owns its public entry point.
@@ -77,5 +82,14 @@ protected:
   bool RetireNativeTransactions();
 
 private:
+  void SetHeadlessDesktop();
+  void RecoverFromHeadless();
+
   std::unique_ptr<CDolbyVisionAML> m_dolbyVisionAML;
+  // RES_DESKTOP is a placeholder because no sink modes could be probed.
+  std::atomic<bool> m_headlessDesktop{false};
+  std::atomic<bool> m_headlessRecoveryQueued{false};
+  std::chrono::steady_clock::time_point m_headlessPollTime{};
+  // Mode IDs from the last poll, to wait for a stable EDID.
+  std::vector<std::string> m_headlessModes;
 };

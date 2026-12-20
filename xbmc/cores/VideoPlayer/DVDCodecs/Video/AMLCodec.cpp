@@ -2303,6 +2303,9 @@ bool CAMLCodec::OpenDecoderInternal()
   m_reorderQueue.clear();
   m_repairExcursionRun = 0;
   m_repairStartPictures = 0;
+  m_vc1SkipConfirm = 0;
+  m_vc1SkipRevert = false;
+  m_vc1SkipHalf = 0;
   m_repairStartAnchorRun = 0;
   m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   m_repairStartAnchored = false;
@@ -3035,6 +3038,15 @@ void CAMLCodec::SetInputEnded()
     return;
   if (!m_opened)
     return;
+  // The shared HEVC parser needs read-ahead past the last EL access unit.
+  // Only a real end of input permits stuffing. A seam or a temporary drain
+  // can still be followed by packets without a decoder reset.
+  if (!m_abort && !m_no_data_since_reset && m_hints.codec == AV_CODEC_ID_HEVC &&
+      am_private->gcodec.dec_mode == STREAM_TYPE_STREAM && am_private->gcodec.dv_enable &&
+      m_hints.dovi.dv_profile == 7 && m_hints.dovi_el_type == DOVIELType::TYPE_FEL &&
+      !am_private->convertProfile7 && WriteHevcEnd(true))
+    return;
+
   CLog::Log(LOGDEBUG, "CAMLCodec::SetInputEnded");
   m_dll->codec_set_eos(&am_private->vcodec, 1);
   m_inputEnded = true;
@@ -3097,6 +3109,9 @@ void CAMLCodec::ResetInternal()
   m_reorderQueue.clear();
   m_repairExcursionRun = 0;
   m_repairStartPictures = 0;
+  m_vc1SkipConfirm = 0;
+  m_vc1SkipRevert = false;
+  m_vc1SkipHalf = 0;
   m_repairStartAnchorRun = 0;
   m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   m_repairStartAnchored = false;
@@ -3620,6 +3635,9 @@ int CAMLCodec::DequeueBuffer()
 void CAMLCodec::ClearVc1SkipSlots()
 {
   std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
+  m_vc1DtsOutputs = 0;
+  m_vc1DtsRemainder = 0.0;
+  m_vc1PendingAnchor = UINT64_MAX;
   m_vc1SkipSlots.clear();
   m_vc1InputIndex = 0;
   m_vc1LastReorderIndex = UINT64_MAX;
@@ -3646,23 +3664,34 @@ void CAMLCodec::RestoreVc1ForceFrameint() noexcept
 // Called once per VC-1 packet the decoder accepted, in decode order.
 void CAMLCodec::NoteVc1Input(int picture, double dts, double pts)
 {
-  constexpr size_t MAX_SKIP_SLOTS = 256;
   const auto type = static_cast<Vc1Picture>(picture);
   std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
   const uint64_t index = m_vc1InputIndex++;
   if (type == Vc1Picture::FIELD)
     m_vc1LastReorderIndex = index;
+  // After startup, a skipped reference picture is presented at the next
+  // anchor DTS. B and BI pictures between the two do not advance the anchor.
+  // Only accept the expected packet spacing, without crossing a discontinuity.
+  if (m_vc1PendingAnchor != UINT64_MAX && type != Vc1Picture::B && type != Vc1Picture::BI)
+  {
+    const double frame = static_cast<double>(am_private->video_rate.load(std::memory_order_relaxed)) *
+                         DVD_TIME_BASE / UNIT_FREQ;
+    if ((type == Vc1Picture::I || type == Vc1Picture::P || type == Vc1Picture::SKIPPED) &&
+        m_vc1DtsOnly && !m_vc1HasPts && !m_vc1SkipSlots.empty() &&
+        m_vc1SkipSlots.back().index == m_vc1PendingAnchor && std::isfinite(dts) &&
+        dts > m_vc1SkipSlots.back().pts && index - m_vc1PendingAnchor <= 4 &&
+        std::abs(dts - m_vc1SkipSlots.back().pts - (index - m_vc1PendingAnchor) * frame) <
+            0.25 * frame)
+    {
+      m_vc1SkipSlots.back().pts = static_cast<uint64_t>(dts);
+    }
+    m_vc1PendingAnchor = UINT64_MAX;
+  }
   if (type != Vc1Picture::SKIPPED)
     return;
 
-  // The slot is the skipped frame's own time: its PTS when the container
-  // gives one, else its DTS. Blu-ray remuxes interleave skips with B pictures
-  // (B, skip, B, skip for 12 fps motion) and carry DTS only, but every
-  // timestamp the decoder hands back - the ones the chain is rebuilt over -
-  // comes from the same sequence, so the slot is where the chain expects the
-  // gap. Checked against the decoder's untouched output: skips land exactly
-  // between the B pictures either side. Only interlaced streams are kept off
-  // the exact path; their field pictures carry timing this does not model.
+  // Keep the original input key for duplicate detection. The display time
+  // of one skip can equal the input time of the following skip.
   const double slot = (pts != DVD_NOPTS_VALUE && std::isfinite(pts)) ? pts : dts;
   if (slot == DVD_NOPTS_VALUE || !std::isfinite(slot) || slot < 0.0)
     return;
@@ -3673,14 +3702,23 @@ void CAMLCodec::NoteVc1Input(int picture, double dts, double pts)
   // A pause flush or resumed packet can feed the same skip again; keep one.
   for (const auto& s : m_vc1SkipSlots)
   {
-    const uint64_t d = s.pts > slotPts ? s.pts - slotPts : slotPts - s.pts;
+    const uint64_t d = s.inputTime > slotPts ? s.inputTime - slotPts : slotPts - s.inputTime;
     if (d < halfFrame)
       return;
   }
   const bool reordered = m_vc1Interlace != 0 || m_vc1LastReorderIndex != UINT64_MAX;
-  if (m_vc1SkipSlots.size() >= MAX_SKIP_SLOTS)
+  // Low-bitrate progressive VC-1 can queue a long sequence of repeats
+  // before its first picture is displayed. A 32 s sequence with 354 skips
+  // lost its first 98 slots at the old limit. Allow about 85 s at 12 skips/s
+  // while bounding the queue and the work under the lock.
+  const size_t maxSlots =
+      m_hints.codec == AV_CODEC_ID_VC1 && !reordered ? 1024 : 256;
+  while (m_vc1SkipSlots.size() >= maxSlots)
     m_vc1SkipSlots.pop_front();
-  m_vc1SkipSlots.push_back({slotPts, index, reordered});
+  m_vc1SkipSlots.push_back({slotPts, index, reordered, slotPts});
+  if (m_vc1DtsOutputs >= 32 && m_hints.codec == AV_CODEC_ID_VC1 && m_vc1DtsOnly &&
+      !m_vc1HasPts && !reordered)
+    m_vc1PendingAnchor = index;
 }
 
 // A one-picture HEVC menu clip can finish before the decoder releases its
@@ -3691,67 +3729,84 @@ bool CAMLCodec::DrainHevcStill(float bufferLevel)
 {
   using State = StillFrameDrain::State;
   auto& still = m_stillFrameDrain;
+  // ContinueDrain normally retries SetInputEnded before each output poll.
+  // If that drain was interrupted, bound the wait here too. Keep the state
+  // so new input still resets a parser that may contain part of the EOS.
+  if (still.state == State::FEL_WRITING)
+    return std::chrono::steady_clock::now() < still.deadline;
   if (!m_hints.stills || m_hints.codec != AV_CODEC_ID_HEVC || still.pictureEmitted)
     return false;
 
-  const auto now = std::chrono::steady_clock::now();
-  if (still.state == State::IDLE)
-  {
-    if (bufferLevel > 0.0f)
-      return false;
-    still.state = State::WRITING;
-    still.deadline = now + std::chrono::milliseconds(100);
-  }
-  if (still.state == State::WRITING)
-  {
-    static constexpr uint8_t eosNal[] = {0x00, 0x00, 0x00, 0x01, 0x48, 0x01};
-    if (now >= still.deadline || still.attempts >= 32)
-    {
-      CLog::Log(LOGWARNING, "CAMLCodec::DrainHevcStill: EOS write timed out ({}/{} bytes)",
-                still.bytesWritten, sizeof(eosNal));
-      still.state = State::DONE;
-      return false;
-    }
-    ++still.attempts;
-    const unsigned int remaining = sizeof(eosNal) - still.bytesWritten;
-    // Normal codec input can be blocking. Change only this EOS write; codec
-    // feeding and draining run on the same video thread.
-    const int handle = am_private->vcodec.handle;
-    const int flags = fcntl(handle, F_GETFL);
-    if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl(handle, F_SETFL, flags | O_NONBLOCK) < 0))
-    {
-      CLog::Log(LOGWARNING, "CAMLCodec::DrainHevcStill: cannot make EOS write nonblocking");
-      still.state = State::DONE;
-      return false;
-    }
-    const int written = m_dll->codec_write(
-        &am_private->vcodec, const_cast<uint8_t*>(eosNal) + still.bytesWritten, remaining);
-    const int writeError = errno;
-    if (!(flags & O_NONBLOCK) && fcntl(handle, F_SETFL, flags) < 0)
-    {
-      CLog::Log(LOGWARNING, "CAMLCodec::DrainHevcStill: cannot restore codec write flags");
-      still.state = State::DONE;
-      return false;
-    }
-    if (written < 0 && writeError != EAGAIN && writeError != EINTR)
-    {
-      CLog::Log(LOGWARNING, "CAMLCodec::DrainHevcStill: EOS write failed ({})", writeError);
-      still.state = State::DONE;
-      return false;
-    }
-    if (written > 0)
-      still.bytesWritten += std::min(static_cast<unsigned int>(written), remaining);
-    if (still.bytesWritten == sizeof(eosNal))
-    {
-      still.state = State::WAITING;
-      still.deadline = now + std::chrono::milliseconds(250);
-    }
-    return true;
-  }
-  if (still.state == State::WAITING && now < still.deadline)
+  if (still.state == State::IDLE && bufferLevel > 0.0f)
+    return false;
+  if (still.state == State::IDLE || still.state == State::WRITING)
+    return WriteHevcEnd(false);
+  if (still.state == State::WAITING && std::chrono::steady_clock::now() < still.deadline)
     return true;
   still.state = State::DONE;
   return false;
+}
+
+bool CAMLCodec::WriteHevcEnd(bool fel)
+{
+  using State = StillFrameDrain::State;
+  auto& still = m_stillFrameDrain;
+  const auto writing = fel ? State::FEL_WRITING : State::WRITING;
+  const auto now = std::chrono::steady_clock::now();
+  if (still.state != writing)
+  {
+    still.state = writing;
+    still.attempts = still.bytesWritten = 0;
+    still.deadline = now + std::chrono::milliseconds(100);
+  }
+
+  // Match the Amlogic HEVC input padding size. The single-picture path
+  // still writes just the original six-byte end-of-sequence NAL.
+  static constexpr uint8_t eosNal[16 * 1024] = {0, 0, 0, 1, 0x48, 1, 0x80};
+  const unsigned int size = fel ? sizeof(eosNal) : 6;
+  if (now >= still.deadline || still.attempts >= 32)
+  {
+    CLog::Log(LOGWARNING, "CAMLCodec::WriteHevcEnd: EOS write timed out ({}/{} bytes)",
+              still.bytesWritten, size);
+    still.state = State::DONE;
+    return false;
+  }
+  ++still.attempts;
+  const unsigned int remaining = size - still.bytesWritten;
+  // Normal codec input can be blocking. Change only this EOS write; codec
+  // feeding and draining run on the same video thread.
+  const int handle = am_private->vcodec.handle;
+  const int flags = fcntl(handle, F_GETFL);
+  if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl(handle, F_SETFL, flags | O_NONBLOCK) < 0))
+  {
+    CLog::Log(LOGWARNING, "CAMLCodec::WriteHevcEnd: cannot make EOS write nonblocking");
+    still.state = State::DONE;
+    return false;
+  }
+  const int written = m_dll->codec_write(
+      &am_private->vcodec, const_cast<uint8_t*>(eosNal) + still.bytesWritten, remaining);
+  const int writeError = errno;
+  if (!(flags & O_NONBLOCK) && fcntl(handle, F_SETFL, flags) < 0)
+  {
+    CLog::Log(LOGWARNING, "CAMLCodec::WriteHevcEnd: cannot restore codec write flags");
+    still.state = State::DONE;
+    return false;
+  }
+  if (written < 0 && writeError != EAGAIN && writeError != EINTR)
+  {
+    CLog::Log(LOGWARNING, "CAMLCodec::WriteHevcEnd: EOS write failed ({})", writeError);
+    still.state = State::DONE;
+    return false;
+  }
+  if (written > 0)
+    still.bytesWritten += std::min(static_cast<unsigned int>(written), remaining);
+  if (still.bytesWritten < size)
+    return true;
+
+  // FEL uses the normal post-codec_set_eos output wait.
+  still.state = fel ? State::DONE : State::WAITING;
+  still.deadline = now + std::chrono::milliseconds(250);
+  return !fel;
 }
 
 CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
@@ -3987,15 +4042,37 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       // opening steps +4 at its sixth picture); a drop of pictures is a
       // second or more. Eight unexplained frames keep clear of the first.
       constexpr uint32_t START_PICTURES = 8;
+      constexpr uint32_t SKIP_START_WINDOW = 32;
+      constexpr uint32_t SKIP_LAG_CONFIRM = 5;
+      constexpr double SKIP_LAG_TOLERANCE = 0.1;
       constexpr double START_REANCHOR_FRAMES = 8.0;
       constexpr uint32_t START_REANCHOR_CONFIRM = 2;
       // Recorded skips explain their part of a step first: Three Kings opens
       // with an I picture and 23 skips, three times over, and those steps are
       // the skips. Only what is left over counts as dropped pictures.
       const bool startWindow = m_repairStartPictures < START_PICTURES || m_repairStartAnchorRun > 0;
-      if (m_repairStartPictures < START_PICTURES)
+      // Only progressive VC-1 with explicit PTS counts on for the skip lag check.
+      const bool vc1SkipLag = m_hints.codec == AV_CODEC_ID_VC1 && m_vc1HasPts &&
+                              m_vc1Interlace == 0 && !interlaced;
+      if (m_repairStartPictures < START_PICTURES ||
+          (vc1SkipLag && m_repairStartPictures <= SKIP_START_WINDOW))
         m_repairStartPictures++;
 
+      constexpr uint32_t DTS_ALIGN_WINDOW = 16;
+      // Adding a fractional microsecond step to an integer PTS used to
+      // truncate it on every picture. Carry only consecutive rebuilt steps.
+      const double fraction = m_vc1DtsRemainder;
+      m_vc1DtsRemainder = 0.0;
+      const auto advance = [&](uint32_t frames) -> uint64_t
+      {
+        const double delta = rate_duration * frames;
+        if (m_hints.codec != AV_CODEC_ID_VC1 || !m_vc1DtsOnly || m_vc1HasPts ||
+            m_vc1Interlace != 0 || interlaced || m_vc1DtsAlignFrames <= DTS_ALIGN_WINDOW)
+          return m_last_pts + delta;
+        const double whole = std::round(delta + fraction);
+        m_vc1DtsRemainder = (delta + fraction) - whole;
+        return m_last_pts + static_cast<uint64_t>(whole);
+      };
       const uint64_t raw_pts = m_cur_pts;
       bool handledCatchup = false;
       if (m_repairCatchup)
@@ -4030,9 +4107,12 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       if (!handledCatchup)
       {
       uint32_t skipsKept = 0;
+      uint64_t keptSlot = static_cast<uint64_t>(DVD_NOPTS_VALUE);
       if (repair_speed && step_frames > -REANCHOR_FRAMES && step_frames < REANCHOR_FRAMES)
       {
         std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
+        if (m_vc1DtsOutputs < SKIP_START_WINDOW)
+          ++m_vc1DtsOutputs;
         if (!m_vc1SkipSlots.empty())
         {
           // Slots more than a second behind both timelines are behind us.
@@ -4073,6 +4153,8 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
                                    { return !s.reordered && inWindow(want, s.pts); });
             if (it == m_vc1SkipSlots.end())
               break;
+            if (skipsKept == 0)
+              keptSlot = it->pts;
             m_vc1SkipSlots.erase(it);
             skipsKept++;
           }
@@ -4221,7 +4303,6 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
           m_repairStartAnchored = false;
       }
 
-      constexpr uint32_t DTS_ALIGN_WINDOW = 16;
       constexpr uint32_t DTS_LEAD_MAX_GAP = 6;
       // Allow sparse B-frames across P-only fades (Three Kings has its
       // second post-shift match 21 pictures later). Only verification can
@@ -4289,7 +4370,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       }
       else if (skipsKept > 0)
       {
-        m_cur_pts = m_last_pts + rate_duration * (1 + skipsKept);
+        m_cur_pts = advance(1 + skipsKept);
         CLog::Log(LOGDEBUG, LOGVIDEO,
                   "CAMLCodec::GetPicture: VC-1 kept a {}-frame gap for skipped frame(s) at "
                   "pts {:.3f}",
@@ -4299,7 +4380,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
           (step_frames > -REANCHOR_FRAMES) && (step_frames < REANCHOR_FRAMES) &&
           (behind || m_repairExcursionRun <= EXCURSION_RUN_LIMIT))
       {
-        m_cur_pts = m_last_pts + rate_duration;
+        m_cur_pts = advance(1);
         // DTS-only containers (e.g. VC-1 MKV) anchor on frame 0's DTS, which
         // sits 1-3 frames ahead of display time on I/P frames while B-frames
         // carry exact display time. Shift onto the confirmed B-frame lead within
@@ -4373,6 +4454,81 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         m_vc1DtsVerifyRemaining = 0;
         m_vc1DtsVerifyFrames = 0;
         m_vc1DtsRecoveryRemaining = 0;
+      }
+
+      if (vc1SkipLag)
+      {
+        // The decoder can return a picture for a skip, with a stale timestamp
+        // or the skip's own. The chain keeps the gap and counts the picture,
+        // so each later raw timestamp matches the previous output. Five matches move the chain back one frame over two
+        // shortened intervals. The move stays provisional until the next
+        // open or reset. If five raw timestamps run a whole frame ahead with
+        // no skip to explain them, the decoder is back on the old grid, so
+        // move forward again the same way. Output stays monotonic either way.
+        const auto rebuilt = [&](uint32_t frames)
+        { return m_cur_pts == m_last_pts + static_cast<uint64_t>(rate_duration * frames); };
+        const bool checkSkip = m_speed == DVD_PLAYSPEED_NORMAL && !startReanchor &&
+                               !enterCatchup && step_frames > -REANCHOR_FRAMES &&
+                               step_frames < REANCHOR_FRAMES;
+        const uint64_t firstHalf = static_cast<uint64_t>(rate_duration * 0.5);
+        if (m_vc1SkipHalf)
+        {
+          // Only finish on a rebuilt step. A seek or re-anchor replaces the grid.
+          if (repair_speed && !startReanchor && !enterCatchup && rebuilt(1 + skipsKept))
+          {
+            const uint64_t secondHalf = static_cast<uint64_t>(rate_duration) - firstHalf;
+            if (m_vc1SkipHalf < 0)
+              m_cur_pts -= secondHalf;
+            else
+              m_cur_pts += secondHalf;
+          }
+          else
+          {
+            m_vc1SkipConfirm = 0;
+            m_vc1SkipRevert = false;
+          }
+          m_vc1SkipHalf = 0;
+        }
+        else if (m_vc1SkipRevert)
+        {
+          if (checkSkip && !skipsKept && std::abs(step_frames - 2.0) < SKIP_LAG_TOLERANCE &&
+              rebuilt(1))
+          {
+            if (--m_vc1SkipConfirm == 0)
+            {
+              m_cur_pts += firstHalf;
+              m_vc1SkipHalf = 1;
+              m_vc1SkipRevert = false;
+              CLog::Log(LOGDEBUG, LOGVIDEO,
+                        "CAMLCodec::GetPicture: VC-1 reverting startup skip lag correction at "
+                        "pts {:.3f}",
+                        static_cast<double>(raw_pts) / DVD_TIME_BASE);
+            }
+          }
+          else
+            m_vc1SkipConfirm = SKIP_LAG_CONFIRM;
+        }
+        else if (checkSkip && m_repairStartPictures <= SKIP_START_WINDOW && skipsKept == 1 &&
+                 (step_frames <= -TRUE_REORDER_FRAMES ||
+                  std::abs(static_cast<double>(raw_pts) - static_cast<double>(keptSlot)) <
+                      SKIP_STEP_TOLERANCE_FRAMES * rate_duration))
+          m_vc1SkipConfirm = SKIP_LAG_CONFIRM;
+        else if (checkSkip && m_vc1SkipConfirm && !skipsKept &&
+                 std::abs(step_frames) < SKIP_LAG_TOLERANCE)
+        {
+          if (--m_vc1SkipConfirm == 0 && rebuilt(1))
+          {
+            m_cur_pts -= firstHalf;
+            m_vc1SkipHalf = -1;
+            m_vc1SkipRevert = true;
+            m_vc1SkipConfirm = SKIP_LAG_CONFIRM;
+            CLog::Log(LOGDEBUG, LOGVIDEO,
+                      "CAMLCodec::GetPicture: VC-1 correcting startup skip lag at pts {:.3f}",
+                      static_cast<double>(raw_pts) / DVD_TIME_BASE);
+          }
+        }
+        else
+          m_vc1SkipConfirm = 0;
       }
 
       if (m_vc1DtsVerifyRemaining && !shiftedThisFrame)
@@ -4475,6 +4631,9 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       m_reorderQueue.clear();
       m_repairExcursionRun = 0;
       m_repairStartPictures = 0;
+      m_vc1SkipConfirm = 0;
+      m_vc1SkipRevert = false;
+      m_vc1SkipHalf = 0;
       m_repairStartAnchorRun = 0;
       m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
       m_repairStartAnchored = false;

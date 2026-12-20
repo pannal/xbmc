@@ -39,7 +39,8 @@ def harness():
                    'void CWinSystemAmlogicGLESContext::PresentRenderImpl(',
                    'void CWinSystemAmlogicGLESContext::QueueKernelSwitch(',
                    'void CWinSystemAmlogicGLESContext::ApplyPendingKernelSwitch()'],
-        'base': ['bool CWinSystemAmlogic::CreateNativeWindow('],
+        'base': ['bool CWinSystemAmlogic::IsHeadlessPlaceholder(',
+                 'bool CWinSystemAmlogic::CreateNativeWindow('],
         'gfx': ['bool CGraphicContext::SetVideoResolution(',
                 'void CGraphicContext::RequestVideoResolutionRefresh()',
                 'void CGraphicContext::ReleaseFullscreenResolutionRetry()',
@@ -203,6 +204,7 @@ void aml_dv_display_trigger(){native("dv-trigger");}
 bool aml_display_mode_changing(const RESOLUTION_INFO& info){return info.iScreenWidth!=currentNative.iScreenWidth||info.iScreenHeight!=currentNative.iScreenHeight||info.fRefreshRate!=currentNative.fRefreshRate;}
 void aml_dv_engage_stale_deferred_disc(){event("engage-stale");}
 void aml_dv_engage_deferred_disc(bool mode){event(mode?"engage-mode":"engage-no-mode");if(engageHook)engageHook(mode);}
+bool aml_set_framebuffer_resolution(const RESOLUTION_INFO&,const std::string&){native("framebuffer");return true;}
 bool aml_set_native_resolution(const RESOLUTION_INFO& info,const std::string&,RENDER_STEREO_MODE,bool forced){lastNativeForced=forced;native("native-set:"+std::to_string(info.iWidth));if(rejectNativeResolution)return false;currentNative=info;return true;}
 void aml_hdr10plus_vsif_hold(bool hold){event(hold?"hdr-hold":"hdr-release");}
 enum class AMLHDMILinkSample {SKIPPED,UNCHANGED,CHANGED};
@@ -310,6 +312,9 @@ class CWinSystemAmlogic{
 public:
   std::atomic<bool> m_hdrRefreshPending{false};
   int hdrRefreshes=0;
+  void PollHeadlessRecovery() {}
+  bool m_headlessDesktop=false;
+  bool IsHeadlessPlaceholder(const RESOLUTION_INFO&) const;
   void RefreshHDRCapabilities(){++hdrRefreshes;}
   virtual ~CWinSystemAmlogic(){delete m_nativeWindow;}
   bool CreateNativeWindow(const std::string&,bool,RESOLUTION_INFO&,CAMLSession::DisplayRequest);
@@ -332,7 +337,8 @@ public:
   void GuiABFinish(const char*){}
   bool GuiABDraw(){return true;}
   void GuiABPresented(bool){}
-  void EngageDolbyVisionAtStartup(){} // Startup policy is outside this window fixture.
+  int startupCalls=0;
+  void EngageDolbyVisionAtStartup(){++startupCalls;}
   CAMLDisplayLifecycle m_displayLifecycle;bool m_displayGeometryReady{true};bool m_shutdownRequested=false;
   bool m_vncGuiWants1080p=false;
   bool m_vsyncFailureReported=false;
@@ -603,6 +609,27 @@ void RenderIntentAndEngage(){
   engageHook={};settings.adjust=0;events.clear();renderer.UpdateResolution(true);
   assert(!renderer.m_bTriggerUpdateResolution&&!has("native-read")&&has("engage-no-mode"));
 }
+void HeadlessWindow(){
+  Fixture f;
+  f.win.m_headlessDesktop=true;
+  f.win.m_bWindowCreated=false;
+  restoreGui=true;fracPolicy=true;fracValue=1;
+  RESOLUTION_INFO placeholder;
+  assert(f.win.SetFullScreen(true,placeholder,false));
+  assert(has("framebuffer")&&has("surface-create")&&has("geometry"));
+  assert(!has("native-set:1920")&&!has("restore-ipt")&&!has("dv-trigger"));
+  assert(!has("engage-mode")&&!f.win.m_delayDispReset&&f.win.startupCalls==0);
+  fracValue=0;events.clear();
+  assert(f.win.SetFullScreen(true,placeholder,false));
+  assert(!has("surface-create")&&!has("dv-trigger")&&f.win.startupCalls==0);
+  // A real mode with identical geometry must still program the transmitter.
+  f.win.m_headlessDesktop=false;
+  f.win.m_force_mode_switch=true;
+  auto connected=placeholder;connected.strId="1080p60hz";events.clear();
+  assert(f.win.SetFullScreen(true,connected,false));
+  assert(has("native-set:1920")&&lastNativeForced&&has("dv-trigger"));
+  assert(f.win.startupCalls==1&&!f.win.m_force_mode_switch);
+}
 void NoModeAndForcedFrac(){
   Fixture f;restoreGui=true;
   assert(f.gfx.SetVideoResolution(1,false));
@@ -693,7 +720,7 @@ void CloseHandoffPresentation(){
   owner=mute.Acquire();mute.Handoff(owner,std::chrono::steady_clock::now()-std::chrono::seconds(1));
   f.win.PresentRenderImpl(false);assert(!mute.HandoffGeneration()); // skipped renders still expire
 }
-int main(){ExactWhitelistSizeWins();FramePackingTiming();CloseHandoffPresentation();ExactNativeParents();PendingAndLatestPayload();OwnCaptureAndDirectWindow();FailedRebind();FailedGeometry();DelayedResetAndSwap();RenderIntentAndEngage();NoModeAndForcedFrac();GuiResizeKeepsRequiredHandshake();ShutdownOwnsPendingDisplay();NoModeNeedsReadiness();OffMainDispatch();}
+int main(){HeadlessWindow();ExactWhitelistSizeWins();FramePackingTiming();CloseHandoffPresentation();ExactNativeParents();PendingAndLatestPayload();OwnCaptureAndDirectWindow();FailedRebind();FailedGeometry();DelayedResetAndSwap();RenderIntentAndEngage();NoModeAndForcedFrac();GuiResizeKeepsRequiredHandshake();ShutdownOwnsPendingDisplay();NoModeNeedsReadiness();OffMainDispatch();}
 '''
 
 if __name__ == '__main__':

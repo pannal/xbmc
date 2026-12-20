@@ -207,6 +207,7 @@ struct Gfx {
 } gfx;
 struct CWinSystemAmlogic {
  bool MessagePump(){return false;}std::atomic<bool>m_hdrRefreshPending{false};void RefreshHDRCapabilities(){}
+ void PollHeadlessRecovery() {}
 };
 class CRenderSystemBase {
  public:bool current=true;PresentResult m_presentResult=PresentResult::NOT_ATTEMPTED;

@@ -316,6 +316,163 @@ int main() {
     }
   }
 
+  // Progressive VC-1: a late lookup coincides with a skipped picture, then
+  // each raw timestamp can match the previous output for `lag` pictures
+  // before returning to the grid. Only progressive VC-1 with explicit PTS
+  // moves back a frame, and only after five matches. It moves forward again
+  // if the decoder returns to the grid. DTS-only carries sub-microsecond fractions without a lag correction.
+  struct LateSkip
+  {
+    uint64_t rate = kRate4004;
+    unsigned late = 21, skips = 1, lag = 1000;
+    unsigned later = 0; // a further skip at this picture, 0 for none
+    double back = 7.0, jitter = 0.0; // frames, relative to the previous output
+    bool hasPts = true, fields = false;
+    int codec = AV_CODEC_ID_VC1;
+  };
+  auto lateSkip = [](const LateSkip& c, unsigned length) {
+    CAMLCodec d;
+    d.m_hints.codec = c.codec;
+    d.m_repairTimestamps = true;
+    d.m_vc1Interlace = c.fields ? 1 : 0;
+    d.m_vc1HasPts = c.hasPts;
+    d.m_vc1DtsOnly = !c.hasPts;
+    d.storage.video_rate = c.rate;
+    const double duration = static_cast<double>(c.rate) * DVD_TIME_BASE / UNIT_FREQ;
+    const auto step = static_cast<uint64_t>(duration);
+    // The chain steps over kept skips in one truncated interval.
+    const auto gap = static_cast<uint64_t>(duration * (1 + c.skips));
+    for (unsigned k = 0; k < c.skips; ++k)
+      d.m_vc1SkipSlots.push_back({(c.late + k) * step, c.late + k, false});
+    const auto base = [&](unsigned i) {
+      return i < c.late ? i * step : (c.late - 1) * step + gap + (i - c.late) * step;
+    };
+    // The later skip lies on the lagged timeline, where the chain is once corrected.
+    if (c.later)
+      d.m_vc1SkipSlots.push_back({base(c.later) - step, c.later, false});
+    const auto gap1 = static_cast<uint64_t>(duration * 2);
+    std::vector<int64_t> error;
+    double last = -1;
+    for (unsigned i = 0; i < length; ++i) {
+      const uint64_t grid = base(i) + (c.later && i >= c.later ? gap1 - step : 0);
+      uint64_t raw = grid;
+      if (i == c.late)
+        raw = static_cast<uint64_t>(std::llround((c.late - 1 - c.back) * step));
+      else if (i > c.late && i <= c.late + c.lag)
+        raw = grid - step + static_cast<uint64_t>(std::llround(c.jitter * step));
+      d.incoming.push_back({raw, i, c.fields});
+      VideoPicture picture;
+      assert(d.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+      assert(picture.pts > last);
+      last = picture.pts;
+      error.push_back(static_cast<int64_t>(picture.pts) - static_cast<int64_t>(grid));
+    }
+    assert(d.m_vc1SkipSlots.empty());
+    return std::make_pair(error, static_cast<int64_t>(step));
+  };
+  // A sustained lag: back by half a frame at the fifth match, then a frame.
+  auto corrects = [&](const LateSkip& c) {
+    const auto [error, step] = lateSkip(c, c.late + 40);
+    for (unsigned i = 0; i < error.size(); ++i) {
+      const int64_t want = i < c.late + 5 ? 0 : i == c.late + 5 ? -(step / 2) : -step;
+      assert(error[i] == want);
+    }
+  };
+  // Dev output: the rebuilt grid throughout.
+  auto unchanged = [&](const LateSkip& c) {
+    for (const auto e : lateSkip(c, c.late + 40).first)
+      assert(e == 0);
+  };
+  // back = -1 puts the late picture on the skip's own slot.
+  for (const double back : {7.0, -1.0})
+  for (const uint64_t rate : {kRate4004, uint64_t{3750}, uint64_t{3840}, uint64_t{3203}}) {
+    LateSkip c;
+    c.rate = rate;
+    c.back = back;
+    corrects(c);
+    // The lag clears after the correction: return to the grid with no
+    // backwards step and no permanent offset, as on dev.
+    std::vector<unsigned> lags;
+    for (unsigned lag = 0; lag <= 120; ++lag)
+      lags.push_back(lag);
+    for (unsigned lag : {200u, 500u, 1500u})
+      lags.push_back(lag);
+    for (const unsigned lag : lags) {
+      c.lag = lag;
+      const auto [error, step] = lateSkip(c, c.late + lag + 30);
+      for (unsigned i = c.late + 1; i < error.size(); ++i)
+        assert(error[i] <= 0 && error[i] >= -step);
+      // Five whole-frame steps back on the grid, then half a frame each way.
+      // At lag 5 the pending half takes the first picture on the grid.
+      if (lag >= 5)
+        for (unsigned i = c.late + std::max(lag, 6u) + 6; i < error.size(); ++i)
+          assert(error[i] == 0);
+      assert(error.back() == 0);
+    }
+  }
+  {
+    // Both sides of each threshold, at 25 fps where frames are whole µs.
+    LateSkip c;
+    c.rate = 3840;
+    c.back = 4.0;
+    corrects(c);
+    c.back = 3.9;
+    unchanged(c);
+    c.back = -0.8; // within a quarter frame of the skip's slot
+    corrects(c);
+    c.back = -0.7;
+    unchanged(c);
+    c.back = -1.0;
+    c.lag = 4; // on the slot, transient
+    unchanged(c);
+    c = LateSkip{};
+    c.rate = 3840;
+    c.jitter = 0.09;
+    corrects(c);
+    c.jitter = 0.11;
+    unchanged(c);
+    c = LateSkip{};
+    c.later = c.late + 20; // a real skip while the correction can revert
+    corrects(c);
+    c = LateSkip{};
+    c.lag = 4; // transient
+    unchanged(c);
+    c.lag = 5; // fires, then reverts when the grid returns
+    {
+      const auto [error, step] = lateSkip(c, c.late + 40);
+      assert(error[c.late + 5] == -(step / 2) && error.back() == 0);
+    }
+    c = LateSkip{};
+    c.late = 32; // the 32nd repaired picture, the last in the window
+    corrects(c);
+    c.late = 33;
+    unchanged(c);
+  }
+  {
+    LateSkip c;
+    c.skips = 0;
+    unchanged(c);
+    c = LateSkip{};
+    c.skips = 2;
+    unchanged(c);
+    c = LateSkip{};
+    c.hasPts = false;
+    // 4004 ticks are 41708 + 1/3 us. Count the skipped step as well.
+    const auto errors = lateSkip(c, c.late + 40).first;
+    for (unsigned i = 0; i < errors.size(); ++i) {
+      const unsigned steps = i <= 16 ? 0 : i - 16 + (i >= c.late);
+      assert(errors[i] == std::llround(steps / 3.0));
+    }
+    c.rate = 3840; // no fractional part
+    unchanged(c);
+    c = LateSkip{};
+    c.fields = true; // interlaced
+    unchanged(c);
+    c = LateSkip{};
+    c.codec = AV_CODEC_ID_WMV3;
+    unchanged(c);
+  }
+
   // Case J: a forward spike followed by one late lookup is ordinary reorder
   // noise. Catch-up here would leave a permanent three-quarter-frame offset.
   for (int id : {AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3}) {
@@ -352,6 +509,26 @@ int main() {
       assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
       near(picture.pts, expected[i]);
       near(picture.iDuration, kFrameDur);
+    }
+  }
+
+  // Fractional microseconds must not accumulate across an entire feature.
+  for (int rate : {4004, 4000, 3840, 3203}) {
+    CAMLCodec d;
+    d.m_hints.codec = AV_CODEC_ID_VC1;
+    d.m_vc1Interlace = 0;
+    d.m_repairTimestamps = d.m_vc1DtsOnly = true;
+    d.storage.video_rate = rate;
+    const double frame = static_cast<double>(rate) * DVD_TIME_BASE / static_cast<double>(UNIT_FREQ);
+    double base = 0;
+    for (unsigned i = 0; i <= 180000; ++i) {
+      d.incoming.push_back({static_cast<uint64_t>(i * frame), i, false});
+      VideoPicture p;
+      assert(d.GetPicture(p) == CDVDVideoCodec::VC_PICTURE);
+      if (i == 16)
+        base = p.pts;
+      if (i > 16)
+        assert(std::abs(p.pts - base - (i - 16) * frame) <= 0.501);
     }
   }
 

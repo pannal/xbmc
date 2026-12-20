@@ -242,6 +242,7 @@ void aml_dv_engage_deferred_disc(bool, const std::shared_ptr<const void>& sessio
 int g_modeSets = 0;
 uint64_t g_displayGeneration = 1;
 void CreateNewWindow(const RESOLUTION_INFO& res) {
+  const bool placeholder = false;
   const bool m_force_mode_switch = g_forceSwitch;
 @GATE@
   if (g_modeChanging || (m_force_mode_switch && g_fracPolicy)) ++g_modeSets;

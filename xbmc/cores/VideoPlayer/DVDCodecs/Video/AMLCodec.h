@@ -139,7 +139,10 @@ public:
   void          SetDrain(bool drain){if (drain && !m_drain) m_tp_drain_start = std::chrono::system_clock::now(); m_drain = drain;};
   void          SetStreamEOF(bool eof){m_stream_eof = eof;};
   void          SetInputEnded();
-  bool          InputEnded() const { return m_inputEnded; }
+  bool InputEnded() const
+  {
+    return m_inputEnded || m_stillFrameDrain.state == StillFrameDrain::State::FEL_WRITING;
+  }
   void          SetVideoRect(const CRect &SrcRect, const CRect &DestRect, uint64_t generation, const CAMLSession::Permit& permit);
   void          SetVideoRate(int videoRate);
   void RefreshDecoderRate(const CAMLSession::Permit& permit);
@@ -216,6 +219,7 @@ private:
   float         GetBufferLevel(int new_chunk, int &data_len, int &free_len);
   int           DequeueBuffer();
   bool DrainHevcStill(float bufferLevel);
+  bool WriteHevcEnd(bool fel);
   void ClearVc1SkipSlots();
   void NoteVc1Input(int picture, double dts, double pts);
   unsigned int  GetDecoderVideoRate();
@@ -249,6 +253,7 @@ private:
     {
       IDLE,
       WRITING,
+      FEL_WRITING,
       WAITING,
       DONE
     };
@@ -292,8 +297,15 @@ private:
   // Consecutive timeline-rebuild steps outside the true-reorder band; a run
   // long enough means the timeline really moved and the chain re-anchors.
   size_t m_repairExcursionRun = 0;
-  // Pictures since the repaired VC-1 chain started (capped), see GetPicture.
+  // Pictures since the repaired VC-1 chain started or was reset (capped), see
+  // GetPicture.
   uint32_t m_repairStartPictures = 0;
+  // Progressive VC-1 skip lag check, see GetPicture: confirmations left,
+  // whether a correction can still be reverted, and the pending half frame
+  // (-1 back, +1 forward).
+  uint32_t m_vc1SkipConfirm = 0;
+  bool m_vc1SkipRevert = false;
+  int8_t m_vc1SkipHalf = 0;
   // Consecutive startup pictures confirming a sustained forward shift before
   // re-basing the repaired chain, and the previous candidate's raw decoder PTS.
   uint32_t m_repairStartAnchorRun = 0;
@@ -338,9 +350,13 @@ private:
     uint64_t pts;
     uint64_t index; // input packet ordinal
     bool reordered;
+    uint64_t inputTime;
   };
   std::mutex m_vc1SkipMutex;
   std::deque<Vc1SkipSlot> m_vc1SkipSlots;
+  unsigned m_vc1DtsOutputs = 0;
+  double m_vc1DtsRemainder = 0.0;
+  uint64_t m_vc1PendingAnchor = UINT64_MAX;
   uint64_t m_vc1InputIndex = 0;
   uint64_t m_vc1LastReorderIndex = UINT64_MAX;
   // INTERLACE from the Advanced Profile sequence header: -1 unknown (no skip
