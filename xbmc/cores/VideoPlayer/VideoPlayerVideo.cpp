@@ -1565,12 +1565,17 @@ OVERLAY::CRenderer::OverlayBatch CVideoPlayerVideo::ProcessOverlays(const VideoP
       }
     }
 
+    const auto& menuStill = m_pOverlayContainer->GetMenuStill();
     for (auto it = overlays.begin(); it != overlays.end(); ++it)
     {
+      if (menuStill && (*it)->IsDiscMenuOverlay())
+        continue;
       double pts2 = (*it)->bForced ? pts : subsPts;
       const int depth = (*it)->IsDiscMenuOverlay() ? 0 : pSource->m_3dSubtitleDepth;
       batch.emplace_back(pts2, *it, depth);
     }
+    if (menuStill)
+      batch.emplace_back(pts, menuStill);
   }
   return batch;
 }

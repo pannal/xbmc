@@ -22,6 +22,7 @@
 #include "ServiceBroker.h"
 #include "application/Application.h"
 #include "cores/DataCacheCore.h"
+#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayMenuStill.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -516,6 +517,26 @@ bool CRenderManager::IsPresenting()
     return false;
 }
 
+// Resolve only the interactive plane, once for both PQ and regular GUI passes.
+// The queued batch, picture timestamps and video presentation stay untouched.
+static OVERLAY::CRenderer::OverlayBatch SelectMenuStill(OVERLAY::CRenderer::OverlayBatch batch)
+{
+  if (batch.empty() || !batch.back().overlay_dvd ||
+      !batch.back().overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_MENU_STILL))
+    return batch;
+
+  const auto group = static_cast<const CDVDOverlayMenuStill&>(*batch.back().overlay_dvd).Snapshot();
+  const double pts = batch.back().pts;
+  batch.pop_back();
+  if (group)
+  {
+    for (const auto& image : group->m_overlays)
+      if (image->IsDiscMenuOverlay())
+        batch.emplace_back(pts, image);
+  }
+  return batch;
+}
+
 void CRenderManager::FrameMove()
 {
   // Also expires attempts which never reached Render (inactive GUI, skipped
@@ -575,7 +596,7 @@ void CRenderManager::FrameMove()
         SPresent info{observed.pts, content->field, static_cast<EPRESENTMETHOD>(content->method),
                       content->liveL5};
         m_frameSelection = std::make_shared<const FrameSelection>(FrameSelection{
-            -1, -1, info, content->overlays});
+            -1, -1, info, SelectMenuStill(content->overlays)});
         m_presentstarted = true;
         m_presentpts = submittedPts;
         m_presentTimer.Set(1000ms);
@@ -667,7 +688,7 @@ void CRenderManager::SelectFrame()
   // the next queue pass. Before that, source 0 is only the startup placeholder.
   m_frameSelection = std::make_shared<const FrameSelection>(FrameSelection{
       m_presentsource, m_presentsourcePast, m_Queue[m_presentsource],
-      m_overlays.GetOverlays(m_presentsource)});
+      SelectMenuStill(m_overlays.GetOverlays(m_presentsource))});
 }
 
 void CRenderManager::ClearFrameSelection()

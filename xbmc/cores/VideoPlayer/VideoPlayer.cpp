@@ -1165,6 +1165,7 @@ bool CVideoPlayer::OpenInputStream()
   m_bdAudioReuse = false;
   m_bdVideoReuse = false;
   m_bdTimedStill = false;
+  m_overlayContainer.SetMenuStill(false);
   UpdateMenuDomainQueueDepth(false);
 
   m_subtitleSeekRecallFromFile = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
@@ -2289,6 +2290,8 @@ void CVideoPlayer::Process()
 #if defined(HAVE_LIBBLURAY)
         if (auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream))
         {
+          // A title change can reopen the demuxer without a matching STILL 0.
+          m_overlayContainer.SetMenuStill(false);
           videoKeepAlive = bluray->ConsumeVideoCompatBoundary();
           naturalChain = bluray->ConsumeNaturalChainBoundary();
         }
@@ -2329,6 +2332,9 @@ void CVideoPlayer::Process()
         {
           CLog::Log(LOGDEBUG, "Blu-ray: draining {} video packets into an infinite menu still",
                     m_CurrentVideo.packets);
+          // The Java menu stays interactive while the decoder drains. Attach
+          // its live graphics only to pictures from this terminal still.
+          m_overlayContainer.SetMenuStill(true);
           m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::VIDEO_DRAIN, true), 0);
         }
 #endif
@@ -7020,6 +7026,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
       // Interactive menu visible?
       if (*static_cast<uint32_t*>(pData) == false)
       {
+        m_overlayContainer.SetMenuStill(false);
         m_dvd.state = DVDSTATE_NORMAL;
         m_bdTimedStill = false;
         m_dvd.iDVDStillTime = 0ms;
@@ -7029,6 +7036,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
       break;
     case BD_EVENT_PLAYLIST_STOP:
     {
+      m_overlayContainer.SetMenuStill(false);
       m_dvd.state = DVDSTATE_NORMAL;
       m_bdTimedStill = false;
       m_dvd.iDVDStillTime = 0ms;
@@ -7100,6 +7108,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
       }
       else if (!on && m_dvd.state == DVDSTATE_STILL)
       {
+        m_overlayContainer.SetMenuStill(false);
         m_dvd.state = DVDSTATE_NORMAL;
         m_bdTimedStill = false;
         m_dvd.iDVDStillStartTime = {};
@@ -7110,6 +7119,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
     break;
     case BD_EVENT_MENU_ERROR:
     {
+      m_overlayContainer.SetMenuStill(false);
       m_dvd.state = DVDSTATE_NORMAL;
       m_bdTimedStill = false;
       CLog::Log(LOGDEBUG, "CVideoPlayer::OnDiscNavResult - libbluray menu not supported (DVDSTATE_NORMAL)");
@@ -7118,6 +7128,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
     break;
     case BD_EVENT_ENC_ERROR:
     {
+      m_overlayContainer.SetMenuStill(false);
       m_dvd.state = DVDSTATE_NORMAL;
       m_bdTimedStill = false;
       CLog::Log(LOGDEBUG, "CVideoPlayer::OnDiscNavResult - libbluray the disc/file is encrypted and can't be played (DVDSTATE_NORMAL)");

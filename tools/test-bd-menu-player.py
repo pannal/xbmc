@@ -59,7 +59,11 @@ def main():
     methods += ('\nstruct MenuDelivery {\n  double m_offset_pts=0; OverlayContainer m_overlayContainer;\n'
                 '  void OnDiscNavResult(void* pData, int iMessage) { switch (iMessage) {\n' + overlay + '\n  default: break; } }\n};\n')
     container = (ROOT / 'xbmc/cores/VideoPlayer/DVDOverlayContainer.cpp').read_text()
-    for name in ('bool CDVDOverlayContainer::IsDiscMenuDue(',
+    renderer = (ROOT / 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp').read_text()
+    methods += '\n' + function(renderer, 'static OVERLAY::CRenderer::OverlayBatch SelectMenuStill(')
+    for name in ('void CDVDOverlayContainer::SetMenuStill(',
+                 'void CDVDOverlayContainer::UpdateMenuStill(',
+                 'bool CDVDOverlayContainer::IsDiscMenuDue(',
                  'std::shared_ptr<CDVDOverlay> CDVDOverlayContainer::GetDueDiscMenu(',
                  'void CDVDOverlayContainer::ProcessAndAddOverlayIfValid(',
                  'size_t CDVDOverlayContainer::GetSize(',
@@ -85,7 +89,7 @@ def main():
 
 PRELUDE = r'''
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
-#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
+#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayMenuStill.h"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -212,7 +216,28 @@ struct RenderManager {
   int queued=0;
   void GetStats(int&,double&,int& value,int&) {value=queued;}
 };
+using CCriticalSection=std::recursive_mutex;
+struct CDVDOverlayLibass : CDVDOverlay {
+  CDVDOverlayLibass():CDVDOverlay(DVDOVERLAY_TYPE_SSA){}
+  bool active=true; CDVDOverlayLibass* GetLibassHandler() {return this;}
+  bool EventActive(double) const {return active;}
+};
+struct OverlayContainer : CCriticalSection {
+  std::shared_ptr<CDVDOverlayMenuStill> m_menuStill;
+  void SetMenuStill(bool);
+  void UpdateMenuStill(const std::shared_ptr<CDVDOverlay>&);
+  const auto& GetMenuStill() const {return m_menuStill;}
+  VecOverlays items; VecOverlays& m_overlays=items;
+  void CleanUp(double) {}
+  VecOverlays* GetOverlays() {return &items;}
+  void ProcessAndAddOverlayIfValid(const std::shared_ptr<CDVDOverlay>& pOverlay);
+  std::shared_ptr<CDVDOverlay> GetDueDiscMenu(double pts);
+  static bool IsDiscMenuDue(const CDVDOverlay& overlay, double pts);
+  size_t GetSize();
+  double GetNewestDiscMenuStart();
+};
 struct CVideoPlayer {
+  OverlayContainer m_overlayContainer;
   bool m_bdAudioReuse=false,m_bdVideoReuse=false,m_bAbortRequest=false,m_HasVideo=true;
   int m_playSpeed=DVD_PLAYSPEED_NORMAL;
   CCurrentStream m_CurrentVideo, m_CurrentAudio;
@@ -253,22 +278,6 @@ struct CVideoPlayer {
   bool HoldBoundaryForVideoStart();
   void HandleStill(int,int*);
   void Retry();
-};
-using CCriticalSection=std::recursive_mutex;
-struct CDVDOverlayLibass : CDVDOverlay {
-  CDVDOverlayLibass():CDVDOverlay(DVDOVERLAY_TYPE_SSA){}
-  bool active=true; CDVDOverlayLibass* GetLibassHandler() {return this;}
-  bool EventActive(double) const {return active;}
-};
-struct OverlayContainer : CCriticalSection {
-  VecOverlays items; VecOverlays& m_overlays=items;
-  void CleanUp(double) {}
-  VecOverlays* GetOverlays() {return &items;}
-  void ProcessAndAddOverlayIfValid(const std::shared_ptr<CDVDOverlay>& pOverlay);
-  std::shared_ptr<CDVDOverlay> GetDueDiscMenu(double pts);
-  static bool IsDiscMenuDue(const CDVDOverlay& overlay, double pts);
-  size_t GetSize();
-  double GetNewestDiscMenuStart();
 };
 constexpr int BD_EVENT_MENU_OVERLAY=-1, BD_EVENT_MENU_OVERLAY_REPOST=-2;
 struct VideoPicture {int m_3dSubtitleDepth=7;};
@@ -562,9 +571,13 @@ int main() {
     disc->terminal=true;p.Retry();assert(!p.video.drainMessages);
     p.m_CurrentVideo.hint.codec=AV_CODEC_ID_HEVC;
     p.info.hardware=false;disc->terminal=true;p.Retry();assert(!p.video.drainMessages);
+    assert(!p.m_overlayContainer.GetMenuStill());
     p.info.hardware=true;
     disc->terminal=true;p.Retry();p.Retry();
     assert(p.video.drainMessages==1&&p.video.drainEndsInput&&!p.audio.drainMessages);
+    assert(p.m_overlayContainer.GetMenuStill());
+    p.m_dvd.state=DVDSTATE_STILL;int off=0;p.HandleStill(BD_EVENT_STILL,&off);
+    assert(!p.m_overlayContainer.GetMenuStill());
   }
   // A timed still after a generic still initializes once; duplicates cannot extend it.
   { CVideoPlayer p;int on=1,seconds=3,off=0;p.HandleStill(BD_EVENT_STILL,&on);
@@ -600,6 +613,49 @@ int main() {
     auto page=[](double start){auto g=std::make_shared<CDVDOverlayGroup>();g->bForced=true;g->SetDiscMenuOverlay(true);
       g->iPTSStartTime=start;auto i=std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);i->SetDiscMenuOverlay(true);
       g->m_overlays={i};return std::make_pair(std::shared_ptr<CDVDOverlay>(g),i);};
+    // Re-select the very same queued batch without publishing another picture.
+    { CVideoPlayerVideo live;
+      const auto intro=live.ProcessOverlays(&picture,10);
+      live.container.SetMenuStill(true);
+      const auto blank=live.ProcessOverlays(&picture,11);
+      assert(SelectMenuStill(blank).empty());
+      auto [left,li]=page(DVD_NOPTS_VALUE);
+      live.container.ProcessAndAddOverlayIfValid(left);
+      assert(SelectMenuStill(intro).empty());
+      const auto drawn=SelectMenuStill(blank);
+      assert(drawn.size()==1 && drawn[0].overlay_dvd==li->GetPublishedRenderContent());
+      // A PG image is picture-timed even when packaged alongside the highlight.
+      auto pg=std::make_shared<CDVDOverlay>(DVDOVERLAY_TYPE_IMAGE);
+      auto [right,ri]=page(DVD_NOPTS_VALUE);
+      std::static_pointer_cast<CDVDOverlayGroup>(right)->m_overlays.push_back(pg);
+      live.container.ProcessAndAddOverlayIfValid(right);
+      const auto moved=SelectMenuStill(blank);
+      assert(moved.size()==1 && moved[0].overlay_dvd==ri->GetPublishedRenderContent());
+      assert(moved[0].pts==11 && moved[0].subtitleDepth==0);
+      assert(drawn[0].overlay_dvd==li->GetPublishedRenderContent());
+      const auto held=live.ProcessOverlays(&picture,12);
+      const auto current=SelectMenuStill(held);
+      assert(current.size()==2 && current[0].overlay_dvd==pg->GetPublishedRenderContent());
+      auto [clear,unused]=page(DVD_NOPTS_VALUE);
+      std::static_pointer_cast<CDVDOverlayGroup>(clear)->m_overlays.clear();
+      live.container.ProcessAndAddOverlayIfValid(clear);
+      assert(SelectMenuStill(blank).empty());
+      assert(SelectMenuStill(held).size()==1 && SelectMenuStill(held)[0].overlay_dvd==current[0].overlay_dvd);
+      live.container.SetMenuStill(false);
+      live.container.ProcessAndAddOverlayIfValid(left);
+      assert(SelectMenuStill(blank).empty()); // old playlist stays closed
+      live.container.SetMenuStill(true);
+      const auto retained=live.ProcessOverlays(&picture,20);
+      assert(SelectMenuStill(retained)[0].overlay_dvd==li->GetPublishedRenderContent());
+      auto [timed,ti]=page(40);
+      live.container.ProcessAndAddOverlayIfValid(timed);
+      assert(!live.container.GetMenuStill());
+      live.container.SetMenuStill(true);
+      assert(!live.container.GetMenuStill()); // a page is still pending
+      assert(SelectMenuStill(live.ProcessOverlays(&picture,39))[0].overlay_dvd==li->GetPublishedRenderContent());
+      assert(SelectMenuStill(live.ProcessOverlays(&picture,40))[0].overlay_dvd==ti->GetPublishedRenderContent());
+      assert(SelectMenuStill(retained)[0].overlay_dvd==li->GetPublishedRenderContent());
+    }
     auto shown=[&](double pts){auto b=v.ProcessOverlays(&picture,pts);assert(b.size()<=1);
       return b.empty()?std::shared_ptr<const CDVDOverlay>():b[0].overlay_dvd;};
     auto [first,firstImage]=page(DVD_SEC_TO_TIME(600.0));

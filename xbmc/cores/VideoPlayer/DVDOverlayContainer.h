@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DVDCodecs/Overlay/DVDOverlay.h"
+#include "DVDCodecs/Overlay/DVDOverlayMenuStill.h"
 #include "threads/CriticalSection.h"
 
 #include <memory>
@@ -59,6 +60,9 @@ public:
   static bool IsDiscMenuDue(const CDVDOverlay& overlay, double pts);
   //! Start of the newest disc menu composition: DVD_NOPTS_VALUE once shown or when none.
   double GetNewestDiscMenuStart();
+  void SetMenuStill(bool active);
+  // Caller holds the container lock while selecting a picture's overlays.
+  const std::shared_ptr<CDVDOverlayMenuStill>& GetMenuStill() const { return m_menuStill; }
   size_t GetSize();
 
   void UpdateOverlayInfo(const std::shared_ptr<CDVDInputStreamNavigator>& pStream,
@@ -66,7 +70,9 @@ public:
                          int iAction);
 
 private:
+  void UpdateMenuStill(const std::shared_ptr<CDVDOverlay>& overlay);
   VecOverlays::iterator Remove(VecOverlays::iterator itOverlay); // removes a specific overlay
 
   VecOverlays m_overlays;
+  std::shared_ptr<CDVDOverlayMenuStill> m_menuStill;
 };
