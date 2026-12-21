@@ -2374,13 +2374,22 @@ bool CAMLCodec::OpenDecoderInternal()
   // doubling the already-rounded field rate.  Gate on hints.interlaced to
   // avoid halving genuine progressive content (720p50, 1080p50, etc.).
   const bool isVc1Codec = (hints.codec == AV_CODEC_ID_VC1 || hints.codec == AV_CODEC_ID_WMV3);
+  bool rateHalved = false;
   if ((hints.interlaced ||
        (isVc1Codec && (hints.codecOptions & CODEC_INTERLACED) == CODEC_INTERLACED)) &&
       am_private->video_rate <= 1920)
   {
     CLog::Log(LOGDEBUG, "CAMLCodec::OpenDecoder video_rate exception");
     am_private->video_rate = VideoRateFromHints(hints.fpsrate, hints.fpsscale, 2);
+    rateHalved = true;
   }
+  // Keep the exact rational frame duration for VC-1/WMV3 timestamp repair.
+  // video_rate quantises 30000/1001 to 3203 ticks at 96 kHz (33,364.58 us
+  // instead of 33,366.67 us), which drifts ~3.75 ms/min on 29.97 fps streams.
+  m_repairFrameDuration = 0.0;
+  if (isVc1Codec && hints.fpsrate > 0 && hints.fpsscale > 0)
+    m_repairFrameDuration = (rateHalved ? 2.0 : 1.0) * static_cast<double>(hints.fpsscale) *
+                            DVD_TIME_BASE / static_cast<double>(hints.fpsrate);
 
   // SD H.264 in mp4/avi containers can report wrong fps due to unreliable
   // container-level timing metadata (60fps or 30fps instead of 23.976fps).
@@ -4043,14 +4052,18 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       constexpr uint32_t DTS_ALIGN_WINDOW = 16;
       // Adding a fractional microsecond step to an integer PTS used to
       // truncate it on every picture. Carry only consecutive rebuilt steps.
+      const double repair_duration =
+          (m_repairFrameDuration > 0.0 &&
+           std::abs(m_repairFrameDuration - rate_duration) <= 0.01 * rate_duration)
+              ? m_repairFrameDuration
+              : rate_duration;
       const double fraction = m_vc1DtsRemainder;
       m_vc1DtsRemainder = 0.0;
       const auto advance = [&](uint32_t frames) -> uint64_t
       {
-        const double delta = rate_duration * frames;
-        if (m_hints.codec != AV_CODEC_ID_VC1 || !m_vc1DtsOnly || m_vc1HasPts ||
-            m_vc1Interlace != 0 || interlaced || m_vc1DtsAlignFrames <= DTS_ALIGN_WINDOW)
-          return m_last_pts + delta;
+        const double delta = repair_duration * frames;
+        if (interlaced || m_vc1DtsAlignFrames <= DTS_ALIGN_WINDOW)
+          return m_last_pts + static_cast<uint64_t>(delta);
         const double whole = std::round(delta + fraction);
         m_vc1DtsRemainder = (delta + fraction) - whole;
         return m_last_pts + static_cast<uint64_t>(whole);
@@ -4448,7 +4461,11 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         // no skip to explain them, the decoder is back on the old grid, so
         // move forward again the same way. Output stays monotonic either way.
         const auto rebuilt = [&](uint32_t frames)
-        { return m_cur_pts == m_last_pts + static_cast<uint64_t>(rate_duration * frames); };
+        {
+          return m_cur_pts > m_last_pts &&
+                 std::abs(static_cast<double>(m_cur_pts - m_last_pts) - repair_duration * frames) <=
+                     1.0;
+        };
         const bool checkSkip = m_speed == DVD_PLAYSPEED_NORMAL && !startReanchor &&
                                !enterCatchup && step_frames > -REANCHOR_FRAMES &&
                                step_frames < REANCHOR_FRAMES;
@@ -4529,7 +4546,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
         }
       }
       }
-      videoPicture.iDuration = rate_duration;
+      videoPicture.iDuration = repair_duration;
     }
     else if (pts_reversal)
     {

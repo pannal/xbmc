@@ -355,6 +355,7 @@ private:
   std::mutex m_vc1SkipMutex;
   std::deque<Vc1SkipSlot> m_vc1SkipSlots;
   unsigned m_vc1DtsOutputs = 0;
+  double m_repairFrameDuration = 0.0;
   double m_vc1DtsRemainder = 0.0;
   uint64_t m_vc1PendingAnchor = UINT64_MAX;
   uint64_t m_vc1InputIndex = 0;
