@@ -111,6 +111,15 @@ public:
   void TakeHeader() { m_headerPending = false; }
 
   /*!
+   * \brief Send \ref Header again: a new bridge, a restarted helper's, is
+   * waiting for one, and the stream has not changed shape to arm it.
+   *
+   * Nothing to send before the first conversion has built a header, which arms
+   * it itself.
+   */
+  void ResendHeader() { m_headerPending = !m_header.empty(); }
+
+  /*!
    * \brief The channel labels inside \ref Header, for describing the stream.
    *
    * Kept rather than parsed back out of the header, so the bytes the renderer

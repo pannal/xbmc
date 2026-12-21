@@ -4138,6 +4138,26 @@
           </dependencies>
           <control type="button" format="action" />
         </setting>
+        <setting id="audiooutput.omniphonyroomlevel" type="number" label="39337" help="39338">
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <minimum>-30</minimum>
+            <step>1</step>
+            <maximum>6</maximum>
+          </constraints>
+          <dependencies>
+            <dependency type="visible">
+              <and>
+                <condition on="setting" setting="audiooutput.omniphony" operator="is">true</condition>
+                <condition on="setting" setting="audiooutput.omniphonyhrtfmode" operator="is">2</condition>
+              </and>
+            </dependency>
+          </dependencies>
+          <control type="slider" format="number">
+            <format>{:.0f} dB</format>
+          </control>
+        </setting>
         <setting id="audiooutput.omniphonyroom" type="integer" label="39312" help="39313">
           <level>1</level>
           <default>2</default>
@@ -4205,11 +4225,11 @@
         </setting>
         <setting id="audiooutput.omniphonylfe" type="number" label="39341" help="39342">
           <level>2</level>
-          <default>0</default>
+          <default>10</default>
           <constraints>
-            <minimum>0</minimum>
+            <minimum>-20</minimum>
             <step>0.5</step>
-            <maximum>10</maximum>
+            <maximum>15</maximum>
           </constraints>
           <dependencies>
             <dependency type="enable" setting="audiooutput.omniphony" operator="is">true</dependency>
