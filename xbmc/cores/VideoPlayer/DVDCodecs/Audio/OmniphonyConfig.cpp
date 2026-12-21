@@ -757,7 +757,8 @@ void Merge(Node& base, const Node& over)
 }
 
 const char* const HOST_OWNED =
-    "is Kodi's (the decoder, the input or output, or OSC), not a rendering control";
+    "is Kodi's (the decoder, the input or output, OSC or remote control), not a rendering "
+    "control";
 
 //! Why Kodi keeps a render key, or nullptr for one the listener may set.
 const char* HostOwned(const std::string& key)
@@ -776,9 +777,12 @@ const char* HostOwned(const std::string& key)
                                       "bridge_paths",
                                       "osc",
                                       "osc_metering",
+                                      "osc_bind",
                                       "osc_rx_port",
                                       "osc_host",
                                       "osc_port",
+                                      "remote_control_port",
+                                      "remote_control_bind",
                                       "meter_rate",
                                       "diag_rate",
                                       "enable_adaptive_resampling"};
@@ -844,8 +848,9 @@ std::string Refusal(Node& over, const std::string& dir, OmniphonyListenerConfig&
   if (ScalarValue(bin->Find("brir_head_tracking")) == "true")
     return "render.binaural.brir_head_tracking: Kodi has no head tracker, and every "
            "orientation of a room would be kept in memory";
-  if (bin->Find("hrtf_grid_cache"))
-    return "render.binaural.hrtf_grid_cache: where the HRIR grid is kept is Kodi's";
+  for (const char* key : {"hrtf_grid_cache", "kemar_grid_cache"})
+    if (bin->Find(key))
+      return std::string("render.binaural.") + key + ": where the HRIR grid is kept is Kodi's";
 
   for (const char* key : {"hrtf_sofa_path", "brir_sofa_path"})
   {
@@ -930,6 +935,10 @@ OmniphonyListenerConfig OmniphonyMergeListenerConfig(const std::string& base,
   // or a room of their own; "brir" alone keeps the settings' room.
   const Node* overSource = overBin ? overBin->Find("hrir_source") : nullptr;
   result.ownResponse = (overSource && ScalarValue(overSource) != "brir") || !result.room.empty();
+  // Kodi's room echo level is for the settings' room: a room of the
+  // listener's own plays at the engine's level unless config.yaml sets one.
+  if (!result.room.empty() && bin && !(overBin && overBin->Find("brir_room_level_db")))
+    bin->Erase("brir_room_level_db");
 
   result.status = Status::Applied;
   result.yaml = "# Written by Kodi: render.yaml with config.yaml over it.\n"
