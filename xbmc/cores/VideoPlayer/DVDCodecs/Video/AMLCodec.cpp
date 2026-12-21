@@ -1398,6 +1398,207 @@ static Vc1Picture vc1_picture_type(const uint8_t* data, size_t size, int interla
   return payload <= 2 ? Vc1Picture::SKIPPED : Vc1Picture::UNKNOWN;
 }
 
+namespace
+{
+// Reads header fields from an EBDU, dropping emulation prevention bytes.
+class CVc1BitReader
+{
+public:
+  CVc1BitReader(const uint8_t* data, size_t size) : m_data(data), m_size(size) {}
+
+  unsigned int Read(unsigned int bits)
+  {
+    unsigned int value = 0;
+    while (bits-- > 0)
+    {
+      if (m_bit == 0 && m_zeros >= 2 && m_pos < m_size && m_data[m_pos] == 3)
+      {
+        m_pos++;
+        m_zeros = 0;
+      }
+      if (m_pos >= m_size)
+      {
+        m_ok = false;
+        return 0;
+      }
+      value = value << 1 | ((m_data[m_pos] >> (7 - m_bit)) & 1);
+      if (++m_bit == 8)
+      {
+        m_zeros = m_data[m_pos] == 0 ? m_zeros + 1 : 0;
+        m_bit = 0;
+        m_pos++;
+      }
+    }
+    return value;
+  }
+  bool Ok() const { return m_ok; }
+
+private:
+  const uint8_t* m_data;
+  size_t m_size;
+  size_t m_pos = 0;
+  unsigned int m_bit = 0;
+  unsigned int m_zeros = 0;
+  bool m_ok = true;
+};
+} // namespace
+
+// SMPTE 421M 6.1. `headers` is left without a usable sequence for anything but
+// progressive 4:2:0 Advanced Profile.
+static void vc1_read_sequence(const uint8_t* data, size_t size, AMLVc1Headers& headers)
+{
+  headers = {};
+  CVc1BitReader bits(data, size);
+  const bool advanced = bits.Read(2) == 3;
+  bits.Read(3); // LEVEL
+  const bool yuv420 = bits.Read(2) == 1;
+  bits.Read(3 + 5); // FRMRTQ_POSTPROC, BITRTQ_POSTPROC
+  headers.postproc = bits.Read(1);
+  bits.Read(12); // MAX_CODED_WIDTH
+  headers.sequenceRows = (bits.Read(12) * 2 + 2 + 15) / 16;
+  headers.pulldown = bits.Read(1);
+  const bool interlace = bits.Read(1);
+  headers.tfcntr = bits.Read(1);
+  headers.finterp = bits.Read(1);
+  bits.Read(1 + 1); // RESERVED, PSF
+  if (bits.Read(1)) // DISPLAY_EXT
+  {
+    bits.Read(14 + 14);
+    if (bits.Read(1) && bits.Read(4) == 15) // ASPECT_RATIO
+      bits.Read(8 + 8);
+    if (bits.Read(1)) // FRAMERATE
+      bits.Read(bits.Read(1) ? 16 : 8 + 4);
+    if (bits.Read(1)) // COLOR_FORMAT
+      bits.Read(8 + 8 + 8);
+  }
+  if (bits.Read(1)) // HRD_PARAM
+    headers.hrdBuckets = static_cast<uint8_t>(bits.Read(5));
+  headers.sequence = bits.Ok() && advanced && yuv420 && !interlace;
+}
+
+// SMPTE 421M 6.2.
+static void vc1_read_entry_point(const uint8_t* data, size_t size, AMLVc1Headers& headers)
+{
+  CVc1BitReader bits(data, size);
+  bits.Read(1 + 1); // BROKEN_LINK, CLOSED_ENTRY
+  headers.panscan = bits.Read(1);
+  bits.Read(1 + 1 + 1); // REFDIST_FLAG, LOOPFILTER, FASTUVMC
+  headers.extendedMv = bits.Read(1);
+  headers.dquant = static_cast<uint8_t>(bits.Read(2));
+  headers.vstransform = bits.Read(1);
+  bits.Read(1); // OVERLAP
+  headers.quantizer = static_cast<uint8_t>(bits.Read(2));
+  for (unsigned int i = 0; i < headers.hrdBuckets; i++)
+    bits.Read(8); // HRD_FULL
+  headers.rows = headers.sequenceRows;
+  if (bits.Read(1)) // CODED_SIZE
+  {
+    bits.Read(12);
+    headers.rows = (bits.Read(12) * 2 + 2 + 15) / 16;
+  }
+  headers.entry = headers.sequence && bits.Ok() && headers.dquant != 3;
+}
+
+// Follow the sequence and entry-point headers in front of a packet's picture.
+static void vc1_track_headers(const uint8_t* data, size_t size, AMLVc1Headers& headers)
+{
+  // Bounds the scan of extradata and headers; a picture ends it at once.
+  constexpr size_t HEADER_LIMIT = 1024;
+  const size_t end = std::min(size, HEADER_LIMIT);
+  for (size_t i = 0; data && i + 4 <= end; i++)
+  {
+    if (data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 1)
+      continue;
+    const uint8_t suffix = data[i + 3];
+    if (suffix == 0x0D)
+      return;
+    if (suffix == 0x0F)
+      vc1_read_sequence(data + i + 4, size - i - 4, headers);
+    else if (suffix == 0x0E)
+      vc1_read_entry_point(data + i + 4, size - i - 4, headers);
+    i += 3;
+  }
+}
+
+// The P picture that decodes to the same thing as a skipped one: every
+// macroblock skipped, so each is copied from the reference with no motion.
+// `skip` starts at the skipped picture's PTYPE. Empty if it cannot be written.
+static std::vector<uint8_t> vc1_copy_picture(const AMLVc1Headers& headers,
+                                             const uint8_t* skip,
+                                             size_t size)
+{
+  // Pan-scan windows would have to be carried over too. Leave those alone.
+  if (!headers.sequence || !headers.entry || headers.panscan || headers.rows == 0)
+    return {};
+
+  CVc1BitReader source(skip, size);
+  source.Read(4); // PTYPE 1111
+  const unsigned int tfcntr = headers.tfcntr ? source.Read(8) : 0;
+  const unsigned int rptfrm = headers.pulldown ? source.Read(2) : 0;
+  if (!source.Ok())
+    return {};
+
+  std::vector<uint8_t> out;
+  uint8_t byte = 0;
+  unsigned int used = 0;
+  unsigned int zeros = 0;
+  const auto put = [&](unsigned int value, unsigned int bits)
+  {
+    while (bits-- > 0)
+    {
+      byte = static_cast<uint8_t>(byte << 1 | ((value >> bits) & 1));
+      if (++used < 8)
+        continue;
+      if (zeros >= 2 && byte <= 3) // emulation prevention
+      {
+        out.push_back(3);
+        zeros = 0;
+      }
+      out.push_back(byte);
+      zeros = byte == 0 ? zeros + 1 : 0;
+      byte = 0;
+      used = 0;
+    }
+  };
+
+  // SMPTE 421M 7.1.1, progressive P picture.
+  put(0, 1); // PTYPE P
+  if (headers.tfcntr)
+    put(tfcntr, 8);
+  if (headers.pulldown)
+    put(rptfrm, 2);
+  put(0, 1); // RNDCTRL
+  if (headers.finterp)
+    put(0, 1); // INTERPFRM
+  put(5, 5); // PQINDEX
+  put(0, 1); // HALFQP, present up to PQINDEX 8
+  if (headers.quantizer == 1)
+    put(1, 1); // PQUANTIZER
+  if (headers.postproc)
+    put(0, 2); // POSTPROC
+  if (headers.extendedMv)
+    put(0, 1); // MVRANGE default
+  put(1, 1); // MVMODE 1-MV
+  put(1, 1); // SKIPMB: INVERT, row-skip coding and every row empty, so all set
+  put(2, 3);
+  for (unsigned int row = 0; row < headers.rows; row++)
+    put(0, 1);
+  put(0, 2); // MVTAB
+  put(0, 2); // CBPTAB
+  if (headers.dquant == 2)
+    put(0, 3); // PQDIFF
+  else if (headers.dquant == 1)
+    put(0, 1); // DQUANTFRM
+  if (headers.vstransform)
+    put(4, 3); // TTMBF, TTFRM 8x8
+  put(0, 1); // TRANSACFRM
+  put(0, 1); // TRANSDCTAB
+  put(1, 1); // trailing bits
+  while (used != 0)
+    put(0, 1);
+  return out;
+}
+
 static int wvc1_write_header(am_private_t *para, am_packet_t *pkt)
 {
     CLog::Log(LOGDEBUG, "wvc1_write_header");
@@ -2531,6 +2732,7 @@ bool CAMLCodec::OpenDecoderInternal()
                                                 hints.extradata.GetSize())
                        : -1;
   ClearVc1SkipSlots();
+  RestartVc1Headers(hints);
   m_vc1HasPts = false;
   m_vc1DtsOnly = false;
   m_vc1DtsShifted = 0;
@@ -3109,6 +3311,7 @@ void CAMLCodec::ResetInternal()
   m_vc1DtsVerifyFrames = 0;
   m_vc1DtsRecoveryRemaining = 0;
   ClearVc1SkipSlots();
+  RestartVc1Headers(m_hints);
   m_outPtsRingPos = 0;
   m_outPtsRingCount = 0;
   m_state = 0;
@@ -3168,9 +3371,19 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts,
   // never counted twice.
   if (m_repairTimestamps && m_vc1Interlace < 0)
     m_vc1Interlace = vc1_sequence_interlace(pData, iSize, 64);
-  const Vc1Picture vc1Picture = m_repairTimestamps
-                                    ? vc1_picture_type(pData, iSize, m_vc1Interlace)
-                                    : Vc1Picture::UNKNOWN;
+  Vc1Picture vc1Picture = m_repairTimestamps
+                              ? vc1_picture_type(pData, iSize, m_vc1Interlace)
+                              : Vc1Picture::UNKNOWN;
+  if (m_repairTimestamps && m_hints.codec == AV_CODEC_ID_VC1)
+    vc1_track_headers(pData, iSize, m_vc1Headers);
+  // From here on a replaced skip is an ordinary P picture: the decoder outputs
+  // it, so it keeps its timestamp and leaves no gap to step over.
+  if (vc1Picture == Vc1Picture::SKIPPED && ReplaceVc1Skip(pData, iSize))
+  {
+    pData = m_vc1CopyPicture.data();
+    iSize = m_vc1CopyPicture.size();
+    vc1Picture = Vc1Picture::P;
+  }
   int data_len, free_len;
   int chunk_size = calc_chunk_size(iSize);
   float new_buffer_level = GetBufferLevel(chunk_size, data_len, free_len);
@@ -3637,12 +3850,50 @@ void CAMLCodec::RestoreVc1ForceFrameint() noexcept
   }
 }
 
+// The decoder starts from the extradata and drops everything up to the first I
+// picture. Do the same here.
+void CAMLCodec::RestartVc1Headers(const CDVDStreamInfo& hints)
+{
+  m_vc1HaveReference = false;
+  m_vc1Headers = {};
+  if (m_repairTimestamps && hints.codec == AV_CODEC_ID_VC1)
+    vc1_track_headers(hints.extradata.GetData(), hints.extradata.GetSize(), m_vc1Headers);
+}
+
+// A skipped picture is also the new reference: the B pictures after it predict
+// from it and from the picture it repeats. amvdec_vc1 discards the packet and
+// keeps the older pair of references, so those B pictures blend in the scene
+// before. Feed it a P picture that copies the reference instead.
+bool CAMLCodec::ReplaceVc1Skip(const uint8_t* data, size_t size)
+{
+  if (!m_vc1HaveReference || m_vc1Interlace != 0 || !data)
+    return false;
+  // Keep the packet's framing, and any headers in front of the picture.
+  size_t pos = 0;
+  if (size >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
+  {
+    pos = vc1_find_ebdu(data, size, 0x0D, 64);
+    if (pos == SIZE_MAX)
+      return false;
+  }
+  const std::vector<uint8_t> picture = vc1_copy_picture(m_vc1Headers, data + pos, size - pos);
+  if (picture.empty())
+    return false;
+  // A resumed packet still points into this buffer. It is rebuilt from the same
+  // packet and headers, so neither its bytes nor its address change.
+  m_vc1CopyPicture.assign(data, data + pos);
+  m_vc1CopyPicture.insert(m_vc1CopyPicture.end(), picture.begin(), picture.end());
+  return true;
+}
+
 // Called once per VC-1 packet the decoder accepted, in decode order.
 void CAMLCodec::NoteVc1Input(int picture, double dts, double pts)
 {
   const auto type = static_cast<Vc1Picture>(picture);
   std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
   const uint64_t index = m_vc1InputIndex++;
+  if (type == Vc1Picture::I)
+    m_vc1HaveReference = true;
   if (type == Vc1Picture::FIELD)
     m_vc1LastReorderIndex = index;
   // After startup, a skipped reference picture is presented at the next

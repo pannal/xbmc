@@ -116,6 +116,8 @@ struct CAMLCodec {
   double m_vc1DtsRemainder=0.3;
   uint64_t m_vc1PendingAnchor=7, m_vc1InputIndex=8, m_vc1LastReorderIndex=1;
   void ClearVc1SkipSlots();
+  unsigned vc1HeaderRestarts=0;
+  void RestartVc1Headers(const CDVDStreamInfo&) {++vc1HeaderRestarts;}
   bool m_stream_eof=true, m_buffer_level_ready=true, m_no_data_since_reset=false;
   bool m_resetHoldsVideo=true, m_inputEnded=false;
   struct {int frames=1;} m_stillFrameDrain;

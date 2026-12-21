@@ -23,6 +23,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <vector>
 
 typedef struct am_private_t am_private_t;
 
@@ -61,6 +62,26 @@ struct pq_ctrl_s {
 #define _VE_CM  'C'
 #define AMVECM_IOC_S_PQ_CTRL  _IOW(_VE_CM, 0x69, struct vpp_pq_ctrl_s)
 #define AMVECM_IOC_G_PQ_CTRL  _IOR(_VE_CM, 0x6a, struct vpp_pq_ctrl_s)
+
+// The fields of the progressive Advanced Profile headers that decide which
+// syntax elements a P picture carries. Follows the packets as they are fed.
+struct AMLVc1Headers
+{
+  bool sequence = false; // usable: Advanced Profile, 4:2:0, not INTERLACE
+  bool entry = false; // an entry point after that sequence header
+  bool postproc = false;
+  bool pulldown = false;
+  bool tfcntr = false;
+  bool finterp = false;
+  bool panscan = false;
+  bool extendedMv = false;
+  bool vstransform = false;
+  uint8_t hrdBuckets = 0;
+  uint8_t dquant = 0;
+  uint8_t quantizer = 0;
+  unsigned int sequenceRows = 0; // macroblock rows
+  unsigned int rows = 0;
+};
 
 class CAMLCodec
 {
@@ -370,6 +391,11 @@ private:
   // INTERLACE from the Advanced Profile sequence header: -1 unknown (no skip
   // detection), 0 progressive, 1 interlaced (picture headers lead with FCM).
   int m_vc1Interlace = -1;
+  void RestartVc1Headers(const CDVDStreamInfo& hints);
+  bool ReplaceVc1Skip(const uint8_t* data, size_t size);
+  AMLVc1Headers m_vc1Headers;
+  bool m_vc1HaveReference = false; // an I picture was fed since the last reset
+  std::vector<uint8_t> m_vc1CopyPicture; // stays valid while a write is pending
   bool m_keepMPEG2Progressive = false;
   // Recently output (display-order) pts, for corrupt-splice detection: a pts
   // that steps backwards onto a value already output is a broken splice

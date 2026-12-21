@@ -17,15 +17,243 @@ def extract_between(text, start_marker, end_marker):
     return text[i:j]
 
 
+def vc1_unit(suffix, bits):
+    """One EBDU from a bit string, with trailing bits and emulation prevention."""
+    bits += '1'
+    bits += '0' * (-len(bits) % 8)
+    out, zeros = bytearray((0, 0, 1, suffix)), 0
+    for i in range(0, len(bits), 8):
+        value = int(bits[i:i + 8], 2)
+        if zeros >= 2 and value <= 3:
+            out.append(3)
+            zeros = 0
+        out.append(value)
+        zeros = zeros + 1 if value == 0 else 0
+    return bytes(out)
+
+
+def vc1_sequence(height=1080, interlace=0, profile=3, chroma=1, postproc=0, pulldown=1, tfcntr=0,
+                 finterp=0, buckets=1):
+    bits = f'{profile:02b}011{chroma:02b}101' + '11111' + f'{postproc}'
+    bits += f'{1920 // 2 - 1:012b}{height // 2 - 1:012b}{pulldown}{interlace}{tfcntr}{finterp}' + '10'
+    bits += '1' + f'{1919:014b}{height - 1:014b}' + '1' + '1111' + '0' * 16
+    bits += '10' + f'{1:08b}{2:04b}' + '1' + f'{1:08b}{1:08b}{1:08b}'
+    bits += '1' + f'{buckets:05b}' + '0' * 8 + ('1' * 32) * buckets if buckets else '0'
+    return vc1_unit(0x0F, bits)
+
+
+def vc1_entry(panscan=0, extmv=1, dquant=1, vstransform=1, quantizer=3, buckets=1, height=None):
+    bits = f'01{panscan}110{extmv}{dquant:02b}{vstransform}0{quantizer:02b}' + '00000000' * buckets
+    bits += '0' if height is None else f'1{1920 // 2 - 1:012b}{height // 2 - 1:012b}'
+    if extmv:
+        bits += '0'  # EXTENDED_DMV
+    return vc1_unit(0x0E, bits + '00')
+
+
+def vc1_skip(tfcntr=None, rptfrm=0):
+    return vc1_unit(0x0D, '1111' + ('' if tfcntr is None else f'{tfcntr:08b}') +
+                    ('' if rptfrm is None else f'{rptfrm:02b}'))
+
+
+def vc1_copy(rows=68, tfcntr=None, rptfrm=0, finterp=0, postproc=0, extmv=1, dquant=1,
+             vstransform=1, quantizer=3):
+    """The P picture expected for a skip, written from SMPTE 421M 7.1.1 field by field."""
+    return vc1_unit(0x0D, ''.join((
+        '0', '' if tfcntr is None else f'{tfcntr:08b}', '' if rptfrm is None else f'{rptfrm:02b}',
+        '0', '0' * finterp, '00101', '0', '1' if quantizer == 1 else '', '00' * postproc,
+        '0' * extmv, '1', '1' + '010' + '0' * rows, '00', '00', ('', '0', '000')[dquant],
+        '100' * vstransform, '0', '0')))
+
+
+def skip_tests():
+    def array(name, data):
+        return f'const std::vector<uint8_t> {name}{{{",".join(str(b) for b in data)}}};\n'
+
+    out = array('seq', vc1_sequence()) + array('entry', vc1_entry())
+    out += array('skipped', vc1_skip()) + array('copied', vc1_copy())
+    out += array('entry720', vc1_entry(height=720)) + array('copied720', vc1_copy(rows=45))
+    out += array('panscan', vc1_entry(panscan=1)) + array('dquant3', vc1_entry(dquant=3))
+    out += array('interlaced', vc1_sequence(interlace=1)) + array('mainProfile', vc1_sequence(profile=1))
+    out += array('chroma', vc1_sequence(chroma=2))
+    out += 'struct Combination { std::vector<uint8_t> extradata, skip, copy; };\n'
+    out += 'const std::vector<Combination> combinations{\n'
+    braces = lambda data: '{' + ','.join(str(b) for b in data) + '}'
+    for value in range(4 * 3 * 64):
+        value, quantizer = divmod(value, 4)
+        flags, dquant = divmod(value, 3)
+        postproc, pulldown, has_tfcntr, finterp, extmv, vstransform = ((flags >> i) & 1 for i in range(6))
+        height, buckets = ((480, 0), (1080, 1), (1080, 31), (816, 2))[(flags + dquant + quantizer) % 4]
+        tfcntr = (flags * 37 + 1) % 256 if has_tfcntr else None
+        rptfrm = flags % 4 if pulldown else None
+        extradata = vc1_sequence(height, postproc=postproc, pulldown=pulldown, tfcntr=has_tfcntr,
+                                 finterp=finterp, buckets=buckets)
+        extradata += vc1_entry(extmv=extmv, dquant=dquant, vstransform=vstransform,
+                               quantizer=quantizer, buckets=buckets)
+        copy = vc1_copy((height + 15) // 16, tfcntr, rptfrm, finterp, postproc, extmv, dquant,
+                        vstransform, quantizer)
+        out += '{' + ','.join(map(braces, (extradata, vc1_skip(tfcntr, rptfrm), copy))) + '},\n'
+    return out + '};\n' + SKIP_TESTS
+
+
+SKIP_TESTS = r'''
+using Bytes = std::vector<uint8_t>;
+static Bytes operator+(Bytes a, const Bytes& b) { a.insert(a.end(), b.begin(), b.end()); return a; }
+static const Bytes intra{0, 0, 1, 0x0D, 0xC1, 0x40, 0x11, 0x22};
+static const Bytes predicted{0, 0, 1, 0x0D, 0x0A, 0x40, 0x11, 0x22};
+static const Bytes bidirectional{0, 0, 1, 0x0D, 0x82, 0x40, 0x11, 0x22};
+
+struct SkipFeed
+{
+  CAMLCodec c;
+  double t = 1000000.0;
+  explicit SkipFeed(const Bytes& extradata, int codec = AV_CODEC_ID_VC1, bool repair = true)
+  {
+    c.m_hints.codec = codec;
+    c.m_hints.extradata.buf = extradata;
+    c.m_repairTimestamps = repair;
+    c.am_private->video_rate = 4004;
+    c.m_vc1Interlace =
+        repair ? vc1_sequence_interlace(extradata.data(), extradata.size(), extradata.size()) : -1;
+    c.RestartVc1Headers(c.m_hints);
+    g_written_avpts.clear();
+  }
+  // Exact-size heap copy, so ASan sees any read past the packet.
+  Bytes Feed(const Bytes& packet, bool ok = true, bool pts = true)
+  {
+    Bytes input(packet);
+    input.shrink_to_fit();
+    c.dll.writes.clear();
+    assert(c.FeedAddData(input.data(), input.size(), t, pts ? t : DVD_NOPTS_VALUE) == ok);
+    if (!ok)
+      return {};
+    t += 41708.0;
+    assert(input == packet && c.dll.writes.size() == 1);
+    return c.dll.writes[0];
+  }
+};
+
+static void SkipTests()
+{
+  const Bytes headers = seq + entry;
+  // The replacement is an ordinary picture: own timestamp, no skip slot, and a
+  // failed write followed by a retry sends it once.
+  for (bool pts : {true, false})
+  {
+    SkipFeed f(headers);
+    f.c.m_hints.ptsinvalid = !pts;
+    assert(f.Feed(intra) == intra);
+    const double due = f.t;
+    g_write_fail_once = 1;
+    f.Feed(skipped, false, pts);
+    assert(f.c.m_vc1InputIndex == 1 && f.c.m_vc1SkipSlots.empty());
+    assert(f.Feed(skipped, true, pts) == copied);
+    assert(f.c.m_vc1InputIndex == 2 && f.c.m_vc1SkipSlots.empty());
+    assert(g_written_avpts.size() == 2);
+    assert(g_written_avpts[1] == (pts ? static_cast<uint64_t>(due) : UINT64_0));
+    // Consecutive skips, and skips as references between B pictures.
+    for (int i = 0; i < 30; ++i)
+    {
+      assert(f.Feed(skipped, true, pts) == copied);
+      if (i % 2)
+        assert(f.Feed(bidirectional, true, pts) == bidirectional);
+      if (i % 5 == 0)
+        assert(f.Feed(predicted, true, pts) == predicted);
+    }
+    assert(f.c.m_vc1SkipSlots.empty());
+  }
+  for (const auto& combination : combinations)
+  {
+    SkipFeed f(combination.extradata);
+    f.Feed(intra);
+    assert(f.Feed(combination.skip) == combination.copy);
+  }
+  // Without a start code the packet stays without one; headers stay in front.
+  {
+    SkipFeed f(headers);
+    f.Feed(intra);
+    assert(f.Feed(Bytes(skipped.begin() + 4, skipped.end())) == Bytes(copied.begin() + 4, copied.end()));
+    assert(f.Feed(entry + skipped) == entry + copied);
+    // An in-band entry point changes the coded size until the next reset.
+    assert(f.Feed(entry720 + intra) == entry720 + intra);
+    assert(f.Feed(skipped) == copied720);
+    f.c.RestartVc1Headers(f.c.m_hints);
+    f.c.m_vc1SkipSlots.clear();
+    // Nothing to copy before the first I picture: the packet goes in as it was.
+    for (const auto& packet : {skipped, bidirectional, predicted, skipped})
+      assert(f.Feed(packet) == packet);
+    assert(f.c.m_vc1SkipSlots.size() == 2);
+    f.Feed(intra);
+    assert(f.Feed(skipped) == copied);
+  }
+  // Headers only in the first packet.
+  {
+    SkipFeed f({});
+    f.Feed(headers + intra);
+    assert(f.Feed(skipped) == copied);
+    // They do not outlive a reset either.
+    f.c.RestartVc1Headers(f.c.m_hints);
+    f.Feed(intra);
+    assert(f.Feed(skipped) == skipped);
+  }
+  // Picture types are read with the first INTERLACE flag seen, the fields with
+  // the latest. Both have to be progressive.
+  for (const auto& [first, second] : {std::pair(seq, interlaced), std::pair(interlaced, seq)})
+  {
+    SkipFeed f(first + entry);
+    const Bytes skip{0, 0, 1, 0x0D, static_cast<uint8_t>(first == seq ? 0xF2 : 0x79)};
+    f.Feed(first == seq ? intra : Bytes{0, 0, 1, 0x0D, 0x60, 0x40, 0x11, 0x22});
+    f.Feed(second + entry + (first == seq ? intra : Bytes{0, 0, 1, 0x0D, 0x60, 0x40, 0x11, 0x22}));
+    assert(f.Feed(skip) == skip);
+  }
+  // Everything else keeps the old path byte for byte, slot included.
+  auto untouched = [](SkipFeed&& f, size_t slots) {
+    f.Feed(intra);
+    assert(f.Feed(skipped) == skipped && f.c.m_vc1SkipSlots.size() == slots);
+  };
+  untouched(SkipFeed(seq + panscan), 1);
+  untouched(SkipFeed(seq + dquant3), 1);
+  untouched(SkipFeed(seq), 1);
+  untouched(SkipFeed(entry), 0);
+  untouched(SkipFeed(chroma + entry), 1);
+  untouched(SkipFeed(mainProfile + entry), 0);
+  untouched(SkipFeed(headers, AV_CODEC_ID_WMV3), 1);
+  untouched(SkipFeed(headers, AV_CODEC_ID_VC1, false), 0);
+  for (int codec : {AV_CODEC_ID_H264, AV_CODEC_ID_MPEG2VIDEO})
+    untouched(SkipFeed(headers, codec, false), 0);
+  {
+    SkipFeed f(interlaced + entry);
+    const Bytes progressive{0, 0, 1, 0x0D, 0x60, 0x40, 0x11, 0x22}, skip{0, 0, 1, 0x0D, 0x79};
+    f.Feed(progressive);
+    assert(f.Feed(skip) == skip && f.c.m_vc1SkipSlots.size() == 1);
+  }
+  // Truncated extradata never reads out of bounds. A cut entry point may only
+  // be used once every field the picture depends on is there.
+  for (size_t size = 0; size < headers.size(); ++size)
+  {
+    Bytes cut(headers.begin(), headers.begin() + size);
+    cut.shrink_to_fit();
+    SkipFeed f(cut);
+    f.Feed(intra);
+    const Bytes written = f.Feed(skipped);
+    assert(written == skipped || written == copied);
+    assert(size >= seq.size() + 4 || written == skipped);
+  }
+}
+'''
+
+
 def build_source():
     codec = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp').read_text()
 
-    vc1_enum = ''
+    codec_h = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h').read_text()
+    vc1_enum = extract_between(codec_h, 'struct AMLVc1Headers', 'class CAMLCodec')
     vc1_parse = extract_between(codec, 'static size_t vc1_find_ebdu', 'static int wvc1_write_header')
     write_hdr = function(codec, 'static int write_header(')
     wvc1_hdr = function(codec, 'static int wvc1_write_header(')
     vrate_fn = function(codec, 'unsigned int VideoRateFromHints(')
     note_vc1 = function(codec, 'void CAMLCodec::NoteVc1Input(')
+    replace_skip = function(codec, 'void CAMLCodec::RestartVc1Headers(')
+    replace_skip += function(codec, 'bool CAMLCodec::ReplaceVc1Skip(')
     restore_ff = function(codec, 'void CAMLCodec::RestoreVc1ForceFrameint(')
 
     # Extract the exact production rate-scoping + force_frameint + failure/close blocks
@@ -267,6 +495,9 @@ public:
   std::deque<Vc1SkipSlot> m_vc1SkipSlots;
   uint64_t m_vc1InputIndex = 0;
   uint64_t m_vc1LastReorderIndex = UINT64_MAX;
+  AMLVc1Headers m_vc1Headers;
+  bool m_vc1HaveReference = false;
+  std::vector<uint8_t> m_vc1CopyPicture;
 
   CAMLCodec() {{
     am_private = new am_private_t();
@@ -276,6 +507,8 @@ public:
 
   void RestoreVc1ForceFrameint() noexcept;
   void NoteVc1Input(int picture, double dts, double pts);
+  void RestartVc1Headers(const CDVDStreamInfo& hints);
+  bool ReplaceVc1Skip(const uint8_t* data, size_t size);
 
   bool RunOpen(const CDVDStreamInfo& hints, int failStep = 0) {{
     m_hints = hints;
@@ -309,8 +542,12 @@ public:
 
 {restore_ff}
 {note_vc1}
+{replace_skip}
+{skip_tests()}
 
 int main() {{
+  SkipTests();
+
   // 1. AddData() skip-frame PTS suppression + single-slot recording + retry safety
   {{
     CAMLCodec c;
@@ -531,7 +768,7 @@ int main() {{
     cm.RunClose();
   }}
 
-  std::cout << "PASS: VC-1 disc AddData skip-PTS, Annex-B/E headers, force_frameint close/fail restore, and rate scoping\\n";
+  std::cout << "PASS: VC-1 disc AddData skip-PTS and replacement, Annex-B/E headers, force_frameint close/fail restore, and rate scoping\\n";
   return 0;
 }}
 """
