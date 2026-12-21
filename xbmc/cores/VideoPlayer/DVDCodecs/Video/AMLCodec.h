@@ -215,7 +215,6 @@ private:
   void          CloseAmlVideo();
   std::string   GetVfmMap(const std::string &name);
   void          SetVfmMap(const std::string &name, const std::string &map);
-  float         GetBufferLevel();
   float         GetBufferLevel(int new_chunk, int &data_len, int &free_len);
   int           DequeueBuffer();
   bool DrainHevcStill(float bufferLevel);
@@ -249,6 +248,9 @@ private:
   bool             m_no_data_since_reset = false;
   struct StillFrameDrain
   {
+    static constexpr unsigned int FEL_EOS_SIZE = 16 * 1024;
+    static constexpr unsigned int FEL_EOS_NAL_SIZE = 7;
+
     enum class State
     {
       IDLE,
@@ -262,6 +264,12 @@ private:
     unsigned int bytesWritten = 0;
     unsigned int attempts = 0;
     std::chrono::steady_clock::time_point deadline;
+
+    bool OnlyFelPadding(int bytes) const
+    {
+      return state == State::DONE && bytesWritten == FEL_EOS_SIZE && bytes > 0 &&
+             static_cast<unsigned int>(bytes) <= FEL_EOS_SIZE - FEL_EOS_NAL_SIZE;
+    }
   };
   StillFrameDrain m_stillFrameDrain;
   // Green-flash mask state (coreelec.amlogic.video.restart.mute): the whole video

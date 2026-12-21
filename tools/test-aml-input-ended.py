@@ -120,12 +120,16 @@ int main() {
     c.dll.limit=3;
     c.SetInputEnded();
     assert(c.dll.data.size()==3 && c.dll.eos.empty() && c.InputEnded());
+    assert(!c.m_stillFrameDrain.OnlyFelPadding(1));
     c.dll.limit=16384;
     c.SetInputEnded();
     c.SetInputEnded();
     std::vector<unsigned char> expected{0,0,0,1,0x48,1,0x80};
     expected.resize(16384);
     assert(c.dll.data==expected && c.dll.eos==std::vector<int>{1});
+    assert(c.m_stillFrameDrain.OnlyFelPadding(15395));
+    assert(c.m_stillFrameDrain.OnlyFelPadding(16384-7));
+    assert(!c.m_stillFrameDrain.OnlyFelPadding(16384-6));
     assert(c.m_inputEnded && !c.dll.displayBeganDuringEos);
     assert(!(fcntl(c.priv.vcodec.handle,F_GETFL)&O_NONBLOCK));
   }
@@ -137,6 +141,7 @@ int main() {
     c.m_stillFrameDrain.deadline={};
     c.SetInputEnded();
     assert(c.m_inputEnded && c.dll.eos==std::vector<int>{1});
+    assert(!c.m_stillFrameDrain.OnlyFelPadding(1));
   }
   for(int mode=0;mode<7;++mode) {
     CAMLCodec c;
@@ -152,6 +157,7 @@ int main() {
     }
     c.SetInputEnded();
     assert(c.dll.data.empty() && c.dll.eos==std::vector<int>{1});
+    assert(!c.m_stillFrameDrain.OnlyFelPadding(1));
   }
   {
     // Admitted: the end of stream runs under the decoder permit, once.

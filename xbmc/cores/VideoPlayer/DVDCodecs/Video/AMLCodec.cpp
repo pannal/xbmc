@@ -3549,12 +3549,6 @@ int CAMLCodec::ReleaseFrame(const uint32_t index, uint64_t generation, const CAM
   return ret;
 }
 
-float CAMLCodec::GetBufferLevel()
-{
-  int new_chunk = 0, data_len, free_len;
-  return GetBufferLevel(new_chunk, data_len, free_len);
-}
-
 float CAMLCodec::GetDataLevel() const
 {
   return m_dataLevel;
@@ -3562,7 +3556,7 @@ float CAMLCodec::GetDataLevel() const
 
 float CAMLCodec::GetBufferLevel(int new_chunk, int &data_len, int &free_len)
 {
-  struct buf_status bs;
+  struct buf_status bs{};
   float level = 0.0f;
   m_dll->codec_get_vbuf_state(&am_private->vcodec, &bs);
 
@@ -3744,7 +3738,7 @@ bool CAMLCodec::WriteHevcEnd(bool fel)
 
   // Match the Amlogic HEVC input padding size. The single-picture path
   // still writes just the original six-byte end-of-sequence NAL.
-  static constexpr uint8_t eosNal[16 * 1024] = {0, 0, 0, 1, 0x48, 1, 0x80};
+  static constexpr uint8_t eosNal[StillFrameDrain::FEL_EOS_SIZE] = {0, 0, 0, 1, 0x48, 1, 0x80};
   const unsigned int size = fel ? sizeof(eosNal) : 6;
   if (now >= still.deadline || still.attempts >= 32)
   {
@@ -3807,7 +3801,8 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
 
   struct vdec_info vi = {};
   int ret = EAGAIN;
-  float buffer_level = GetBufferLevel();
+  int bufferedBytes, freeBytes;
+  const float buffer_level = GetBufferLevel(0, bufferedBytes, freeBytes);
   m_dataLevel = buffer_level;
   // Startup detection intentionally stops presentation after the first picture.
   // Keep decoding admitted, but do not mistake that pause for a decoder stall.
@@ -4646,6 +4641,13 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       idle = std::min(idle, std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::system_clock::now() - m_tp_input_ended));
     bool frames_flowing = idle < std::chrono::milliseconds(poll_ms);
+    // The shared FEL parser can stop inside our zero padding. Once it has
+    // read the entire EOS NAL, those bytes cannot produce more pictures.
+    // Still give reordered output the full idle window after the last frame.
+    if (m_inputEnded && !frames_flowing && ret == EAGAIN && m_stillFrameDrain.pictureEmitted &&
+        m_stillFrameDrain.OnlyFelPadding(bufferedBytes))
+      return CDVDVideoCodec::VC_EOF;
+
     if (buffer_level > 0.0f &&
         (drain_elapsed < std::chrono::seconds(m_decoder_drain_timeout) || frames_flowing))
       return CDVDVideoCodec::VC_NONE;
