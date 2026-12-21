@@ -116,12 +116,16 @@ struct OmniphonyRenderChoices
   int reverbPercent{10};
   double levelDb{-3.0}; //!< as set, before the match terms - see WriteConfig
   bool maintainVolume{false};
-  double lfeDb{0.0};
+  double lfeDb{10.0}; //!< binaural_lfe_gain_db - see OMNI_LFE_DB
+  double roomLevelDb{0.0}; //!< brir_room_level_db - see OMNI_ROOM_LEVEL_DB
   bool cascade{false};
   //! The listener's HRTF set, staged in the profile; a local path or empty.
   std::string hrtf;
   //! Where the engine keeps that set's finished grid; empty for none.
   std::string hrtfGrid;
+  //! Where the engine keeps the finished grids of its embedded set, which
+  //! every session starts on; a local path or empty for none.
+  std::string kemarGrid;
   //! The prepared room, a local path or empty. Rendered in place of any HRTF.
   std::string room;
 };

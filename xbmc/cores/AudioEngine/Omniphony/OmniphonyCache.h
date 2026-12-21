@@ -26,6 +26,9 @@ namespace ActiveAE
  *    `<name>-<kHz>.grid`, one per stream rate (`<name>-48.grid`);
  *  - a measured room as `<name>.room`, the room prepared from the file.
  *
+ * The engine keeps the finished grids of its own embedded set in a folder of
+ * its own, `built-in/kemar-<kHz>.grid` - see BuiltInGridPath.
+ *
  * Grids and rooms carry the identity of the SOFA file they were made from,
  * and are of one format, which the engine reads and no other: the engine
  * says what a file is (`omniphony-helper --describe`), so a file chosen
@@ -56,6 +59,22 @@ public:
 
   //! \brief The same, as a local path for the engine.
   static std::string LocalFile(const std::string& name, const std::string& suffix);
+
+  /*!
+   * \brief Where the engine keeps the finished grids of its embedded HRTF
+   * set: `built-in/kemar-{khz}.grid` in the cache, one per stream rate, as a
+   * local path; the folder is created if missing.
+   *
+   * Every session starts on that set's grid - the set itself, a room's direct
+   * path while the room loads, a listener's set while its own grid is built -
+   * and the first session at a rate builds it, which costs a few hundred
+   * milliseconds before the first block on this hardware; every later one
+   * reads it in milliseconds. The engine checks what it reads and builds over
+   * a grid of an older engine. Kept apart from the listener's files, so that
+   * a set kept as `kemar` never shares a file with it, and Trim and Forget,
+   * which see the cache folder alone, never remove it.
+   */
+  static std::string BuiltInGridPath();
 
   //! \brief Mark \p path as used now, for Trim.
   static void Touch(const std::string& path);

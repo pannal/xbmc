@@ -158,7 +158,9 @@ void DiscardGrids(const std::string& name, const std::string& keep)
 
 /*!
  * \brief \p o, the set kept as \p sofa chosen again: nothing is copied, and
- * its \p grid is built only if it has gone since.
+ * the engine checks its \p grid, built again unless it is one this engine
+ * plays - a grid an earlier build kept, or one damaged since, is not. A
+ * build the listener stops leaves the set unchosen, as for a new copy.
  */
 COmniphonyHrtf::Outcome KeptAgain(const std::string& chosen,
                                   const std::string& sofa,
@@ -167,21 +169,20 @@ COmniphonyHrtf::Outcome KeptAgain(const std::string& chosen,
 {
   using Result = COmniphonyHrtf::Result;
   o.result = Result::Cached;
-  if (XFILE::CFile::Exists(grid, false))
-    o.gridKept = true;
-  else
-    switch (BuildGrid(sofa, grid, o.detail))
-    {
-      case Grid::Built:
-        o.gridKept = true;
-        break;
-      case Grid::Refused:
-        o.result = Result::EngineFailed;
-        return o;
-      case Grid::Later:
-      case Grid::Cancelled:
-        break;
-    }
+  switch (BuildGrid(sofa, grid, o.detail))
+  {
+    case Grid::Built:
+      o.gridKept = true;
+      break;
+    case Grid::Refused:
+      o.result = Result::EngineFailed;
+      return o;
+    case Grid::Cancelled:
+      o.result = Result::Cancelled;
+      return o;
+    case Grid::Later:
+      break;
+  }
   COmniphonyCache::Touch(sofa);
   CLog::Log(LOGINFO, "COmniphonyHrtf: '{}' is already kept as {}", chosen, sofa);
   return o;

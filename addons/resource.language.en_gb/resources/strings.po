@@ -24532,6 +24532,18 @@ msgctxt "#39336"
 msgid "[B]Not usable.[/B] This is not a SOFA file this system can read: {0}"
 msgstr ""
 
+#. label for setting audiooutput.omniphonyroomlevel
+#: system/settings/settings.xml
+msgctxt "#39337"
+msgid "- Room echo level"
+msgstr ""
+
+#. help text for setting audiooutput.omniphonyroomlevel
+#: system/settings/settings.xml
+msgctxt "#39338"
+msgid "How loud the room's echo plays against the sound coming straight from its speakers. 0 dB is the room as it was measured. Lower it if dialogue sounds distant: -6 dB brings most measured rooms close to the clarity of the built-in room. The room's bass stays as measured at every level."
+msgstr ""
+
 #. HRIR file check: neither an HRTF set nor a room the engine reads, or the wrong SOFA convention
 #: xbmc/cores/AudioEngine/Omniphony/OmniphonyHrtf.cpp
 msgctxt "#39339"
@@ -24547,13 +24559,13 @@ msgstr ""
 #. label for setting audiooutput.omniphonylfe
 #: system/settings/settings.xml
 msgctxt "#39341"
-msgid "- LFE boost"
+msgid "- LFE level"
 msgstr ""
 
 #. help text for setting audiooutput.omniphonylfe
 #: system/settings/settings.xml
 msgctxt "#39342"
-msgid "Boost low-frequency effects such as explosions in the headphone mix. Too much boost can lower the overall volume in loud scenes."
+msgid "How loud the bass effects channel (explosions, rumble) plays against the bass of the other channels. +10 dB is how films are mixed, also with a Custom Room. Too much can lower the overall volume in loud scenes."
 msgstr ""
 
 #. label for setting audiooutput.omniphony

@@ -18205,6 +18205,14 @@ msgctxt "#39336"
 msgid "[B]Not usable.[/B] This is not a SOFA file this system can read: {0}"
 msgstr "[B]Nicht nutzbar.[/B] Dies ist keine SOFA-Datei, die dieses System lesen kann: {0}"
 
+msgctxt "#39337"
+msgid "- Room echo level"
+msgstr "- Nachhallpegel des Raums"
+
+msgctxt "#39338"
+msgid "How loud the room's echo plays against the sound coming straight from its speakers. 0 dB is the room as it was measured. Lower it if dialogue sounds distant: -6 dB brings most measured rooms close to the clarity of the built-in room. The room's bass stays as measured at every level."
+msgstr "Wie laut der Nachhall des Raums gegenüber dem Klang spielt, der direkt von seinen Lautsprechern kommt. 0 dB ist der Raum, wie er gemessen wurde. Bei entfernt klingenden Dialogen absenken: -6 dB bringt die meisten gemessenen Räume nahe an die Klarheit der integrierten Raumsimulation. Der Bass des Raums bleibt bei jedem Pegel wie gemessen."
+
 msgctxt "#39339"
 msgid "[B]Not an HRTF set.[/B] Look for a SOFA file of the SimpleFreeFieldHRIR type. A measured room goes under Custom Room (BRIR) instead."
 msgstr "[B]Kein HRTF-Satz.[/B] Eine SOFA-Datei vom Typ SimpleFreeFieldHRIR suchen. Ein gemessener Raum gehört stattdessen unter Eigener Raum (BRIR)."
@@ -18214,12 +18222,12 @@ msgid "[B]A copy could not be saved.[/B] Check that there is free space on this 
 msgstr "[B]Es konnte keine Kopie gespeichert werden.[/B] Prüfen, ob auf diesem Gerät genug Speicherplatz frei ist."
 
 msgctxt "#39341"
-msgid "- LFE boost"
-msgstr "- LFE-Anhebung"
+msgid "- LFE level"
+msgstr "- LFE-Pegel"
 
 msgctxt "#39342"
-msgid "Boost low-frequency effects such as explosions in the headphone mix. Too much boost can lower the overall volume in loud scenes."
-msgstr "Tieffrequente Effekte wie Explosionen im Kopfhörermix verstärken. Zu viel Anhebung kann in lauten Szenen den Gesamtpegel senken."
+msgid "How loud the bass effects channel (explosions, rumble) plays against the bass of the other channels. +10 dB is how films are mixed, also with a Custom Room. Too much can lower the overall volume in loud scenes."
+msgstr "Wie laut der Tieftonkanal für Effekte (Explosionen, Grollen) gegenüber dem Bass der übrigen Kanäle spielt. Filme werden für +10 dB gemischt, auch mit eigenem Raum. Zu viel kann in lauten Szenen den Gesamtpegel senken."
 
 msgctxt "#39343"
 msgid "Binaural rendering for headphones"
