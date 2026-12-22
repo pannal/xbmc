@@ -107,6 +107,8 @@ static int popupResult=0,popupCalls=0,rootCalls=0;
 static bool allowBdj=true;
 static std::function<void()> paintPopup;
 int bd_user_input(BLURAY*,int64_t,uint32_t key) {
+ if(key==BD_VK_ENTER){if(paintPopup)paintPopup();return popupResult;}
+ if(key==BD_VK_DOWN)return 0;
  if(key==BD_VK_POPUP){++popupCalls;if(paintPopup)paintPopup();return popupResult;}
  assert(key==BD_VK_ROOT_MENU);++rootCalls;return 1;
 }
@@ -132,7 +134,7 @@ public:
  using SOverlay=std::shared_ptr<CDVDOverlayImage>;
  using SOverlays=std::list<SOverlay>;
  struct SPlane {SOverlays o;int w=0,h=0;bool argb=false;size_t prePopupImages=0;};
- std::recursive_mutex m_overlayLock;
+ mutable std::recursive_mutex m_overlayLock;
  SPlane m_planes[2];Player* m_player;
  std::atomic_bool m_atTitleEnd=false;bool m_menu=false,m_naturalChainBoundary=false,m_crossPlaylistPending=false,m_bMVCPlayback=false;
  bool m_hasMenuOverlay=false,m_hasOverlay=false,m_overlayCloseDeferred=false;
@@ -184,6 +186,8 @@ public:
  std::atomic_bool m_bdjPopupVisible=false;
  std::atomic_bool m_bdjPlaylistStopped=false;
  std::chrono::steady_clock::time_point m_bdjPopupUntil{};
+ std::chrono::steady_clock::time_point m_bdjRedrawUntil{};
+ void UserInput(bd_vk_key_e);
  void ResetBdjPopup();
  bool TogglePopup(bool);
  bool m_bdStillActive=false,m_stillDrainPending=false;
@@ -244,7 +248,7 @@ def case(name):
     i=pe.index('  case '+name+':');j=pe.index('\n  case ',i+1);return pe[i:j]
 # Exercise the actual navigation cases together, independently of the clip-table stand-in.
 functions += [get(s,'CDVDInputStreamBluray::'+name) for name in
-              ('IsInMenu','CanSeek','ConsumeTerminalMenuStill','IsBdjFeaturePopup','PollPausedPopup')]
+              ('IsInMenu','CanSeek','ConsumeTerminalMenuStill','IsBdjFeaturePopup','PollPausedPopup','UserInput')]
 onmenu=get(s,'CDVDInputStreamBluray::OnMenu')
 onmenu=re.sub(r'CServiceBroker::GetSettingsComponent\(\)->GetSettings\(\)->GetBool\(\s*CSettings::SETTING_DISC_ALLOW_BDJ_TOP_MENU\)','allowBdj',onmenu)
 assert 'allowBdj' in onmenu
@@ -252,7 +256,7 @@ functions += [onmenu,get(s,'CDVDInputStreamBluray::TogglePopup'),get(s,'CDVDInpu
 functions.append('void CDVDInputStreamBluray::MenuEvent(uint32_t event,uint32_t param) {'
                  'int pid=-1;m_event={event,param};switch(event){\n' +
                  '\n'.join(case('BD_EVENT_'+name) for name in
-                           ('TITLE','PLAYLIST','PLAYLIST_STOP','MENU','UO_MASK_CHANGED','STILL','STILL_TIME')) + '\n}}')
+                           ('TITLE','PLAYLIST','PLAYLIST_STOP','MENU','UO_MASK_CHANGED','STILL','STILL_TIME','SEEK')) + '\n}}')
 for name,must,never in [('BD_EVENT_TITLE',[],['ReplaceTitleInfo','StashBoundaryClip','FreePrevTitleInfo','m_titleInfo =']),
                         ('BD_EVENT_SEEK',[],['ReplaceTitleInfo','StashBoundaryClip','FreePrevTitleInfo']),
                         ('BD_EVENT_PLAYLIST_STOP',['ReplaceTitleInfo(nullptr)'],[]),
@@ -382,6 +386,45 @@ int main(){
    m.m_pausedBoundary={};assert(m.PollPausedPopup()&&queuedEvents.empty());
   }
   pixel=0;draw();assert(!m.IsBdjFeaturePopup()&&!m.PollPausedPopup());pixel=0xffffffff;
+  // The Xlet can flush a blank frame between popup pages. Enter can
+  // authorize one more visible page, never navigation on the blank frame.
+  auto clear=[&]{pixel=0;draw();pixel=0xffffffff;assert(!m.IsInMenu());};
+  auto select=[&]{assert(m.OnMenu(Call::Popup));draw();assert(m.IsInMenu());m.UserInput(BD_VK_ENTER);};
+  select();draw();clear();draw();assert(m.IsInMenu()&&m.CanSeek());
+  clear();draw();assert(!m.IsInMenu());
+  select();clear();auto deadline=m.m_bdjRedrawUntil;
+  m.MenuEvent(BD_EVENT_STILL,1);
+  assert(m.IsBdjFeaturePopup()&&!m.IsInMenu()&&m.PollPausedPopup());
+  clear();assert(deadline==m.m_bdjRedrawUntil);
+  m.m_bdjRedrawUntil=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+  assert(!m.PollPausedPopup());draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_STILL,0);
+  assert(m.OnMenu(Call::Popup));draw();m.MenuEvent(BD_EVENT_STILL,1);
+  paintPopup=[&]{clear();queuedEvents.push({BD_EVENT_SEEK,0});};
+  m.UserInput(BD_VK_ENTER);assert(queuedEvents.size()==1);
+  assert(!m.PollPausedPopup()&&m.m_pausedBoundary.event==BD_EVENT_SEEK);
+  m.m_pausedBoundary={};m.MenuEvent(BD_EVENT_SEEK,0);draw();assert(!m.IsInMenu());
+  paintPopup={};m.MenuEvent(BD_EVENT_STILL,0);
+  select();m.UserInput(BD_VK_DOWN);clear();draw();assert(!m.IsInMenu());
+  select();m.m_bdjRedrawUntil=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+  clear();draw();assert(!m.IsInMenu());
+  select();assert(m.OnMenu(Call::Auto));clear();draw();assert(!m.IsInMenu());
+  select();clear();m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  draw();assert(!m.IsInMenu());
+  select();clear();m.MenuEvent(BD_EVENT_PLAYLIST,801);draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  select();clear();page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);
+  draw();assert(!m.IsInMenu());
+  select();clear();m.MenuEvent(BD_EVENT_MENU,0);draw();assert(!m.IsInMenu());
+  assert(m.OnMenu(Call::Popup));draw();
+  popupResult=-1;m.UserInput(BD_VK_ENTER);assert(m.IsInMenu());
+  clear();draw();assert(!m.IsInMenu());popupResult=0;
+  assert(m.OnMenu(Call::Popup));draw();
+  paintPopup=[&]{std::thread java([&]{clear();draw();});java.join();};
+  m.UserInput(BD_VK_ENTER);assert(m.IsInMenu());
+  popupResult=-1;m.UserInput(BD_VK_ENTER);assert(!m.IsInMenu());
+  paintPopup={};popupResult=0;
+  m.UserInput(BD_VK_ENTER);draw();assert(!m.IsInMenu());
   // A Java popup request can race STOP/PLAYLIST for the very same feature.
   // Rendering can finish on either side of the restart, even between events.
   for(int paintAt=0;paintAt<3;++paintAt){

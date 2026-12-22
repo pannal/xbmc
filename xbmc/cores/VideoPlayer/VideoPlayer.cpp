@@ -8206,6 +8206,9 @@ void CVideoPlayer::UpdatePlayState(double timeout)
   m_processInfo->SetPlayTimes(state.startTime, state.time, state.timeMin, state.timeMax);
 
   std::unique_lock<CCriticalSection> lock(m_StateSection);
+  if (pMenu && m_State.isInMenu != state.isInMenu)
+    CLog::Log(LOGDEBUG, "VideoPlayer: disc input route changed to {}",
+              state.isInMenu ? "menu" : "playback");
   m_State = state;
 
   // Retain intent until the sought streams have resynchronized and the clock
