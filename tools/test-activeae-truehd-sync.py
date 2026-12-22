@@ -115,6 +115,7 @@ struct CSampleBuffer {
   void Return() {}
 };
 struct Buffers {
+  void SetRR(double value, double threshold, bool) {SetRR(value, threshold);}
   Format m_inputFormat;
   std::deque<CSampleBuffer*> m_outputSamples, m_inputSamples;
   double rr = 0;
