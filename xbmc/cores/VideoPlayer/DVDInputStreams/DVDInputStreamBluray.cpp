@@ -565,6 +565,7 @@ void CDVDInputStreamBluray::Close()
   m_videoCompatBoundary = false;
   m_naturalChainBoundary = false;
   m_currentTitleIsBdj = false;
+  m_pausedBoundary = {};
   m_endOfTitleSpinStart = {};
   m_atTitleEnd = false;
   m_bdStillActive = false;
@@ -1268,7 +1269,13 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
       if (m_aborted || m_hold == HOLD_ERROR || m_hold == HOLD_EXIT)
         return -1;
 
-      result = bd_read_ext (m_bd, buf, buf_size, &m_event);
+      if (m_pausedBoundary.event != BD_EVENT_NONE)
+      {
+        m_event = std::exchange(m_pausedBoundary, BD_EVENT{});
+        result = 0;
+      }
+      else
+        result = bd_read_ext(m_bd, buf, buf_size, &m_event);
       if (m_aborted)
         return -1;
       m_lastReadEvent = m_event;
@@ -2341,6 +2348,55 @@ CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
   return NEXTSTREAM_OPEN;
 }
 
+bool CDVDInputStreamBluray::IsBdjFeaturePopup() const
+{
+  return m_navmode && m_currentTitleIsBdj && !m_isInMainMenu && m_bdjPopupVisible &&
+         !m_bdjPlaylistStopped && !m_atTitleEnd && IsReadInDataPhase();
+}
+
+void CDVDInputStreamBluray::ResumePopupPlayback()
+{
+  if (m_bd && !m_aborted && m_currentTitleIsBdj)
+  {
+    m_bdStillActive = false;
+    bd_set_rate(m_bd, BLURAY_RATE_NORMAL);
+  }
+}
+
+bool CDVDInputStreamBluray::PollPausedPopup()
+{
+  // Java answers keys asynchronously. With full decoder queues there
+  // may be no further reads to deliver its rate change.
+  if (!m_bd || m_aborted || !IsReadInDataPhase() || m_pausedBoundary.event != BD_EVENT_NONE)
+    return false;
+  BD_EVENT next{};
+  if (!bd_get_event(m_bd, &next))
+    return IsBdjFeaturePopup();
+
+  switch (next.event)
+  {
+    case BD_EVENT_ERROR:
+    case BD_EVENT_READ_ERROR:
+    case BD_EVENT_ENCRYPTED:
+    case BD_EVENT_SEEK:
+    case BD_EVENT_TITLE:
+    case BD_EVENT_ANGLE:
+    case BD_EVENT_PLAYLIST:
+    case BD_EVENT_PLAYITEM:
+    case BD_EVENT_PLAYLIST_STOP:
+    case BD_EVENT_END_OF_TITLE:
+    case BD_EVENT_DISCONTINUITY:
+    case BD_EVENT_STILL_TIME:
+      // Let Read apply its normal seek, hold and seamless boundary rules.
+      m_pausedBoundary = next;
+      return false;
+    default:
+      m_event = next;
+      ProcessEvent();
+      return true;
+  }
+}
+
 void CDVDInputStreamBluray::UserInput(bd_vk_key_e vk)
 {
   if(m_bd == nullptr || !m_navmode)
@@ -2357,9 +2413,10 @@ void CDVDInputStreamBluray::UserInput(bd_vk_key_e vk)
   {
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::UserInput - user input failed");
   }
-  else
+  else if (m_pausedBoundary.event == BD_EVENT_NONE && !(m_bdStillActive && IsBdjFeaturePopup()))
   {
-    /* process all queued up events */
+    // During a popup pause PollPausedPopup owns the queue, including
+    // any boundary that still has to go through Read.
     while (bd_get_event(m_bd, &m_event))
       ProcessEvent();
   }

@@ -118,6 +118,9 @@ public:
   MenuType GetSupportedMenuType() override;
 
   bool IsInMenu() override;
+  bool IsBdjFeaturePopup() const;
+  bool PollPausedPopup();
+  void ResumePopupPlayback();
   bool ConsumeTerminalMenuStill();
   bool IsMenuDomainSegment() const;
   bool IsReadInDataPhase() const
@@ -330,6 +333,7 @@ protected:
   };
   std::atomic<EHoldState> m_hold{HOLD_NONE};
   BD_EVENT m_event;
+  BD_EVENT m_pausedBoundary{};
   BD_EVENT m_lastReadEvent{};
 #ifdef HAVE_LIBBLURAY_BDJ
   struct bd_argb_buffer_s m_argb;

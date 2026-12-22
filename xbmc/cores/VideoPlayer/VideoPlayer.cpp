@@ -1165,6 +1165,7 @@ bool CVideoPlayer::OpenInputStream()
   m_bdAudioReuse = false;
   m_bdVideoReuse = false;
   m_bdTimedStill = false;
+  m_bdjPopupPaused = false;
   m_overlayContainer.SetMenuStill(false);
   UpdateMenuDomainQueueDepth(false);
 
@@ -2158,6 +2159,21 @@ void CVideoPlayer::Process()
 
     UpdateMenuDomainQueueDepth(false);
 
+#if defined(HAVE_LIBBLURAY)
+    if (m_bdjPopupPaused && m_playSpeed == DVD_PLAYSPEED_PAUSE)
+    {
+      auto disc = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream);
+      if (!disc || !disc->PollPausedPopup())
+      {
+        if (disc)
+          disc->ResumePopupPlayback();
+        SetBdjPopupPause(false);
+      }
+      if (!m_bdjPopupPaused)
+        continue; // Apply the queued speed change before reading the next packet.
+    }
+#endif
+
     // handle eventual seeks due to playspeed
     HandlePlaySpeed();
     if (ParentLifecyclePending())
@@ -2168,6 +2184,12 @@ void CVideoPlayer::Process()
 
     // make sure we run subtitle process here
     m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset);
+
+    if (m_bdjPopupPaused && m_playSpeed == DVD_PLAYSPEED_PAUSE)
+    {
+      CThread::Sleep(10ms);
+      continue;
+    }
 
     // tell demuxer if we want to fill buffers
     if (m_demuxerSpeed != DVD_PLAYSPEED_PAUSE)
@@ -4140,6 +4162,7 @@ void CVideoPlayer::SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int
 
 void CVideoPlayer::OnExit()
 {
+  m_bdjPopupPaused = false;
   m_vs10Action.EndStream();
   CancelParentLifecycle();
   CLog::Log(LOGINFO, "CVideoPlayer::OnExit()");
@@ -4985,6 +5008,14 @@ void CVideoPlayer::HandleMessages()
     else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))
     {
       int speed = std::static_pointer_cast<CDVDMsgPlayerSetSpeed>(pMsg)->GetSpeed();
+#if defined(HAVE_LIBBLURAY)
+      // The user can also resume with Play or by dismissing the popup.
+      if (speed != DVD_PLAYSPEED_PAUSE && m_bdjPopupPaused.exchange(false))
+      {
+        if (auto disc = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream))
+          disc->ResumePopupPlayback();
+      }
+#endif
       // FF/RW replaces a pending destination; a tempo change keeps it.
       if (speed != DVD_PLAYSPEED_NORMAL && speed != DVD_PLAYSPEED_PAUSE &&
           !std::static_pointer_cast<CDVDMsgPlayerSetSpeed>(pMsg)->IsTempo())
@@ -6993,7 +7024,19 @@ void CVideoPlayer::DrainStreamsAtBoundary()
             videoStill, renderQueued, audioHasData, audioSinkDelay / 1000.0);
 }
 
-// since we call ffmpeg functions to decode, this is being called in the same thread as ::Process() is
+// Player thread only. Repeated rate requests must not toggle playback.
+void CVideoPlayer::SetBdjPopupPause(bool pause)
+{
+  if (m_bdjPopupPaused.exchange(pause) == pause)
+    return;
+
+  SetPlaySpeed(pause ? DVD_PLAYSPEED_PAUSE : DVD_PLAYSPEED_NORMAL);
+  if (pause)
+    m_callback.OnPlayBackPaused();
+  else
+    m_callback.OnPlayBackResumed();
+}
+
 int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
 {
   if (!m_pInputStream)
@@ -7002,6 +7045,27 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
 #if defined(HAVE_LIBBLURAY)
   if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY))
   {
+    // libbluray reports Java rate changes as STILL. A pause from the
+    // feature popup owns playback speed, not the authored still timer.
+    if (iMessage == BD_EVENT_STILL)
+    {
+      const bool pause = *static_cast<int*>(pData) != 0;
+      if (m_bdjPopupPaused ||
+          (pause && m_dvd.state == DVDSTATE_NORMAL && m_playSpeed == DVD_PLAYSPEED_NORMAL &&
+           std::static_pointer_cast<CDVDInputStreamBluray>(m_pInputStream)->IsBdjFeaturePopup()))
+      {
+        SetBdjPopupPause(pause);
+        return 0;
+      }
+    }
+    if (m_bdjPopupPaused && (iMessage == BD_EVENT_PLAYLIST_STOP ||
+                             iMessage == BD_EVENT_STILL_TIME || iMessage == BD_EVENT_MENU_ERROR ||
+                             (iMessage == BD_EVENT_MENU && !*static_cast<uint32_t*>(pData))))
+    {
+      std::static_pointer_cast<CDVDInputStreamBluray>(m_pInputStream)->ResumePopupPlayback();
+      SetBdjPopupPause(false);
+    }
+
     switch (iMessage)
     {
     case BD_EVENT_MENU_OVERLAY:
@@ -8037,7 +8101,15 @@ void CVideoPlayer::UpdatePlayState(double timeout)
       }
       else if (IsInMenuInternal())
       {
-        state.time = pDisplayTime->GetTime();
+        // A popup over the feature shares its presentation clock. The
+        // libbluray read position can be many seconds ahead of that frame.
+        bool useMenuTime = true;
+#if defined(HAVE_LIBBLURAY)
+        if (auto disc = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream))
+          useMenuTime = !disc->IsBdjFeaturePopup();
+#endif
+        if (useMenuTime && pDisplayTime)
+          state.time = pDisplayTime->GetTime();
         state.isInMenu = true;
         if (!pMenu->CanSeek())
           state.time_offset = 0;
@@ -8185,6 +8257,24 @@ void CVideoPlayer::SetVideoSettings(CVideoSettings& settings)
 
 void CVideoPlayer::FrameMove()
 {
+  std::shared_ptr<const CDVDOverlayGroup> menu;
+  if (m_bdjPopupPaused)
+  {
+    std::unique_lock<CCriticalSection> lock(m_overlayContainer);
+    for (const auto& overlay : *m_overlayContainer.GetOverlays())
+    {
+      if (!overlay->IsDiscMenuOverlay())
+        continue;
+      if (overlay->iPTSStartTime != DVD_NOPTS_VALUE ||
+          !overlay->IsOverlayType(DVDOVERLAY_TYPE_GROUP))
+      {
+        menu.reset();
+        break;
+      }
+      menu = std::static_pointer_cast<const CDVDOverlayGroup>(overlay->GetPublishedRenderContent());
+    }
+  }
+  m_renderManager.SetPausedMenu(std::move(menu));
   m_renderManager.FrameMove();
 }
 

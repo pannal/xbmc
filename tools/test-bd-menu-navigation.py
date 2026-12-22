@@ -174,6 +174,10 @@ public:
  std::atomic<uint32_t> m_uoMask{0};
  uint32_t m_menuRestorePlaylist=MAX_PLAYLIST_ID+1;
  bool IsInMenu();
+ bool IsReadInDataPhase() const {return m_hold==HOLD_NONE || m_hold==HOLD_DATA;}
+ bool IsBdjFeaturePopup() const;
+ bool PollPausedPopup();
+ BD_EVENT m_pausedBoundary{};
  enum class MenuCall {Auto,Popup,Top};
  bool OnMenu(MenuCall);
  bool m_topMenuIsBdj=true;
@@ -239,7 +243,8 @@ pe=get(s,'CDVDInputStreamBluray::ProcessEvent')
 def case(name):
     i=pe.index('  case '+name+':');j=pe.index('\n  case ',i+1);return pe[i:j]
 # Exercise the actual navigation cases together, independently of the clip-table stand-in.
-functions += [get(s,'CDVDInputStreamBluray::'+name) for name in ('IsInMenu','CanSeek','ConsumeTerminalMenuStill')]
+functions += [get(s,'CDVDInputStreamBluray::'+name) for name in
+              ('IsInMenu','CanSeek','ConsumeTerminalMenuStill','IsBdjFeaturePopup','PollPausedPopup')]
 onmenu=get(s,'CDVDInputStreamBluray::OnMenu')
 onmenu=re.sub(r'CServiceBroker::GetSettingsComponent\(\)->GetSettings\(\)->GetBool\(\s*CSettings::SETTING_DISC_ALLOW_BDJ_TOP_MENU\)','allowBdj',onmenu)
 assert 'allowBdj' in onmenu
@@ -361,6 +366,22 @@ int main(){
   assert(!m.OnMenu(Call::Popup)&&!popupCalls);allowBdj=true;
   popupResult=-1;assert(!m.OnMenu(Call::Popup));draw();assert(!m.IsInMenu());
   popupResult=0;
+  assert(!m.IsBdjFeaturePopup());assert(m.OnMenu(Call::Popup));draw();
+  assert(m.IsBdjFeaturePopup()&&m.PollPausedPopup());
+  m.m_hold=m.HOLD_STILL;assert(!m.IsBdjFeaturePopup()&&!m.PollPausedPopup());
+  m.m_hold=m.HOLD_NONE;
+  m.m_atTitleEnd=true;assert(!m.IsBdjFeaturePopup());m.m_atTitleEnd=false;
+  m.m_currentTitleIsBdj=false;assert(!m.IsBdjFeaturePopup());m.m_currentTitleIsBdj=true;
+  for(auto event:{BD_EVENT_SEEK,BD_EVENT_PLAYLIST,BD_EVENT_PLAYITEM,BD_EVENT_PLAYLIST_STOP,
+                  BD_EVENT_STILL_TIME,BD_EVENT_TITLE,BD_EVENT_END_OF_TITLE}){
+   queuedEvents.push({BD_EVENT_CHAPTER,2});queuedEvents.push({event,5});
+   queuedEvents.push({BD_EVENT_PLAYMARK,1});
+   assert(m.PollPausedPopup()&&queuedEvents.size()==2);
+   assert(!m.PollPausedPopup()&&m.m_pausedBoundary.event==event&&m.m_pausedBoundary.param==5);
+   assert(!m.PollPausedPopup()&&queuedEvents.size()==1);
+   m.m_pausedBoundary={};assert(m.PollPausedPopup()&&queuedEvents.empty());
+  }
+  pixel=0;draw();assert(!m.IsBdjFeaturePopup()&&!m.PollPausedPopup());pixel=0xffffffff;
   // A Java popup request can race STOP/PLAYLIST for the very same feature.
   // Rendering can finish on either side of the restart, even between events.
   for(int paintAt=0;paintAt<3;++paintAt){

@@ -519,15 +519,33 @@ bool CRenderManager::IsPresenting()
 
 // Resolve only the interactive plane, once for both PQ and regular GUI passes.
 // The queued batch, picture timestamps and video presentation stay untouched.
-static OVERLAY::CRenderer::OverlayBatch SelectMenuStill(OVERLAY::CRenderer::OverlayBatch batch)
+static OVERLAY::CRenderer::OverlayBatch SelectMenuStill(
+    OVERLAY::CRenderer::OverlayBatch batch,
+    std::shared_ptr<const CDVDOverlayGroup> group = nullptr)
 {
-  if (batch.empty() || !batch.back().overlay_dvd ||
-      !batch.back().overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_MENU_STILL))
-    return batch;
+  double pts = DVD_NOPTS_VALUE;
+  if (group)
+  {
+    // The feature picture was submitted before the disc paused playback.
+    // Replace its interactive images only, keeping picture-timed subtitles.
+    batch.erase(std::remove_if(batch.begin(), batch.end(), [&pts](const auto& item)
+    {
+      if (!item.overlay_dvd || !item.overlay_dvd->IsDiscMenuOverlay())
+        return false;
+      pts = item.pts;
+      return true;
+    }), batch.end());
+  }
+  else
+  {
+    if (batch.empty() || !batch.back().overlay_dvd ||
+        !batch.back().overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_MENU_STILL))
+      return batch;
 
-  const auto group = static_cast<const CDVDOverlayMenuStill&>(*batch.back().overlay_dvd).Snapshot();
-  const double pts = batch.back().pts;
-  batch.pop_back();
+    group = static_cast<const CDVDOverlayMenuStill&>(*batch.back().overlay_dvd).Snapshot();
+    pts = batch.back().pts;
+    batch.pop_back();
+  }
   if (group)
   {
     for (const auto& image : group->m_overlays)
@@ -596,7 +614,7 @@ void CRenderManager::FrameMove()
         SPresent info{observed.pts, content->field, static_cast<EPRESENTMETHOD>(content->method),
                       content->liveL5};
         m_frameSelection = std::make_shared<const FrameSelection>(FrameSelection{
-            -1, -1, info, SelectMenuStill(content->overlays)});
+            -1, -1, info, SelectMenuStill(content->overlays, m_pausedMenu)});
         m_presentstarted = true;
         m_presentpts = submittedPts;
         m_presentTimer.Set(1000ms);
@@ -688,7 +706,7 @@ void CRenderManager::SelectFrame()
   // the next queue pass. Before that, source 0 is only the startup placeholder.
   m_frameSelection = std::make_shared<const FrameSelection>(FrameSelection{
       m_presentsource, m_presentsourcePast, m_Queue[m_presentsource],
-      SelectMenuStill(m_overlays.GetOverlays(m_presentsource))});
+      SelectMenuStill(m_overlays.GetOverlays(m_presentsource), m_pausedMenu)});
 }
 
 void CRenderManager::ClearFrameSelection()

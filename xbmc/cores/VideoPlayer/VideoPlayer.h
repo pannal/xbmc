@@ -831,6 +831,8 @@ protected:
   void DrainStreamsAtBoundary();
   bool HoldBoundaryForVideoStart();
   bool m_bdTimedStill{false};
+  std::atomic_bool m_bdjPopupPaused{false};
+  void SetBdjPopupPause(bool pause);
   bool m_bdAudioReuse{false};
   bool m_bdVideoReuse{false};
   double m_messageQueueTimeSize{0.0};

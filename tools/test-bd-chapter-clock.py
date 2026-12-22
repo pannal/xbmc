@@ -74,6 +74,8 @@ BLURAY_BODY = r'''
   CDVDInputStream::IPosTime* GetIPosTime() override {return this;}
   bool PosTime(int) override {return false;}
   bool CanSeek() override {return !menu || seekable;}
+  bool IsBdjFeaturePopup() const {return featurePopup;}
+  bool featurePopup=false;
   bool GetState(std::string& s) override {s="BD-J";return true;}
   MenuType GetSupportedMenuType() override;
   void GetChapterName(std::string&, int=-1) override {}
@@ -92,6 +94,7 @@ BLURAY_BODY = r'''
 '''
 
 PRELUDE = r'''
+#define HAVE_LIBBLURAY
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -307,6 +310,12 @@ int main(){
   {Rig r;r.bd->menu=true;r.bd->seekable=false;r.At(4200000,4200000,1000);
    assert(r.p.GetChapter()==0 && "nonseekable_menu_has_no_chapter");
    r.bd->seekable=true;r.p.Publish();assert(r.p.GetChapter()==1);}
+  // Keep the presented time across pause and popup dismissal even when
+  // libbluray has read far ahead. Top-menu clocks remain independent.
+  {Rig r;r.bd->menu=true;r.bd->m_dispTimeBeforeRead=265000;
+   r.At(4450000,4450000,251000);assert(r.p.GetTime()==265000);
+   r.bd->featurePopup=true;r.p.Publish();assert(r.p.GetTime()==251000);
+   r.bd->menu=false;r.p.Publish();assert(r.p.GetTime()==251000);}
   // Disc still duration is UI elapsed time, never a chapter-table position.
   {Rig r;r.At(4450000,4450000,251000);r.p.m_dvd.state=DVDSTATE_STILL;
    r.p.m_dvd.iDVDStillStartTime=std::chrono::steady_clock::now();r.p.m_dvd.iDVDStillTime=std::chrono::milliseconds(10000);

@@ -53,6 +53,10 @@ def main():
     still = player[player.index('    case BD_EVENT_STILL_TIME:', player.index('int CVideoPlayer::OnDiscNavResult')):]
     still = still[:still.index('    case BD_EVENT_MENU_ERROR:')]
     methods += '\nvoid CVideoPlayer::HandleStill(int iMessage, int* pData) { switch(iMessage) {\n' + still + '\n} }\n'
+    nav = function(player, 'int CVideoPlayer::OnDiscNavResult(')
+    popup = nav[nav.index('    if (iMessage == BD_EVENT_STILL)'):nav.index('    switch (iMessage)')]
+    methods += function(player, 'void CVideoPlayer::SetBdjPopupPause(')
+    methods += '\nint CVideoPlayer::Popup(int iMessage, void* pData) {\n' + popup + '\nreturn 1;\n}\n'
     methods += function(video, 'OVERLAY::CRenderer::OverlayBatch CVideoPlayerVideo::ProcessOverlays(')
     overlay = player[player.index('    case BD_EVENT_MENU_OVERLAY:', player.index('int CVideoPlayer::OnDiscNavResult')):]
     overlay = overlay[:overlay.index('    case BD_EVENT_MENU:')]
@@ -106,6 +110,7 @@ using namespace std::chrono_literals;
 constexpr int STREAM_VIDEO=1, STREAM_AUDIO=2, STREAM_SUBTITLE=3, STREAM_SOURCE_DEMUX=1;
 constexpr int DVDSTREAM_TYPE_BLURAY=1, LOGDEBUG=0, LOGWARNING=1, DVDSTATE_NORMAL=0, DVDSTATE_STILL=1;
 constexpr int BD_EVENT_STILL_TIME=1, BD_EVENT_STILL=2;
+constexpr int BD_EVENT_MENU=3, BD_EVENT_MENU_ERROR=4, BD_EVENT_PLAYLIST_STOP=5;
 constexpr int AV_CODEC_ID_HEVC=173;
 struct TestClock {
   using duration=std::chrono::nanoseconds;
@@ -144,6 +149,10 @@ struct CDVDInputStreamBluray : CDVDInputStream {
   bool ConsumeTerminalMenuStill() {bool was=terminal;terminal=false;return was;}
   bool IsMenuDomainSegment() const {return domain;}
   bool IsReadInDataPhase() const {return data;}
+  bool featurePopup=false;
+  bool IsBdjFeaturePopup() const {return featurePopup;}
+  int resumed=0;
+  void ResumePopupPlayback() {++resumed;}
 };
 struct CDVDMsg { enum Message {VIDEO_DRAIN, PLAYER_AVCHANGE, PLAYER_STARTED, GENERAL_GUI_ACTION}; explicit CDVDMsg(int) {} };
 struct CDVDMsgBool : CDVDMsg { CDVDMsgBool(int message,bool value):CDVDMsg(message),m_value(value) {} bool m_value; };
@@ -240,6 +249,14 @@ struct CVideoPlayer {
   OverlayContainer m_overlayContainer;
   bool m_bdAudioReuse=false,m_bdVideoReuse=false,m_bAbortRequest=false,m_HasVideo=true;
   int m_playSpeed=DVD_PLAYSPEED_NORMAL;
+  std::atomic_bool m_bdjPopupPaused{false};
+  struct {int paused=0,resumed=0;
+    void OnPlayBackPaused(){++paused;}
+    void OnPlayBackResumed(){++resumed;}
+  } m_callback;
+  void SetPlaySpeed(int speed){m_playSpeed=speed;}
+  void SetBdjPopupPause(bool pause);
+  int Popup(int,void*);
   CCurrentStream m_CurrentVideo, m_CurrentAudio;
   struct {bool videoOnly=false,preferStereo=false;} m_playerOptions;
   struct {int iSelectedAudioStream=-1,state=DVDSTATE_NORMAL;
@@ -591,6 +608,24 @@ int main() {
     seconds=0;p.HandleStill(BD_EVENT_STILL_TIME,&seconds);
     assert(p.m_bdTimedStill && p.m_dvd.iDVDStillTime==0ms);
   }
+  // Only a playing feature popup may acquire pause. Duplicates are
+  // idempotent and an authored resume must not echo the rate to Java.
+  { CVideoPlayer p;auto disc=std::make_shared<CDVDInputStreamBluray>();p.m_pInputStream=disc;
+    int on=1,off=0;
+    assert(p.Popup(BD_EVENT_STILL,&on)==1 && !p.m_bdjPopupPaused);
+    disc->featurePopup=true;p.m_playSpeed=DVD_PLAYSPEED_PAUSE;
+    assert(p.Popup(BD_EVENT_STILL,&on)==1 && p.Popup(BD_EVENT_STILL,&off)==1);
+    assert(!p.m_bdjPopupPaused && !p.m_callback.resumed);
+    p.m_playSpeed=DVD_PLAYSPEED_NORMAL;p.m_dvd.state=DVDSTATE_STILL;
+    assert(p.Popup(BD_EVENT_STILL,&on)==1 && !p.m_bdjPopupPaused);
+    p.m_dvd.state=DVDSTATE_NORMAL;
+    assert(!p.Popup(BD_EVENT_STILL,&on) && !p.Popup(BD_EVENT_STILL,&on));
+    assert(p.m_playSpeed==DVD_PLAYSPEED_PAUSE && p.m_callback.paused==1);
+    assert(!p.Popup(BD_EVENT_STILL,&off) && p.m_callback.resumed==1 && !disc->resumed);
+    assert(!p.Popup(BD_EVENT_STILL,&on));uint32_t close=0;
+    assert(p.Popup(BD_EVENT_MENU,&close)==1 && disc->resumed==1 && !p.m_bdjPopupPaused);
+    assert(p.m_playSpeed==DVD_PLAYSPEED_NORMAL && p.m_callback.resumed==2);
+  }
   // Menu compositions remain visible with subtitles disabled and negative clip timestamps.
   { CVideoPlayerVideo v;v.m_bRenderSubs=false;VideoPicture picture;
     auto group=std::make_shared<CDVDOverlayGroup>();group->SetDiscMenuOverlay(true);
@@ -639,6 +674,17 @@ int main() {
       auto [clear,unused]=page(DVD_NOPTS_VALUE);
       std::static_pointer_cast<CDVDOverlayGroup>(clear)->m_overlays.clear();
       live.container.ProcessAndAddOverlayIfValid(clear);
+      // The paused feature already has a submitted picture, with no
+      // terminal-still marker. Only its interactive plane may change.
+      const auto paused=SelectMenuStill(current,
+          std::static_pointer_cast<const CDVDOverlayGroup>(left->GetPublishedRenderContent()));
+      assert(paused.size()==2 && paused[0].overlay_dvd==current[0].overlay_dvd);
+      assert(paused[1].overlay_dvd==li->GetPublishedRenderContent() && paused[1].pts==12);
+      assert(current[1].overlay_dvd==ri->GetPublishedRenderContent());
+      const auto hidden=SelectMenuStill(current,
+          std::static_pointer_cast<const CDVDOverlayGroup>(clear->GetPublishedRenderContent()));
+      assert(hidden.size()==1 && hidden[0].overlay_dvd==current[0].overlay_dvd);
+      assert(SelectMenuStill(current)[1].overlay_dvd==ri->GetPublishedRenderContent());
       assert(SelectMenuStill(blank).empty());
       assert(SelectMenuStill(held).size()==1 && SelectMenuStill(held)[0].overlay_dvd==current[0].overlay_dvd);
       live.container.SetMenuStill(false);
