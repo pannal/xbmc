@@ -5254,6 +5254,19 @@
           </dependencies>
           <control type="toggle" />
         </setting>
+        <setting id="coreelec.amlogic.dolbyvision.l5.clamp" type="boolean" label="60353" help="60354" parent="coreelec.amlogic.dolbyvision.level5">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>true</visible>
+          <level>2</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="is">0</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.level5" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.std.source.metadata.level5" operator="is">true</dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
         <setting id="coreelec.amlogic.dolbyvision.l5.auto.letterbox" type="boolean" label="60330" help="60331" parent="coreelec.amlogic.dolbyvision.type">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>true</visible>

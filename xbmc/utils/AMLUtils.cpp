@@ -1112,11 +1112,29 @@ void aml_dv_refresh_vsvdb_live()
 // Static flag for kernel-side 422 forcing during DV/HDR10+ playback
 static bool aml_linux_force_422 = false;
 
+static constexpr char L5_CLAMP_PATH[] = "/sys/module/amdolby_vision/parameters/xbmc_clamp_l5";
+
+bool aml_dv_l5_clamp_supported()
+{
+  static const bool supported = access(L5_CLAMP_PATH, F_OK) == 0;
+  return supported;
+}
+
+static bool aml_dv_l5_clamp_requested()
+{
+  return settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5) &&
+         aml_dv_type() == DV_TYPE_DISPLAY_LED &&
+         settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR) == 0 &&
+         aml_dv_l5_clamp_supported();
+}
+
 void aml_dv_apply_l5_sysfs()
 {
   bool dv_level5_enabled(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5));
   bool dv_source_level_5(dv_level5_enabled && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5));
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5", dv_source_level_5);
+  if (aml_dv_l5_clamp_supported())
+    CSysfsPath(L5_CLAMP_PATH, dv_source_level_5 && aml_dv_l5_clamp_requested());
 
   bool dv_source_level_5_osdst(dv_source_level_5 && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST));
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_osdst", dv_source_level_5_osdst);
@@ -1688,7 +1706,7 @@ void aml_dv_dump_state(const char* tag)
     "gmax={} blend={} xosd={} subs={} attr=[{}] hdmi_cfg=[{}] | "
     "tx: hpd={} rxsense={} rhpd={} used={} disp_mode={} sink_type={} | "
     "geom: fb_win=[{}] fb_fs=[{}] fb_fs_en={} vid_axis=[{}] vid_dis={} | "
-    "l5: meta5={} l5_osdst={} l5_subt={} detect={} ovr_t={} ovr_b={} ovr_l={} ovr_r={} ovr_force={} ovr_add={} | "
+    "l5: meta5={} l5_osdst={} l5_subt={} detect={} clamp={} ovr_t={} ovr_b={} ovr_l={} ovr_r={} ovr_force={} ovr_add={} | "
     "c: lastOsd={} lastSubs={} dvMode={} f422={} vs10conv={} dvActive={}",
     tag,
     rd("/sys/module/amdolby_vision/parameters/dolby_vision_mode"),
@@ -1734,6 +1752,7 @@ void aml_dv_dump_state(const char* tag)
     rd("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_osdst"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_subt"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_detect_active_area"),
+    rd(L5_CLAMP_PATH),
     rd("/sys/module/amdolby_vision/parameters/xbmc_override_l5_top"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_override_l5_bottom"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_override_l5_left"),
@@ -2694,7 +2713,7 @@ bool aml_dv_detect_active_area_enabled()
          aml_dv_active_area_detection_requested();
 }
 
-bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session)
+static bool aml_dv_live_l5_output(const std::shared_ptr<const void>& session)
 {
   if (!session || session != std::atomic_load(&s_dvPlaybackSession))
     return false;
@@ -2709,8 +2728,21 @@ bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session)
       aml_dv_type() == DV_TYPE_DISPLAY_LED &&
       settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR) == 0;
   return (pendingTVLed || aml_gui_dv_output_mode() == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) &&
-         aml_dv_active_area_detection_requested() &&
          settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5);
+}
+
+bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session)
+{
+  return aml_dv_live_l5_output(session) && aml_dv_active_area_detection_requested();
+}
+
+// Only request per-picture measurements. File scans and missing L5 fill
+// remain controlled by the active-area detection setting.
+bool aml_dv_live_l5_clamp_eligible(const std::shared_ptr<const void>& session)
+{
+  return aml_dv_l5_clamp_requested() && aml_dv_live_l5_output(session) &&
+         settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5) &&
+         !aml_dv_l5_override_active();
 }
 
 /* Parse the override setting into (active, top, bottom, left, right).

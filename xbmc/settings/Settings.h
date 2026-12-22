@@ -587,6 +587,7 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_RESTRICT_SUBS_ACTIVE_AREA = "coreelec.amlogic.dolbyvision.restrict.subs.active.area";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_RESTRICT_SUBS_USER_POS = "coreelec.amlogic.dolbyvision.restrict.subs.user.pos";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA = "coreelec.amlogic.dolbyvision.detect.active.area";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5 = "coreelec.amlogic.dolbyvision.l5.clamp";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DETECT_THROTTLE = "coreelec.amlogic.dolbyvision.detect.throttle";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_L5_AUTO_LETTERBOX = "coreelec.amlogic.dolbyvision.l5.auto.letterbox";
   static constexpr auto SETTING_COREELEC_RESET_PTS_ON_SEEK = "coreelec.resetptsonseek";

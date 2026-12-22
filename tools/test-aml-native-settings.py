@@ -225,7 +225,7 @@ void policy_cases(){
   permit.reset();assert(completed.wait_for(3s)==std::future_status::ready);drain(dv);
   auto expected=test.expected;expected.emplace_back("ddr",1);assert(snapshot()==expected);
  }
- for(const auto* key:{KEY(LEVEL5),KEY(STD_SOURCE_LEVEL_5),KEY(STD_SOURCE_LEVEL_5_OSDST),KEY(LEVEL5_SIGNAL_SUBS),KEY(DETECT_ACTIVE_AREA),KEY(L5_AUTO_LETTERBOX),KEY(LEVEL5_OVERRIDE)}){
+ for(const auto* key:{KEY(LEVEL5),KEY(STD_SOURCE_LEVEL_5),KEY(STD_SOURCE_LEVEL_5_OSDST),KEY(LEVEL5_SIGNAL_SUBS),KEY(DETECT_ACTIVE_AREA),KEY(CLAMP_L5),KEY(L5_AUTO_LETTERBOX),KEY(LEVEL5_OVERRIDE)}){
   CDolbyVisionAML dv;CAMLSession s;init(dv,s);overrideActive=true;
   std::promise<void> done;auto completed=done.get_future();
   effectHook=[&](const std::string& name,int){if(name=="refresh"||name=="stop")done.set_value();};

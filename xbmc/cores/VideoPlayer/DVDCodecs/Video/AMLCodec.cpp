@@ -2644,7 +2644,9 @@ bool CAMLCodec::OpenDecoderInternal()
   am_private->liveBorderToken = 0;
   const bool frameL5Size = (hints.width == 3840 && hints.height == 2160) ||
                            (hints.width == 1920 && hints.height == 1080);
-  am_private->liveFrameL5 = nativeL5 && frameL5Size && LiveFrameL5Enabled();
+  am_private->liveFrameL5 = nativeP81 && frameL5Size &&
+                           (nativeL5 || aml_dv_live_l5_clamp_eligible(m_dvSession)) &&
+                           LiveFrameL5Enabled();
   if (aml_subtitle_active_area_configure(hints.width, hints.height, nativeDV,
                                         !nativeDV || hints.dovi.dv_profile != 9,
                                         hints.subtitleProbeSource, hints.aspect, true,

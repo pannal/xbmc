@@ -696,6 +696,7 @@ static void set_dv_settings_visible(bool show)
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA, show);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5, show && aml_dv_l5_clamp_supported());
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR10, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR_BOOST, show);
@@ -1001,6 +1002,7 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_OVERRIDE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_THROTTLE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_FORCE_MODES);
@@ -1175,6 +1177,7 @@ void CDolbyVisionAML::apply_native_setting(const std::string& settingId)
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA ||
+           settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5 ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_L5_AUTO_LETTERBOX)
   {
     // Re-push the L5 sysfs flags so per-folder override.ini writes from
@@ -1376,6 +1379,7 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA ||
+           settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5 ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_L5_AUTO_LETTERBOX)
   {
     schedule_native_setting_apply(settingId);

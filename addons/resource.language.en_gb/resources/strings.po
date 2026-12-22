@@ -26693,6 +26693,16 @@ msgctxt "#60195"
 msgid "Detect black bars for Dolby Vision Level 5. Profile 8.1 fills missing or zero borders live when supported, otherwise from a file scan. Other profiles can replace existing borders after a reliable scan. Manual overrides take priority."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#60353"
+msgid "Reduce oversized Dolby Vision borders"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60354"
+msgid "Use the measured border when the Level 5 value on that side is more than 16 source pixels too large. Missing borders stay unchanged. Enable before playing native Profile 8.1 video at 1080p or 2160p in TV-led mode."
+msgstr ""
+
 #. "Dolby Vision Detect Active Area Throttle Label"
 #: system/settings/settings.xml
 msgctxt "#60196"

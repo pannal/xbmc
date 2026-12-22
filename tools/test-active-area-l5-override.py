@@ -23,7 +23,9 @@ PREFIX=r'''
 #include "utils/DetectorPlayback.h"
 using u8=uint8_t;using u16=uint16_t;using u32=uint32_t;
 constexpr int LOGDEBUG=0,ETSI_META_OFFSET=71,CORE_META_LENGTH=2048,LEVEL_5_LENGTH=13;
-bool xbmc_detect_active_area=true,xbmc_force_l5_override=false,xbmc_l5_override_additive=false;
+#define READ_ONCE(v) (v)
+#define ARRAY_SIZE(a) std::size(a)
+bool xbmc_clamp_l5=false,xbmc_detect_active_area=true,xbmc_force_l5_override=false,xbmc_l5_override_additive=false;
 bool xbmc_meta_level_5=true,xbmc_meta_level_5_osdst=false,xbmc_meta_level_5_subt=false;
 bool dolby_vision_xbmc_osd=false,dolby_vision_subtitles=false,dump_enable=false;int debug_dolby=0;
 u16 xbmc_detected_l5_top=42,xbmc_detected_l5_bottom=42,xbmc_detected_l5_left=0,xbmc_detected_l5_right=0;
@@ -49,12 +51,40 @@ bool _l5_override_parse(u16& t,u16& b,u16& l,u16& r){if(!manual)return false;t=m
 bool _auto_letterbox_geometry(u16& t,u16& b,u16& l,u16& r){if(!autoLetterbox)return false;t=autoOffsets[0];b=autoOffsets[1];l=autoOffsets[2];r=autoOffsets[3];return true;}
 bool aml_dv_detect_active_area_enabled(){return nativeEnabled&&!manual;}
 std::shared_ptr<const void> liveL5Session=std::make_shared<const int>(1);
-bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session){return session==liveL5Session;}
+auto s_dvPlaybackSession=liveL5Session;
+constexpr int DV_TYPE_DISPLAY_LED=0,DOLBY_VISION_OUTPUT_MODE_IPT=0;
+struct Transition{std::shared_ptr<const void> session;std::atomic<bool> programmed{false};int requestedMode=DOLBY_VISION_OUTPUT_MODE_IPT;};
+std::shared_ptr<Transition> s_dvOutputTransition;
+int dvType=DV_TYPE_DISPLAY_LED;
+int aml_dv_type(){return dvType;}
+bool clampSupported=true;
+bool aml_dv_l5_clamp_supported(){return clampSupported;}
+bool aml_dv_auto_letterbox_active(){return autoLetterbox;}
 bool aml_dv_l5_override_active(){return manual;}
 constexpr int DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL=1;
+int dolby_vision_mode=DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL,xbmc_dv_vp=0;
 int s_dvModeCached=DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL;
-struct CSettings{static constexpr int SETTING_COREELEC_AMLOGIC_DV_LEVEL5=1;};
-struct Settings{bool GetBool(int){return true;}}settingsValue;
+int aml_gui_dv_output_mode(){return s_dvModeCached;}
+struct CSettings{
+ enum {SETTING_COREELEC_AMLOGIC_DV_LEVEL5,SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5,
+       SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST,SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS,
+       SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA,SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5,
+       SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR};
+};
+struct Settings{
+ bool level5=true,source=true,clamp=false;
+ bool GetBool(int key){
+  switch(key){
+   case CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5:return level5;
+   case CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5:return source;
+   case CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5:return clamp;
+   case CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA:return nativeEnabled;
+   case CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST:return false;
+   default:assert(false);return false;
+  }
+ }
+ int GetInt(int key){return key==CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR ? xbmc_dv_vp : 0;}
+}settingsValue;
 Settings* settings(){return &settingsValue;}
 struct CSysfsPath{CSysfsPath(const char* path,int value){std::string name=path;name=name.substr(name.find_last_of('/')+1);
  if(name=="xbmc_force_l5_override")xbmc_force_l5_override=value;
@@ -63,6 +93,11 @@ struct CSysfsPath{CSysfsPath(const char* path,int value){std::string name=path;n
  else if(name=="xbmc_override_l5_bottom")xbmc_override_l5_bottom=value;
  else if(name=="xbmc_override_l5_left")xbmc_override_l5_left=value;
  else if(name=="xbmc_override_l5_right")xbmc_override_l5_right=value;
+ else if(name=="xbmc_clamp_l5")xbmc_clamp_l5=value;
+ else if(name=="xbmc_detect_active_area")xbmc_detect_active_area=value;
+ else if(name=="xbmc_meta_level_5")xbmc_meta_level_5=value;
+ else if(name=="xbmc_meta_level_5_osdst")xbmc_meta_level_5_osdst=value;
+ else if(name=="xbmc_meta_level_5_subt")xbmc_meta_level_5_subt=value;
  else assert(false);
 }};
 '''
@@ -130,14 +165,48 @@ int main(){
  s_detectSource->result=std::make_shared<DetectResult>(DetectResult{132,132,0,0,true});
  assert(detect_native_result_enabled(s_detectSource));aml_dv_apply_l5_override_sysfs();
  assert(!xbmc_force_l5_override&&output(pillars,true,&live)==pillars);
- std::cout<<"PASS: actual Kodi owner + CE driver nonzero/zero/absent L5 replacement, manual precedence, confidence rejection, stale clearing, output scaling, cropped composition and OSD/subtitle suppression\n";
+ // #170: enable live corrections without authorizing missing L5 fill or a file scan.
+ nativeEnabled=false;
+ aml_dv_apply_l5_sysfs();
+ assert(!xbmc_clamp_l5 && !aml_dv_live_l5_clamp_eligible(liveL5Session));
+ settings()->clamp=true;aml_dv_apply_l5_sysfs();
+ assert(xbmc_clamp_l5 && !xbmc_detect_active_area && !detect_native_result_enabled(s_detectSource));
+ assert(aml_dv_live_l5_clamp_eligible(liveL5Session));
+ assert(!aml_dv_live_l5_clamp_eligible({}) && !aml_dv_live_l5_clamp_eligible(std::make_shared<int>(2)));
+ const provider_active_area_req_s scope{nullptr,true,274,274,0,0},tall{nullptr,true,118,118,0,0},
+     narrow{nullptr,true,0,0,114,114},control{nullptr,true,278,278,0,0};
+ const std::array<u16,4> wide{414,414,0,0},normal{276,276,0,0},side{0,0,116,116},correct{280,280,0,0};
+ assert(output(wide,true,&scope)==(std::array<u16,4>{274,274,0,0}));
+ assert(output(side,true,&scope)==zero && output(side,true,&narrow)==side);
+ assert(output(normal,true,&tall)==(std::array<u16,4>{118,118,0,0}));
+ assert(output(normal,true,&scope)==normal && output(correct,true,&control)==correct);
+ assert(output(zero,false,&scope)==zero && output(zero,true,&scope)==zero);
+ manual=true;aml_dv_apply_l5_sysfs();aml_dv_apply_l5_override_sysfs();
+ assert(!aml_dv_live_l5_clamp_eligible(liveL5Session) && output(wide,true,&full)==manualOffsets);
+ manual=false;aml_dv_apply_l5_override_sysfs();
+ s_dvModeCached=0;assert(!aml_dv_live_l5_clamp_eligible(liveL5Session));
+ s_dvOutputTransition=std::make_shared<Transition>();s_dvOutputTransition->session=liveL5Session;
+ assert(aml_dv_live_l5_clamp_eligible(liveL5Session));
+ s_dvOutputTransition->programmed=true;assert(!aml_dv_live_l5_clamp_eligible(liveL5Session));
+ s_dvModeCached=DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL;
+ for(bool* flag:{&settings()->source,&settings()->level5}){
+  *flag=false;aml_dv_apply_l5_sysfs();assert(!xbmc_clamp_l5 && !aml_dv_live_l5_clamp_eligible(liveL5Session));*flag=true;
+ }
+ dvType=1;aml_dv_apply_l5_sysfs();assert(!xbmc_clamp_l5 && !aml_dv_live_l5_clamp_eligible(liveL5Session));
+ dvType=DV_TYPE_DISPLAY_LED;xbmc_dv_vp=1;assert(!aml_dv_live_l5_clamp_eligible(liveL5Session));
+ xbmc_dv_vp=0;clampSupported=false;assert(!aml_dv_live_l5_clamp_eligible(liveL5Session));
+ std::cout<<"PASS: actual Kodi owner + CE driver nonzero/zero/absent L5 replacement, independent live L5 correction, manual precedence, confidence rejection, stale clearing, output scaling, cropped composition and OSD/subtitle suppression\n";
 }
 '''
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--kernel-source',type=pathlib.Path,required=True);p.add_argument('--output',type=pathlib.Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
  aml=(ROOT/'xbmc/utils/AMLUtils.cpp').read_text();kernel=a.kernel_source.read_text();code=PREFIX
- for signature in ['static bool detect_native_fill_only(','static bool detect_native_result_enabled(','static void detect_apply_l5_override_locked()','void aml_dv_apply_l5_override_sysfs()']:code+='\n'+F(aml,signature)
- for signature in ['static inline void build_level_5_data_from(','static inline void build_level_5_data(','static inline void build_level_5_override_data(','static inline u16 l5_saturating_add(','static inline void build_level_5_additive_data(','static inline void build_level_5_data_select(','static inline bool is_level_5_all_zero(','static bool source_has_level_5(','static void scale_level_5_data(','static inline bool source_meta_copy(']:code+='\n'+F(kernel,signature)
+ code+='\n'+next(line for line in aml.splitlines() if line.startswith('static constexpr char L5_CLAMP_PATH'))
+ for signature in ['static bool aml_dv_l5_clamp_requested(', 'void aml_dv_apply_l5_sysfs(',
+                   'bool aml_dv_active_area_detection_requested(', 'static bool aml_dv_live_l5_output(',
+                   'bool aml_dv_live_frame_l5_eligible(', 'bool aml_dv_live_l5_clamp_eligible(',
+                   'static bool detect_native_fill_only(','static bool detect_native_result_enabled(','static void detect_apply_l5_override_locked()','void aml_dv_apply_l5_override_sysfs()']:code+='\n'+F(aml,signature)
+ for signature in ['static inline void build_level_5_data_from(','static inline void build_level_5_data(','static inline void build_level_5_override_data(','static inline u16 l5_saturating_add(','static inline void build_level_5_additive_data(','static inline void build_level_5_data_select(','static bool live_l5_clamp_enabled(', 'static void clamp_authored_l5(', 'static inline bool is_level_5_all_zero(','static bool source_has_level_5(','static void scale_level_5_data(','static inline bool source_meta_copy(']:code+='\n'+F(kernel,signature)
  cpp=a.output/'repro.cpp';cpp.write_text(code+'\n'+TEST);exe=a.output/'repro';argv=['g++','-std=c++17','-O1','-Wall','-Wextra','-Werror','-Wno-unused-variable','-Wno-unused-but-set-variable','-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie','-no-pie','-I',str(ROOT/'xbmc'),str(cpp),'-o',str(exe)]
  with (a.output/'compile.log').open('w') as log:subprocess.run(argv,stdout=log,stderr=subprocess.STDOUT,check=True)
  import os

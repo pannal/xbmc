@@ -19651,6 +19651,16 @@ msgctxt "#60195"
 msgid "Detect black bars for Dolby Vision Level 5. Profile 8.1 fills missing or zero borders live when supported, otherwise from a file scan. Other profiles can replace existing borders after a reliable scan. Manual overrides take priority."
 msgstr "Schwarze Balken für Dolby Vision Level 5 erkennen. Bei Profil 8.1 ergänzt Kodi fehlende oder auf null gesetzte Randwerte nach Möglichkeit live, sonst per Dateianalyse. Bei anderen Profilen kann eine zuverlässige Analyse vorhandene Werte ersetzen. Manuelle Vorgaben haben Vorrang."
 
+#: system/settings/settings.xml
+msgctxt "#60353"
+msgid "Reduce oversized Dolby Vision borders"
+msgstr "Zu große Dolby-Vision-Randwerte reduzieren"
+
+#: system/settings/settings.xml
+msgctxt "#60354"
+msgid "Use the measured border when the Level 5 value on that side is more than 16 source pixels too large. Missing borders stay unchanged. Enable before playing native Profile 8.1 video at 1080p or 2160p in TV-led mode."
+msgstr "Für jede Seite den live gemessenen Rand übernehmen, wenn der Level-5-Wert um mehr als 16 Quellpixel zu groß ist. Fehlende Werte werden nicht ergänzt. Vor der Wiedergabe von nativem Profil 8.1 mit 1080p oder 2160p im TV-led-Modus aktivieren."
+
 msgctxt "#60196"
 msgid "Throttle detection I/O"
 msgstr "Erkennungs-I/O drosseln"
