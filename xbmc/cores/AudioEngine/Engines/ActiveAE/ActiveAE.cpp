@@ -2935,6 +2935,12 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
       m_mode == MODE_RAW && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
   const double syncErrorScale = isTrueHDPassthrough ? TRUEHD_SYNC_ERROR_SCALE : 1.0;
 
+  // Follow a new play speed at once. At the next error check, up to three error intervals later,
+  // the audio would already be well off.
+  if (!stream->m_resampleMode && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC &&
+      fabs(stream->m_processingBuffers->GetRR() / baseRR - 1.0) > 0.001)
+    stream->m_processingBuffers->SetRR(baseRR, m_settings.atempoThreshold);
+
   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
   {
     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
