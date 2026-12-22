@@ -316,6 +316,7 @@ protected:
   };
 
   mutable CCriticalSection m_overlayLock;
+  bool m_bdjMenuOpening{false};
   std::chrono::steady_clock::time_point m_bdjPopupUntil{};
   // One page replacement after Select. A blank plane never owns input.
   std::chrono::steady_clock::time_point m_bdjRedrawUntil{};

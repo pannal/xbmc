@@ -24,6 +24,7 @@ and displayed frames. Keep screenshots outside the frame measurements.
 
 | Case | Action and acceptance criteria |
 | --- | --- |
+| Initial edition selector | Start cold and watch the transition from the intro to the menu background. Check the first page before pressing any keys, then move the highlight. Exercise both a direct transition and a stop with an intervening short playlist. The first page must survive the latter without appearing over the intro. |
 | Resume on a separate BD-J title | Start with saved disc progress. Check for a resume prompt before waiting for a feature. Move the highlight both ways and choose Yes. Check each `HandleKey` against `UserInput`, then confirm the feature resumes near the saved time and advances for five seconds. Repeat with No and check the disc's start menu. |
 | Popup submenu | Open during playback, select a submenu, wait three seconds and move down and up. Check that the highlight moves, Java receives the arrows and no seek occurs. Repeat with the edition selector on a pressing that offers it. After dismissal the same keys must perform normal playback actions. |
 | Popup near startup | Open across a stop and restart of the same playlist. Verify navigation works and a different title or playlist releases the old popup. Start again without opening a popup and check chapter controls. |

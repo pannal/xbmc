@@ -1013,6 +1013,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
     if (m_titleNumber != m_event.param)
     {
       EndBdjMenuStill();
+      std::lock_guard lock(m_overlayLock);
+      m_bdjMenuOpening = false;
       ResetBdjPopup();
       // Java can keep its graphics plane open when leaving the top menu.
       // Neither its MENU event nor a queued restoration belongs to the film.
@@ -1058,7 +1060,20 @@ void CDVDInputStreamBluray::ProcessEvent() {
     if (m_event.param != m_playlist)
     {
       EndBdjMenuStill();
-      if (m_overlayCloseDeferred)
+      std::lock_guard lock(m_overlayLock);
+      // Java's INIT and first paint can run during the intro drain while
+      // STOP and PLAYLIST are queued ahead of MENU 1. This parked plane
+      // belongs to the incoming top menu. Keep the normal delivery fence.
+      if (m_overlayCloseDeferred && m_bdjMenuOpening && m_pendingOverlayGroup &&
+          m_pendingOverlayPts == -1 && m_hasMenuOverlay && m_planes[BD_OVERLAY_IG].argb &&
+          m_planes[BD_OVERLAY_PG].o.empty())
+      {
+        CLog::Log(LOGDEBUG, "Blu-ray: retaining first BD-J menu page across playlists {} to {}",
+                  m_playlist, m_event.param);
+        m_bdjMenuOpening = false;
+        ResetBdjPopup();
+      }
+      else if (m_overlayCloseDeferred)
         OverlayClose();
       else
         ResetBdjPopup();
@@ -1138,8 +1153,15 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_MENU:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_MENU {}", m_event.param);
-    m_menu = (m_event.param != 0);
-    ResetBdjPopup();
+    {
+      std::lock_guard lock(m_overlayLock);
+      if (!m_event.param && m_overlayCloseDeferred && m_pendingOverlayGroup &&
+          m_planes[BD_OVERLAY_IG].argb)
+        OverlayClose();
+      m_bdjMenuOpening = false;
+      m_menu = (m_event.param != 0);
+      ResetBdjPopup();
+    }
     m_menuRestorePlaylist = MAX_PLAYLIST_ID + 1;
     if (!m_menu)
     {
@@ -1600,7 +1622,10 @@ void CDVDInputStreamBluray::OverlayClose(bool deferrable, int closingPlane)
   m_overlayCloseDeferred = false;
   m_pendingOverlayGroup.reset();
   if (closingPlane < 0 || closingPlane == BD_OVERLAY_IG)
+  {
+    m_bdjMenuOpening = false;
     ResetBdjPopup();
+  }
 
   if (closingPlane >= 0 && closingPlane < 2)
   {
@@ -2002,7 +2027,14 @@ void CDVDInputStreamBluray::OverlayCallbackARGB(const struct bd_argb_overlay_s *
   if (ov->cmd == BD_ARGB_OVERLAY_INIT)
   {
     if (ov->plane == BD_OVERLAY_IG)
+    {
+      m_bdjMenuOpening = m_currentTitleIsBdj && m_isInMainMenu && !m_menu;
+      // INIT replaces the interactive plane. A previously parked group
+      // containing the old plane cannot serve as this menu's first flush.
+      if (!plane.o.empty())
+        m_pendingOverlayGroup.reset();
       ResetBdjPopup();
+    }
     OverlayInit(plane, ov->w, ov->h);
     plane.argb = true;
     return;

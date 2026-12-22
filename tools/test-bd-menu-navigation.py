@@ -138,6 +138,7 @@ public:
  SPlane m_planes[2];Player* m_player;
  std::atomic_bool m_atTitleEnd=false;bool m_menu=false,m_naturalChainBoundary=false,m_crossPlaylistPending=false,m_bMVCPlayback=false;
  bool m_hasMenuOverlay=false,m_hasOverlay=false,m_overlayCloseDeferred=false;
+ bool m_bdjMenuOpening=false;
  std::atomic_bool m_pqAuthoredGraphics=false;
  bool TagGraphicsAsPq() const;
  int DiscMenuHdrMode() const;
@@ -311,6 +312,35 @@ int main(){
   m.m_lastReadEvent.param=0;m.DeliverParkedOverlayIfDue();assert(!m.m_pendingOverlayGroup);
   std::thread old(draw);old.join();assert(m.m_pendingOverlayGroup);
   m.OverlayClose();assert(!m.m_pendingOverlayGroup&&!m.m_hasOverlay);
+ }
+ // Java can initialize and draw the first page while the player drains
+ // the intro. STOP and a different playlist can precede the queued MENU 1.
+ for(int mode=0;mode<8;++mode){
+  Player player;CDVDInputStreamBluray m;m.m_player=&player;
+  m.m_playlist=244;m.m_currentTitleIsBdj=true;m.m_isInMainMenu=mode!=1;
+  m.m_atTitleEnd=true;m.m_readingThread=std::this_thread::get_id();
+  BD_ARGB_OVERLAY page{};page.plane=BD_OVERLAY_IG;page.w=page.h=page.stride=1;
+  page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);
+  if(mode==2)m.MenuEvent(BD_EVENT_MENU,1); // already announced outgoing menu
+  uint32_t pixel=0xff112233;page.argb=&pixel;page.pts=-1;
+  page.cmd=BD_ARGB_OVERLAY_DRAW;m.OverlayCallbackARGB(&page);
+  page.cmd=BD_ARGB_OVERLAY_FLUSH;m.OverlayCallbackARGB(&page);
+  assert(!player.last&&m.m_pendingOverlayGroup);
+  if(mode==3)m.MenuEvent(BD_EVENT_MENU,0);
+  if(mode==4)m.OverlayClose(false,BD_OVERLAY_IG);
+  if(mode==5){page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);}
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,5);
+  if(mode==6)m.MenuEvent(BD_EVENT_MENU,0);
+  if(mode==7){m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,6);}
+  if(mode==0){
+   assert(m.m_pendingOverlayGroup&&m.m_hasMenuOverlay);
+   m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,5);
+   m.MenuEvent(BD_EVENT_MENU,1);m.DeliverParkedOverlayIfDue();
+   assert(!player.last&&m.m_pendingOverlayGroup);
+   m.DataRead();m.DeliverParkedOverlayIfDue();
+   assert(player.last&&m.IsInMenu()&&m.m_hasMenuOverlay&&!m.m_pendingOverlayGroup);
+  }else assert(!m.m_hasMenuOverlay);
+  m.ReplaceTitleInfo(nullptr);
  }
  { // Only a terminal infinite menu still can end input. No STILL 1 required.
   Player player;CDVDInputStreamBluray m;m.m_player=&player;
