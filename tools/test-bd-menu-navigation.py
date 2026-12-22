@@ -178,6 +178,7 @@ public:
  bool OnMenu(MenuCall);
  bool m_topMenuIsBdj=true;
  std::atomic_bool m_bdjPopupVisible=false;
+ std::atomic_bool m_bdjPlaylistStopped=false;
  std::chrono::steady_clock::time_point m_bdjPopupUntil{};
  void ResetBdjPopup();
  bool TogglePopup(bool);
@@ -360,6 +361,51 @@ int main(){
   assert(!m.OnMenu(Call::Popup)&&!popupCalls);allowBdj=true;
   popupResult=-1;assert(!m.OnMenu(Call::Popup));draw();assert(!m.IsInMenu());
   popupResult=0;
+  // A Java popup request can race STOP/PLAYLIST for the very same feature.
+  // Rendering can finish on either side of the restart, even between events.
+  for(int paintAt=0;paintAt<3;++paintAt){
+   assert(m.OnMenu(Call::Popup));
+   if(paintAt==0)draw();
+   m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+   if(paintAt==1)draw();
+   assert(!m.IsInMenu());
+   m.MenuEvent(BD_EVENT_PLAYLIST,800);
+   if(paintAt==2)draw();
+   assert(m.IsInMenu()&&m.CanSeek());
+   pixel=0;draw();assert(!m.IsInMenu());pixel=0xffffffff;
+  }
+  assert(m.OnMenu(Call::Popup));draw();
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  pixel=0;draw();pixel=0xffffffff;
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);draw();assert(!m.IsInMenu());
+  assert(m.OnMenu(Call::Popup));
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  m.MenuEvent(BD_EVENT_PLAYLIST,801);draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  m.OverlayClose();
+  assert(!m.m_hasMenuOverlay);
+  assert(m.OnMenu(Call::Popup));
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);draw();assert(m.IsInMenu());
+  pixel=0;draw();pixel=0xffffffff;
+  assert(m.OnMenu(Call::Popup));
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  m.m_bdjPopupUntil=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);draw();assert(!m.IsInMenu());
+  assert(m.OnMenu(Call::Popup));draw();
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  m.MenuEvent(BD_EVENT_PLAYLIST,801);draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  // A restored top-menu flag must not follow the Java plane into the movie.
+  m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);m.MenuEvent(BD_EVENT_MENU,1);
+  draw();m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  assert(m.m_menu&&m.IsInMenu());
+  m.MenuEvent(BD_EVENT_TITLE,1);m.MenuEvent(BD_EVENT_PLAYLIST,801);
+  draw();assert(!m.IsInMenu()&&m.CanSeek());
+  m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);m.MenuEvent(BD_EVENT_MENU,1);
+  draw();m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_TITLE,1);
+  m.MenuEvent(BD_EVENT_PLAYLIST,801);draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
   for(auto call:{Call::Popup,Call::Auto}){
    assert(m.OnMenu(call)&&!m.IsInMenu());
    pixel=0;draw();assert(!m.IsInMenu());

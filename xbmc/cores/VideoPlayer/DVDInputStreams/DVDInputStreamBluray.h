@@ -313,6 +313,7 @@ protected:
   mutable CCriticalSection m_overlayLock;
   std::chrono::steady_clock::time_point m_bdjPopupUntil{};
   std::atomic_bool m_bdjPopupVisible{false};
+  std::atomic_bool m_bdjPlaylistStopped{false};
   SPlane m_planes[2];
   std::shared_ptr<CDVDOverlay> m_pendingOverlayGroup;
   int64_t m_pendingOverlayPts = -1; // libbluray pts of m_pendingOverlayGroup

@@ -1000,7 +1000,16 @@ void CDVDInputStreamBluray::ProcessEvent() {
     ApplyUHDCapabilities();
 
     if (m_titleNumber != m_event.param)
+    {
       ResetBdjPopup();
+      // Java can keep its graphics plane open when leaving the top menu.
+      // Neither its MENU event nor a queued restoration belongs to the film.
+      if (m_currentTitleIsBdj && m_isInMainMenu)
+      {
+        m_menu = false;
+        m_menuRestorePlaylist = MAX_PLAYLIST_ID + 1;
+      }
+    }
     m_isInMainMenu = false;
 
     const BLURAY_TITLE* title = nullptr;
@@ -1034,8 +1043,14 @@ void CDVDInputStreamBluray::ProcessEvent() {
       m_menuRestorePlaylist = MAX_PLAYLIST_ID + 1;
     }
 
-    if (m_overlayCloseDeferred && m_event.param != m_playlist)
-      OverlayClose();
+    if (m_event.param != m_playlist)
+    {
+      if (m_overlayCloseDeferred)
+        OverlayClose();
+      else
+        ResetBdjPopup();
+    }
+    m_bdjPlaylistStopped = false;
 
     bool playlistReannounce;
     {
@@ -1049,7 +1064,6 @@ void CDVDInputStreamBluray::ProcessEvent() {
                 m_event.param);
       break;
     }
-    ResetBdjPopup();
     if (!m_crossPlaylistPending)
       ResetSeamTimeOffset("playlist");
     m_playlist = m_event.param;
@@ -1160,16 +1174,20 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_PLAYLIST_STOP:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PLAYLIST_STOP: flush buffers");
-    ResetBdjPopup();
+    // A seek can stop and restart the same playlist between a popup key
+    // and Java's first draw. Suspend input until the playlist is known.
+    m_bdjPlaylistStopped = true;
     m_menuRestorePlaylist = (m_menu && m_hasMenuOverlay) ? m_playlist : MAX_PLAYLIST_ID + 1;
     m_menu = false;
     ReplaceTitleInfo(nullptr);
-    if (m_hasMenuOverlay)
     {
-      m_overlayCloseDeferred = true;
+      std::lock_guard lock(m_overlayLock);
+      if (m_hasMenuOverlay || m_bdjPopupVisible ||
+          std::chrono::steady_clock::now() < m_bdjPopupUntil)
+        m_overlayCloseDeferred = true;
+      else
+        OverlayClose();
     }
-    else
-      OverlayClose();
     m_player->OnDiscNavResult(nullptr, BD_EVENT_PLAYLIST_STOP);
     break;
   case BD_EVENT_NONE:
@@ -1959,6 +1977,8 @@ void CDVDInputStreamBluray::OverlayCallbackARGB(const struct bd_argb_overlay_s *
 
   if (ov->cmd == BD_ARGB_OVERLAY_INIT)
   {
+    if (ov->plane == BD_OVERLAY_IG)
+      ResetBdjPopup();
     OverlayInit(plane, ov->w, ov->h);
     plane.argb = true;
     return;
@@ -2540,7 +2560,8 @@ bool CDVDInputStreamBluray::IsInMenu()
 
   // A BD-J top menu or requested popup can reuse the Java plane after
   // PLAYLIST_STOP cleared m_menu, even with time search allowed.
-  return m_hasMenuOverlay && ((m_currentTitleIsBdj && (m_isInMainMenu || m_bdjPopupVisible)) ||
+  const bool popup = m_bdjPopupVisible && !m_bdjPlaylistStopped;
+  return m_hasMenuOverlay && ((m_currentTitleIsBdj && (m_isInMainMenu || popup)) ||
                               (m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK));
 }
 
