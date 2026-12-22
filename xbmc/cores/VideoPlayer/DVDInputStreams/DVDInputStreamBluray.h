@@ -118,6 +118,7 @@ public:
   MenuType GetSupportedMenuType() override;
 
   bool IsInMenu() override;
+  bool HasBdjStillMenu() const;
   bool IsBdjFeaturePopup() const;
   bool PollPausedPopup();
   void ResumePopupPlayback();
@@ -213,6 +214,7 @@ protected:
   void OverlayClose(bool deferrable = false, int closingPlane = -1);
   bool TogglePopup(bool closing);
   void ResetBdjPopup();
+  void EndBdjMenuStill();
   static void OverlayClear(SPlane& plane, int x, int y, int w, int h);
   static void OverlayInit (SPlane& plane, int w, int h);
   bool ProcessItem(int playitem);
@@ -319,6 +321,7 @@ protected:
   std::chrono::steady_clock::time_point m_bdjRedrawUntil{};
   std::atomic_bool m_bdjPopupVisible{false};
   std::atomic_bool m_bdjPlaylistStopped{false};
+  std::atomic_bool m_bdjMenuStill{false};
   SPlane m_planes[2];
   std::shared_ptr<CDVDOverlay> m_pendingOverlayGroup;
   int64_t m_pendingOverlayPts = -1; // libbluray pts of m_pendingOverlayGroup

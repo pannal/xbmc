@@ -565,6 +565,7 @@ void CDVDInputStreamBluray::Close()
   m_videoCompatBoundary = false;
   m_naturalChainBoundary = false;
   m_currentTitleIsBdj = false;
+  m_bdjMenuStill = false;
   m_pausedBoundary = {};
   m_endOfTitleSpinStart = {};
   m_atTitleEnd = false;
@@ -925,6 +926,10 @@ void CDVDInputStreamBluray::ProcessEvent() {
   case BD_EVENT_STILL_TIME:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_STILL_TIME {}", m_event.param);
     pid = m_event.param;
+    m_bdjMenuStill = pid == 0 && m_currentTitleIsBdj;
+    if (m_bdjMenuStill)
+      CLog::Log(LOGDEBUG, "Blu-ray: BD-J indefinite still on playlist {}, menu={}, overlay={}",
+                m_playlist, static_cast<bool>(m_menu), static_cast<bool>(m_hasMenuOverlay));
     if (m_hold != HOLD_STILL)
       m_stillDrainPending = pid == 0;
     m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL_TIME);
@@ -945,6 +950,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
     // even then. The player ignores it unless it is waiting for a still.
     else if (pid == 0)
     {
+      m_bdjMenuStill = false;
       m_bdStillActive = false;
       m_stillDrainPending = false;
       m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL);
@@ -1006,6 +1012,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
     if (m_titleNumber != m_event.param)
     {
+      EndBdjMenuStill();
       ResetBdjPopup();
       // Java can keep its graphics plane open when leaving the top menu.
       // Neither its MENU event nor a queued restoration belongs to the film.
@@ -1050,6 +1057,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
     if (m_event.param != m_playlist)
     {
+      EndBdjMenuStill();
       if (m_overlayCloseDeferred)
         OverlayClose();
       else
@@ -1134,7 +1142,10 @@ void CDVDInputStreamBluray::ProcessEvent() {
     ResetBdjPopup();
     m_menuRestorePlaylist = MAX_PLAYLIST_ID + 1;
     if (!m_menu)
+    {
+      m_bdjMenuStill = false;
       m_isInMainMenu = false;
+    }
     m_player->OnDiscNavResult(&m_event.param, BD_EVENT_MENU);
     break;
 
@@ -1182,6 +1193,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
     // A seek can stop and restart the same playlist between a popup key
     // and Java's first draw. Suspend input until the playlist is known.
     m_bdjPlaylistStopped = true;
+    m_bdjMenuStill = false;
     m_menuRestorePlaylist = (m_menu && m_hasMenuOverlay) ? m_playlist : MAX_PLAYLIST_ID + 1;
     m_menu = false;
     ReplaceTitleInfo(nullptr);
@@ -2675,6 +2687,35 @@ bool CDVDInputStreamBluray::OnMenu(MenuCall call)
       }
       return tryTop();
   }
+}
+
+void CDVDInputStreamBluray::EndBdjMenuStill()
+{
+  // A new title or playlist can replace a wait without STILL 0 or STOP.
+  if (m_bdjMenuStill.exchange(false))
+  {
+    m_stillDrainPending = false;
+    m_bdStillActive = false;
+    int off = 0;
+    m_player->OnDiscNavResult(&off, BD_EVENT_STILL);
+  }
+}
+
+bool CDVDInputStreamBluray::HasBdjStillMenu() const
+{
+  // A resume prompt can run on a separate title after the top menu's
+  // MENU flag has been discarded. Only check for artwork on input. This
+  // does not change menu timing, seek policy or decoder drain eligibility.
+  if (!m_navmode || !m_currentTitleIsBdj || !m_bdjMenuStill || m_hold != HOLD_STILL ||
+      m_bdjPlaylistStopped || !m_hasMenuOverlay)
+    return false;
+
+  std::lock_guard lock(m_overlayLock);
+  const SPlane& plane = m_planes[BD_OVERLAY_IG];
+  return plane.argb && std::any_of(plane.o.begin(), plane.o.end(), [](const SOverlay& image)
+  {
+    return image->m_isPqMenuGraphics ? image->m_menuVisible : image->HasVisiblePixels();
+  });
 }
 
 bool CDVDInputStreamBluray::IsInMenu()

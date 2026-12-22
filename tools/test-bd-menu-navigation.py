@@ -176,6 +176,8 @@ public:
  std::atomic<uint32_t> m_uoMask{0};
  uint32_t m_menuRestorePlaylist=MAX_PLAYLIST_ID+1;
  bool IsInMenu();
+ bool HasBdjStillMenu() const;
+ void EndBdjMenuStill();
  bool IsReadInDataPhase() const {return m_hold==HOLD_NONE || m_hold==HOLD_DATA;}
  bool IsBdjFeaturePopup() const;
  bool PollPausedPopup();
@@ -185,6 +187,7 @@ public:
  bool m_topMenuIsBdj=true;
  std::atomic_bool m_bdjPopupVisible=false;
  std::atomic_bool m_bdjPlaylistStopped=false;
+ std::atomic_bool m_bdjMenuStill=false;
  std::chrono::steady_clock::time_point m_bdjPopupUntil{};
  std::chrono::steady_clock::time_point m_bdjRedrawUntil{};
  void UserInput(bd_vk_key_e);
@@ -248,7 +251,8 @@ def case(name):
     i=pe.index('  case '+name+':');j=pe.index('\n  case ',i+1);return pe[i:j]
 # Exercise the actual navigation cases together, independently of the clip-table stand-in.
 functions += [get(s,'CDVDInputStreamBluray::'+name) for name in
-              ('IsInMenu','CanSeek','ConsumeTerminalMenuStill','IsBdjFeaturePopup','PollPausedPopup','UserInput')]
+              ('IsInMenu','HasBdjStillMenu','EndBdjMenuStill','CanSeek','ConsumeTerminalMenuStill',
+               'IsBdjFeaturePopup','PollPausedPopup','UserInput')]
 onmenu=get(s,'CDVDInputStreamBluray::OnMenu')
 onmenu=re.sub(r'CServiceBroker::GetSettingsComponent\(\)->GetSettings\(\)->GetBool\(\s*CSettings::SETTING_DISC_ALLOW_BDJ_TOP_MENU\)','allowBdj',onmenu)
 assert 'allowBdj' in onmenu
@@ -333,8 +337,8 @@ int main(){
  { // Avatar UHD keeps the BD-J plane open across playlists. Only INIT sends MENU 1.
   Player player;CDVDInputStreamBluray m;m.m_player=&player;
   BLURAY_TITLE top{},movie{};top.bdj=movie.bdj=1;
-  const BLURAY_TITLE* titles[]={&top,&movie};
-  discInfo.top_menu=&top;discInfo.num_titles=1;discInfo.titles=titles;
+  const BLURAY_TITLE* titles[]={&top,&movie,nullptr,&movie};
+  discInfo.top_menu=&top;discInfo.num_titles=3;discInfo.titles=titles;
   BD_ARGB_OVERLAY page{};page.plane=BD_OVERLAY_IG;page.w=page.h=page.stride=1;
   page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);
   uint32_t pixel=0xffffffff;
@@ -360,6 +364,37 @@ int main(){
    m.MenuEvent(BD_EVENT_PLAYLIST,800);
    draw();assert(!m.IsInMenu()&&m.CanSeek());
   }
+  // The resume Xlet reuses the plane initialized just before leaving
+  // the top menu. It waits on a different title, with time search allowed.
+  m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);
+  m.MenuEvent(BD_EVENT_PLAYLIST,3);
+  m.MenuEvent(BD_EVENT_MENU,1);
+  m.MenuEvent(BD_EVENT_TITLE,3);
+  m.MenuEvent(BD_EVENT_PLAYLIST,15);
+  m.MenuEvent(BD_EVENT_STILL,0);
+  m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,3);
+  draw();assert(!m.m_menu&&!m.IsInMenu());
+  m.m_clip=&m.m_titleInfo->clips[m.m_titleInfo->clip_count-1];
+  m.m_clip->still_mode=BLURAY_STILL_INFINITE;
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);
+  assert(m.HasBdjStillMenu()&&!m.IsInMenu()&&!m.IsBdjFeaturePopup());
+  assert(!m.ConsumeTerminalMenuStill());
+  pixel=0;draw();assert(!m.HasBdjStillMenu());
+  pixel=0xffffffff;draw();assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_STILL,0);assert(!m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_STILL_TIME,3);assert(!m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_MENU,0);assert(!m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,16);assert(!m.HasBdjStillMenu()&&player.lastEvent==BD_EVENT_STILL);
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_TITLE,1);assert(!m.HasBdjStillMenu()&&player.lastEvent==BD_EVENT_STILL);
+  m.MenuEvent(BD_EVENT_TITLE,3);m.MenuEvent(BD_EVENT_PLAYLIST,15);
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);assert(!m.HasBdjStillMenu()&&!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_TITLE,1);
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  draw();assert(!m.HasBdjStillMenu()&&!m.IsInMenu()&&m.CanSeek());m.DataRead();
   // Feature popup on the retained Java plane. The key alone and stale
   // graphics cannot take over input. A visible response on that plane can.
   m.m_bd=reinterpret_cast<BLURAY*>(&m);

@@ -61,6 +61,9 @@ public:
  enum Hold { HOLD_NONE, HOLD_EXIT, HOLD_DATA }; Hold m_hold{HOLD_NONE};
  bool m_crossPlaylistPending{true}, m_videoCompatBoundary{true}, m_naturalChainBoundary{true};
  bool m_currentTitleIsBdj{true}, m_atTitleEnd{true}, m_bdStillActive{true};
+ std::atomic_bool m_bdjMenuStill{true};
+ bool m_stillDrainPending{true};
+ struct { unsigned event, param; } m_pausedBoundary{1,2};
  std::chrono::steady_clock::time_point m_endOfTitleSpinStart{};
  int mvcCleanups{},overlayCleanups{},titleCleanups{},prevCleanups{};
  FakePlayer player;
@@ -212,6 +215,8 @@ int main() {
   std::this_thread::sleep_for(30ms);assert(!closed&&input.m_navmode&&input.mvcCleanups==0&&input.overlayCleanups==0&&input.titleCleanups==0);
   {std::lock_guard lock(input.callbackMutex);input.blockCallback=false;input.callbackCV.notify_all();}
   callback.join();closer.join();assert(closed&&!input.m_navmode&&input.mvcCleanups==1&&input.overlayCleanups==1&&input.titleCleanups==1);
+  assert(!input.m_bdjMenuStill&&!input.m_stillDrainPending&&!input.m_bdStillActive);
+  assert(!input.m_pausedBoundary.event&&!input.m_pausedBoundary.param);
   session.reset();
  }
  // Abort during a blocked real OpenStream backend setup is noticed on return.

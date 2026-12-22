@@ -7518,7 +7518,15 @@ bool CVideoPlayer::OnAction(const CAction &action)
         break;
     }
 
-    if (pMenus->IsInMenu())
+    bool menuInput = pMenus->IsInMenu();
+#if defined(HAVE_LIBBLURAY)
+    if (!menuInput && m_dvd.state == DVDSTATE_STILL)
+    {
+      if (auto disc = std::dynamic_pointer_cast<CDVDInputStreamBluray>(pMenus))
+        menuInput = disc->HasBdjStillMenu();
+    }
+#endif
+    if (menuInput)
     {
       switch (action.GetID())
       {

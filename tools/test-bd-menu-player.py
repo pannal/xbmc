@@ -53,6 +53,13 @@ def main():
     still = player[player.index('    case BD_EVENT_STILL_TIME:', player.index('int CVideoPlayer::OnDiscNavResult')):]
     still = still[:still.index('    case BD_EVENT_MENU_ERROR:')]
     methods += '\nvoid CVideoPlayer::HandleStill(int iMessage, int* pData) { switch(iMessage) {\n' + still + '\n} }\n'
+    # The window keymap and player dispatch are separate decisions. A key
+    # can be mapped to Select yet never reach the resume prompt.
+    action = function(player, 'bool CVideoPlayer::OnAction(')
+    start = action.index('    bool menuInput = ')
+    end = action.index('    if (menuInput)', start)
+    methods += ('\nbool CVideoPlayer::RouteMenuInput() { auto pMenus = m_pInputStream;\n'
+                + action[start:end] + 'return menuInput; }\n')
     nav = function(player, 'int CVideoPlayer::OnDiscNavResult(')
     popup = nav[nav.index('    if (iMessage == BD_EVENT_STILL)'):nav.index('    switch (iMessage)')]
     methods += function(player, 'void CVideoPlayer::SetBdjPopupPause(')
@@ -138,6 +145,8 @@ struct SettingsComponent { Advanced* GetAdvancedSettings() {return &advanced;} }
 struct CServiceBroker { static SettingsComponent* GetSettingsComponent() {return &settings;} };
 struct CDVDInputStream {
   bool bd=false;
+  bool menu=false;
+  bool IsInMenu() const {return menu;}
   virtual ~CDVDInputStream()=default;
   bool IsStreamType(int) const {return bd;}
 };
@@ -150,6 +159,8 @@ struct CDVDInputStreamBluray : CDVDInputStream {
   bool IsMenuDomainSegment() const {return domain;}
   bool IsReadInDataPhase() const {return data;}
   bool featurePopup=false;
+  bool stillMenu=false;
+  bool HasBdjStillMenu() const {return stillMenu;}
   bool IsBdjFeaturePopup() const {return featurePopup;}
   int resumed=0;
   void ResumePopupPlayback() {++resumed;}
@@ -257,6 +268,7 @@ struct CVideoPlayer {
   void SetPlaySpeed(int speed){m_playSpeed=speed;}
   void SetBdjPopupPause(bool pause);
   int Popup(int,void*);
+  bool RouteMenuInput();
   CCurrentStream m_CurrentVideo, m_CurrentAudio;
   struct {bool videoOnly=false,preferStereo=false;} m_playerOptions;
   struct {int iSelectedAudioStream=-1,state=DVDSTATE_NORMAL;
@@ -625,6 +637,16 @@ int main() {
     assert(!p.Popup(BD_EVENT_STILL,&on));uint32_t close=0;
     assert(p.Popup(BD_EVENT_MENU,&close)==1 && disc->resumed==1 && !p.m_bdjPopupPaused);
     assert(p.m_playSpeed==DVD_PLAYSPEED_NORMAL && p.m_callback.resumed==2);
+  }
+  { CVideoPlayer p;auto disc=std::make_shared<CDVDInputStreamBluray>();p.m_pInputStream=disc;
+    int zero=0;
+    disc->stillMenu=true;assert(!p.RouteMenuInput());
+    p.HandleStill(BD_EVENT_STILL_TIME,&zero);assert(p.RouteMenuInput());
+    disc->stillMenu=false;assert(!p.RouteMenuInput());
+    p.HandleStill(BD_EVENT_STILL,&zero);assert(!p.RouteMenuInput());
+    disc->menu=true;assert(p.RouteMenuInput());
+    p.m_pInputStream=std::make_shared<CDVDInputStream>();p.m_dvd.state=DVDSTATE_STILL;
+    assert(!p.RouteMenuInput());
   }
   // Menu compositions remain visible with subtitles disabled and negative clip timestamps.
   { CVideoPlayerVideo v;v.m_bRenderSubs=false;VideoPicture picture;
