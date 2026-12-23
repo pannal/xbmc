@@ -153,8 +153,12 @@ def build(files, directory, sanitize):
           STREAM_INFO_H + block(files["AEStreamInfo.h"], "class CAEStreamInfo\n{") + ";\n")
     sink = "\n\n".join(block(files["ActiveAESink.cpp"], marker) for marker in SINK_FUNCTIONS)
     duration = block(files["AEStreamInfo.cpp"], "double CAEStreamInfo::GetDuration() const")
+    fixtures = (UTILS / "test" / "TestAEBitstreamSilence.cpp").read_text(encoding="utf-8")
+    extensions = "\n".join(block(fixtures, "const std::vector<uint8_t> " + name + "{") + ";"
+                           for name in ("PaddedSilentDtsXExss", "SilentDtsXExss"))
     write("main.cpp", with_queued_audio(
-        DRIVER.replace("@GET_DURATION@", duration).replace("@SINK@", sink), sink, work))
+        DRIVER.replace("@GET_DURATION@", duration).replace("@SINK@", sink)
+        .replace("@EXTENSIONS@", extensions), sink, work))
     command = ["g++", "-std=c++17", "-O1", "-g", "-DTARGET_POSIX", f"-I{work}"]
     if sanitize:
         command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
@@ -250,6 +254,7 @@ struct CActiveAESink
   Format m_requestedFormat, m_sinkFormat;
   bool m_needIecPack = true, m_extStreaming = true, m_extError = false;
   bool m_extPaused = false, m_pauseBridge = false;
+  bool m_keepDtsXOnPause = true;
   SwapState m_swapState = SKIP_SWAP;
   CAEBitstreamPacker* m_packer = nullptr;
   FakeSink* m_sink = nullptr;
@@ -678,6 +683,56 @@ struct Rig
   }
 };
 
+@EXTENSIONS@
+
+void TestDtsXPause()
+{
+  const auto info = DtsHdInfo();
+  const int frame = static_cast<int>(info.GetDuration());
+  const Bytes core = DtsFrame(3);
+  const Bytes silentCore = Generate(Info(kDts), core);
+  const Bytes fallback = Packed(info, silentCore);
+  Rig rig(info);
+  for (uint32_t sync : {0x02000850u, 0xF14000D0u, 0xF14000D1u, 0xF14000D2u,
+                        0xF14000D3u, 0xF14000D4u, 0xF14000D5u})
+  {
+    // The encoder's 48-byte tail moves when the padded XLL data is shortened.
+    // D5 is an unknown tail with the same descriptor, so it must be preserved.
+    auto packet = core;
+    packet.insert(packet.end(), PaddedSilentDtsXExss.begin(), PaddedSilentDtsXExss.end());
+    auto expected = silentCore;
+    expected.insert(expected.end(), SilentDtsXExss.begin(), SilentDtsXExss.end());
+    for (size_t i = 0; i < 4; ++i)
+      packet[packet.size() - 48 + i] = expected[expected.size() - 48 + i] = sync >> (24 - 8 * i);
+    if (sync == 0xF14000D5u)
+    {
+      // A sync word elsewhere in the tail is not a DTS:X identifier.
+      for (size_t i = 0; i < 4; ++i)
+        packet[packet.size() - 40 + i] = expected[expected.size() - 40 + i] =
+            SilentDtsXExss[SilentDtsXExss.size() - 48 + i];
+    }
+    const Bytes retained = Packed(info, expected);
+    Expect(!fallback.empty() && fallback.size() == retained.size() && fallback != retained,
+           "DTS:X fallback keeps the DTS-HD burst period");
+    Expect(rig.Send(packet) == Packed(info, packet), "unaltered DTS:X playback");
+    rig.s.SetPaused(true);
+    Expect(rig.Gap(frame) == retained, "keep authored DTS:X extension by default");
+    rig.s.m_keepDtsXOnPause = false;
+    for (int i = 0; i < 3; ++i)
+      Expect(rig.Gap(frame) == (sync == 0xF14000D5u ? retained : fallback),
+             "only DTS:X extensions fall back to the silent core");
+    rig.s.m_keepDtsXOnPause = true;
+    Expect(rig.Gap(frame) == retained, "restore the extension in the same pause");
+    rig.s.m_keepDtsXOnPause = false;
+    rig.s.SetPaused(false);
+    Expect(rig.Send(packet) == Packed(info, packet), "unaltered resume with retention off");
+    rig.s.SetPaused(true);
+    rig.s.m_keepDtsXOnPause = true;
+    Expect(rig.Gap(frame) == retained, "restore the DTS:X extension");
+    rig.s.SetPaused(false);
+  }
+}
+
 void TestSink()
 {
   for (Case c : Cases())
@@ -790,7 +845,7 @@ int GenerateStream(const std::string& type)
 {
   const CAEStreamInfo info = Info(type == "eac3"    ? kEac3
                                   : type == "dts"   ? kDts
-                                  : type == "dtshd" ? kDtsHd
+                                  : type == "dtshd" || type == "dtshd-no-x" ? kDtsHd
                                                     : kAc3);
   uint32_t size = 0;
   while (std::fread(&size, sizeof(size), 1, stdin) == 1)
@@ -798,7 +853,7 @@ int GenerateStream(const std::string& type)
     Bytes frame(size), out;
     if (std::fread(frame.data(), 1, size, stdin) != size)
       return 1;
-    if (!CAEBitstreamSilence::Generate(info, frame.data(), size, out))
+    if (!CAEBitstreamSilence::Generate(info, frame.data(), size, out, type != "dtshd-no-x"))
       out.clear();
     const uint32_t outSize = static_cast<uint32_t>(out.size());
     std::fwrite(&outSize, sizeof(outSize), 1, stdout);
@@ -814,6 +869,7 @@ int main(int argc, char** argv)
     return GenerateStream(argv[2]);
   TestGenerator();
   TestPacker();
+  TestDtsXPause();
   TestSink();
   TestStoppedStream();
   if (failures)
@@ -828,6 +884,8 @@ int main(int argc, char** argv)
 
 # name, file, code to break, replacement, copies of the code
 MUTANTS = [
+    ("cached-dtsx-setting", "AEBitstreamPacker.cpp",
+     " || m_silenceKeepDtsX != keepDtsX", "", 1),
     ("silence-for-longer-gaps", "ActiveAESink.cpp",
      "samples->pkt->pause_burst_ms ==", "samples->pkt->pause_burst_ms >=", 1),
     ("bridge-never-disarms", "ActiveAESink.cpp",
@@ -1036,6 +1094,11 @@ def check_case(binary, ffmpeg, case):
         # --dts-hd exercises supported extensions. The synthetic packet tests fallback.
         try:
             expected = check_dts_hd(ffmpeg, frames, silent, headers)
+            without_x = generate(binary, "dtshd-no-x", frames)
+            if len(without_x) != len(silent) or any(
+                    off not in (on, on[:h["core"]])
+                    for off, on, h in zip(without_x, silent, headers)):
+                failures.append(f"{name}: disabling DTS:X changed the silent core or rewrote HD data")
         except (ValueError, KeyError, OSError) as exc:
             return failures + [f"{name}: {exc}"], 0, ""
     else:

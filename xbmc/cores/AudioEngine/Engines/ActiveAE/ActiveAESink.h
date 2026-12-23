@@ -18,6 +18,7 @@
 #include "threads/Thread.h"
 #include "utils/ActorProtocol.h"
 
+#include <atomic>
 #include <memory>
 #include <utility>
 
@@ -109,6 +110,7 @@ public:
   bool SupportsFormat(const std::string &device, AEAudioFormat &format);
   bool DeviceExist(std::string driver, const std::string& device);
   bool NeedIecPack() const { return m_needIecPack; }
+  void SetKeepDtsXOnPause(bool keep) { m_keepDtsXOnPause = keep; }
   CSinkControlProtocol m_controlPort;
   CSinkDataProtocol m_dataPort;
 
@@ -140,6 +142,7 @@ protected:
   bool m_extStreaming;
   bool m_extPaused{false};
   bool m_pauseBridge{false};
+  std::atomic<bool> m_keepDtsXOnPause{true};
   CAEQueuedAudioTracker m_queuedAudio;
   XbmcThreads::EndTime<> m_extSilenceTimer;
 

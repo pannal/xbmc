@@ -65,21 +65,24 @@ void CAEBitstreamPacker::Pack(CAEStreamInfo &info, uint8_t* data, int size)
   PackFrame(info, data, size);
 }
 
-bool CAEBitstreamPacker::PackSilence(CAEStreamInfo& info)
+bool CAEBitstreamPacker::PackSilence(CAEStreamInfo& info, bool keepDtsX)
 {
   if (m_lastPacket.empty())
     return false;
 
-  if (m_silence.empty())
+  // A setting change during a pause must regenerate from the original packet.
+  if (m_silence.empty() || m_silenceKeepDtsX != keepDtsX)
   {
     if (!CAEBitstreamSilence::Generate(info, m_lastPacket.data(),
-                                       static_cast<unsigned int>(m_lastPacket.size()), m_silence))
+                                       static_cast<unsigned int>(m_lastPacket.size()), m_silence,
+                                       keepDtsX))
     {
       CLog::Log(LOGDEBUG, "CAEBitstreamPacker::PackSilence - unsupported packet of {} bytes",
                 m_lastPacket.size());
       ResetSilence();
       return false;
     }
+    m_silenceKeepDtsX = keepDtsX;
     // the IEC packers round odd sizes up to whole 16-bit words
     m_silence.push_back(0);
   }

@@ -1116,7 +1116,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
             m_pauseBridge &&
             samples->pkt->pause_burst_ms ==
                 static_cast<int>(m_sinkFormat.m_streamInfo.GetDuration()) &&
-            m_packer->PackSilence(m_sinkFormat.m_streamInfo);
+            m_packer->PackSilence(m_sinkFormat.m_streamInfo, m_keepDtsXOnPause);
         if (!silence)
         {
           // construct a pause burst if we have already output valid audio

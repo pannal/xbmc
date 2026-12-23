@@ -4913,7 +4913,17 @@ msgctxt "#2204"
 msgid "Select this option if you want to passthrough DTS-HD formats as DTS, otherwise, DTS-HD formats will be played via PCM"
 msgstr ""
 
-#empty strings from id 2205 to 9999
+#: system/settings/settings.xml
+msgctxt "#2205"
+msgid "Keep DTS:X during pause"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#2206"
+msgid "Keep DTS:X metadata in silent frames during passthrough pauses. If your receiver buzzes while paused, turn this off to send only the silent DTS core. This does not change normal playback."
+msgstr ""
+
+#empty strings from id 2207 to 9999
 
 #: xbmc/guilib/WindowIDs.h
 msgctxt "#10000"

@@ -9,6 +9,7 @@
 #include "AEBitstreamSilence.h"
 
 #include "AEStreamInfo.h"
+#include "utils/log.h"
 
 #include <algorithm>
 
@@ -1258,6 +1259,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
                               unsigned int coreChannels,
                               unsigned int coreBlocks,
                               bool coreSyncEverySubsubframe,
+                              bool keepDtsX,
                               std::vector<uint8_t>& out)
 {
   CBitReader bits(data, size);
@@ -1451,7 +1453,19 @@ bool SilentExtensionSubstream(const uint8_t* data,
   if (dtsX.size && !dtsXMatches)
     return false;
   if (dtsXMatches)
+  {
+    // Match FFmpeg's XLL sync words only at the verified metadata offset. Other
+    // DTS-HD streams (including Auro-3D) still need their silent HD extension.
+    const uint32_t sync = CBitReader(xll.data() + dtsX.offset, dtsX.size).Read(32);
+    if (sync == 0x02000850 || (sync >= 0xF14000D0 && sync <= 0xF14000D4))
+    {
+      CLog::Log(LOGDEBUG, "DTS:X pause silence using {}",
+                keepDtsX ? "DTS-HD with DTS:X metadata" : "DTS core only");
+      if (!keepDtsX)
+        return false;
+    }
     PutBits(out.data(), dtsXOffsetPos, 14, dtsX.offset / 4);
+  }
   PutDtsHDCrc16(out.data() + 5, headerSize - 7);
   out.insert(out.end(), xll.begin(), xll.end());
   return true;
@@ -1467,7 +1481,8 @@ bool SilentExtensionSubstream(const uint8_t* data,
 bool GenerateDTSHD(const CAEStreamInfo& info,
                    const uint8_t* data,
                    unsigned int size,
-                   std::vector<uint8_t>& out)
+                   std::vector<uint8_t>& out,
+                   bool keepDtsX)
 {
   if (info.m_dataIsLE || size < 8)
     return false;
@@ -1490,7 +1505,8 @@ bool GenerateDTSHD(const CAEStreamInfo& info,
   const unsigned int amode = ((data[7] & 0x0F) << 2) | (data[8] >> 6);
   std::vector<uint8_t> silentExss;
   if (amode < 10 && SilentExtensionSubstream(exss, size - coreSize, DTS_CHANNELS[amode],
-                                             coreBlocks, coreSyncEverySubsubframe, silentExss))
+                                             coreBlocks, coreSyncEverySubsubframe, keepDtsX,
+                                             silentExss))
     out.insert(out.end(), silentExss.begin(), silentExss.end());
   return true;
 }
@@ -1499,7 +1515,8 @@ bool GenerateDTSHD(const CAEStreamInfo& info,
 bool CAEBitstreamSilence::Generate(const CAEStreamInfo& info,
                                    const uint8_t* data,
                                    unsigned int size,
-                                   std::vector<uint8_t>& out)
+                                   std::vector<uint8_t>& out,
+                                   bool keepDtsX)
 {
   out.assign(size, 0);
 
@@ -1522,7 +1539,7 @@ bool CAEBitstreamSilence::Generate(const CAEStreamInfo& info,
 
       case CAEStreamInfo::STREAM_TYPE_DTSHD:
       case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
-        generated = GenerateDTSHD(info, data, size, out);
+        generated = GenerateDTSHD(info, data, size, out, keepDtsX);
         break;
 
       default:
