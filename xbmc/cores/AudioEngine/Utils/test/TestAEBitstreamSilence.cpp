@@ -173,7 +173,7 @@ TEST(TestAEBitstreamSilence, DtsHdPacketWithAnUnsupportedExtensionGivesTheSilent
   EXPECT_TRUE(out.empty());
 }
 
-TEST(TestAEBitstreamSilence, DtsHdMaSilenceKeepsTheLosslessExtension)
+TEST(TestAEBitstreamSilence, DtsXSilenceDefaultsToCoreAndCanKeepMetadata)
 {
   const auto core = DtsCoreFrame();
   std::vector<uint8_t> silentCore;
@@ -183,6 +183,13 @@ TEST(TestAEBitstreamSilence, DtsHdMaSilenceKeepsTheLosslessExtension)
   packet.insert(packet.end(), PaddedSilentDtsXExss.begin(), PaddedSilentDtsXExss.end());
   std::vector<uint8_t> out;
   ASSERT_TRUE(Silence(HD, packet, out));
+  EXPECT_EQ(silentCore, out);
+
+  CAEStreamInfo info;
+  info.m_type = HD;
+  info.m_dataIsLE = false;
+  ASSERT_TRUE(CAEBitstreamSilence::Generate(info, packet.data(),
+                                           static_cast<unsigned int>(packet.size()), out, true));
   auto expected = silentCore;
   expected.insert(expected.end(), SilentDtsXExss.begin(), SilentDtsXExss.end());
   EXPECT_EQ(expected, out);

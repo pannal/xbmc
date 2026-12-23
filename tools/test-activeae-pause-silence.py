@@ -12,8 +12,8 @@ checks that:
 * silent AC-3, E-AC-3 and DTS core frames keep their size and header, have their
   AC-3 and E-AC-3 CRCs recomputed (DTS frames are sent without CRC) and
   dither switched off, and unsupported packets are rejected;
-* DTS-HD silence keeps supported extensions and falls back to the silent
-  core for unsupported extensions, preserving the burst type and period;
+* DTS-HD silence keeps supported extensions except recognized DTS:X unless
+  retention is enabled. Core fallback preserves the burst type and period;
 * the packer only builds silence from the last AC-3, E-AC-3, DTS or DTS-HD
   packet;
 * the sink only sends silence while the pause bridge is armed and the gap is
@@ -254,7 +254,7 @@ struct CActiveAESink
   Format m_requestedFormat, m_sinkFormat;
   bool m_needIecPack = true, m_extStreaming = true, m_extError = false;
   bool m_extPaused = false, m_pauseBridge = false;
-  bool m_keepDtsXOnPause = true;
+  bool m_keepDtsXOnPause = false;
   SwapState m_swapState = SKIP_SWAP;
   CAEBitstreamPacker* m_packer = nullptr;
   FakeSink* m_sink = nullptr;
@@ -692,7 +692,6 @@ void TestDtsXPause()
   const Bytes core = DtsFrame(3);
   const Bytes silentCore = Generate(Info(kDts), core);
   const Bytes fallback = Packed(info, silentCore);
-  Rig rig(info);
   for (uint32_t sync : {0x02000850u, 0xF14000D0u, 0xF14000D1u, 0xF14000D2u,
                         0xF14000D3u, 0xF14000D4u, 0xF14000D5u})
   {
@@ -714,9 +713,13 @@ void TestDtsXPause()
     const Bytes retained = Packed(info, expected);
     Expect(!fallback.empty() && fallback.size() == retained.size() && fallback != retained,
            "DTS:X fallback keeps the DTS-HD burst period");
+    Rig rig(info);
     Expect(rig.Send(packet) == Packed(info, packet), "unaltered DTS:X playback");
     rig.s.SetPaused(true);
-    Expect(rig.Gap(frame) == retained, "keep authored DTS:X extension by default");
+    Expect(rig.Gap(frame) == (sync == 0xF14000D5u ? retained : fallback),
+           "default to core silence only for recognized DTS:X");
+    rig.s.m_keepDtsXOnPause = true;
+    Expect(rig.Gap(frame) == retained, "opt in to the authored DTS:X extension");
     rig.s.m_keepDtsXOnPause = false;
     for (int i = 0; i < 3; ++i)
       Expect(rig.Gap(frame) == (sync == 0xF14000D5u ? retained : fallback),

@@ -142,7 +142,7 @@ protected:
   bool m_extStreaming;
   bool m_extPaused{false};
   bool m_pauseBridge{false};
-  std::atomic<bool> m_keepDtsXOnPause{true};
+  std::atomic<bool> m_keepDtsXOnPause{false};
   CAEQueuedAudioTracker m_queuedAudio;
   XbmcThreads::EndTime<> m_extSilenceTimer;
 

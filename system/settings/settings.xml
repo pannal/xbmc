@@ -4009,7 +4009,7 @@
         </setting>
         <setting id="audiooutput.dtsxpause" type="boolean" parent="audiooutput.dtshdpassthrough" label="2205" help="2206">
           <level>3</level>
-          <default>true</default>
+          <default>false</default>
           <dependencies>
             <dependency type="visible">
               <and>

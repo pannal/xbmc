@@ -29,7 +29,7 @@ public:
    * \brief Pack a silent packet shaped like the last AC-3, E-AC-3, DTS or DTS-HD packet.
    * \return false if there is no such packet or no silent version of it can be built
    */
-  bool PackSilence(CAEStreamInfo& info, bool keepDtsX = true);
+  bool PackSilence(CAEStreamInfo& info, bool keepDtsX = false);
   /*!
    * \brief Forget the last packet, so PackSilence fails until the next one is packed.
    */
@@ -55,7 +55,7 @@ private:
 
   std::vector<uint8_t> m_lastPacket;
   std::vector<uint8_t> m_silence;
-  bool m_silenceKeepDtsX{true};
+  bool m_silenceKeepDtsX{false};
 
   unsigned int  m_dataSize = 0;
   uint8_t       m_packedBuffer[MAX_IEC61937_PACKET];

@@ -42,5 +42,5 @@ public:
                        const uint8_t* data,
                        unsigned int size,
                        std::vector<uint8_t>& out,
-                       bool keepDtsX = true);
+                       bool keepDtsX = false);
 };
