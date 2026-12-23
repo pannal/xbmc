@@ -185,6 +185,19 @@ static void SkipTests()
     f.Feed(intra);
     assert(f.Feed(skipped) == copied);
   }
+  // An in-band header ends at the next start code, even when it is empty.
+  for (const Bytes& cut : {Bytes{0, 0, 1, 0x0E}, Bytes{0, 0, 1, 0x0E, 0},
+                           Bytes(seq.begin(), seq.begin() + 9) + entry})
+  {
+    SkipFeed f(headers);
+    f.Feed(intra);
+    const Bytes packet = cut + skipped;
+    assert(f.Feed(packet) == packet);
+    assert(!f.c.m_vc1Headers.entry);
+    assert(f.Feed(skipped) == skipped);
+    assert(f.Feed(headers + intra) == headers + intra);
+    assert(f.Feed(skipped) == copied);
+  }
   // Headers only in the first packet.
   {
     SkipFeed f({});

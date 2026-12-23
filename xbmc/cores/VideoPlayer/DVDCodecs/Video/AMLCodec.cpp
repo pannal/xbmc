@@ -1512,11 +1512,19 @@ static void vc1_track_headers(const uint8_t* data, size_t size, AMLVc1Headers& h
     const uint8_t suffix = data[i + 3];
     if (suffix == 0x0D)
       return;
+    // A truncated header must not borrow fields from the following EBDU.
+    const size_t start = i + 4;
+    size_t next = start;
+    while (next + 3 <= end && (data[next] != 0 || data[next + 1] != 0 || data[next + 2] != 1))
+      ++next;
+    if (next + 3 > end)
+      next = end;
+
     if (suffix == 0x0F)
-      vc1_read_sequence(data + i + 4, size - i - 4, headers);
+      vc1_read_sequence(data + start, next - start, headers);
     else if (suffix == 0x0E)
-      vc1_read_entry_point(data + i + 4, size - i - 4, headers);
-    i += 3;
+      vc1_read_entry_point(data + start, next - start, headers);
+    i = next - 1;
   }
 }
 
