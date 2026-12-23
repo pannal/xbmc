@@ -3601,6 +3601,14 @@
           <default>false</default>
           <control type="toggle" />
         </setting>
+        <setting id="videoscreen.whitelistprefernative" type="boolean" parent="videoscreen.whitelistdoublerefreshrate" label="55013" help="55014">
+          <level>3</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="visible" setting="videoscreen.whitelistdoublerefreshrate" operator="is">true</dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
       </group>
       <group id="4" label="14232">
         <setting id="videoscreen.stereoscopicmode" type="integer" label="36500" help="36539">

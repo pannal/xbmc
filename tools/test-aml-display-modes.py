@@ -47,6 +47,7 @@ static const std::string hdmi = "/sys/class/amhdmitx/amhdmitx0/";
 static const std::string user = "special://home/userdata/";
 static std::map<std::string,std::string> files;
 static const char* SETTING_VIDEOSCREEN_WHITELIST_PULLDOWN = "pulldown";
+static const char* SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE = "native";
 static const char* SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE = "double";
 int aml_axis_value(int) { return 0; }
 int aml_support_h264_4k2k() { return AML_HAS_H264_4K2K; }
@@ -65,7 +66,7 @@ struct CSettings {
   auto GetList(int) { return whitelist; }
   CSettings* GetSettings() { return this; }
   bool GetBool(int) { return nativeGui; }
-  bool GetBool(const char*) { return true; } // Both double-rate and 3:2 pulldown enabled.
+  bool GetBool(const char* id) { return id != SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE; } // Both double-rate and 3:2 pulldown enabled.
 };
 using CCriticalSection = std::mutex;
 static std::vector<std::string> bootModes;

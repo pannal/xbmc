@@ -89,6 +89,7 @@ struct World
   RESOLUTION video = 0;
   std::vector<std::string> whitelist;
   bool doubleRate = false;
+  bool preferNative = false;
   bool pulldown = false;
   RENDER_STEREO_MODE stereo = RENDER_STEREO_MODE_OFF;
 } W;
@@ -110,6 +111,8 @@ struct Settings
     const std::string setting(id);
     if (setting == "videoscreen.whitelistdoublerefreshrate")
       return W.doubleRate;
+    if (setting == "videoscreen.whitelistprefernative")
+      return W.preferNative;
     if (setting == "videoscreen.whitelistpulldown")
       return W.pulldown;
     std::abort();
@@ -167,6 +170,7 @@ namespace
 const char* SETTING_VIDEOSCREEN_WHITELIST_PULLDOWN{"videoscreen.whitelistpulldown"};
 const char* SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE{
     "videoscreen.whitelistdoublerefreshrate"};
+const char* SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE{"videoscreen.whitelistprefernative"};
 } // namespace
 
 #define UTILS(NAME) \
@@ -295,6 +299,18 @@ void Check(float fps, int w, int h)
 {
   const RESOLUTION old = Base(fps, w, h);
   const RESOLUTION now = Work(fps, w, h);
+  W.preferNative = true;
+  const RESOLUTION preferred = Work(fps, w, h);
+  W.preferNative = false;
+  if (preferred != now)
+  {
+    assert(W.doubleRate && Same(Rate(preferred), fps) && Same(Rate(now), fps * 2));
+    const auto penalty = [&](RESOLUTION id) {
+      const auto& mode = W.modes.at(id);
+      return abs(mode.iScreenWidth - w) + abs(mode.iScreenHeight - h);
+    };
+    assert(penalty(preferred) == penalty(now));
+  }
   ++cases;
   if (now != old)
   {
@@ -320,8 +336,8 @@ void Matrix()
 {
   const std::vector<std::pair<int, int>> sizes{
       {640, 360},   {720, 480},   {704, 576},   {720, 576},   {1280, 720},  {1440, 1080},
-      {1920, 800},  {1920, 1080}, {1920, 1088}, {2560, 1440}, {3840, 1600}, {3840, 2160},
-      {4096, 1716}, {4096, 2160}};
+      {1600, 900},  {1920, 800},  {1920, 1080}, {1920, 1088}, {2560, 1440}, {3840, 1600},
+      {3840, 2160}, {4096, 1716}, {4096, 2160}};
   const std::vector<float> rates{12.5f, 15.0f, R23976, 24.0f, 25.0f, 25.01f,
                                  R2997, 29.985f, 30.0f, 48.0f, 50.0f, R5994, 60.0f};
   for (int tv = 0; tv < 4; ++tv)
@@ -385,6 +401,24 @@ void Reported()
   W.doubleRate = true;
   assert(Work(25, 720, 480) == Find(3840, 2160, 50));
   assert(Work(25, 3840, 2160) == Find(3840, 2160, 50));
+  W.preferNative = true;
+  assert(Work(25, 720, 480) == Find(3840, 2160, 25));
+  assert(Work(25, 3840, 2160) == Find(3840, 2160, 25));
+  for (int order = 0; order < 2; ++order)
+  {
+    W.whitelist = {std::to_string(Find(3840, 2160, R2997)),
+                   std::to_string(Find(3840, 2160, R5994)),
+                   std::to_string(Find(1920, 1080, R5994))};
+    if (order)
+      std::reverse(W.whitelist.begin(), W.whitelist.end());
+    assert(Work(R2997, 3840, 1600) == Find(3840, 2160, R2997));
+    assert(Work(R2997, 1920, 1080) == Find(1920, 1080, R5994));
+    W.preferNative = false;
+    assert(Work(R2997, 3840, 1600) == Find(3840, 2160, R5994));
+    W.preferNative = true;
+  }
+  W.whitelist.clear();
+  W.preferNative = false;
   W.doubleRate = false;
   // A user whitelist with all 2160p modes: the same.
   for (size_t i = 0; i < W.modes.size(); ++i)

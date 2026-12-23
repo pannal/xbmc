@@ -19214,6 +19214,16 @@ msgctxt "#55012"
 msgid "Disable dialogue normalisation during DTS and DTS-HD passthrough, including DTS:X. Only tracks that use it become louder."
 msgstr "Deaktiviert die Dialognormalisierung bei DTS- und DTS-HD-Passthrough einschließlich DTS:X. Nur Tonspuren mit Pegelabsenkung werden lauter."
 
+#: system/settings/settings.xml
+msgctxt "#55013"
+msgid "Prefer the native refresh rate"
+msgstr "Native Bildwiederholrate bevorzugen"
+
+#: system/settings/settings.xml
+msgctxt "#55014"
+msgid "When two resolutions match the video equally well, prefer the original frame rate over double the rate. For example, use 25 Hz instead of 50 Hz for 25 fps video."
+msgstr "Bei zwei gleich gut passenden Auflösungen die ursprüngliche Bildrate gegenüber der doppelten bevorzugen. So wird für Videos mit 25 Bildern pro Sekunde zum Beispiel 25 Hz statt 50 Hz gewählt."
+
 #. 60001 to 69999 are reserved for avdvplus
 msgctxt "#60001"
 msgid "Dolby Vision (DV)"

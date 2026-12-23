@@ -26043,6 +26043,16 @@ msgctxt "#55012"
 msgid "Disable dialogue normalisation during DTS and DTS-HD passthrough, including DTS:X. Only tracks that use it become louder."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#55013"
+msgid "Prefer the native refresh rate"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#55014"
+msgid "When two resolutions match the video equally well, prefer the original frame rate over double the rate. For example, use 25 Hz instead of 50 Hz for 25 fps video."
+msgstr ""
+
 #. "Dolby Vision"
 #: system/settings/settings.xml
 msgctxt "#60001"
