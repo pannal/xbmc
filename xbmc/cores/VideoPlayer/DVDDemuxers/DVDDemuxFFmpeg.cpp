@@ -1309,8 +1309,15 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
             }
             if (m_dtsAtDisplayTime != DVD_NOPTS_VALUE && pPacket->dts != DVD_NOPTS_VALUE)
             {
-              pPacket->dispTime = m_displayTime;
-              pPacket->dispTime += DVD_TIME_TO_MSEC(pPacket->dts - m_dtsAtDisplayTime);
+              double delta = pPacket->dts - m_dtsAtDisplayTime;
+              // After a native Blu-ray seek, FFmpeg can put adjacent clips in
+              // different 33-bit timestamp epochs. Interpolate title time across
+              // the seam without changing the timestamps used for A/V continuity.
+              constexpr double wrap = DVD_SEC_TO_TIME((uint64_t{1} << 33) / 90000.0);
+              if (!m_pSSIF && !m_seamReadOffsets.empty() && std::abs(delta) > wrap / 2)
+                delta = std::remainder(delta, wrap);
+
+              pPacket->dispTime = m_displayTime + DVD_TIME_TO_MSEC(delta);
             }
           }
 
