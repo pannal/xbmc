@@ -198,6 +198,34 @@ static void SkipTests()
     assert(f.Feed(headers + intra) == headers + intra);
     assert(f.Feed(skipped) == copied);
   }
+  // The next prefix can straddle the header scan limit. Neither of its
+  // leading zero bytes may supply the last fields of a short entry point.
+  for (size_t padding : {1016, 1017})
+  {
+    SkipFeed f(headers);
+    f.Feed(intra);
+    f.Feed(Bytes(padding, 0x55) + Bytes{0, 0, 1, 0x0E, 0x40, 0} + skipped);
+    assert(!f.c.m_vc1Headers.entry);
+    assert(f.Feed(skipped) == skipped);
+  }
+  // A long user-data unit can hide a size change past the scan limit.
+  for (size_t offset : {1021, 1024, 1028})
+  {
+    SkipFeed f(headers);
+    f.Feed(intra);
+    f.Feed(Bytes{0, 0, 1, 0x1F} + Bytes(offset - 4, 0x55) + entry720 + intra);
+    assert(f.Feed(skipped) == skipped);
+    f.Feed(seq + entry720 + intra);
+    assert(f.Feed(skipped) == copied720);
+  }
+  // Large pictures, with or without a start code, keep the current headers.
+  for (const Bytes& prefix : {intra, Bytes(intra.begin() + 4, intra.end())})
+  {
+    SkipFeed f(headers);
+    f.Feed(intra);
+    f.Feed(prefix + Bytes(2048, 0x55));
+    assert(f.Feed(skipped) == copied);
+  }
   // Headers only in the first packet.
   {
     SkipFeed f({});

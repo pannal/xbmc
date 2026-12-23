@@ -1515,10 +1515,10 @@ static void vc1_track_headers(const uint8_t* data, size_t size, AMLVc1Headers& h
     // A truncated header must not borrow fields from the following EBDU.
     const size_t start = i + 4;
     size_t next = start;
-    while (next + 3 <= end && (data[next] != 0 || data[next + 1] != 0 || data[next + 2] != 1))
+    // A prefix starting inside the scan can extend two bytes past it.
+    while (next < end && (size - next < 3 || data[next] != 0 || data[next + 1] != 0 ||
+                          data[next + 2] != 1))
       ++next;
-    if (next + 3 > end)
-      next = end;
 
     if (suffix == 0x0F)
       vc1_read_sequence(data + start, next - start, headers);
@@ -1526,6 +1526,10 @@ static void vc1_track_headers(const uint8_t* data, size_t size, AMLVc1Headers& h
       vc1_read_entry_point(data + start, next - start, headers);
     i = next - 1;
   }
+  // If a framed packet exceeded the scan before its picture, we may have
+  // missed a sequence or entry point. Never copy using stale dimensions.
+  if (data && size > end && data[0] == 0 && data[1] == 0 && data[2] == 1)
+    headers = {};
 }
 
 // The P picture that decodes to the same thing as a skipped one: every
