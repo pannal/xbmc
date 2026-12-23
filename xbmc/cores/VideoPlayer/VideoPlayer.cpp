@@ -2336,6 +2336,10 @@ void CVideoPlayer::Process()
         m_CurrentAudio.Clear();
         m_CurrentVideo.Clear();
         m_CurrentSubtitle.Clear();
+        // A menu jump can reopen on a clip with a different timestamp origin.
+        // Do not send the old clip's seek target to the new decoder.
+        if (flushOldStreams)
+          m_videoPrerollTarget = DVD_NOPTS_VALUE;
         continue;
       }
 
