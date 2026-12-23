@@ -47,6 +47,9 @@ def harness(parent):
         'int CDVDDemuxFFmpeg::GetChapterCount(',
         'int64_t CDVDDemuxFFmpeg::GetChapterPos(',
         'bool CDVDDemuxFFmpeg::SeekChapter(', 'double CDVDDemuxFFmpeg::ConvertTimestamp('))
+    to_ms = extract((VP / 'Interface/TimingConstants.h').read_text(), 'constexpr int64_t DVD_TIME_TO_MSEC(')
+    start = demux.index('CDVDInputStream::IDisplayTime* inputStream = m_pInput->GetIDisplayTime();')
+    display = demux[start:demux.index('// used to guess streamlength', start)]
     seek = extract(parent, 'void CVideoPlayer::Seek(bool bPlus,')
     methods += '\n' + seek[:seek.index('\n  int64_t seekTarget;')] + '\n  ++timedSeeks;\n}\n'
     methods += '\n' + '\n'.join(extract(parent, n) for n in (
@@ -58,7 +61,7 @@ def harness(parent):
     message = extract((VP / 'DVDMessage.h').read_text(), 'class CDVDMsgPlayerSeekChapter') + ';'
     return (PRELUDE.replace('@INTERFACES@', interfaces).replace('@BASE_GETTER@', base_getter)
             .replace('@BLURAY@', bluray).replace('@STATE@', state).replace('@MESSAGE@', message)
-            + methods + TESTS)
+            .replace('@DISPLAY_TIME@', display).replace('@TO_MS@', to_ms) + methods + TESTS)
 
 
 BLURAY_BODY = r'''
@@ -115,7 +118,7 @@ using CCriticalSection=std::recursive_mutex;
 constexpr double DVD_TIME_BASE=1000000, DVD_NOPTS_VALUE=-1.e30;
 constexpr double DVD_MSEC_TO_TIME(double v){return v*1000;}
 constexpr double DVD_SEC_TO_TIME(double v){return v*DVD_TIME_BASE;}
-constexpr double DVD_TIME_TO_MSEC(double v){return v/1000;}
+@TO_MS@
 constexpr int CACHESTATE_DONE=0,CACHESTATE_FLUSH=1,CACHESTATE_PLAY=4,DVDSTATE_STILL=2;
 constexpr int MSGQ_OK=1,MSGQ_NOT_INITIALIZED=-1,LOGDEBUG=0;
 enum class MenuType {NONE,NATIVE};
@@ -169,6 +172,17 @@ struct CDVDDemuxFFmpeg {
   void Flush(){++flushes;}
   bool SeekTime(double,bool,double*){assert(false && "unexpected_time_seek");return false;}
   double ConvertTimestamp(int64_t,int,int);
+  std::vector<int> m_seamReadOffsets;
+  bool m_pSSIF=false;
+  int m_displayTime=0;
+  double m_dtsAtDisplayTime=DVD_NOPTS_VALUE;
+  int Display(double dts) {
+    struct Packet { double dts; int dispTime; } packet{dts,0};
+    auto* pPacket=&packet;
+    @DISPLAY_TIME@
+    assert(packet.dts==dts && "display_interpolation_preserves_packet_time");
+    return packet.dispTime;
+  }
 };
 struct CacheCore {std::vector<std::pair<std::string,int64_t>> chapters;void SetChapters(const decltype(chapters)& c){chapters=c;}
   int admitted=0;void AdmitSeekTarget(std::optional<int64_t> t){assert(!t);++admitted;}};
@@ -323,6 +337,42 @@ int main(){
   // EDL maps display time after chapter selection, not the authored title table.
   {Rig r;r.p.m_Edl.cuts=true;r.p.m_Edl.cut=150000;r.At(4450000,4450000,251000);
    assert(r.p.GetChapter()==3 && r.p.GetTime()==101000 && "edl_does_not_rebase_chapter_marks");}
+  // Backward seek into an earlier clip. The reader crosses the next seam
+  // before the displayed chapter changes. FFmpeg has added one 33-bit epoch,
+  // while the player has already corrected the packet DTS for continuity.
+  {Rig r;
+   std::vector<int64_t> marks;
+   for(int i=0;i<29;++i)marks.push_back(i*410);
+   r.bd->SetMarks(marks);
+   auto& d=r.demux;
+   d.m_seamReadOffsets.push_back(1);
+   r.bd->m_dispTimeBeforeRead=1033893;
+   assert(d.Display(1045350000.)==1033893);
+   constexpr double next=96489151088.888885;
+   constexpr double correction=95443708422.222214;
+   r.At(1029035.,(next-correction)/1000.,d.Display(next));
+   assert(r.p.GetChapter()==3 && "wrapped_read_ahead_stays_in_current_chapter");
+   assert(std::abs(r.p.GetTime()-1017568)<=1);
+   assert(d.Display(DVD_NOPTS_VALUE)==0);
+   // A new display-time anchor can be in either epoch. An older sparse
+   // packet may arrive later, so preserve the sign of small differences.
+   r.bd->m_dispTimeBeforeRead=1033934;
+   assert(d.Display(next)==1033934);
+   assert(std::abs(d.Display(1045350000.)-1033851)<=1);
+   assert(d.Display(next-125000.)==1033809);
+   assert(d.Display(next+125000.)==1034059);
+   // A real rollover advances by the short interval across zero.
+   r.bd->m_dispTimeBeforeRead=1050000;
+   assert(d.Display(95443617688.889)==1050000);
+   assert(std::abs(d.Display(100000.)-1050200)<=1);}
+  // File, playlist-only and MVC playback keep their original clock mapping.
+  for(bool mvc:{false,true}){
+    Rig r;
+    if(mvc){r.demux.m_pSSIF=true;r.demux.m_seamReadOffsets.push_back(1);}
+    r.bd->m_dispTimeBeforeRead=1000;
+    assert(r.demux.Display(0.)==1000);
+    assert(r.demux.Display(95443717688.889)==95444717 && "non_navigation_clock_unchanged");
+  }
   // Empty tables and positions before their first marker have no chapter.
   {Rig r;r.bd->SetMarks({10,100});r.At(4199000,4199000,1);assert(r.p.GetChapter()==0);}
   {Rig r;r.bd->SetMarks({});r.p.Publish();assert(r.p.GetChapter()==0 && r.p.GetChapterCount()==0);}
@@ -370,6 +420,10 @@ def main():
                        'title_clock_not_raw_clip_clock' if args.expect_original_failure else None)]
         if args.negative_controls:
             controls = [
+                ('carry-wrap-into-title', 'delta = std::remainder(delta, wrap);',
+                 'delta += 0;', 'wrapped_read_ahead_stays_in_current_chapter'),
+                ('wrap-playlist-time', '!m_pSSIF && !m_seamReadOffsets.empty() &&',
+                 '', 'non_navigation_clock_unchanged'),
                 ('omit-display-offset', 'state.time += state.time_offset * 1000 / DVD_TIME_BASE;',
                  ';', 'title_clock_not_raw_clip_clock'),
                 ('still-ui-clock', 'if (chapterTime >= chapterStartMs)',
