@@ -95,7 +95,7 @@ struct Stats {
 struct Packet {uint8_t*data[1]{};unsigned nb_samples=61440;int pause_burst_ms=0;};
 struct CSampleBuffer {Packet*pkt=nullptr;void*pool=nullptr;};
 struct CAEUtil {static bool S16NeedsByteSwap(int,int output){return output==AE_FMT_S16BE;}};
-struct CActiveAESink {enum SwapState{SKIP_SWAP,NEED_BYTESWAP,CHECK_SWAP};Format m_requestedFormat,m_sinkFormat;bool m_needIecPack=true,m_extStreaming=false,m_extError=false,m_extPaused=false,m_pauseBridge=false,m_keepDtsXOnPause=true;SwapState m_swapState=SKIP_SWAP;CAEBitstreamPacker*m_packer=nullptr;FakeSink*m_sink=nullptr;Stats*m_stats=nullptr;unsigned OutputSamples(CSampleBuffer*);void SwapInit(CSampleBuffer*);};
+struct CActiveAESink {enum SwapState{SKIP_SWAP,NEED_BYTESWAP,CHECK_SWAP};Format m_requestedFormat,m_sinkFormat;bool m_needIecPack=true,m_extStreaming=false,m_extError=false,m_extPaused=false,m_pauseBridge=false,m_keepDtsXOnPause=false;SwapState m_swapState=SKIP_SWAP;CAEBitstreamPacker*m_packer=nullptr;FakeSink*m_sink=nullptr;Stats*m_stats=nullptr;unsigned OutputSamples(CSampleBuffer*);void SwapInit(CSampleBuffer*);};
 @OUTPUT@
 @SWAP@
 struct FakeMat {std::vector<uint8_t>v;bool PackTrueHD(const uint8_t*,int){return true;}std::vector<uint8_t>GetOutputFrame(){return v;}uint64_t GetOutputFrameNumber(){return 17;}bool HadDiscontinuity(){return false;}};

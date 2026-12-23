@@ -32,6 +32,20 @@ def harness(original_demux=None, original_output=None):
         bd=bd.replace(current,old,1)
     transport = runpy.run_path(str(ROOT / 'tools/test-video-preroll-target.py'))['harness']()
     transport = transport[:transport.rindex('int main()')]
+    # Exercise the parent reset path after the full close. The video reuse
+    # path instead calls FlushBuffers and keeps its existing tests.
+    close = parent.index('CloseStream(m_CurrentVideo, !flushOldStreams);')
+    reset = parent[parent.index('m_CurrentAudio.Clear();',close):parent.index('continue;',close)]
+    transport = transport.replace('struct CCurrentStream {', """
+struct CCurrentStream {
+  void Clear() {
+    *this = {};
+    dts = startpts = lastdts = DVD_NOPTS_VALUE;
+  }
+""")
+    transport = transport.replace('struct Parent {',
+                                  'struct Parent { void Reopen(bool flushOldStreams) {' + reset + ' }')
+
     aml = runpy.run_path(str(ROOT / 'tools/test-aml-preroll.py'))
     native = aml['PREFIX']
     native += '\n' + extract((VP / 'DVDCodecs/Video/AMLCodec.h').read_text(), 'void SetPrerollTarget(').replace(
@@ -97,6 +111,21 @@ struct Connected {
   }
 };
 int main(){
+  // After a playlist seam, the next scene can use a much earlier clip clock.
+  for(bool discontinuity : {false,true}){
+    Connected c;
+    Transport::seek(c.parent,1015000000.);
+    c.Input(1021000000.);
+    assert(c.Codec().m_prerollTarget==1015000000.);
+    c.parent.Reopen(discontinuity);
+    c.Codec().SetPrerollTarget(Native::DVD_NOPTS_VALUE);
+    Native::CVideoPlayerVideo out;
+    for(int i=0;i<120;++i){
+      double pts=102088781.+41708.*i;
+      c.Input(pts);
+      assert(c.Output(pts,out)==discontinuity && "new_scene_uses_its_own_clock");
+    }
+  }
   {
     Connected c;c.Seek(2,4300254000.);c.Input(c.floor-2000000.);
     Native::CVideoPlayerVideo output;
@@ -231,6 +260,7 @@ def main():
         results=[run(source,out,'bd-preroll','native_chapter_preroll_not_presented' if args.expect_original_failure else 'unknown_output_cannot_satisfy_accurate_target' if args.expect_unknown_failure else 'equal_native_checkin_timestamp_is_eligible' if args.expect_fraction_failure else None)]
         if args.negative_controls:
             controls=[
+              ('carry-previous-clip-target','if (flushOldStreams)','if (false)','new_scene_uses_its_own_clock'),
               ('legacy-native-target','result.domain = CDVDInputStream::IChapter::SeekResult::Domain::SOURCE_90KHZ;','result.domain = CDVDInputStream::IChapter::SeekResult::Domain::CHAPTER_POSITION;','native_chapter_preroll_not_presented'),
               ('wrong-clip-origin','m_titleInfo->clips[chapter.clip_ref]','m_titleInfo->clips[0]','native_accepted_request'),
               ('truncate-authored-mark','timestamp = static_cast<int64_t>(clip.in_time + relative);','timestamp = static_cast<int64_t>((clip.in_time + relative)/90000*90000);','chapter_target_matches_decoded_domain'),

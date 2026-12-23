@@ -699,12 +699,14 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
       {
         s.codecDesc = aStream->GetStreamType();
         s.channels = aStream->iChannels;
+        s.samplerate = aStream->iSampleRate;
         s.bitrate = aStream->iBitRate;
       }
       else
       {
         s.codecDesc = info.codecDesc;
         s.channels = info.channels;
+        s.samplerate = info.samplerate;
       }
       s.language = g_LangCodeExpander.ConvertToISO6392B(info.language);
       s.flags = info.flags;
@@ -789,9 +791,11 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
       }
       if(stream->type == STREAM_AUDIO)
       {
-        s.codecDesc = static_cast<CDemuxStreamAudio*>(stream)->GetStreamType();
-        s.channels = static_cast<CDemuxStreamAudio*>(stream)->iChannels;
-        s.bitrate = static_cast<CDemuxStreamAudio*>(stream)->iBitRate;
+        auto* audio = static_cast<CDemuxStreamAudio*>(stream);
+        s.codecDesc = audio->GetStreamType();
+        s.channels = audio->iChannels;
+        s.samplerate = audio->iSampleRate;
+        s.bitrate = audio->iBitRate;
       }
       Update(s);
     }
@@ -2336,6 +2340,10 @@ void CVideoPlayer::Process()
         m_CurrentAudio.Clear();
         m_CurrentVideo.Clear();
         m_CurrentSubtitle.Clear();
+        // A menu jump can reopen on a clip with a different timestamp origin.
+        // Do not send the old clip's seek target to the new decoder.
+        if (flushOldStreams)
+          m_videoPrerollTarget = DVD_NOPTS_VALUE;
         continue;
       }
 
@@ -3389,12 +3397,13 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
     else
     {
       // exceptions for which stream players won't start properly
-      // 1. videoplayer has not detected a keyframe within length of demux buffers
+      // Open and flush also set stalled. Wait until the worker has actually run out
+      // of input before discarding the startup packets to find another keyframe.
       if (allowRecovery && m_CurrentAudio.id >= 0 && m_CurrentVideo.id >= 0 &&
           !m_VideoPlayerAudio->AcceptsData() &&
           m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_STARTING &&
-          m_VideoPlayerVideo->IsStalled() &&
-          m_CurrentVideo.packets > 10)
+          m_CurrentVideo.packets > 10 && m_VideoPlayerVideo->IsInputExhausted() &&
+          m_VideoPlayerVideo->IsStalled())
       {
         m_VideoPlayerAudio->AcceptsData();
         CLog::Log(LOGWARNING, "VideoPlayer::Sync - stream player video does not start, flushing buffers");
@@ -8635,6 +8644,7 @@ void CVideoPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
   info.valid = true;
   info.bitrate = s.bitrate;
   info.channels = s.channels;
+  info.samplerate = s.samplerate;
   info.codecName = s.codec;
   info.codecDesc = s.codecDesc;
   info.flags = s.flags;
@@ -8779,6 +8789,7 @@ void CVideoPlayer::NotifyAudioUpdate()
   contentEntry["index"] = stream;
   contentEntry["bitrate"] = info.bitrate;
   contentEntry["channels"] = info.channels;
+  contentEntry["samplerate"] = info.samplerate;
   contentEntry["codec"] = info.codecDesc;
   contentEntry["isdefault"] = (info.flags & StreamFlags::FLAG_DEFAULT) != 0;
   contentEntry["isimpaired"] = (info.flags & StreamFlags::FLAG_HEARING_IMPAIRED) != 0;

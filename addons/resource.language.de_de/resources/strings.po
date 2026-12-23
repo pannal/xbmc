@@ -3887,8 +3887,8 @@ msgid "Keep DTS:X during pause"
 msgstr "DTS:X beim Pausieren beibehalten"
 
 msgctxt "#2206"
-msgid "Keep DTS:X metadata in silent frames during passthrough pauses. If your receiver buzzes while paused, turn this off to send only the silent DTS core. This does not change normal playback."
-msgstr "Bei pausierter Passthrough-Wiedergabe bleiben die DTS:X-Metadaten in den stummen Frames erhalten. Wenn der Receiver in der Pause brummt, diese Option deaktivieren, um nur den stummen DTS-Core zu senden. Die normale Wiedergabe bleibt unverändert."
+msgid "By default, Kodi sends only the silent DTS core when you pause DTS:X passthrough. Enable this to keep DTS:X metadata during pauses. Some receivers may buzz with this enabled. Normal playback is unchanged."
+msgstr "Bei pausierter DTS:X-Passthrough-Wiedergabe sendet Kodi standardmäßig nur den stummen DTS-Core. Diese Option aktivieren, um die DTS:X-Metadaten auch in der Pause beizubehalten. Bei manchen Receivern kann es dann brummen. Die normale Wiedergabe bleibt unverändert."
 
 msgctxt "#10000"
 msgid "Home"

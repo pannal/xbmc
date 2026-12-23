@@ -152,6 +152,7 @@ struct Stream {
  int speed=0,resyncs=0;double pts=0;
  bool AcceptsData(){return true;}int GetLevel(){return 5;}
  bool IsStalled(){return false;}
+ bool IsInputExhausted() const {return false;}
  void SetSpeed(int value){speed=value;}
  void SendMessage(std::shared_ptr<CDVDMsgDouble> msg,int){++resyncs;pts=msg->value;}
 };

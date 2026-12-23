@@ -94,6 +94,7 @@ public:
   double GetSubtitleDelay() override { return m_iSubtitleDelay; }
   void SetSubtitleDelay(double delay) override { m_iSubtitleDelay = delay; }
   bool IsStalled() const override { return m_stalled; }
+  bool IsInputExhausted() const override { return m_exhaustedSerial == m_inputSerial; }
   bool IsRewindStalled() const override { return m_rewindStalled; }
   double GetCurrentPts() override;
   double GetCurrentFramePts() override;
@@ -187,6 +188,9 @@ protected:
   float m_fForcedAspectRatio;
   int m_speed;
   std::atomic_bool m_stalled = false;
+  // Only an unrestricted input timeout after the last packet confirms starvation.
+  std::atomic<uint64_t> m_inputSerial{1};
+  std::atomic<uint64_t> m_exhaustedSerial{0};
   // Hardware decoder buffer level, sampled on the video thread for HasData().
   std::atomic_int m_hwDataLevel{0};
   std::atomic_bool m_rewindStalled;

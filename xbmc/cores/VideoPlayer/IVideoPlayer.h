@@ -115,6 +115,7 @@ public:
   virtual double GetSubtitleDelay() = 0;
   virtual void SetSubtitleDelay(double delay) = 0;
   bool IsStalled() const override = 0;
+  virtual bool IsInputExhausted() const = 0;
   virtual bool IsRewindStalled() const { return false; }
   virtual double GetCurrentPts() = 0;
   virtual double GetCurrentFramePts() = 0;
