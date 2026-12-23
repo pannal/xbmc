@@ -275,35 +275,64 @@ static void aml_dv_reset_osd_max()
   aml_dv_set_osd_max(max);
 }
 
-static void aml_dv_toggle_frame(unsigned int mode)
+static void aml_dv_toggle_frame(unsigned int mode, CSysfsPath* bypassStatus = nullptr)
 {
   CSysfsPath dolby_vision_flags{"/sys/module/amdolby_vision/parameters/dolby_vision_flags"};
   if (dolby_vision_flags.Exists())
   {
     dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_TOGGLE_FRAME);
     CLog::Log(LOGINFO, "AMLUtils::{} - Toggle Frame - start - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
-    std::chrono::time_point<std::chrono::system_clock> now(std::chrono::system_clock::now());
-    while(true) {
-      if ((dolby_vision_flags.Get<unsigned int>().value() & FLAG_TOGGLE_FRAME) == 0) {
+    const auto start = std::chrono::steady_clock::now();
+    bool reportedEarlyClear = false;
+    while (true)
+    {
+      const bool pending =
+          (dolby_vision_flags.Get<unsigned int>().value() & FLAG_TOGGLE_FRAME) != 0;
+      // The decoder and a vsync already processing the previous mode can
+      // both clear the shared toggle. Keep processing enabled until
+      // the kernel reports BYPASS_PROCESS (0) after its exit packet handling.
+      // dv_video_on only tracks core1 and can already be zero here.
+      const auto status = bypassStatus ? bypassStatus->Get<unsigned int>() : std::nullopt;
+      const bool disabled = bypassStatus && !aml_is_dv_enable();
+      const bool retired = !bypassStatus || (status ? *status == 0 : disabled);
+      if (retired && (!pending || disabled))
+      {
+        // The kernel can finish and disable itself between the mode and
+        // toggle writes. No further vsync will consume that late request.
+        if (pending)
+        {
+          // Retirement also clears FLAG_MUTE. Preserve the kernel's new flags.
+          const auto flags = dolby_vision_flags.Get<unsigned int>().value();
+          if (flags & FLAG_TOGGLE_FRAME)
+            dolby_vision_flags.Set(flags & ~FLAG_TOGGLE_FRAME);
+        }
         CLog::Log(LOGINFO, "AMLUtils::{} - Toggle Frame - done - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
         break;
       }
-      if ((std::chrono::system_clock::now() - now) >= std::chrono::milliseconds(3000)) {
+      if (!retired && !pending && !reportedEarlyClear)
+      {
+        CLog::Log(LOGDEBUG, "AMLUtils::{} - toggle cleared before bypass completed", __FUNCTION__);
+        reportedEarlyClear = true;
+      }
+      if (std::chrono::steady_clock::now() - start >= std::chrono::seconds(3))
+      {
         CLog::Log(LOGINFO, "AMLUtils::{} - Toggle Frame - wait time elapsed - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
-        // Timed out without the kernel consuming the toggle request. Happens
-        // when the consume path in amdolby_vision.c:7256/7325 can't run (no
-        // frames yet → new_dovi_setting.video_width/height stay 0). Leaving
-        // FLAG_TOGGLE_FRAME asserted lets the stuck request bleed into
-        // subsequent code paths, where the kernel keeps treating it as
-        // pending — manifests as FBIO_WAITFORVSYNC_64 returning stale
-        // timestamps and the testers' "audio works, picture frozen / HDMI
-        // requires power-cycle" symptom. Force-clear here so the
-        // user-space request doesn't dangle.
-        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() & ~FLAG_TOGGLE_FRAME);
-        CLog::Log(LOGWARNING, "AMLUtils::{} - Toggle Frame - force-cleared stuck FLAG_TOGGLE_FRAME after timeout", __FUNCTION__);
+        // A missing vsync must not leave the request pending for the next open.
+        const auto flags = dolby_vision_flags.Get<unsigned int>().value();
+        if (flags & FLAG_TOGGLE_FRAME)
+          dolby_vision_flags.Set(flags & ~FLAG_TOGGLE_FRAME);
+        CLog::Log(LOGWARNING, "AMLUtils::{} - toggle timeout, flags={:#x}, status={}",
+                  __FUNCTION__, flags, status ? std::to_string(*status) : "unavailable");
         break;
       }
       usleep(10000); // wait 10ms
+      // An in-flight metadata pass can also publish the previous mode
+      // over the forced bypass request. Only retry a displaced request.
+      if (bypassStatus && aml_dv_dolby_vision_mode() != mode)
+      {
+        CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_mode", mode);
+        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_TOGGLE_FRAME);
+      }
     }
   }
 }
@@ -1881,7 +1910,12 @@ void aml_dv_off(bool skip_hdmi_update, bool restore_vs10_colour)
   // change mode and disable.
   CSysfsPath dolby_vision_mode{"/sys/module/amdolby_vision/parameters/dolby_vision_mode"};
   unsigned int existing_mode = dolby_vision_mode.Get<unsigned int>().value();
-  bool modeChange(existing_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS);
+  CSysfsPath status{"/sys/module/amdolby_vision/parameters/dolby_vision_status"};
+  const bool hasStatus = status.Exists();
+  // Mode is the requested value. An already requested bypass can still be
+  // executing, and a failed status read cannot confirm its completion.
+  const bool modeChange = existing_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS ||
+                          (hasStatus && aml_is_dv_enable() && status.Get<unsigned int>() != 0);
 
   CLog::Log(LOGDEBUG, "AMLUtils::{} - mode change [{}], existing mode [{}], this mode [{}]",
     __FUNCTION__, modeChange,
@@ -1922,7 +1956,7 @@ void aml_dv_off(bool skip_hdmi_update, bool restore_vs10_colour)
   if (modeChange)
   {
     dolby_vision_mode.Set(DOLBY_VISION_OUTPUT_MODE_BYPASS);
-    aml_dv_toggle_frame(DOLBY_VISION_OUTPUT_MODE_BYPASS);
+    aml_dv_toggle_frame(DOLBY_VISION_OUTPUT_MODE_BYPASS, hasStatus ? &status : nullptr);
   }
   CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_enable", "N");
 
