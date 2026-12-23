@@ -406,6 +406,10 @@ public:
   @APPLIED_RESOLUTION@
   std::optional<AppliedResolution> m_appliedResolution;
   std::shared_ptr<CAMLPresenterSession> m_amlPresenter;
+  std::shared_ptr<const void> m_pausedMenu;
+  std::vector<int> SelectMenuStill(const std::vector<int>&,const std::shared_ptr<const void>&){
+    assert(false);return {};
+  }
   struct AppPlayer{int GetPlaySpeed(){return 1;} bool IsCaching(){return false;}};
   AppPlayer* m_appPlayer=nullptr;
   void LogAMLPresenter(const char*,bool){assert(false);}void StopAMLPresenter(bool){assert(false);}
