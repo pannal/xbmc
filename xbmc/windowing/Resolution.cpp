@@ -30,6 +30,8 @@ namespace
 const char* SETTING_VIDEOSCREEN_WHITELIST_PULLDOWN{"videoscreen.whitelistpulldown"};
 const char* SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE{
     "videoscreen.whitelistdoublerefreshrate"};
+const char* SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE{
+    "videoscreen.whitelistprefernative"};
 
 } // namespace
 
@@ -158,6 +160,10 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
 #endif
   CLog::Log(LOGDEBUG, "[WHITELIST] Searching for an exact resolution with an exact refresh rate");
 
+  // Prefer the native rate only on ties. A better resolution may still need doubling.
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const bool preferNative = settings->GetBool(SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE) &&
+                            settings->GetBool(SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE);
   unsigned int penalty = std::numeric_limits<unsigned int>::max();
   bool found = false;
 
@@ -215,7 +221,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
                   "[WHITELIST] Matched an exact resolution with double the refresh rate {} ({})",
                   info.strMode, i);
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen < penalty)
+        if (pen < penalty || (pen == penalty && !preferNative))
         {
           resolution = i;
           found = true;
@@ -317,7 +323,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
           MathUtils::FloatEquals(info.fRefreshRate, fps * 2, 0.01f))
       {
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen < penalty)
+        if (pen < penalty || (pen == penalty && !preferNative))
         {
           CLog::Log(LOGDEBUG,
                     "[WHITELIST] Matched a closest resolution with double refresh rate {} ({}), penalty {}",
