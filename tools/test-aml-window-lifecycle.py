@@ -195,7 +195,7 @@ void aml_native_gui_prepare(RESOLUTION){}
 void aml_native_gui_commit(){}
 void aml_native_gui_prepare_failed(){}
 void aml_native_gui_osd_present(bool){}
-bool aml_native_gui_needs_update(RESOLUTION){return false;}
+bool aml_native_gui_needs_update(RESOLUTION,bool=false){return false;}
 bool aml_native_gui_size_changing(){return nativeGuiResize;}
 std::function<void(bool)> engageHook;
 bool aml_get_native_resolution(RESOLUTION_INFO* info){native("native-read");*info=currentNative;return nativeRead;}

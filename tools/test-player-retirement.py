@@ -40,7 +40,7 @@ struct CCriticalSection {
   void unlock(){assert(held);held=false;}
 };
 struct CFileItem {int id=0;bool disc=false,video=true;bool IsDiscImage()const{return disc;}bool IsDVDFile()const{return false;}bool IsVideo()const{return video;}};
-struct CPlayerOptions {};
+struct CPlayerOptions {bool fullscreen=false;};
 struct IPlayerCallback {};
 // The volume of the application (CApplicationVolumeHandling)
 struct CApplicationVolumeHandling {float ratio=1;bool muted=false;
@@ -75,6 +75,7 @@ struct CApplicationPlayer {
   bool m_closeAcknowledged=false,m_waitForPlaybackStop=false,m_shutdown=false;std::map<std::thread::id,int> m_controls;
   enum class Supersession {NONE,OPEN,STOP} m_supersededBy=Supersession::NONE;
   uint64_t m_supersededAt=0,m_intentSequence=0,m_opensCancelledAt=0,m_lastAcceptedIntent=0;std::vector<uint64_t> m_openIntents;bool m_openedVideo=false;
+  bool m_waitingForFullscreen=false,m_waitingForRenderer=false;
   uint64_t BeginOpen();void EndOpen(uint64_t);bool IsOpening()const{return !m_openIntents.empty();}
 @INLINE_INTENTS@
   bool IsPlayingOpenedVideo()const;uint64_t GetOpenGeneration()const{return m_openGeneration;}
@@ -390,7 +391,7 @@ def main():
     code = '#include <cmath>\n' + code
     # The playback controls of the router and the players; other harnesses share the prelude.
     for anchor, stubs in (('struct IPlayer {', 'struct CAction {int GetID()const{return 0;}};\nstruct IPlayer {' + CONTROLS_PLAYER),
-                          ('struct CPlayerOptions {};', 'struct CPlayerOptions {double startpercent=0,starttime=0;std::string state;};'),
+                          ('struct CPlayerOptions {bool fullscreen=false;};', 'struct CPlayerOptions {bool fullscreen=false;double startpercent=0,starttime=0;std::string state;};'),
                           ('struct CFileItem {int id=0;', 'struct CFileItem {int id=0;int64_t startOffset=0;bool cue=false;'
                            'void SetStartOffset(int64_t o){startOffset=o;}int64_t GetStartOffset()const{return startOffset;}'
                            'bool HasProperty(const std::string& p)const{return cue&&p=="item_start";}'),

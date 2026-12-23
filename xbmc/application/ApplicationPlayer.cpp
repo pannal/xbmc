@@ -246,6 +246,8 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
     return false;
   m_waitForPlaybackStop = ret;
   m_openedVideo = ret && item.IsVideo();
+  m_waitingForRenderer = m_openedVideo && player->m_type == "video";
+  m_waitingForFullscreen = m_waitingForRenderer && options.fullscreen;
   // Only a request newer than the request of this playback supersedes the
   // notification of the playback, also a request that is still in progress.
   m_supersededBy = Supersession::NONE;
@@ -1075,6 +1077,10 @@ void CApplicationPlayer::FrameMove()
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
   {
+    // Later playlist items inherit the current window without requesting
+    // fullscreen. Give their renderer the first choice of output mode too.
+    if (m_waitingForRenderer && !m_waitingForFullscreen && player->IsRenderingVideo())
+      m_waitingForRenderer = false;
     if (CDataCacheCore::GetInstance().IsPlayerStateChanged())
       // CApplicationMessenger would be overhead because we are already in gui thread
       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_STATE_CHANGED);

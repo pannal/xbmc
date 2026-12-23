@@ -7640,7 +7640,7 @@ void aml_native_gui_set_video(bool above1080p, bool fel)
   s_nativeGuiVideo = video;
 }
 
-static bool aml_native_gui_suspend_wanted(RESOLUTION res)
+static bool aml_native_gui_suspend_wanted(RESOLUTION res, bool fromGraphicsPump = false)
 {
   if (((LINUX_VERSION_CODE >> 16) & 0xFF) >= 5 || res < RES_DESKTOP)
     return false;
@@ -7672,12 +7672,24 @@ static bool aml_native_gui_suspend_wanted(RESOLUTION res)
     return false;
 
   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  // Keep the current surface until fullscreen refresh matching selects the
+  // output. A replacement can also be open before it reports HasVideo.
+  if (fromGraphicsPump)
+  {
+    const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+    if (gfx.IsFullScreenRoot() && player->IsStartingFullscreenVideo(gfx.IsFullScreenVideo()) &&
+        player->IsPlayingOpenedVideo() &&
+        guiSettings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) !=
+            ADJUST_REFRESHRATE_OFF)
+      return s_nativeGuiSuspended;
+  }
+
   return player->IsPlayingLocalVideo() || (s_nativeGuiSuspended && player->HasPendingVideoOpen());
 }
 
-bool aml_native_gui_needs_update(RESOLUTION res)
+bool aml_native_gui_needs_update(RESOLUTION res, bool fromGraphicsPump)
 {
-  return aml_native_gui_suspend_wanted(res) != s_nativeGuiSuspended;
+  return aml_native_gui_suspend_wanted(res, fromGraphicsPump) != s_nativeGuiSuspended;
 }
 
 static bool s_nativeGuiSuspendedBefore = false;

@@ -1669,9 +1669,13 @@ void CApplication::OnApplicationMessage(ThreadMessage* pMsg)
 
   case TMSG_SWITCHTOFULLSCREEN:
   {
+    const auto generation = appPlayer->GetOpenGeneration();
     CGUIComponent* gui = CServiceBroker::GetGUI();
     if (gui)
       gui->GetWindowManager().SwitchToFullScreen(true);
+    // Also release the request if the active window declined the switch.
+    if (generation == appPlayer->GetOpenGeneration())
+      appPlayer->FullscreenRequestHandled();
     break;
   }
   case TMSG_VIDEORESIZE:

@@ -452,8 +452,17 @@ void CGraphicContext::ProcessPendingVideoResolution()
   if (!IsFullScreenVideo() || !IsFullScreenRoot())
     ReleaseFullscreenResolutionRetry();
 #if defined(HAS_LIBAMCODEC)
+  // A fullscreen retry owns this transition. Applying a GUI refresh at the
+  // old mode here would consume its generation before the renderer retries.
+  if (!m_pendingVideoResolution && m_fullscreenResolutionGeneration)
+  {
+    const auto* window = CServiceBroker::GetWinSystem();
+    if (window->IsDisplayChangePending() &&
+        window->GetDisplayGeneration() == *m_fullscreenResolutionGeneration)
+      return;
+  }
   // Playback can start or end at the current HDMI mode, including windowed video.
-  if (!m_pendingVideoResolution && aml_native_gui_needs_update(m_Resolution))
+  if (!m_pendingVideoResolution && aml_native_gui_needs_update(m_Resolution, true))
     RequestVideoResolutionRefresh();
 #endif
   if (!m_pendingVideoResolution && !m_videoResolutionRefreshPending)
