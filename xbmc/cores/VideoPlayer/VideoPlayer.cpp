@@ -3389,12 +3389,13 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
     else
     {
       // exceptions for which stream players won't start properly
-      // 1. videoplayer has not detected a keyframe within length of demux buffers
+      // Open and flush also set stalled. Wait until the worker has actually run out
+      // of input before discarding the startup packets to find another keyframe.
       if (allowRecovery && m_CurrentAudio.id >= 0 && m_CurrentVideo.id >= 0 &&
           !m_VideoPlayerAudio->AcceptsData() &&
           m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_STARTING &&
-          m_VideoPlayerVideo->IsStalled() &&
-          m_CurrentVideo.packets > 10)
+          m_CurrentVideo.packets > 10 && m_VideoPlayerVideo->IsInputExhausted() &&
+          m_VideoPlayerVideo->IsStalled())
       {
         m_VideoPlayerAudio->AcceptsData();
         CLog::Log(LOGWARNING, "VideoPlayer::Sync - stream player video does not start, flushing buffers");

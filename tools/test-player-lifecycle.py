@@ -203,7 +203,9 @@ struct CVideoPlayerVideo {
   bool IsFlushPending() const { @IS_PENDING@ }
   bool FlushFailed() const { @FLUSH_FAILED@ }
   void RetireSession() { @RETIRE_SESSION@ }
-  void SendMessage(std::shared_ptr<CDVDMsg> msg,int priority=0) { m_messageQueue.Put(msg,priority); }
+  std::atomic<uint64_t> m_inputSerial{1}, m_exhaustedSerial{0};
+  @INPUT_EXHAUSTED@
+  void SendMessage(std::shared_ptr<CDVDMsg> pMsg,int priority=0) { @SEND_VIDEO@ }
   void FlushMessages() { m_messageQueue.Flush(); }
   void ResetFrameRateCalc() { ++frameRateResets; }
   // This fixture models non-MPEG playback; cadence has its own regression suite.
@@ -1037,7 +1039,55 @@ void paused_input() {
  video.m_processInfo.speed=1;video.Step();video.Step();
  assert(video.delivered==std::vector<int>({1,2,1,2}));
 }
+void startup_input(bool knownAudioPts)
+{
+  CVideoPlayerVideo video;
+  Parent p(video);
+  p.m_CurrentAudio.id=1; p.m_CurrentVideo.id=0;
+  p.m_CurrentAudio.syncState=IDVDStreamPlayer::SYNC_WAITSYNC;
+  p.m_CurrentVideo.syncState=IDVDStreamPlayer::SYNC_STARTING;
+  p.m_CurrentAudio.starttime=knownAudioPts ? 0 : DVD_NOPTS_VALUE;
+  p.m_CurrentVideo.packets=40;
+  p.audio.accepts=false; video.m_stalled=true;
+  // Idle before startup. A new burst invalidates this timeout.
+  video.Step();
+  assert(video.IsInputExhausted());
+  for(int i=0;i<40;++i)
+    video.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(i));
+  p.SynchronizeStreams(true);
+  assert(!p.m_pendingFlush && video.m_messageQueue.GetDataSize()==40*7);
+  video.beforeDispatch=[&]{
+    p.SynchronizeStreams(true);
+    assert(!p.m_pendingFlush); // Includes last packet between dequeue and dispatch.
+  };
+  for(int i=0;i<40;++i) video.Step();
+  video.beforeDispatch={};
+  assert(video.delivered.size()==40 && !video.IsInputExhausted());
+  video.m_syncState=IDVDStreamPlayer::SYNC_WAITSYNC;
+  video.Step();
+  assert(!video.IsInputExhausted()); // Priority-only wait.
+  video.m_syncState=IDVDStreamPlayer::SYNC_STARTING;
+  video.Step();
+  assert(video.IsInputExhausted());
+  video.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(40),10);
+  assert(!video.IsInputExhausted()); // Priority replay is still input.
+  video.Step(); video.Step();
+  video.level=0;
+  if (knownAudioPts)
+  {
+    p.SynchronizeStreams(true);
+    assert(!p.m_pendingFlush && p.m_clock.anchors==1);
+    return;
+  }
+  p.SynchronizeStreams(false);
+  assert(!p.m_pendingFlush);
+  p.SynchronizeStreams(true);
+  assert(p.m_pendingFlush); // No keyframe even after consuming all input.
+  complete(video);
+}
 int main() {
+  startup_input(true);
+  startup_input(false);
   paused_input(); startup_timeout_wait(); timeout_recovery(); subtitle_geometry_intent();
   audio_seek_eof(); queues(); continuation(); multiple_flushes(); failed_lifecycle();
   cancelled_session(); parent_wait(); nested_and_renderer(); replacement_hdr(); stale_and_clock_policy(); late_disc_clock();
@@ -1074,6 +1124,9 @@ def harness(root=ROOT):
     audio = (root / 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp').read_text()
     audio_header = (root / 'xbmc/cores/VideoPlayer/VideoPlayerAudio.h').read_text()
     replacements = {
+        '@INPUT_EXHAUSTED@': block((root / 'xbmc/cores/VideoPlayer/VideoPlayerVideo.h').read_text(),
+                                   'bool IsInputExhausted()').replace(' override', ''),
+        '@SEND_VIDEO@': body(video, 'inline void CVideoPlayerVideo::SendMessage('),
         '@REPLACE_FILE@': body(parent, 'void CVideoPlayer::CompleteFileReplacement('),
         '@HDR_TYPES@': ('#include "' + str(root / 'xbmc/utils/AgedMap.h') + '"\n' +
                         block(stream_interface, 'enum class StreamHdrType') + ';\n' +
@@ -1156,6 +1209,8 @@ def main():
         run(source, directory, 'player-lifecycle')
         if args.negative_controls:
             mutants = {
+                'flush-unread-startup': ('m_VideoPlayerVideo->IsInputExhausted()', 'true'),
+                'disable-starved-recovery': ('m_VideoPlayerVideo->IsInputExhausted()', 'false'),
                 'retain-hdr-on-replacement': ('CServiceBroker::GetDataCacheCore().ResetVideoHdrMetadata();', ''),
                 'feed-during-pause': ('if (!CanOutputPicture())\n      iPriority = 1;', 'if (false)\n      iPriority = 1;'),
                 'admit-priority-replay-during-pause': ('if (!CanOutputPicture())\n      {\n        SendMessageBack(pMsg);', 'if (false)\n      {\n        SendMessageBack(pMsg);'),

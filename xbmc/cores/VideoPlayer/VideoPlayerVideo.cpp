@@ -392,7 +392,8 @@ inline void CVideoPlayerVideo::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int pr
 {
   if (pMsg->IsType(CDVDMsg::VIDEO_DRAIN))
     m_isEOS = false;
-  m_messageQueue.Put(pMsg, priority);
+  if (m_messageQueue.Put(pMsg, priority) == MSGQ_OK && pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
+    ++m_inputSerial;
 }
 
 inline void CVideoPlayerVideo::SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority)
@@ -506,7 +507,12 @@ void CVideoPlayerVideo::Process()
       // Even priority replay packets must not replace a retained picture.
       const int filter =
           lifecyclePending ? 1 : (m_retryOutput ? CDVDMessageQueue::PRIORITY_CONTROLS : 0);
+      // A packet arriving during the wait invalidates this timeout, even if the
+      // worker has already taken it out of the queue when the parent checks.
+      const auto inputSerial = m_inputSerial.load();
       ret = m_messageQueue.Get(pMsg, filter ? 10ms : drainStep ? 0ms : timeout, iPriority, filter);
+      if (ret == MSGQ_TIMEOUT && !iPriority && !filter && !drainStep)
+        m_exhaustedSerial = inputSerial;
       if (diagnostics)
         m_diagnostics.input.Add(PLAYBACK_DIAGNOSTICS::NowUs() - inputStart);
       if (diagnostics && ret == MSGQ_TIMEOUT)
