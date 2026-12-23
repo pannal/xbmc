@@ -188,7 +188,7 @@ constexpr uint64_t UINT64_0=0x8000000000000000ULL;
 constexpr unsigned int RW_WAIT_TIME=1;
 constexpr int TRICKMODE_NONE=0,TRICKMODE_FFFB=1,TRICKMODE_I=2;
 constexpr int VFORMAT_H264=4,VFORMAT_H264_4K2K=5;
-constexpr int AV_CODEC_ID_H264=27,AV_CODEC_ID_HEVC=173;
+constexpr int AV_CODEC_ID_H264=27,AV_CODEC_ID_VC1=70,AV_CODEC_ID_HEVC=173;
 enum class DOVIELType {NONE,TYPE_FEL};
 void usleep(unsigned int) {} // Error-policy waits do not sleep in this fixture.
 int calc_chunk_size(size_t size) {return static_cast<int>(size);}
@@ -238,6 +238,8 @@ void aml_set_chroma_loc_type(int) {}
 enum class Vc1Picture { UNKNOWN, I, P, B, BI, SKIPPED, FIELD };
 [[maybe_unused]] static int vc1_sequence_interlace(const uint8_t*, size_t, size_t) { return -1; }
 [[maybe_unused]] static Vc1Picture vc1_picture_type(const uint8_t*, size_t, int) { return Vc1Picture::UNKNOWN; }
+struct AMLVc1Headers {};
+[[maybe_unused]] static void vc1_track_headers(const uint8_t*, size_t, AMLVc1Headers&) {}
 @DV_CANCEL@
 class CAMLCodec {
 public:
@@ -324,6 +326,10 @@ public:
   bool m_vc1HasPts{false}, m_vc1DtsOnly{false};
   int m_vc1Interlace{-1};
   void NoteVc1Input(int, double, double) {}
+  AMLVc1Headers m_vc1Headers;
+  bool m_vc1HaveReference{false};
+  std::vector<uint8_t> m_vc1CopyPicture;
+  bool ReplaceVc1Skip(const uint8_t*, size_t) {return false;}
   std::atomic<int> m_chromaLocPackets{0};
   struct {
     bool ptsinvalid{false};
