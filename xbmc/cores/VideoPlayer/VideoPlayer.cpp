@@ -6280,7 +6280,7 @@ bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
     if (!player->OpenStream(hint))
       return false;
 
-    player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
+    SyncDisplayPause(*player);
 
     static_cast<IDVDStreamPlayerAudio*>(player)->SetSpeed(m_streamPlayerSpeed);
     m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_STARTING;
@@ -6459,7 +6459,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
       m_videoRecoveryStartTime = DVD_NOPTS_VALUE;
     }
 
-    player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
+    SyncDisplayPause(*player);
 
     const std::shared_ptr<CDVDInputStream::IExtentionStream>  pExt = std::dynamic_pointer_cast<CDVDInputStream::IExtentionStream>(m_pInputStream);
     if (pExt && !videoPlayer->SupportsExtention())
@@ -8423,9 +8423,18 @@ void CVideoPlayer::UpdateVideoRender(bool video)
   m_processInfo->SetVideoRender(video);
 }
 
+void CVideoPlayer::SyncDisplayPause(IDVDStreamPlayer& player)
+{
+  // A display callback can run during OpenStream. Read and queue the initial
+  // state together so a stale pause cannot overtake the callback's resume.
+  std::lock_guard lock(m_displayPauseMutex);
+  player.SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
+}
+
 // IDispResource interface
 void CVideoPlayer::OnLostDisplay()
 {
+  std::lock_guard lock(m_displayPauseMutex);
   CLog::Log(LOGINFO, "VideoPlayer: OnLostDisplay received");
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
   m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
@@ -8437,6 +8446,7 @@ void CVideoPlayer::OnLostDisplay()
 
 void CVideoPlayer::OnResetDisplay()
 {
+  std::lock_guard lock(m_displayPauseMutex);
   if (!m_displayLost)
     return;
 

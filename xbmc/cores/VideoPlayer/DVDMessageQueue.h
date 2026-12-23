@@ -155,7 +155,7 @@ private:
   mutable CCriticalSection m_section;
 
   std::atomic<bool> m_bAbortRequest = false;
-  bool m_bInitialized;
+  std::atomic<bool> m_bInitialized{false};
   bool m_drain = false;
   std::atomic<bool> m_timeBound = false;
 

@@ -77,7 +77,7 @@ source += '\n'.join(f.block(parent, marker).replace('CVideoPlayer::', 'Parent::'
     'CVideoRecoveryGate::Conditions CVideoPlayer::GetVideoRecoveryConditions('))
 
 stream = parent[parent.index('    // The codec-change message carries this token'):]
-stream = stream[:stream.index('    player->SendMessage')]
+stream = stream[:stream.index('    SyncDisplayPause(*player);')]
 probe = stream.index('    // Only hints that reach the video thread')
 stream = stream[:probe] + stream[stream.index('    if (!videoPlayer->OpenStream(hint))', probe):]
 source += 'bool Parent::AdmitVideoStream() { auto* player=m_VideoPlayerVideo; int hint=0;\n' + stream + 'return true; }\n'
@@ -336,6 +336,7 @@ struct Watchdog {
   FakeClock m_clock;
   int m_playSpeed=DVD_PLAYSPEED_NORMAL,m_caching=CACHESTATE_DONE;
   bool tolerateStall=false;
+  std::mutex m_displayPauseMutex;
   std::atomic<bool> m_displayLost{false};
 @FIELDS@
   struct {int id=1,syncState=1;bool inited=true;unsigned int packets=0;} m_CurrentVideo;

@@ -35,6 +35,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -453,6 +454,7 @@ protected:
   bool OpenStream(CCurrentStream& current, int64_t demuxerId, int iStream, int source, bool reset = true);
   bool OpenAudioStream(CDVDStreamInfo& hint, bool reset = true);
   bool OpenVideoStream(CDVDStreamInfo& hint, bool reset = true);
+  void SyncDisplayPause(IDVDStreamPlayer& player);
   bool OpenSubtitleStream(const CDVDStreamInfo& hint);
   bool OpenTeletextStream(CDVDStreamInfo& hint);
   bool OpenRadioRDSStream(CDVDStreamInfo& hint);
@@ -825,6 +827,9 @@ protected:
 
   bool m_UpdateStreamDetails;
 
+  // Serialize pause messages with the state they announce. The player loop
+  // also reads the flag independently of queue publication.
+  std::mutex m_displayPauseMutex;
   std::atomic<bool> m_displayLost;
 
   void UpdateMenuDomainQueueDepth(bool segmentOpen);
