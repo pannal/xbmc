@@ -7,6 +7,7 @@ full demuxer or disc. --baseline REV --sparse-only reproduces the prior defect.
 """
 from pathlib import Path
 import argparse
+import runpy
 import subprocess
 import tempfile
 
@@ -33,6 +34,7 @@ header = r'''
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include "xbmc/cores/VideoPlayer/Interface/TimingConstants.h"
 constexpr int LOGDEBUG=0;
 struct CLog { template<typename... T> static void Log(T&&...) {} };
@@ -44,6 +46,7 @@ struct CDVDInputStream {
     virtual bool GetSeamTimeOffsets(int&,double&,double&) = 0; };
 };
 struct Menu : CDVDInputStream, CDVDInputStream::IMenus {
+  struct Clip { uint64_t in_time=0, out_time=0; } clip;
   int generation=0; double current=0, previous=0; bool available=true;
   bool GetSeamTimeOffsets(int& g,double& c,double& p) override {
     g=generation; c=current; p=previous; return available;
@@ -69,6 +72,24 @@ struct CDVDDemuxFFmpeg {
 constexpr int AVERROR_EXIT=-1, AVERROR_EOF=-2;
 static bool interrupt_cb(void*) {return false;}
 '''
+if not args.baseline or 'SeamRead timing' in methods:
+    extract = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
+    vp = ROOT / 'xbmc/cores/VideoPlayer'
+    provider = (vp / 'DVDInputStreams/DVDInputStreamBluray.h').read_text()
+    demux = (vp / 'DVDDemuxers/DVDDemuxFFmpeg.h').read_text()
+    header = header.replace('virtual bool GetSeamTimeOffsets(int&,double&,double&) = 0;',
+                            'virtual bool GetSeamTimeOffsets(int&,double&,double&,bool&) = 0;')
+    header = header.replace(extract(header, '  bool GetSeamTimeOffsets(int& g'), '''
+  std::mutex m_clipTableMutex, m_seamOffsetMutex;
+  Clip* m_clip=&clip;
+  bool m_titleInfo=true, m_bMVCPlayback=false;
+  bool& m_navmode=available;
+  int& m_seamGeneration=generation;
+  double &m_seamTimeOffset=current, &m_seamTimeOffsetPrev=previous;
+''' + extract(provider, '  bool GetSeamTimeOffsets('))
+    header = header.replace('std::map<int64_t,double> m_seamReadOffsets;',
+                            extract(demux, 'struct SeamRead') +
+                            ';\n  std::map<int64_t,SeamRead> m_seamReadOffsets;')
 tests = r'''
 struct Fixture {
   CDVDDemuxFFmpeg d;
@@ -105,6 +126,43 @@ void sparse() {
   }
 }
 void remaining() {
+  // Gladiator extended. FFmpeg shifts the early part of the next clip
+  // by a full period, then returns to its raw clock within the same clip.
+  constexpr double wrap=8589934592./90000.;
+  Fixture disc;
+  disc.menu->clip={900000,95000000};
+  disc.read(0,1920,1,0);
+  disc.packet(0,4,1045.35,1045.35);
+  disc.menu->clip={1044000,9000000};
+  disc.read(1920,1920,2,1033.783);
+  disc.packet(0,1924,wrap+11.61,1045.393);
+  disc.packet(1,2116,wrap+11.62,1045.403);
+  disc.packet(2,2308,wrap+11.63,1045.413,true);
+  disc.packet(0,2500,42.,1075.783);
+  DemuxPacket split{42000000.,DVD_SEC_TO_TIME(wrap+41.96)};
+  disc.d.m_pkt.pkt.pos=2692;disc.d.ApplySeamTimeOffset(&split,0);
+  assert(std::fabs(split.pts-split.dts-40000)<0.01);
+  // Same offset, different clip clock. Preserve a genuine high clock and
+  // correct delayed PG against the byte range it came from.
+  disc.menu->clip={8589844592ULL,8589934592ULL};
+  disc.read(3840,1920,3,1033.783);
+  disc.packet(0,3844,wrap+0.1,wrap+1033.883);
+  disc.packet(2,2884,wrap+12,1045.783,true);
+  disc.menu->clip={0,0};
+  disc.read(5760,1920,4,0);
+  disc.packet(1,5764,wrap+12,wrap+12);
+  disc.menu->clip={0,95000000};
+  disc.read(7680,1920,5,-2);
+  disc.packet(1,7684,wrap+12,10);
+  // First frame at zero, with DTS encoded 40 ms before the rollover.
+  disc.packet(0,7876,wrap,-2);
+  disc.packet(0,7876,-0.1,-2.1);
+  DemuxPacket missing{DVD_NOPTS_VALUE,DVD_SEC_TO_TIME(wrap+12)};
+  disc.d.ApplySeamTimeOffset(&missing,1);
+  assert(missing.pts==DVD_NOPTS_VALUE && std::fabs(missing.dts-10000000.)<0.01);
+  disc.menu->clip={0,4294967295ULL};
+  disc.read(9600,1920,6,0);
+  disc.packet(0,9604,wrap/2+0.1,wrap/2+0.1);
   Fixture f;
   f.read(0,1920,0,0);
   f.packet(0,1540,0.8,0.8);f.packet(2,196,0.1,0.1,true);

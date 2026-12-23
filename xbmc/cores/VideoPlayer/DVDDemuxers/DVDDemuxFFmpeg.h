@@ -169,9 +169,14 @@ protected:
   std::map<int, CDemuxStream*> m_streams;
   std::map<int, std::unique_ptr<CDemuxParserFFmpeg>> m_parsers;
 
-  // One entry per offset change, retained until flush/disposal: a sparse PES
+  // One entry per timing change, retained until flush/disposal: a sparse PES
   // can remain buffered across arbitrarily many intervening menu generations.
-  std::map<int64_t, double> m_seamReadOffsets;
+  struct SeamRead
+  {
+    double offset{0.0};
+    bool lowClipClock{false};
+  };
+  std::map<int64_t, SeamRead> m_seamReadOffsets;
   int64_t m_seamReadEnd = 0;
 
   AVIOContext* m_ioContext;

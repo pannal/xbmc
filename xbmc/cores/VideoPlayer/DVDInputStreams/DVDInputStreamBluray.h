@@ -137,9 +137,16 @@ public:
   {
     return !(m_navmode && (m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK));
   }
-  bool GetSeamTimeOffsets(int& generation, double& current, double& previous) override
+  bool GetSeamTimeOffsets(int& generation,
+                          double& current,
+                          double& previous,
+                          bool& lowClipClock) override
   {
-    std::lock_guard<std::mutex> lock(m_seamOffsetMutex);
+    std::scoped_lock lock(m_clipTableMutex, m_seamOffsetMutex);
+    // Only the lower half of the 33-bit clock rules out a natural rollover
+    // even for packets immediately outside the authored play interval.
+    lowClipClock = !m_bMVCPlayback && m_titleInfo && m_clip && m_clip->in_time < m_clip->out_time &&
+                   m_clip->out_time < (uint64_t{1} << 32);
     generation = m_seamGeneration;
     current = m_seamTimeOffset;
     previous = m_seamTimeOffsetPrev;

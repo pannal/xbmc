@@ -1066,9 +1066,9 @@ void CDVDDemuxFFmpeg::RecordSeamRead(int bytes)
 
   const auto menu = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInput);
   int generation = 0;
-  double current = 0.0;
+  SeamRead timing;
   double previous = 0.0;
-  if (!menu || !menu->GetSeamTimeOffsets(generation, current, previous))
+  if (!menu || !menu->GetSeamTimeOffsets(generation, timing.offset, previous, timing.lowClipClock))
     return;
 
   // AVIO has not advanced pos yet inside its read callback. The paired native
@@ -1078,8 +1078,9 @@ void CDVDDemuxFFmpeg::RecordSeamRead(int bytes)
     return;
   // A seek can revisit byte coordinates. Remove superseded future ranges.
   m_seamReadOffsets.erase(m_seamReadOffsets.lower_bound(start), m_seamReadOffsets.end());
-  if (m_seamReadOffsets.empty() || m_seamReadOffsets.rbegin()->second != current)
-    m_seamReadOffsets.emplace(start, current);
+  if (m_seamReadOffsets.empty() || m_seamReadOffsets.rbegin()->second.offset != timing.offset ||
+      m_seamReadOffsets.rbegin()->second.lowClipClock != timing.lowClipClock)
+    m_seamReadOffsets.emplace(start, timing);
   m_seamReadEnd = start + bytes;
 }
 
@@ -1092,15 +1093,15 @@ void CDVDDemuxFFmpeg::ApplySeamTimeOffset(DemuxPacket* packet, int streamIndex)
   // packet is emitted after new video. Timestamp proximity cannot determine
   // this ownership: an early subtitle may have no packets near the clip end.
   const int64_t position = m_pkt.pkt.pos;
-  double offset;
+  SeamRead timing;
   if (position >= m_seamReadOffsets.begin()->first && position < m_seamReadEnd)
   {
-    offset = std::prev(m_seamReadOffsets.upper_bound(position))->second;
+    timing = std::prev(m_seamReadOffsets.upper_bound(position))->second;
   }
   else if (position < 0 && m_seamReadOffsets.size() == 1)
   {
     // No seam ambiguity exists in the bytes read so far.
-    offset = m_seamReadOffsets.begin()->second;
+    timing = m_seamReadOffsets.begin()->second;
   }
   else
   {
@@ -1113,11 +1114,23 @@ void CDVDDemuxFFmpeg::ApplySeamTimeOffset(DemuxPacket* packet, int streamIndex)
     return;
   }
 
-  offset *= DVD_TIME_BASE;
-  if (packet->dts != DVD_NOPTS_VALUE)
-    packet->dts += offset;
-  if (packet->pts != DVD_NOPTS_VALUE)
-    packet->pts += offset;
+  // FFmpeg can extend early timestamps in a new clip by one MPEG clock
+  // period relative to a previous clip. Undo that before adding the seam
+  // offset, or CheckContinuity can carry the extra period across a seek.
+  const auto adjust = [&timing](double& timestamp)
+  {
+    if (timestamp == DVD_NOPTS_VALUE)
+      return;
+    constexpr double wrap = DVD_SEC_TO_TIME((uint64_t{1} << 33) / 90000.0);
+    // Split the gap between the latest possible clip end (half a period)
+    // and the next epoch. This also keeps pre-roll just below wrap with
+    // a first picture at zero, without moving post-roll at the midpoint.
+    if (timing.lowClipClock && timestamp > 0.75 * wrap)
+      timestamp -= wrap;
+    timestamp += DVD_SEC_TO_TIME(timing.offset);
+  };
+  adjust(packet->dts);
+  adjust(packet->pts);
 }
 
 double CDVDDemuxFFmpeg::ConvertTimestamp(int64_t pts, int den, int num)

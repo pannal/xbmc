@@ -135,7 +135,10 @@ public:
     virtual bool ConsumeDiscontinuityFlush() { return false; }
     //! false while the disc forbids time search (its user-operation mask)
     virtual bool IsTimeSearchAllowed() const { return true; }
-    virtual bool GetSeamTimeOffsets(int& generation, double& current, double& previous)
+    virtual bool GetSeamTimeOffsets(int& generation,
+                                    double& current,
+                                    double& previous,
+                                    bool& lowClipClock)
     {
       return false;
     }
