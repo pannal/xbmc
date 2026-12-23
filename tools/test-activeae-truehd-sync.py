@@ -120,6 +120,7 @@ struct Buffers {
   std::deque<CSampleBuffer*> m_outputSamples, m_inputSamples;
   double rr = 0;
   void SetRR(double value, double) {rr = value;}
+  double GetRR() const {return rr;}
 };
 struct Pool {
   CSampleBuffer buffer, extra, second;
@@ -647,6 +648,22 @@ int main(int argc, char**) {
     for(int i=0;i<12;++i){nowMs+=101;r.resetPacket();r.sample();r.step();
       if(!resample&&r.stream.m_syncState!=CAESyncInfo::SYNC_ADJUST)near(r.buffers().rr,expected);}
   }
+  // A new play speed is followed at once, not at the next error check. Resample mode leaves it to
+  // CalcResampleRatio.
+  for(double speed:{0.99,1.01,1.15,0.8,1.5})for(bool resample:{false,true}){
+    Replay r(false,true);
+    r.stream.m_resampleMode=resample;
+    r.acquire(0);
+    r.stream.m_syncState=CAESyncInfo::SYNC_INSYNC;
+    r.stream.m_syncError.Flush(1000ms);
+    for(double next:{speed,1.0}){
+      const double before=r.buffers().rr;
+      r.stream.clock.playSpeed=next;
+      r.resetPacket();r.step();
+      near(r.buffers().rr,resample?before:1.0/next);
+      assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC);
+    }
+  }
   // Acquisition must remain inaudible, before either sign of correction.
   for(bool pcm:{false,true})for(bool truehd:{false,true}){
     Replay replay(truehd,pcm);
@@ -933,6 +950,7 @@ def main():
                 "unit-rate-insync": engine.replace(
                     "stream->m_processingBuffers->SetRR(baseRR, m_settings.atempoThreshold);\n  }\n\n  stream->m_syncError.SetErrorInterval",
                     "stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);\n  }\n\n  stream->m_syncError.SetErrorInterval"),
+                "late-play-speed": engine.replace("GetRR() / baseRR - 1.0) > 0.001", "GetRR() / baseRR - 1.0) > 1e9"),
                 "audible-pcm-acquisition": engine.replace(
                     "memset(buf->pkt->data[i], 0, buf->pkt->linesize);",
                     "memset(buf->pkt->data[i], 0x5a, buf->pkt->linesize);"),
