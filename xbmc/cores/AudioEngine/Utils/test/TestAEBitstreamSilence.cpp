@@ -148,8 +148,9 @@ bool Silence(CAEStreamInfo::DataType type,
   CAEStreamInfo info;
   info.m_type = type;
   info.m_dataIsLE = false;
+  // Exercise extension validation even when the default policy would omit DTS:X.
   return CAEBitstreamSilence::Generate(info, packet.data(),
-                                       static_cast<unsigned int>(packet.size()), out);
+                                       static_cast<unsigned int>(packet.size()), out, true);
 }
 } // namespace
 
@@ -182,14 +183,14 @@ TEST(TestAEBitstreamSilence, DtsXSilenceDefaultsToCoreAndCanKeepMetadata)
   auto packet = core;
   packet.insert(packet.end(), PaddedSilentDtsXExss.begin(), PaddedSilentDtsXExss.end());
   std::vector<uint8_t> out;
-  ASSERT_TRUE(Silence(HD, packet, out));
-  EXPECT_EQ(silentCore, out);
-
   CAEStreamInfo info;
   info.m_type = HD;
   info.m_dataIsLE = false;
   ASSERT_TRUE(CAEBitstreamSilence::Generate(info, packet.data(),
-                                           static_cast<unsigned int>(packet.size()), out, true));
+                                           static_cast<unsigned int>(packet.size()), out));
+  EXPECT_EQ(silentCore, out);
+
+  ASSERT_TRUE(Silence(HD, packet, out));
   auto expected = silentCore;
   expected.insert(expected.end(), SilentDtsXExss.begin(), SilentDtsXExss.end());
   EXPECT_EQ(expected, out);
