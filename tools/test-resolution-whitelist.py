@@ -299,6 +299,18 @@ void Check(float fps, int w, int h)
 {
   const RESOLUTION old = Base(fps, w, h);
   const RESOLUTION now = Work(fps, w, h);
+  W.preferNative = true;
+  const RESOLUTION preferred = Work(fps, w, h);
+  W.preferNative = false;
+  if (preferred != now)
+  {
+    assert(W.doubleRate && Same(Rate(preferred), fps) && Same(Rate(now), fps * 2));
+    const auto penalty = [&](RESOLUTION id) {
+      const auto& mode = W.modes.at(id);
+      return abs(mode.iScreenWidth - w) + abs(mode.iScreenHeight - h);
+    };
+    assert(penalty(preferred) == penalty(now));
+  }
   ++cases;
   if (now != old)
   {
@@ -324,8 +336,8 @@ void Matrix()
 {
   const std::vector<std::pair<int, int>> sizes{
       {640, 360},   {720, 480},   {704, 576},   {720, 576},   {1280, 720},  {1440, 1080},
-      {1920, 800},  {1920, 1080}, {1920, 1088}, {2560, 1440}, {3840, 1600}, {3840, 2160},
-      {4096, 1716}, {4096, 2160}};
+      {1600, 900},  {1920, 800},  {1920, 1080}, {1920, 1088}, {2560, 1440}, {3840, 1600},
+      {3840, 2160}, {4096, 1716}, {4096, 2160}};
   const std::vector<float> rates{12.5f, 15.0f, R23976, 24.0f, 25.0f, 25.01f,
                                  R2997, 29.985f, 30.0f, 48.0f, 50.0f, R5994, 60.0f};
   for (int tv = 0; tv < 4; ++tv)

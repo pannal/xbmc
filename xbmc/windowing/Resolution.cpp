@@ -205,6 +205,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
     CLog::Log(LOGDEBUG,
               "[WHITELIST] Searching for an exact resolution with double the refresh rate");
 
+    const auto nativePenalty = penalty;
     for (const auto& mode : indexList)
     {
       auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
@@ -221,7 +222,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
                   "[WHITELIST] Matched an exact resolution with double the refresh rate {} ({})",
                   info.strMode, i);
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen < penalty || (pen == penalty && !preferNative))
+        if (pen <= penalty && (!preferNative || pen < nativePenalty))
         {
           resolution = i;
           found = true;
@@ -313,6 +314,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
   {
     CLog::Log(LOGDEBUG, "[WHITELIST] Searching for a closest resolution with double refresh rate");
 
+    const auto nativePenalty = penalty;
     for (const auto& mode : indexList)
     {
       auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
@@ -323,7 +325,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
           MathUtils::FloatEquals(info.fRefreshRate, fps * 2, 0.01f))
       {
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen < penalty || (pen == penalty && !preferNative))
+        if (pen <= penalty && (!preferNative || pen < nativePenalty))
         {
           CLog::Log(LOGDEBUG,
                     "[WHITELIST] Matched a closest resolution with double refresh rate {} ({}), penalty {}",
