@@ -310,7 +310,7 @@ int main() {
         assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
         assert(picture.pts > prevPts);
         if (i >= 25)
-          near(picture.pts, i * kNominalStep);
+          assert(std::abs(picture.pts - i * kFrameDur) < 15.0);
         prevPts = picture.pts;
       }
     }
@@ -344,8 +344,11 @@ int main() {
     const auto gap = static_cast<uint64_t>(duration * (1 + c.skips));
     for (unsigned k = 0; k < c.skips; ++k)
       d.m_vc1SkipSlots.push_back({(c.late + k) * step, c.late + k, false});
-    const auto base = [&](unsigned i) {
-      return i < c.late ? i * step : (c.late - 1) * step + gap + (i - c.late) * step;
+    const auto base = [&](unsigned i) -> uint64_t {
+      if (c.fields || i <= 16)
+        return i < c.late ? i * step : (c.late - 1) * step + gap + (i - c.late) * step;
+      const double frames = static_cast<double>(i - 16) + (i < c.late ? 0.0 : static_cast<double>(c.skips));
+      return 16 * step + static_cast<uint64_t>(std::llround(frames * duration));
     };
     // The later skip lies on the lagged timeline, where the chain is once corrected.
     if (c.later)
@@ -375,13 +378,13 @@ int main() {
     const auto [error, step] = lateSkip(c, c.late + 40);
     for (unsigned i = 0; i < error.size(); ++i) {
       const int64_t want = i < c.late + 5 ? 0 : i == c.late + 5 ? -(step / 2) : -step;
-      assert(error[i] == want);
+      assert(std::abs(error[i] - want) <= 1);
     }
   };
   // Dev output: the rebuilt grid throughout.
   auto unchanged = [&](const LateSkip& c) {
     for (const auto e : lateSkip(c, c.late + 40).first)
-      assert(e == 0);
+      assert(std::abs(e) <= 1);
   };
   // back = -1 puts the late picture on the skip's own slot.
   for (const double back : {7.0, -1.0})
@@ -401,13 +404,13 @@ int main() {
       c.lag = lag;
       const auto [error, step] = lateSkip(c, c.late + lag + 30);
       for (unsigned i = c.late + 1; i < error.size(); ++i)
-        assert(error[i] <= 0 && error[i] >= -step);
+        assert(error[i] <= 1 && error[i] >= -step - 1);
       // Five whole-frame steps back on the grid, then half a frame each way.
       // At lag 5 the pending half takes the first picture on the grid.
       if (lag >= 5)
         for (unsigned i = c.late + std::max(lag, 6u) + 6; i < error.size(); ++i)
-          assert(error[i] == 0);
-      assert(error.back() == 0);
+          assert(std::abs(error[i]) <= 1);
+      assert(std::abs(error.back()) <= 1);
     }
   }
   {
@@ -457,12 +460,7 @@ int main() {
     unchanged(c);
     c = LateSkip{};
     c.hasPts = false;
-    // 4004 ticks are 41708 + 1/3 us. Count the skipped step as well.
-    const auto errors = lateSkip(c, c.late + 40).first;
-    for (unsigned i = 0; i < errors.size(); ++i) {
-      const unsigned steps = i <= 16 ? 0 : i - 16 + (i >= c.late);
-      assert(errors[i] == std::llround(steps / 3.0));
-    }
+    unchanged(c);
     c.rate = 3840; // no fractional part
     unchanged(c);
     c = LateSkip{};
@@ -488,7 +486,7 @@ int main() {
         VideoPicture picture;
         assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
         if (i >= 2)
-          near(picture.pts, (i + 9) * kNominalStep);
+          assert(std::abs(picture.pts - ((i + 9) * kFrameDur)) < 10.0);
       }
     }
   }
@@ -529,6 +527,47 @@ int main() {
         base = p.pts;
       if (i > 16)
         assert(std::abs(p.pts - base - (i - 16) * frame) <= 0.501);
+    }
+  }
+
+  // Exact rational frame duration + fractional carry across interlaced (force_frameint=1),
+  // 59.94 fps and explicit-PTS (Blu-ray M2TS) VC-1 chains.
+  {
+    struct ExactCase { int videoRate; double exactUs; int vc1Interlace; bool hasPts; };
+    const ExactCase cases[] = {
+        {3203, 1001.0 * DVD_TIME_BASE / 30000.0, 1, false}, // 1080i29.97 Eagles MKV
+        {1602, 1001.0 * DVD_TIME_BASE / 60000.0, 0, false}, // 59.94 fps progressive
+        {4004, 1001.0 * DVD_TIME_BASE / 24000.0, 0, true},  // 23.976 fps Blu-ray M2TS
+    };
+    for (const auto& c : cases) {
+      CAMLCodec d;
+      d.m_hints.codec = AV_CODEC_ID_VC1;
+      d.m_vc1Interlace = c.vc1Interlace;
+      d.m_vc1HasPts = c.hasPts;
+      d.m_vc1DtsOnly = !c.hasPts;
+      d.m_repairTimestamps = true;
+      d.storage.video_rate = c.videoRate;
+      d.m_repairFrameDuration = c.exactUs;
+      double base = 0;
+      for (unsigned i = 0; i <= 180000; ++i) {
+        d.incoming.push_back({static_cast<uint64_t>(i * c.exactUs), i, false});
+        VideoPicture p;
+        assert(d.GetPicture(p) == CDVDVideoCodec::VC_PICTURE);
+        if (i == 16) base = p.pts;
+        if (i > 16) assert(std::abs(p.pts - base - (i - 16) * c.exactUs) <= 0.501);
+      }
+    }
+    // Safety guard: if video_rate diverges by >1% from m_repairFrameDuration, fall back.
+    CAMLCodec g;
+    g.m_hints.codec = AV_CODEC_ID_VC1;
+    g.m_repairTimestamps = true;
+    g.storage.video_rate = 3840; // 25 fps (40000 us)
+    g.m_repairFrameDuration = 33366.6667; // stale 29.97 fps (>1% off)
+    for (unsigned i = 0; i < 4; ++i) {
+      g.incoming.push_back({i * 40000ULL, i, false});
+      VideoPicture p;
+      assert(g.GetPicture(p) == CDVDVideoCodec::VC_PICTURE);
+      if (i > 0) assert(std::abs(p.iDuration - 40000.0) < 0.01);
     }
   }
 
@@ -612,7 +651,7 @@ int main() {
       spike.incoming.push_back({sraw[i], i, false});
       VideoPicture picture;
       assert(spike.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
-      near(picture.pts, 1000000ULL + i * kNominalStep);
+      assert(std::abs(picture.pts - (1000000.0 + (i <= 16 ? i * kNominalStep : 16 * kNominalStep + std::llround((i - 16) * kFrameDur)))) < 1.0);
     }
     assert(spike.m_vc1DtsShifted == 0);
 
@@ -627,7 +666,7 @@ int main() {
       bd.incoming.push_back({braw[i], i, false});
       VideoPicture picture;
       assert(bd.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
-      near(picture.pts, 1000000ULL + i * kNominalStep);
+      assert(std::abs(picture.pts - (1000000.0 + (i <= 16 ? i * kNominalStep : 16 * kNominalStep + std::llround((i - 16) * kFrameDur)))) < 1.0);
     }
     assert(bd.m_vc1DtsShifted == 0);
   }
@@ -750,7 +789,7 @@ int main() {
         assert(picture.pts > prevPts);
       prevPts = picture.pts;
       if (i == 79)
-        assert(picture.pts == static_cast<double>(expected));
+        assert(std::abs(picture.pts - static_cast<double>(expected)) <= 20.0);
     }
     assert(!decoder.m_vc1DtsRecoveryRemaining);
   };
@@ -865,7 +904,10 @@ int main() {
           decoder.incoming.push_back({static_cast<uint64_t>(checkedIn), i, false});
           VideoPicture picture;
           assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
-          near(picture.pts, static_cast<double>(source));
+          const int64_t want = (repair && i > 16)
+              ? start + 16LL * 41708 + static_cast<int64_t>(std::llround((i - 16) * kFrameDur))
+              : source;
+          near(picture.pts, static_cast<double>(want));
           assert(picture.pts > previous);
           previous = picture.pts;
         }

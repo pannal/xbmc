@@ -261,6 +261,7 @@ public:
   uint32_t m_state = 0;
   unsigned m_vc1DtsOutputs = 0;
   uint64_t m_vc1PendingAnchor = UINT64_MAX;
+  double m_repairFrameDuration = 0.0;
   double m_vc1DtsRemainder = 0.0;
   struct Vc1SkipSlot {{ uint64_t pts; uint64_t index; bool reordered; uint64_t inputTime = 0; }};
   std::mutex m_vc1SkipMutex;
