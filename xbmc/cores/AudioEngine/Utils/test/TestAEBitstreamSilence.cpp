@@ -10,6 +10,7 @@
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -385,6 +386,15 @@ TEST(TestAEBitstreamSilence, DtsXHeightChannelsAreSilenced)
     EXPECT_EQ(unknown, out);
   }
 
+  // The trailer is not part of the CRC-checked height header or NAVI.
+  // Do not carry unvalidated nonzero trailer bytes into rewritten audio.
+  exss = PaddedSilentDtsXExss;
+  exss.back() = 0x01;
+  packet = core;
+  packet.insert(packet.end(), exss.begin(), exss.end());
+  ASSERT_TRUE(Silence(HD, packet, out));
+  EXPECT_EQ(silentCore, out);
+
   // More than a few bytes after the height channels' band data is not a known layout,
   // even with every size field and header CRC updated to match.
   exss = PaddedSilentDtsXExss;
@@ -687,6 +697,59 @@ TEST(TestAEBitstreamSilence, DtsExtensionHeadersTooShortForTheirFieldsAreRejecte
                 out == silentCore)
         << size;
   }
+}
+
+TEST(TestAEBitstreamSilence, DtsXHeightAudioCharacteristicsMustMatchTheBed)
+{
+  const auto core = DtsCoreFrame();
+  std::vector<uint8_t> silentCore;
+  ASSERT_TRUE(Silence(CORE, core, silentCore));
+
+  const unsigned int heightHeader = 132 + 22, bedHeader = 40 + 13, secondBedHeader = bedHeader + 23;
+  const auto setFormat = [](auto& exss, unsigned int start, unsigned int pcm,
+                            unsigned int storage, unsigned int rate) {
+    const unsigned int channels = ((exss[start + 1] >> 2) & 0xF) + 1;
+    unsigned int pos = 14 + channels;
+    for (const auto field : {std::pair{5u, pcm - 1}, std::pair{5u, storage - 1},
+                             std::pair{4u, rate}})
+    {
+      for (unsigned int i = field.first; i > 0; --i, ++pos)
+      {
+        const uint8_t mask = 0x80 >> (pos % 8);
+        uint8_t& byte = exss[start + pos / 8];
+        byte = (byte & ~mask) | (((field.second >> (i - 1)) & 1) ? mask : 0);
+      }
+    }
+    const unsigned int size = (exss[start] << 2 | exss[start + 1] >> 6) + 1;
+    PutCrc(exss, start, start + size - 2);
+  };
+  const auto check = [&](const auto& exss, const auto& expected, const char* name) {
+    auto packet = core;
+    packet.insert(packet.end(), exss.begin(), exss.end());
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(Silence(HD, packet, out)) << name;
+    EXPECT_EQ(expected, out) << name;
+  };
+
+  constexpr unsigned int RATE_48_KHZ = 12, RATE_96_KHZ = 13;
+  auto exss = PaddedSilentDtsXExss;
+  setFormat(exss, heightHeader, 24, 24, RATE_96_KHZ);
+  check(exss, silentCore, "heights at a different rate");
+  exss = PaddedSilentDtsXExss;
+  setFormat(exss, heightHeader, 20, 20, RATE_48_KHZ);
+  check(exss, silentCore, "heights at a different storage width");
+  exss = PaddedSilentDtsXExss;
+  setFormat(exss, bedHeader, 20, 24, RATE_48_KHZ);
+  setFormat(exss, secondBedHeader, 20, 24, RATE_48_KHZ);
+  check(exss, silentCore, "heights at a higher PCM resolution");
+
+  exss = PaddedSilentDtsXExss;
+  setFormat(exss, heightHeader, 20, 24, RATE_48_KHZ);
+  auto silentExss = SilentDtsXExss;
+  setFormat(silentExss, heightHeader - (exss.size() - silentExss.size()), 20, 24, RATE_48_KHZ);
+  auto expected = silentCore;
+  expected.insert(expected.end(), silentExss.begin(), silentExss.end());
+  check(exss, expected, "heights at a lower PCM resolution");
 }
 
 TEST(TestAEBitstreamSilence, DtsXImaxObjectAudioIsSilenced)

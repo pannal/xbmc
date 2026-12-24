@@ -878,6 +878,9 @@ struct XllChannelSet
 {
   unsigned int channels = 0;
   unsigned int bands = 1;
+  unsigned int pcmBits = 0;
+  unsigned int storageBits = 0;
+  unsigned int sampleRate = 0;
   unsigned int abits = 0;
   unsigned int lsbBytes[2] = {};
 };
@@ -903,9 +906,9 @@ bool ParseXllChannelSet(const uint8_t* data,
     return false;
   const unsigned int channels = set.channels = bits.Read(4) + 1;
   const unsigned int residualCoded = bits.Read(channels);
-  const unsigned int pcmBits = bits.Read(5) + 1;
-  const unsigned int storageBits = bits.Read(5) + 1;
-  const unsigned int rate = DTS_SAMPLE_RATES[bits.Read(4)];
+  const unsigned int pcmBits = set.pcmBits = bits.Read(5) + 1;
+  const unsigned int storageBits = set.storageBits = bits.Read(5) + 1;
+  const unsigned int rate = set.sampleRate = DTS_SAMPLE_RATES[bits.Read(4)];
   if (channels > XLL_MAX_CHANNELS || pcmBits > storageBits ||
       (storageBits != 16 && storageBits != 20 && storageBits != 24) || rate > 192000 ||
       bits.Read(2) || bits.Read(2)) // frequency modifier, replacement set
@@ -1030,6 +1033,7 @@ bool SilentDtsXHeights(uint8_t* data,
                        unsigned int chMaskBits,
                        unsigned int segSizeBits,
                        bool scalableLsbs,
+                       const XllChannelSet& primary,
                        unsigned int channelSets,
                        unsigned int segments)
 {
@@ -1042,7 +1046,8 @@ bool SilentDtsXHeights(uint8_t* data,
   unsigned int setSize = 0;
   if (!ParseXllChannelSet(data + pos, size - pos, oneToOne, chMaskBits, segSizeBits,
                           scalableLsbs, channelSets, channelSets, 0, set, setSize, true) ||
-      set.bands != 1)
+      set.bands != 1 || set.sampleRate != primary.sampleRate ||
+      set.storageBits != primary.storageBits || set.pcmBits > primary.pcmBits)
     return false;
   pos += setSize;
 
@@ -1060,8 +1065,10 @@ bool SilentDtsXHeights(uint8_t* data,
   if (naviSize > size - pos || DtsHDCrc16(data + pos, naviSize) != 0)
     return false;
   pos += naviSize;
-  // A two-byte trailer and up to three bytes of padding follow, as FFmpeg checks
+  // Only the observed zero trailer and alignment padding can be kept unchanged.
   if (bandData > size - pos || size - pos - bandData > 5)
+    return false;
+  if (std::any_of(data + pos + bandData, data + size, [](uint8_t byte) { return byte != 0; }))
     return false;
 
   for (unsigned int seg = 0; seg < segments; ++seg)
@@ -1897,7 +1904,7 @@ bool SilentXllFrame(const uint8_t* data,
     if (bands != 1 ||
         !(imax ? SilentImaxPayload(tail, tailSize, dtsX.imaxPayload)
                : SilentDtsXHeights(tail, tailSize, oneToOne, chMaskBits, segSizeBits, scalableLsbs,
-                                   channelSets, segments)))
+                                   sets[0], channelSets, segments)))
       return false;
   }
   out.resize((out.size() + 3) & ~3u, 0);
