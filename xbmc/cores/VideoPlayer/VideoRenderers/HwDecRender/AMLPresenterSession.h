@@ -15,7 +15,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -413,20 +412,17 @@ private:
       m_lagThread.join();
   }
 
+  // The pts on screen. vframe_states has it as well, but only while the next
+  // picture waits: one that stays up for two refreshes is not seen there before
+  // its second, and reads a refresh late.
   static bool ReadDisplayedVpts(uint32_t& vpts)
   {
-    FILE* f = std::fopen("/sys/class/video/vframe_states", "r");
+    FILE* f = std::fopen("/sys/class/tsync/pts_video", "r");
     if (!f)
       return false;
-    char buf[1024];
-    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    const bool ok = std::fscanf(f, "%x", &vpts) == 1;
     std::fclose(f);
-    buf[n] = 0;
-    const char* p = std::strstr(buf, "cur vpts=");
-    if (!p)
-      return false;
-    vpts = static_cast<uint32_t>(std::strtoul(p + 9, nullptr, 10));
-    return true;
+    return ok;
   }
 
   void MeasureLag() // helper thread, about 2 s
