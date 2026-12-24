@@ -1767,16 +1767,17 @@ struct DtsXData
   unsigned int sourceOffset = 0; // bytes from the XLL sync word
   unsigned int offset = 0;
   unsigned int size = 0;
-  bool imax = false;
+  uint32_t sync = 0;
   ImaxPayload imaxPayload;
 };
 
 // Rewrites an XLL frame with the source's headers and zero residuals in every segment.
-// DTS:X height channels after the band data are silenced too and keep their place, so
-// the stream type is unchanged. Other data after the band data can't be silenced.
+// Supported DTS:X tails are silenced with retention enabled. Unknown tails are
+// carried forward unchanged, subject to the extension descriptor checks.
 bool SilentXllFrame(const uint8_t* data,
                     unsigned int size,
                     bool oneToOne,
+                    bool keepDtsX,
                     std::vector<uint8_t>& out,
                     DtsXData& dtsX)
 {
@@ -1844,6 +1845,17 @@ bool SilentXllFrame(const uint8_t* data,
   const unsigned int tailStart =
       std::min((pos + naviSize + static_cast<unsigned int>(bandData) + 3) & ~3u, frameSize);
   const unsigned int tailSize = frameSize > tailStart ? frameSize - tailStart : 0;
+  dtsX.sync = tailSize >= 4 ? Be32(data + tailStart) : 0;
+  const bool standardDtsX = dtsX.sync == DTSX_SYNC;
+  const bool imax = IsImaxSync(dtsX.sync);
+  const bool unsupportedImax = dtsX.sync >= 0xF14000D2 && dtsX.sync <= 0xF14000D4;
+  if (!keepDtsX && (standardDtsX || imax || unsupportedImax))
+  {
+    CLog::Log(LOGDEBUG, "DTS:X pause silence using DTS core only");
+    return false;
+  }
+  if (unsupportedImax)
+    return false;
 
   out.assign(data, data + subHeadersEnd);
   std::vector<uint8_t> segmentData;
@@ -1879,14 +1891,13 @@ bool SilentXllFrame(const uint8_t* data,
   dtsX.offset = static_cast<unsigned int>(out.size());
   dtsX.size = tailSize;
   out.insert(out.end(), data + tailStart, data + tailStart + tailSize);
-  if (tailSize)
+  if (standardDtsX || imax)
   {
     uint8_t* tail = out.data() + dtsX.offset;
-    dtsX.imax = tailSize >= 4 && IsImaxSync(Be32(tail));
     if (bands != 1 ||
-        !(dtsX.imax ? SilentImaxPayload(tail, tailSize, dtsX.imaxPayload)
-                    : SilentDtsXHeights(tail, tailSize, oneToOne, chMaskBits, segSizeBits,
-                                        scalableLsbs, channelSets, segments)))
+        !(imax ? SilentImaxPayload(tail, tailSize, dtsX.imaxPayload)
+               : SilentDtsXHeights(tail, tailSize, oneToOne, chMaskBits, segSizeBits, scalableLsbs,
+                                   channelSets, segments)))
       return false;
   }
   out.resize((out.size() + 3) & ~3u, 0);
@@ -2262,7 +2273,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
 
   std::vector<uint8_t> xll;
   DtsXData dtsX;
-  if (!SilentXllFrame(data + headerSize, xllSize, oneToOne, xll, dtsX))
+  if (!SilentXllFrame(data + headerSize, xllSize, oneToOne, keepDtsX, xll, dtsX))
     return false;
 
   out.assign(data, data + headerSize);
@@ -2280,24 +2291,16 @@ bool SilentExtensionSubstream(const uint8_t* data,
   const bool dtsXMatches =
       hasDtsXFields && !bits.Failed() && dtsX.size >= 24 && dtsX.size % 4 == 0 &&
       dtsX.sourceOffset % 4 == 0 && dtsXOffset == dtsX.sourceOffset / 4 &&
-      (dtsX.imax ? ImaxDescriptorMatches(data, headerSize, dtsXOffsetPos, descriptorEnd,
-                                         dtsX.imaxPayload, dtsX.sourceOffset, dtsX.size)
-                 : dtsXSize == dtsX.size / 4 - 6);
+      (IsImaxSync(dtsX.sync) ? ImaxDescriptorMatches(data, headerSize, dtsXOffsetPos, descriptorEnd,
+                                                    dtsX.imaxPayload, dtsX.sourceOffset, dtsX.size)
+                            : dtsXSize == dtsX.size / 4 - 6);
   // Moved DTS:X data whose start can't be confirmed and rewritten would be misread
   if (dtsX.size && !dtsXMatches)
     return false;
   if (dtsXMatches)
   {
-    // Match FFmpeg's XLL sync words only at the verified metadata offset. Other
-    // DTS-HD streams (including Auro-3D) still need their silent HD extension.
-    const uint32_t sync = CBitReader(xll.data() + dtsX.offset, dtsX.size).Read(32);
-    if (sync == 0x02000850 || (sync >= 0xF14000D0 && sync <= 0xF14000D4))
-    {
-      CLog::Log(LOGDEBUG, "DTS:X pause silence using {}",
-                keepDtsX ? "DTS-HD with DTS:X metadata" : "DTS core only");
-      if (!keepDtsX)
-        return false;
-    }
+    if (dtsX.sync == DTSX_SYNC || IsImaxSync(dtsX.sync))
+      CLog::Log(LOGDEBUG, "DTS:X pause silence using DTS-HD with DTS:X metadata");
     PutBits(out.data(), dtsXOffsetPos, 14, dtsX.offset / 4);
   }
   PutDtsHDCrc16(out.data() + 5, headerSize - 7);

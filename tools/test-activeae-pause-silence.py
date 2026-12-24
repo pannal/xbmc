@@ -157,7 +157,9 @@ def build(files, directory, sanitize):
     duration = block(files["AEStreamInfo.cpp"], "double CAEStreamInfo::GetDuration() const")
     fixtures = (UTILS / "test" / "TestAEBitstreamSilence.cpp").read_text(encoding="utf-8")
     extensions = "\n".join(block(fixtures, "const std::vector<uint8_t> " + name + "{") + ";"
-                           for name in ("PaddedSilentDtsXExss", "SilentDtsXExss"))
+                           for name in ("PaddedSilentDtsXExss", "SilentDtsXExss",
+                                        "ImaxDtsXExss", "SilentImaxDtsXExss", "ImaxD1DtsXExss"))
+    extensions += "\n" + block(fixtures, "std::vector<uint8_t> SilentImaxD1Exss()")
     write("main.cpp", with_queued_audio(
         DRIVER.replace("@GET_DURATION@", duration).replace("@SINK@", sink)
         .replace("@EXTENSIONS@", extensions), sink, work))
@@ -738,47 +740,57 @@ void TestDtsXPause()
   const Bytes core = DtsFrame(3);
   const Bytes silentCore = Generate(Info(kDts), core);
   const Bytes fallback = Packed(info, silentCore);
-  for (uint32_t sync : {0x02000850u, 0xF14000D0u, 0xF14000D1u, 0xF14000D2u,
-                        0xF14000D3u, 0xF14000D4u, 0xF14000D5u})
-  {
-    // The encoder's 48-byte tail moves when the padded XLL data is shortened.
-    // D5 is an unknown tail with the same descriptor, so it must be preserved.
+  const auto check = [&](const Bytes& exss, const Bytes& silentExss,
+                         bool retainOff, bool retainOn) {
     auto packet = core;
-    packet.insert(packet.end(), PaddedSilentDtsXExss.begin(), PaddedSilentDtsXExss.end());
+    packet.insert(packet.end(), exss.begin(), exss.end());
     auto expected = silentCore;
-    expected.insert(expected.end(), SilentDtsXExss.begin(), SilentDtsXExss.end());
-    for (size_t i = 0; i < 4; ++i)
-      packet[packet.size() - 48 + i] = expected[expected.size() - 48 + i] = sync >> (24 - 8 * i);
-    if (sync == 0xF14000D5u)
-    {
-      // A sync word elsewhere in the tail is not a DTS:X identifier.
-      for (size_t i = 0; i < 4; ++i)
-        packet[packet.size() - 40 + i] = expected[expected.size() - 40 + i] =
-            SilentDtsXExss[SilentDtsXExss.size() - 48 + i];
-    }
+    expected.insert(expected.end(), silentExss.begin(), silentExss.end());
     const Bytes retained = Packed(info, expected);
     Expect(!fallback.empty() && fallback.size() == retained.size() && fallback != retained,
            "DTS:X fallback keeps the DTS-HD burst period");
+    const Bytes& off = retainOff ? retained : fallback;
+    const Bytes& on = retainOn ? retained : fallback;
     Rig rig(info);
     Expect(rig.Send(packet) == Packed(info, packet), "unaltered DTS:X playback");
     rig.s.SetPaused(true);
-    Expect(rig.Gap(frame) == (sync == 0xF14000D5u ? retained : fallback),
-           "default to core silence only for recognized DTS:X");
+    Expect(rig.Gap(frame) == off, "default to core silence only for recognized DTS:X");
     rig.s.m_keepDtsXOnPause = true;
-    Expect(rig.Gap(frame) == retained, "opt in to the authored DTS:X extension");
+    Expect(rig.Gap(frame) == on, "opt in to supported DTS:X extensions only");
     rig.s.m_keepDtsXOnPause = false;
     for (int i = 0; i < 3; ++i)
-      Expect(rig.Gap(frame) == (sync == 0xF14000D5u ? retained : fallback),
-             "only DTS:X extensions fall back to the silent core");
+      Expect(rig.Gap(frame) == off, "only DTS:X extensions fall back to the silent core");
     rig.s.m_keepDtsXOnPause = true;
-    Expect(rig.Gap(frame) == retained, "restore the extension in the same pause");
+    Expect(rig.Gap(frame) == on, "apply retention again in the same pause");
     rig.s.m_keepDtsXOnPause = false;
     rig.s.SetPaused(false);
     Expect(rig.Send(packet) == Packed(info, packet), "unaltered resume with retention off");
     rig.s.SetPaused(true);
     rig.s.m_keepDtsXOnPause = true;
-    Expect(rig.Gap(frame) == retained, "restore the DTS:X extension");
+    Expect(rig.Gap(frame) == on, "apply retention on the next pause");
     rig.s.SetPaused(false);
+  };
+  check(PaddedSilentDtsXExss, SilentDtsXExss, false, true);
+  check(ImaxDtsXExss, SilentImaxDtsXExss, false, true);
+  check(ImaxD1DtsXExss, SilentImaxD1Exss(), false, true);
+
+  for (uint32_t sync : {0xF14000D2u, 0xF14000D3u, 0xF14000D4u, 0xF14000D5u})
+  {
+    // D2-D4 are known IMAX profiles without a supported layout. The ordinary
+    // descriptor could otherwise let their tail through like an unknown sync.
+    auto exss = PaddedSilentDtsXExss;
+    auto silentExss = SilentDtsXExss;
+    for (size_t i = 0; i < 4; ++i)
+      exss[exss.size() - 48 + i] = silentExss[silentExss.size() - 48 + i] = sync >> (24 - 8 * i);
+    const bool unknown = sync == 0xF14000D5u;
+    if (unknown)
+    {
+      // A sync word elsewhere in the tail is not a DTS:X identifier.
+      for (size_t i = 0; i < 4; ++i)
+        exss[exss.size() - 40 + i] = silentExss[silentExss.size() - 40 + i] =
+            SilentDtsXExss[SilentDtsXExss.size() - 48 + i];
+    }
+    check(exss, silentExss, unknown, unknown);
   }
 }
 
