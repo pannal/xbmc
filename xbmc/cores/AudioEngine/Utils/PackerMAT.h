@@ -34,6 +34,7 @@ public:
 
   bool PackTrueHD(const uint8_t* data, int size);
   std::vector<uint8_t> GetOutputFrame();
+  bool IsSynced() const { return m_state.prevFrametimeValid; }
 
   //============================================================================
   // LAV seamless branching support (conditionally enabled)

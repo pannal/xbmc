@@ -395,7 +395,15 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
   }
 
   if (!m_dataSize)
+  {
+    if (!m_backlogSize && m_parser.DiscardedPreSync())
+    {
+      const double noPts = m_lavStyleSyncEnabled ? LOCAL_NOPTS : DVD_NOPTS_VALUE;
+      m_currentPts = noPts;
+      m_nextPts = noPts;
+    }
     return true;
+  }
 
   m_format.m_dataFormat = AE_FMT_RAW;
   m_format.m_streamInfo = m_parser.GetStreamInfo();
@@ -416,17 +424,6 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
     }
     else // IEC
     {
-      if (m_lavStyleSyncEnabled)
-      {
-        // LAV Full: timestamp caching for TrueHD MAT assembly
-        // Since a MAT frame contains 24 TrueHD frames, we want the timestamp of the first one
-        if (!m_truehd_ptsCacheValid && IsValidPts(m_currentPts))
-        {
-          m_truehd_ptsCache = m_currentPts;
-          m_truehd_ptsCacheValid = true;
-        }
-      }
-
       if (m_packerMAT->PackTrueHD(m_buffer, m_dataSize))
       {
         m_trueHDBuffer = m_packerMAT->GetOutputFrame();
@@ -450,6 +447,25 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
       }
       else
       {
+        if (!m_packerMAT->IsSynced())
+        {
+          // PackerMAT is waiting for a major sync frame (or reset after excessive
+          // padding) and discarded this AU: drop any cached or pending PTS so the
+          // first accepted major sync AU supplies the MAT frame's timestamp.
+          m_truehd_ptsCache = LOCAL_NOPTS;
+          m_truehd_ptsCacheValid = false;
+          const double noPts = m_lavStyleSyncEnabled ? LOCAL_NOPTS : DVD_NOPTS_VALUE;
+          m_currentPts = noPts;
+          m_nextPts = noPts;
+        }
+        else if (m_lavStyleSyncEnabled && !m_truehd_ptsCacheValid && IsValidPts(m_currentPts))
+        {
+          // LAV Full: timestamp caching for TrueHD MAT assembly.
+          // Since a MAT frame contains 24 TrueHD frames, cache the timestamp of
+          // the first AU actually accepted into the MAT frame.
+          m_truehd_ptsCache = m_currentPts;
+          m_truehd_ptsCacheValid = true;
+        }
         m_dataSize = 0;
       }
     }
