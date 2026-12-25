@@ -8220,6 +8220,24 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     state.canpause = true;
   }
 
+#if defined(HAVE_LIBBLURAY)
+  // A scene jump can give us the new clip's display offset while the clock
+  // still belongs to the old clip. Keep the last published title position
+  // until HandlePlaySpeed anchors the clock and calls UpdatePlayState again.
+  if (state.menuType == MenuType::NATIVE && state.streamsReady && chaptersFromClock &&
+      m_CurrentVideo.id >= 0 && m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC &&
+      m_dvd.state != DVDSTATE_STILL && m_State.chapter > 0 &&
+      state.timeMax == m_State.timeMax && state.chapters == m_State.chapters)
+  {
+    const auto disc = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream);
+    if (disc && (!state.isInMenu || (disc->CanSeek() && disc->IsBdjFeaturePopup())))
+    {
+      state.time = m_State.time;
+      state.chapter = m_State.chapter;
+    }
+  }
+#endif
+
   m_processInfo->SetPlayTimes(state.startTime, state.time, state.timeMin, state.timeMax);
 
   std::unique_lock<CCriticalSection> lock(m_StateSection);

@@ -29,7 +29,7 @@ def harness(parent):
     # Keep the actual final state lock and retirement statements, avoiding the
     # unrelated GUI/clock/cache-statistics providers earlier in UpdatePlayState.
     tail = update[update.rindex('  std::unique_lock<CCriticalSection> lock(m_StateSection);'):]
-    methods += '\nvoid CVideoPlayer::Publish(State state) {\n' + tail
+    methods += '\nvoid CVideoPlayer::Publish(State state) {\n  [[maybe_unused]] constexpr bool pMenu=false;\n' + tail
     messages = (ROOT / 'xbmc/cores/VideoPlayer/DVDMessage.h').read_text()
     return PRELUDE.replace('@TIME_MESSAGE@', function(messages, 'class CDVDMsgPlayerSeek :') + ';') + methods + TESTS
 
@@ -70,7 +70,7 @@ struct Messenger {
   }
   int GetPacketCount(int type) const {return type==CDVDMsg::PLAYER_SEEK ? queuedTime : queued;}
 };
-struct State {bool canseek=true; int chapter=7; double time=3638907,timeMin=0,timeMax=6400000;};
+struct State {bool canseek=true; int chapter=7; double time=3638907,timeMin=0,timeMax=6400000; bool isInMenu=false;};
 struct CAdvancedSettings {
   bool m_videoUseTimeSeeking=true;
   int m_videoTimeSeekForwardBig=600,m_videoTimeSeekBackwardBig=-600;
@@ -302,7 +302,7 @@ struct CDVDInputStream {
   } demux;
 ''', 1)
     source = source.replace('struct {bool streamsReady=false; double time_offset=0;} m_State;',
-                            'struct State {bool streamsReady=false; double time_offset=0; bool canseek=true; int chapter=7;}; State m_State;', 1)
+                            'struct State {bool streamsReady=false; double time_offset=0; bool canseek=true; int chapter=7; bool isInMenu=false;}; State m_State;', 1)
     source = source.replace('void SetCaching(int value) {assert(value==CACHESTATE_FLUSH || value==CACHESTATE_DONE); ++cacheChanges;}',
                             'int m_caching=CACHESTATE_DONE; void SetCaching(int value) {assert(value==CACHESTATE_FLUSH || value==CACHESTATE_DONE); m_caching=value; ++cacheChanges;}', 1)
     chapter = function(parent, 'else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER))')
@@ -330,7 +330,7 @@ struct CDVDInputStream {
         'CVideoSeekQueueState CVideoPlayer::GetVideoSeekQueueState('))
     update = function(parent, 'void CVideoPlayer::UpdatePlayState(')
     tail = update[update.rindex('  std::unique_lock<CCriticalSection> lock(m_StateSection);'):]
-    methods += '\nvoid CVideoPlayer::Publish(State state) {\n' + tail
+    methods += '\nvoid CVideoPlayer::Publish(State state) {\n  [[maybe_unused]] constexpr bool pMenu=false;\n' + tail
     old_main = function(source, 'int main()')
     source = source.replace(old_main, methods.replace('CVideoPlayer::', 'Parent::') +
                             '\n' + CHAPTER_HANDLER_TESTS + '\nint main() {\nchapter_handlers();' +

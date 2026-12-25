@@ -83,7 +83,7 @@ struct CServiceBroker {
     double GetClock() const {return value;}""")
     source = replace(source, "  struct {bool streamsReady=false; double time_offset=0;} m_State;", """
   struct State {
-    bool streamsReady=false,canseek=true; int chapter=0;
+    bool streamsReady=false,canseek=true,isInMenu=false; int chapter=0;
     double time_offset=0,lastSeek=2000000,timestamp=0,time=100000,dts=0,timeMin=0,timeMax=1000000;
   } m_State;""")
     source = replace(source, "struct IPlayerCallback { int starts=0;",
@@ -115,7 +115,7 @@ struct CServiceBroker {
     # UpdatePlayState providers are replaced by explicit clock samples below.
     update = f.block(parent, "void CVideoPlayer::UpdatePlayState(")
     tail = update[update.rindex("  std::unique_lock<CCriticalSection> lock(m_StateSection);"):]
-    source += "\nvoid Parent::Publish(State state) {\n" + tail
+    source += "\nvoid Parent::Publish(State state) {\n  [[maybe_unused]] constexpr bool pMenu=false;\n" + tail
     seek = f.body(parent, "else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) ||").replace("CVideoPlayer*", "Parent*")
     source += """
 void Parent::DrainControls() {

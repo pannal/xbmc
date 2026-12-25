@@ -334,6 +334,49 @@ int main(){
   {Rig r;r.At(4450000,4450000,251000);r.p.m_dvd.state=DVDSTATE_STILL;
    r.p.m_dvd.iDVDStillStartTime=std::chrono::steady_clock::now();r.p.m_dvd.iDVDStillTime=std::chrono::milliseconds(10000);
    r.p.Publish();assert(r.p.GetChapter()==3 && "still_duration_not_chapter_time");}
+  // Gladiator BD-J scene selection. The new clip starts near 102.7 s while
+  // the old clock still reads 1059.846 s. Mixing those origins gives 34:43.
+  for(bool popup:{false,true}){
+    Rig r;r.bd->SetMarks({0,400,850,1124,1500,2000});
+    r.p.m_State.streamsReady=true;
+    r.bd->menu=true;r.bd->featurePopup=true;
+    r.At(1059846,1060000,1048154);
+    assert(r.p.GetChapter()==3 && r.p.GetTime()==1048000);
+    r.bd->menu=r.bd->featurePopup=popup;
+    for(int sync:{IDVDStreamPlayer::SYNC_STARTING,IDVDStreamPlayer::SYNC_WAITSYNC}){
+      r.p.m_CurrentVideo.syncState=sync;
+      r.At(1059846,102700,1126100);
+      assert(r.p.GetChapter()==3 && r.p.GetTime()==1048000 && "no_mixed_clip_clocks");
+      assert(r.p.process.publishedTime==1048000);
+      assert(r.p.m_State.time_offset==DVD_MSEC_TO_TIME(1023400));
+    }
+    r.p.m_CurrentVideo.syncState=IDVDStreamPlayer::SYNC_INSYNC;
+    r.At(102600,102700,1126100);
+    assert(r.p.GetChapter()==4 && r.p.GetTime()==1126000);
+    assert(r.p.process.publishedTime==1126000);
+
+    // In reverse, the same mix would jump to the beginning of the feature.
+    r.p.m_CurrentVideo.syncState=IDVDStreamPlayer::SYNC_WAITSYNC;
+    r.At(102600,1060000,1048154);
+    assert(r.p.GetChapter()==4 && r.p.GetTime()==1126000);
+    r.p.m_CurrentVideo.syncState=IDVDStreamPlayer::SYNC_INSYNC;
+    r.At(1059846,1060000,1048154);
+    assert(r.p.GetChapter()==3 && r.p.GetTime()==1048000);
+  }
+  // A new title, a real menu and playlist-only playback keep their own clocks.
+  for(int mode:{0,1,2,3,4,5}){
+    Rig r;r.p.m_State.streamsReady=true;r.At(250000,250000,250000);
+    r.p.m_CurrentVideo.syncState=IDVDStreamPlayer::SYNC_WAITSYNC;
+    if(mode==0)r.bd->SetMarks({0,90,180});
+    if(mode==1){r.bd->menu=true;r.bd->seekable=false;r.bd->m_dispTimeBeforeRead=12000;}
+    if(mode==2)r.bd->m_navmode=false;
+    if(mode==3){r.bd->menu=r.bd->featurePopup=true;r.bd->seekable=false;}
+    if(mode==4)r.bd->title.duration+=90000;
+    if(mode==5)r.p.m_State.streamsReady=false;
+    r.At(250000,250000,110000);
+    assert(r.p.GetTime()==(mode==1?12000:110000));
+    assert(r.p.GetChapter()==(mode==1 || mode==3?0:2));
+  }
   // EDL maps display time after chapter selection, not the authored title table.
   {Rig r;r.p.m_Edl.cuts=true;r.p.m_Edl.cut=150000;r.At(4450000,4450000,251000);
    assert(r.p.GetChapter()==3 && r.p.GetTime()==101000 && "edl_does_not_rebase_chapter_marks");}
@@ -420,6 +463,8 @@ def main():
                        'title_clock_not_raw_clip_clock' if args.expect_original_failure else None)]
         if args.negative_controls:
             controls = [
+                ('mixed-scene-clocks', 'state.time = m_State.time;',
+                 'state.time = chapterTime;', 'no_mixed_clip_clocks'),
                 ('carry-wrap-into-title', 'delta = std::remainder(delta, wrap);',
                  'delta += 0;', 'wrapped_read_ahead_stays_in_current_chapter'),
                 ('wrap-playlist-time', '!m_pSSIF && !m_seamReadOffsets.empty() &&',
