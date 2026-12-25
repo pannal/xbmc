@@ -27,6 +27,8 @@ bitrates, and the silent frames generated from them must decode to exact
 zeros with CRC checking on. Use --dts-hd with a supported MA or HRA sample
 and ffprobe to check the rewritten extension, decoded format and duration
 as well as the separate core-only decode.
+With an XCH --dts-hd sample, --dts-hd-xll checks that an XLL extension is
+rejected instead of accepting an untested combination.
 
 Run with --negative-control to check that broken copies of the code fail.
 """
@@ -155,7 +157,9 @@ def build(files, directory, sanitize):
     duration = block(files["AEStreamInfo.cpp"], "double CAEStreamInfo::GetDuration() const")
     fixtures = (UTILS / "test" / "TestAEBitstreamSilence.cpp").read_text(encoding="utf-8")
     extensions = "\n".join(block(fixtures, "const std::vector<uint8_t> " + name + "{") + ";"
-                           for name in ("PaddedSilentDtsXExss", "SilentDtsXExss"))
+                           for name in ("PaddedSilentDtsXExss", "SilentDtsXExss",
+                                        "ImaxDtsXExss", "SilentImaxDtsXExss", "ImaxD1DtsXExss"))
+    extensions += "\n" + block(fixtures, "std::vector<uint8_t> SilentImaxD1Exss()")
     write("main.cpp", with_queued_audio(
         DRIVER.replace("@GET_DURATION@", duration).replace("@SINK@", sink)
         .replace("@EXTENSIONS@", extensions), sink, work))
@@ -379,6 +383,20 @@ Bytes DtsFrame(uint32_t seed)
   return w.Finish(size, seed);
 }
 
+Bytes DtsXchFrame()
+{
+  Bytes frame = DtsFrame(17);
+  frame[7] = (frame[7] & 0xF0) | 2;
+  frame[8] = (frame[8] & 0x3F) | 0x40; // AMODE 9
+  frame[10] = (frame[10] & ~0x06) | 0x14; // XCH, LFE
+  const size_t offset = frame.size() - 128;
+  std::fill(frame.begin() + offset, frame.begin() + offset + 4, 0x5A);
+  const uint32_t header = (127u << 22) | (8u << 15);
+  for (unsigned int i = 0; i < 4; ++i)
+    frame[offset + 4 + i] = header >> (24 - 8 * i);
+  return frame;
+}
+
 // An unsupported extension with a size header but no valid asset or CRC.
 Bytes DtsHdPacket(uint32_t seed)
 {
@@ -527,9 +545,38 @@ void TestGenerator()
          "DTS: the silent frame keeps the size and header");
   Expect(Generate(Info(kDts, true), Swap16(dts)) == Swap16(silentDts),
          "DTS: little-endian packets give the same frame");
+  const Bytes xch = DtsXchFrame();
+  const Bytes silentXch = Generate(Info(kDts), xch);
+  const unsigned int xchStart = (xch.size() - 128) * 8;
+  Expect(silentXch.size() == xch.size() && silentXch != xch &&
+             SameBits(xch, silentXch, 0, DTS_HEADER_END) &&
+             SameBits(xch, silentXch, xchStart, xchStart + 49) &&
+             Bit(silentXch, xchStart + 58),
+         "DTS XCH: preserve the core header and extension sync");
+  Expect(Generate(Info(kDts, true), Swap16(xch)) == Swap16(silentXch),
+         "DTS XCH: little-endian packets give the same frame");
+  for (unsigned int mutation = 0; mutation < 7; ++mutation)
+  {
+    Bytes invalid = xch;
+    switch (mutation)
+    {
+      case 0: invalid[invalid.size() - 128] ^= 1; break; // sync
+      case 1: invalid[invalid.size() - 124] ^= 0x80; break; // size
+      case 2: invalid[invalid.size() - 123] ^= 0x20; break; // channel configuration
+      case 3: invalid[10] ^= 0x40; break; // different extension
+      case 4: invalid[8] ^= 0x40; break; // different core layout
+      case 5: invalid[10] ^= 0x06; break; // LFE mode 1
+      case 6: invalid[10] ^= 0x04; break; // no LFE
+    }
+    Expect(Generate(Info(kDts), invalid).empty(), "DTS XCH: reject unsupported input");
+  }
   const Bytes dtsHd = DtsHdPacket(3);
   Expect(Generate(DtsHdInfo(), dtsHd) == silentDts,
          "DTS-HD: an unsupported extension must fall back to the silent core");
+  Bytes xchHd = xch;
+  xchHd.insert(xchHd.end(), dtsHd.begin() + dts.size(), dtsHd.end());
+  Expect(Generate(DtsHdInfo(), xchHd).empty(),
+         "DTS-HD XCH: reject unsupported HD data");
   Expect(Generate(Info(kAc3), ac3) == Generate(Info(kAc3), ac3),
          "AC-3: the silent frame is deterministic");
 
@@ -589,6 +636,7 @@ std::vector<Case> Cases()
   return {{"AC-3", Info(kAc3), Ac3Frame(1, 20)},
           {"E-AC-3", Info(kEac3), Eac3Frame(2)},
           {"DTS", Info(kDts), dts},
+          {"DTS XCH", Info(kDts), DtsXchFrame()},
           {"little-endian DTS", Info(kDts, true), Swap16(dts)},
           {"DTS-HD", DtsHdInfo(), DtsHdPacket(3)}};
 }
@@ -692,47 +740,57 @@ void TestDtsXPause()
   const Bytes core = DtsFrame(3);
   const Bytes silentCore = Generate(Info(kDts), core);
   const Bytes fallback = Packed(info, silentCore);
-  for (uint32_t sync : {0x02000850u, 0xF14000D0u, 0xF14000D1u, 0xF14000D2u,
-                        0xF14000D3u, 0xF14000D4u, 0xF14000D5u})
-  {
-    // The encoder's 48-byte tail moves when the padded XLL data is shortened.
-    // D5 is an unknown tail with the same descriptor, so it must be preserved.
+  const auto check = [&](const Bytes& exss, const Bytes& silentExss,
+                         bool retainOff, bool retainOn) {
     auto packet = core;
-    packet.insert(packet.end(), PaddedSilentDtsXExss.begin(), PaddedSilentDtsXExss.end());
+    packet.insert(packet.end(), exss.begin(), exss.end());
     auto expected = silentCore;
-    expected.insert(expected.end(), SilentDtsXExss.begin(), SilentDtsXExss.end());
-    for (size_t i = 0; i < 4; ++i)
-      packet[packet.size() - 48 + i] = expected[expected.size() - 48 + i] = sync >> (24 - 8 * i);
-    if (sync == 0xF14000D5u)
-    {
-      // A sync word elsewhere in the tail is not a DTS:X identifier.
-      for (size_t i = 0; i < 4; ++i)
-        packet[packet.size() - 40 + i] = expected[expected.size() - 40 + i] =
-            SilentDtsXExss[SilentDtsXExss.size() - 48 + i];
-    }
+    expected.insert(expected.end(), silentExss.begin(), silentExss.end());
     const Bytes retained = Packed(info, expected);
     Expect(!fallback.empty() && fallback.size() == retained.size() && fallback != retained,
            "DTS:X fallback keeps the DTS-HD burst period");
+    const Bytes& off = retainOff ? retained : fallback;
+    const Bytes& on = retainOn ? retained : fallback;
     Rig rig(info);
     Expect(rig.Send(packet) == Packed(info, packet), "unaltered DTS:X playback");
     rig.s.SetPaused(true);
-    Expect(rig.Gap(frame) == (sync == 0xF14000D5u ? retained : fallback),
-           "default to core silence only for recognized DTS:X");
+    Expect(rig.Gap(frame) == off, "default to core silence only for recognized DTS:X");
     rig.s.m_keepDtsXOnPause = true;
-    Expect(rig.Gap(frame) == retained, "opt in to the authored DTS:X extension");
+    Expect(rig.Gap(frame) == on, "opt in to supported DTS:X extensions only");
     rig.s.m_keepDtsXOnPause = false;
     for (int i = 0; i < 3; ++i)
-      Expect(rig.Gap(frame) == (sync == 0xF14000D5u ? retained : fallback),
-             "only DTS:X extensions fall back to the silent core");
+      Expect(rig.Gap(frame) == off, "only DTS:X extensions fall back to the silent core");
     rig.s.m_keepDtsXOnPause = true;
-    Expect(rig.Gap(frame) == retained, "restore the extension in the same pause");
+    Expect(rig.Gap(frame) == on, "apply retention again in the same pause");
     rig.s.m_keepDtsXOnPause = false;
     rig.s.SetPaused(false);
     Expect(rig.Send(packet) == Packed(info, packet), "unaltered resume with retention off");
     rig.s.SetPaused(true);
     rig.s.m_keepDtsXOnPause = true;
-    Expect(rig.Gap(frame) == retained, "restore the DTS:X extension");
+    Expect(rig.Gap(frame) == on, "apply retention on the next pause");
     rig.s.SetPaused(false);
+  };
+  check(PaddedSilentDtsXExss, SilentDtsXExss, false, true);
+  check(ImaxDtsXExss, SilentImaxDtsXExss, false, true);
+  check(ImaxD1DtsXExss, SilentImaxD1Exss(), false, true);
+
+  for (uint32_t sync : {0xF14000D2u, 0xF14000D3u, 0xF14000D4u, 0xF14000D5u})
+  {
+    // D2-D4 are known IMAX profiles without a supported layout. The ordinary
+    // descriptor could otherwise let their tail through like an unknown sync.
+    auto exss = PaddedSilentDtsXExss;
+    auto silentExss = SilentDtsXExss;
+    for (size_t i = 0; i < 4; ++i)
+      exss[exss.size() - 48 + i] = silentExss[silentExss.size() - 48 + i] = sync >> (24 - 8 * i);
+    const bool unknown = sync == 0xF14000D5u;
+    if (unknown)
+    {
+      // A sync word elsewhere in the tail is not a DTS:X identifier.
+      for (size_t i = 0; i < 4; ++i)
+        exss[exss.size() - 40 + i] = silentExss[silentExss.size() - 40 + i] =
+            SilentDtsXExss[SilentDtsXExss.size() - 48 + i];
+    }
+    check(exss, silentExss, unknown, unknown);
   }
 }
 
@@ -765,6 +823,24 @@ void TestSink()
     rig.Send(c.data);
     Expect(rig.Gap(frame) == frameGap, name + ": packets after resuming disarm the bridge");
   }
+
+  const CAEStreamInfo xchInfo = Info(kDts);
+  const int xchFrame = static_cast<int>(xchInfo.GetDuration());
+  const Bytes xch = DtsXchFrame();
+  Bytes unsupportedXch = xch;
+  unsupportedXch[10] ^= 0x40; // unsupported core extension
+  Rig xchRig(xchInfo);
+  xchRig.Send(xch);
+  xchRig.s.SetPaused(true);
+  const Bytes xchSilence = SilenceBurst(xchInfo, xch);
+  Expect(xchRig.Gap(xchFrame) == xchSilence, "XCH: pause uses generated silence");
+  xchRig.Send(unsupportedXch);
+  const Bytes xchFallback = PauseBurst(xchInfo, unsupportedXch, xchFrame);
+  Expect(xchFallback != xchSilence && xchRig.Gap(xchFrame) == xchFallback,
+         "XCH: unsupported input clears the previous silent frame");
+  xchRig.s.m_extStreaming = false;
+  Expect(xchRig.Gap(xchFrame) == Zeros(xchFallback),
+         "XCH: unsupported input falls back to zeros after streaming stops");
 
   CAEStreamInfo trueHd = Info(kTrueHd);
   Bytes mat(65536, 0);
@@ -910,6 +986,8 @@ MUTANTS = [
      "info.m_repeat == 0", 1),
     ("wrong-crc1", "AEBitstreamSilence.cpp", "PowPoly(CRC16_INVERSE_X, 8 * size58 - 16)",
      "PowPoly(CRC16_INVERSE_X, 8 * size58 - 8)", 1),
+    ("xch-vq-bands", "AEBitstreamSilence.cpp", "bits.Write(5, 1); // VQSUB\n",
+     "bits.Write(5, 0); // VQSUB\n", 1),
     ("dtshd-extension-unchecked", "AEBitstreamSilence.cpp",
      "  if (exss[0] != 0x64 || exss[1] != 0x58 || exss[2] != 0x20 || exss[3] != 0x25)\n"
      "    return false;\n", "", 1),
@@ -960,9 +1038,11 @@ def header(kind, frame):
         if frame[:4] != b"\x7f\xfe\x80\x01":
             raise ValueError("no DTS sync word")
         amode, lff = bits(frame, 60, 6), bits(frame, 85, 2)
+        extended = bits(frame, 83, 1)
+        xch = extended and bits(frame, 80, 3) == 0 and amode == 9 and lff == 2
         return {"size": bits(frame, 46, 14) + 1, "samples": (bits(frame, 39, 7) + 1) * 32,
-                "channels": DTS_CHANNELS[amode] + (lff != 0) if amode < 10 else 0,
-                "ext_audio": bits(frame, 83, 1)}
+                "channels": DTS_CHANNELS[amode] + (lff != 0) + bool(xch) if amode < 10 else 0,
+                "ext_audio": extended, "xch": xch}
     if frame[:2] != b"\x0b\x77":
         raise ValueError("no AC-3 sync word")
     bsid = frame[5] >> 3
@@ -1090,7 +1170,7 @@ def check_case(binary, ffmpeg, case):
     if len({h["size"] for h in headers}) != case.get("sizes", len({h["size"] for h in headers})):
         failures.append(f"{name}: expected {case['sizes']} different frame sizes")
     silent = generate(binary, kind, frames)
-    if [bool(s) for s in silent] != [not h.get("ext_audio") for h in headers]:
+    if [bool(s) for s in silent] != [not h.get("ext_audio") or h.get("xch") for h in headers]:
         failures.append(f"{name}: wrong frames rejected")
     kept = [(s, h) for s, h in zip(silent, headers) if s]
     if kind == "dtshd":
@@ -1169,6 +1249,122 @@ def decode_cases(dts_hd):
     return cases
 
 
+def xch_fixture(blocks, sync, drc, crc, extra):
+    size = 2048
+    fields = [(32, 0x7FFE8001), (1, 1), (5, 31), (1, crc), (7, blocks - 1),
+              (14, size - 1), (6, 9), (4, 13), (5, 15), (1, 0), (1, drc),
+              (2, 0), (1, 0), (3, 0), (1, 1), (1, sync), (2, 2), (1, 0)]
+    if crc:
+        fields.append((16, 0))
+    fields += [(1, 0), (4, 7), (2, 0), (3, 6), (2, 0), (4, 0)]
+    encoded = "".join(f"{value:0{width}b}" for width, value in fields)
+    encoded += "0" * (-len(encoded) % 8)
+    data = bytearray(int(encoded, 2).to_bytes(len(encoded) // 8, "big"))
+    data.extend(b"\x55" * (size - len(data)))
+    data[-128:-120] = b"\x5a" * 4 + struct.pack(">I", ((127 + extra) << 22) | (8 << 15))
+    return bytes(data)
+
+
+def check_xch_decode(ffmpeg, case, frame):
+    if not frame:
+        return f"synthetic DTS XCH {case}: generator rejected a frame"
+    samples, error = decode(ffmpeg, "dts", frame * 4)
+    if samples is None:
+        return f"synthetic DTS XCH {case}: FFmpeg rejected the silent frames: {error}"
+    expected = case[0] * 32 * 7 * 4
+    if len(samples) != expected or any(samples):
+        return (f"synthetic DTS XCH {case}: decoded {len(samples)} of {expected} samples, "
+                f"{sum(1 for sample in samples if sample)} not zero")
+    return ""
+
+
+def check_xch_xll_rejection(binary, ffmpeg, xch_path, xll_path):
+    def frames(path):
+        data = run_ffmpeg(ffmpeg, ["-i", path, "-map", "0:a:0", "-t", "2",
+                                   "-c:a", "copy", "-f", "dts", "pipe:1"]).stdout
+        return split("dtshd", data)
+
+    xch_frames = frames(xch_path)
+    if not xch_frames or not header("dtshd", xch_frames[0])["xch"]:
+        return "DTS-HD XCH/XLL: --dts-hd must have an XCH core"
+    xch = xch_frames[0]
+    xch_core = xch[:header("dtshd", xch)["core"]]
+    expected, = generate(binary, "dts", [xch_core])
+    if not expected:
+        return "DTS-HD XCH/XLL: XCH core was rejected"
+    candidates = frames(xll_path)
+    if dts_hd_format(ffmpeg, b"".join(candidates))[0][0] != "DTS-HD MA":
+        return "DTS-HD XCH/XLL: --dts-hd-xll must be a DTS-HD MA sample"
+    generated = generate(binary, "dtshd", candidates)
+    for frame, output in zip(candidates, generated):
+        core_size = header("dtshd", frame)["core"]
+        if len(output) > core_size:
+            result, = generate(binary, "dtshd", [xch_core + frame[core_size:]])
+            if result:
+                return "DTS-HD XCH/XLL: expected the unsupported packet to be rejected"
+            return ""
+    return "DTS-HD XCH/XLL: no supported extension in --dts-hd-xll"
+
+
+def check_xch_marker_alias(binary, ffmpeg, path):
+    data = run_ffmpeg(ffmpeg, ["-i", path, "-map", "0:a:0", "-t", "1",
+                               "-c:a", "copy", "-f", "dts", "pipe:1"]).stdout
+    frames = split("dtshd", data)
+    if not frames:
+        raise ValueError("no DTS-HD packets")
+    frame = frames[0]
+    info = header("dtshd", frame)
+    if not info["xch"]:
+        return "DTS-HD XCH marker aliases: skipped (sample has no XCH core)"
+
+    core = info["core"]
+    markers = []
+    for pos in range(4, core - 7, 4):
+        if frame[pos:pos + 4] != b"\x5a" * 4:
+            continue
+        word = int.from_bytes(frame[pos + 4:pos + 8], "big")
+        size = (word >> 22) + 1
+        if size >= 96 and size in (core - pos, core - pos + 1) and (word >> 15) & 127 == 8:
+            markers.append(pos)
+    if not markers:
+        raise ValueError("XCH sample has no matching marker")
+
+    baseline, = generate(binary, "dtshd", [frame])
+    if not baseline:
+        raise ValueError("XCH sample rejected before marker mutations")
+    baseline_format, baseline_samples = dts_hd_format(ffmpeg, baseline * 4)
+    first = max(128, (core - 1024 + 3) & ~3)
+    last = (core - 96) & ~3
+    variants = []
+    if first + 8 <= markers[0]:
+        variants.extend([("single", first, True), ("before", first, False)])
+    if markers[-1] + 8 <= last:
+        variants.append(("after", markers[-1] + 8, False))
+    if not variants:
+        raise ValueError("XCH sample has no room for an alias marker")
+
+    accepted = 0
+    for name, pos, remove_original in variants:
+        mutated = bytearray(frame)
+        if remove_original:
+            for marker in markers:
+                mutated[marker] ^= 1
+        mutated[pos:pos + 4] = b"\x5a" * 4
+        mutated[pos + 4:pos + 8] = struct.pack(">I", ((core - pos - 1) << 22) | (8 << 15))
+        silent, = generate(binary, "dtshd", [bytes(mutated)])
+        if not silent:
+            continue
+        accepted += 1
+        output_format, output_samples = dts_hd_format(ffmpeg, silent * 4)
+        decoded, error = decode(ffmpeg, "dtshd", silent * 4)
+        if (output_format != baseline_format or output_samples != baseline_samples or
+                decoded is None or len(decoded) != sum(output_samples) * output_format[2] or
+                any(decoded)):
+            raise ValueError(f"{name} alias output is not equivalent silence: {error}")
+    return (f"DTS-HD XCH marker aliases: {len(variants)} tested, {accepted} accepted; "
+            "any accepted output decoded to zeros (input validity not established)")
+
+
 def decode_check(binary, args):
     """Returns the failures and a summary of the FFmpeg decoder check."""
     if not args.ffmpeg:
@@ -1178,9 +1374,34 @@ def decode_check(binary, args):
         results = list(pool.map(lambda case: check_case(binary, args.ffmpeg, case), cases))
     failures = [failure for result in results for failure in result[0]]
     notes = [result[2] for result in results if result[2]]
+    xch_cases = [(blocks, sync, drc, crc, extra)
+                 for blocks in range(8, 129, 8)
+                 for sync in (0, 1) for drc in (0, 1) for crc in (0, 1) for extra in (0, 1)]
+    silent = generate(binary, "dts", [xch_fixture(*case) for case in xch_cases])
+    if len(silent) != len(xch_cases):
+        failures.append(f"synthetic DTS XCH: generated {len(silent)} of {len(xch_cases)} frames")
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        xch_failures = list(pool.map(lambda pair: check_xch_decode(args.ffmpeg, *pair),
+                                     zip(xch_cases, silent)))
+    failures.extend(failure for failure in xch_failures if failure)
+    if args.dts_hd_xll:
+        try:
+            failure = check_xch_xll_rejection(binary, args.ffmpeg, args.dts_hd, args.dts_hd_xll)
+        except (ValueError, KeyError, OSError) as exc:
+            failure = f"DTS-HD XCH/XLL: {exc}"
+        if failure:
+            failures.append(failure)
+        else:
+            notes.append("DTS-HD XCH/XLL: unsupported combination is rejected")
+    if args.dts_hd:
+        try:
+            notes.append(check_xch_marker_alias(binary, args.ffmpeg, args.dts_hd))
+        except (ValueError, KeyError, OSError) as exc:
+            failures.append(f"DTS-HD XCH marker aliases: {exc}")
     frames = sum(result[1] for result in results)
     return failures, notes + [f"decoder check: {frames} silent frames from {len(cases)} "
-                              "streams decoded to exact zeros"]
+                              "streams decoded to exact zeros",
+                              f"synthetic XCH decoder check: {len(xch_cases)} variants"]
 
 
 def main():
@@ -1192,9 +1413,13 @@ def main():
     parser.add_argument("--dts-hd", metavar="FILE",
                         help="check a supported DTS-HD MA or HRA first audio stream and "
                              "its core (requires ffprobe beside FFmpeg or on PATH)")
+    parser.add_argument("--dts-hd-xll", metavar="FILE",
+                        help="check XCH/XLL rejection using this MA sample and an XCH --dts-hd")
     args = parser.parse_args()
     if args.dts_hd and not args.ffmpeg:
         parser.error("--dts-hd requires FFmpeg, pass --ffmpeg")
+    if args.dts_hd_xll and not args.dts_hd:
+        parser.error("--dts-hd-xll requires an XCH --dts-hd sample")
     files = read_sources()
     decoded = []
     result = run(files, sanitize=True,
@@ -1220,7 +1445,25 @@ def main():
             print(f"{name}: not rejected")
             return 1
         print(f"{name}: rejected")
-    print(f"all {len(MUTANTS)} negative controls rejected")
+    if args.dts_hd_xll:
+        code = "coreHasXch && hdExtensions != EXSS_XBR"
+        if files["AEBitstreamSilence.cpp"].count(code) != 1:
+            print("xch-untested-hd: gate not found")
+            return 1
+        mutated = dict(files)
+        mutated["AEBitstreamSilence.cpp"] = files["AEBitstreamSilence.cpp"].replace(code, "false")
+        observed = []
+        result = run(mutated, sanitize=False, after=lambda binary: observed.append(
+            check_xch_xll_rejection(binary, args.ffmpeg, args.dts_hd, args.dts_hd_xll)))
+        expected = "DTS-HD XCH/XLL: expected the unsupported packet to be rejected"
+        if result.returncode != 0 or observed != [expected]:
+            print(f"xch-untested-hd: control failed (driver exit {result.returncode}, "
+                  f"result {observed})")
+            print(result.stdout, end="")
+            print(result.stderr, end="", file=sys.stderr)
+            return 1
+        print("xch-untested-hd: rejected")
+    print(f"all {len(MUTANTS) + bool(args.dts_hd_xll)} negative controls rejected")
     return 0
 
 

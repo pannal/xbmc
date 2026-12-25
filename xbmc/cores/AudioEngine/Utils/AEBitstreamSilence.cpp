@@ -4,6 +4,8 @@
  *
  *  SPDX-License-Identifier: GPL-2.0-or-later
  *  See LICENSES/README.md for more information.
+ *  For DTS:X IMAX development sources and notices, see
+ *  AEBitstreamSilence-dca-NOTICE.txt.
  */
 
 #include "AEBitstreamSilence.h"
@@ -612,12 +614,13 @@ bool GenerateDTSFrame(const uint8_t* src, uint8_t* dst, unsigned int size)
   bits.Read(2);
   bits.Zeros(2); // TIMEF, AUXF
   bits.Copy(1); // HDCD
-  bits.Copy(3); // EXT_AUDIO_ID
-  if (bits.Copy(1)) // EXT_AUDIO
+  const unsigned int extensionId = bits.Copy(3); // EXT_AUDIO_ID
+  const bool xch = bits.CopyFlag(); // EXT_AUDIO
+  if (xch && (extensionId != 0 || amode != 9))
     return false;
   const bool syncEverySubsubframe = bits.CopyFlag(); // ASPF
   const unsigned int lfe = bits.Copy(2); // LFF
-  if (lfe == 3)
+  if (lfe == 3 || (xch && lfe != 2))
     return false;
   bits.Copy(1); // HFLAG
   if (crcPresent)
@@ -668,6 +671,52 @@ bool GenerateDTSFrame(const uint8_t* src, uint8_t* dst, unsigned int size)
     }
   }
 
+  if (bits.Failed())
+    return false;
+  if (xch)
+  {
+    // XCH starts on a four-byte boundary, and its declared size reaches the core's end.
+    unsigned int offset = 0;
+    unsigned int xchSize = 0;
+    for (unsigned int p = (size - 8) & ~3u; p >= 4; p -= 4)
+    {
+      if (src[p] != 0x5A || src[p + 1] != 0x5A || src[p + 2] != 0x5A || src[p + 3] != 0x5A)
+        continue;
+      const uint32_t word = (uint32_t(src[p + 4]) << 24) | (uint32_t(src[p + 5]) << 16) |
+                            (uint32_t(src[p + 6]) << 8) | src[p + 7];
+      const unsigned int declared = (word >> 22) + 1;
+      const unsigned int distance = size - p;
+      if (declared >= 96 && (declared == distance || declared == distance + 1) &&
+          ((word >> 15) & 0x7F) == 0x08)
+      {
+        offset = p;
+        xchSize = declared;
+        break;
+      }
+    }
+    if (!offset || bits.WritePos() > offset * 8)
+      return false;
+    bits.Zeros(offset * 8 - bits.WritePos());
+    bits.Write(32, 0x5A5A5A5A);
+    bits.Write(10, xchSize - 1);
+    bits.Write(7, 0x08);
+    bits.Write(5, 0); // SUBS
+    bits.Write(5, 1); // VQSUB
+    bits.Zeros(3 + 2 + 3); // JOINX, THUFF, SHUFF
+    bits.Write(3, 5); // BHUFF
+    for (const unsigned int width : DTS_QUANT_INDEX_BITS)
+      bits.Write(width, (1u << width) - 1);
+    unsigned int remaining = blocks / 8;
+    while (remaining)
+    {
+      const unsigned int count = std::min(remaining, 4u);
+      remaining -= count;
+      bits.Zeros(2 + 8); // PMODE, ABITS
+      for (unsigned int ssf = 0; ssf < count; ++ssf)
+        if (syncEverySubsubframe || ssf == count - 1)
+          bits.Write(16, 0xFFFF);
+    }
+  }
   return !bits.Failed();
 }
 
@@ -829,12 +878,15 @@ struct XllChannelSet
 {
   unsigned int channels = 0;
   unsigned int bands = 1;
+  unsigned int pcmBits = 0;
+  unsigned int storageBits = 0;
+  unsigned int sampleRate = 0;
   unsigned int abits = 0;
   unsigned int lsbBytes[2] = {};
 };
 
 // Reads a channel set sub-header for the band layout that silent band data must follow.
-// Mirrors chs_parse_header() of FFmpeg's dca_xll.c.
+// Mirrors chs_parse_header() of FFmpeg's dca_xll.c, including its DTS:X height set.
 bool ParseXllChannelSet(const uint8_t* data,
                         unsigned int size,
                         bool oneToOne,
@@ -845,24 +897,31 @@ bool ParseXllChannelSet(const uint8_t* data,
                         unsigned int channelSets,
                         unsigned int hierChannels,
                         XllChannelSet& set,
-                        unsigned int& headerSize)
+                        unsigned int& headerSize,
+                        bool dtsXHeights = false)
 {
   CBitReader bits(data, size);
   headerSize = bits.Read(10) + 1;
   if (headerSize > size || DtsHDCrc16(data, headerSize) != 0)
     return false;
   const unsigned int channels = set.channels = bits.Read(4) + 1;
-  bits.Read(channels); // residual type
-  const unsigned int pcmBits = bits.Read(5) + 1;
-  const unsigned int storageBits = bits.Read(5) + 1;
-  const unsigned int rate = DTS_SAMPLE_RATES[bits.Read(4)];
+  const unsigned int residualCoded = bits.Read(channels);
+  const unsigned int pcmBits = set.pcmBits = bits.Read(5) + 1;
+  const unsigned int storageBits = set.storageBits = bits.Read(5) + 1;
+  const unsigned int rate = set.sampleRate = DTS_SAMPLE_RATES[bits.Read(4)];
   if (channels > XLL_MAX_CHANNELS || pcmBits > storageBits ||
       (storageBits != 16 && storageBits != 20 && storageBits != 24) || rate > 192000 ||
       bits.Read(2) || bits.Read(2)) // frequency modifier, replacement set
     return false;
 
   bool dmixEmbedded = false;
-  if (oneToOne)
+  if (dtsXHeights)
+  {
+    // Four height channels, each coded on its own, with no speaker mask or downmix
+    if (channels != 4 || residualCoded != 0xF || bits.Read(1))
+      return false;
+  }
+  else if (oneToOne)
   {
     const bool primary = bits.Read(1);
     const bool dmixCoeffs = bits.Read(1);
@@ -934,18 +993,798 @@ bool ParseXllChannelSet(const uint8_t* data,
   return !bits.Failed() && bits.Pos() + 16 <= headerSize * 8;
 }
 
+
+// Writes coding parameters that give every sample of a segment a zero residual
+void WriteSilentSegmentParameters(CBitWriter& writer,
+                                  const XllChannelSet& set,
+                                  unsigned int band,
+                                  unsigned int seg)
+{
+  if (seg == 0)
+  {
+    writer.Write(1, 1); // common coding parameters for all channels
+    writer.Write(1, 0); // linear code
+    writer.Write(2 * set.abits, 0); // no bits for parts A and B
+    if (band == 1)
+    {
+      writer.Write(5, 0); // 1-bit decimator history
+      writer.Write(set.channels * (XLL_DECI_HISTORY - 1), 0);
+    }
+  }
+  else
+  {
+    // New all-zero parameters as the reference encoder writes them
+    writer.Write(1, 0);
+    writer.Write(1, 1);
+    writer.Write(1 + set.abits, 0);
+  }
+}
+
+constexpr uint32_t DTSX_SYNC = 0x02000850;
+constexpr unsigned int DTSX_HEADER_SIZE = 22;
+
+// The DTS:X data after the band data of a standard presentation is a header and a
+// channel set with the front and rear height pairs, coded like the bed's channel sets
+// and also folded into the bed. It is audio, so a copy would repeat it through a pause.
+// Each of its segments is silenced in place, so its size, NAVI table and CRCs are kept.
+bool SilentDtsXHeights(uint8_t* data,
+                       unsigned int size,
+                       bool oneToOne,
+                       unsigned int chMaskBits,
+                       unsigned int segSizeBits,
+                       bool scalableLsbs,
+                       const XllChannelSet& primary,
+                       unsigned int channelSets,
+                       unsigned int segments)
+{
+  if (size < DTSX_HEADER_SIZE ||
+      ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) != DTSX_SYNC ||
+      DtsHDCrc16(data, DTSX_HEADER_SIZE - 1) != 0) // CRC in bytes 19-20, over 0-20
+    return false;
+  unsigned int pos = DTSX_HEADER_SIZE;
+  XllChannelSet set;
+  unsigned int setSize = 0;
+  if (!ParseXllChannelSet(data + pos, size - pos, oneToOne, chMaskBits, segSizeBits,
+                          scalableLsbs, channelSets, channelSets, 0, set, setSize, true) ||
+      set.bands != 1 || set.sampleRate != primary.sampleRate ||
+      set.storageBits != primary.storageBits || set.pcmBits > primary.pcmBits)
+    return false;
+  pos += setSize;
+
+  CBitReader navi(data + pos, size - pos);
+  std::vector<unsigned int> segSizes(segments);
+  uint64_t bandData = 0;
+  for (unsigned int& segSize : segSizes)
+  {
+    segSize = navi.Read(segSizeBits) + 1;
+    if (navi.Failed() || set.lsbBytes[0] > segSize)
+      return false;
+    bandData += segSize;
+  }
+  const unsigned int naviSize = (navi.Pos() + 7) / 8 + 2;
+  if (naviSize > size - pos || DtsHDCrc16(data + pos, naviSize) != 0)
+    return false;
+  pos += naviSize;
+  // Only the observed zero trailer and alignment padding can be kept unchanged.
+  if (bandData > size - pos || size - pos - bandData > 5)
+    return false;
+  if (std::any_of(data + pos + bandData, data + size, [](uint8_t byte) { return byte != 0; }))
+    return false;
+
+  for (unsigned int seg = 0; seg < segments; ++seg)
+  {
+    std::vector<uint8_t> msb;
+    CBitWriter writer(msb);
+    WriteSilentSegmentParameters(writer, set, 0, seg);
+    if (msb.size() + set.lsbBytes[0] > segSizes[seg])
+      return false;
+    std::copy(msb.begin(), msb.end(), data + pos);
+    std::fill(data + pos + msb.size(), data + pos + segSizes[seg], 0);
+    pos += segSizes[seg];
+  }
+  return true;
+}
+
+// DTS:X IMAX Enhanced streams carry an alternate payload after the band data instead of
+// the standard DTS:X header. Its two channel sets (the IMAX object waveforms) are audio
+// coded like XLL band data, so a copy would repeat it through a pause. Only the layouts
+// seen in real streams are accepted: a CRC-protected prefix ending in a set mask and a
+// marker, a CRC-protected control with the first set's segment geometry, the first set,
+// an inner marker and control for the second set, then the second set. Every segment is
+// rewritten in place with zero residuals, coded to use the same number of bits as the
+// source (within its last byte), so every size, offset, header and CRC is unchanged.
+// Anything else gives the silent core.
+
+constexpr unsigned int IMAX_FRAME_SAMPLES = 512;
+constexpr unsigned int IMAX_PROFILE_D0 = 0xF14000D0;
+constexpr unsigned int IMAX_PROFILE_D1 = 0xF14000D1;
+constexpr uint8_t IMAX_MARKER[5] = {0x34, 0x38, 0x8C, 0x4F, 0x00};
+constexpr unsigned int IMAX_MAX_PREFIX = 256;
+constexpr unsigned int IMAX_MAX_INTERSTITIAL = 20;
+constexpr unsigned int IMAX_MAX_TRAILER = 7;
+constexpr unsigned int IMAX_MAX_SEGMENT_BYTES = 8192;
+constexpr unsigned int IMAX_MAX_SOURCE_SLACK_BITS = 32;
+constexpr unsigned int IMAX_MAX_FILL_TRIALS = 20000; // for a whole payload
+constexpr unsigned int IMAX_SET2_CHANNELS = 4;
+constexpr unsigned int IMAX_STORAGE_BITS = 24;
+constexpr unsigned int IMAX_ABITS = 5;
+constexpr unsigned int IMAX_DESCRIPTOR_FIXED = 2184;
+constexpr unsigned int IMAX_DESCRIPTOR_BITS = 84;
+
+uint32_t Be32(const uint8_t* data)
+{
+  return (static_cast<uint32_t>(data[0]) << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
+}
+
+bool IsImaxSync(uint32_t sync)
+{
+  return sync == IMAX_PROFILE_D0 || sync == IMAX_PROFILE_D1;
+}
+
+// The descriptor value seen with each profile, in the 26 bits after the payload offset
+unsigned int ImaxDescriptorProfileField(uint32_t sync)
+{
+  return sync == IMAX_PROFILE_D1 ? 0x0111615 : 0x0111515;
+}
+
+struct ImaxSet
+{
+  unsigned int offset = 0;
+  unsigned int headerSize = 0;
+  unsigned int channels = 0;
+  unsigned int pcmBits = 0;
+  unsigned int adaptOrder[8] = {};
+  unsigned int highestOrder = 0;
+  unsigned int segments = 0;
+  unsigned int naviBits = 0;
+  unsigned int segSize[8] = {};
+  unsigned int audioStart = 0;
+  unsigned int audioEnd = 0;
+};
+
+// Like an XLL channel set header, with two reserved bits in place of the mapping fields
+bool ParseImaxSetHeader(const uint8_t* data, unsigned int size, unsigned int offset, ImaxSet& set)
+{
+  if (offset + 4 > size)
+    return false;
+  CBitReader bits(data + offset, size - offset);
+  set.offset = offset;
+  set.headerSize = bits.Read(10) + 1;
+  if (set.headerSize > size - offset || DtsHDCrc16(data + offset, set.headerSize) != 0)
+    return false;
+  set.channels = bits.Read(4) + 1;
+  if (set.channels > 8 || bits.Read(set.channels) != (1u << set.channels) - 1)
+    return false;
+  set.pcmBits = bits.Read(5) + 1;
+  if (set.pcmBits > IMAX_STORAGE_BITS || bits.Read(5) + 1 != IMAX_STORAGE_BITS ||
+      bits.Read(4) != 12 || bits.Read(2) != 0 || bits.Read(2) != 0 || bits.Read(2) != 0)
+    return false;
+  if (bits.Read(1) && set.channels > 1) // pairwise decorrelation
+  {
+    unsigned int orderBits = 0;
+    while ((1u << orderBits) < set.channels)
+      ++orderBits;
+    unsigned int seen = 0;
+    for (unsigned int ch = 0; ch < set.channels; ++ch)
+    {
+      const unsigned int order = bits.Read(orderBits);
+      if (order >= set.channels || (seen & (1u << order)))
+        return false;
+      seen |= 1u << order;
+    }
+    for (unsigned int i = 0; i < set.channels / 2; ++i)
+      if (bits.Read(1))
+        bits.Read(7);
+  }
+  set.highestOrder = 0;
+  unsigned int coefficients = 0;
+  for (unsigned int ch = 0; ch < set.channels; ++ch)
+  {
+    set.adaptOrder[ch] = bits.Read(4);
+    set.highestOrder = std::max(set.highestOrder, set.adaptOrder[ch]);
+    coefficients += set.adaptOrder[ch];
+  }
+  for (unsigned int ch = 0; ch < set.channels; ++ch)
+    if (!set.adaptOrder[ch])
+      bits.Read(2); // fixed prediction order
+  for (unsigned int i = 0; i < coefficients; ++i)
+    if (bits.Read(8) == 0xFF) // -128 is not a valid reflection coefficient index
+      return false;
+  return !bits.Failed() && bits.Pos() + 16 <= set.headerSize * 8;
+}
+
+// Finds the one plausible segment geometry field of a control block between two bit
+// positions: segment count (log2), segment samples (log2), NAVI entry width
+bool FindImaxGeometry(const uint8_t* control,
+                      unsigned int controlSize,
+                      unsigned int first,
+                      unsigned int last,
+                      unsigned int& bitPos,
+                      ImaxSet& set)
+{
+  unsigned int found = 0;
+  for (unsigned int pos = first; pos <= last && pos + 13 <= controlSize * 8; ++pos)
+  {
+    CBitReader bits(control, controlSize);
+    bits.Skip(pos);
+    const unsigned int segmentsLog2 = bits.Read(4);
+    const unsigned int samplesLog2 = bits.Read(4);
+    const unsigned int naviBits = bits.Read(5) + 1;
+    if (segmentsLog2 > 3 || segmentsLog2 + samplesLog2 != 9 || naviBits < 4 || naviBits > 20)
+      continue;
+    if (found++)
+      return false;
+    bitPos = pos;
+    set.segments = 1u << segmentsLog2;
+    set.naviBits = naviBits;
+  }
+  return found == 1 && set.highestOrder <= IMAX_FRAME_SAMPLES / set.segments;
+}
+
+// Reads a set's CRC-protected NAVI table; its segments must end within limit
+bool ParseImaxNavi(const uint8_t* data, unsigned int limit, ImaxSet& set)
+{
+  const unsigned int start = set.offset + set.headerSize;
+  const unsigned int naviSize = (set.segments * set.naviBits + 7) / 8 + 2;
+  if (start + naviSize > limit || DtsHDCrc16(data + start, naviSize) != 0)
+    return false;
+  CBitReader bits(data + start, naviSize);
+  set.audioStart = start + naviSize;
+  set.audioEnd = set.audioStart;
+  for (unsigned int seg = 0; seg < set.segments; ++seg)
+  {
+    set.segSize[seg] = bits.Read(set.naviBits) + 1;
+    if (set.segSize[seg] > IMAX_MAX_SEGMENT_BYTES)
+      return false;
+    set.audioEnd += set.segSize[seg];
+  }
+  return set.audioEnd <= limit;
+}
+
+// Coding parameters as carried from one segment to the next
+struct ImaxCoding
+{
+  bool common = false;
+  bool rice[8] = {};
+  unsigned int isolatedBits[8] = {};
+  unsigned int partA[8] = {};
+  unsigned int partB[8] = {};
+  unsigned int partASamples[8] = {};
+};
+
+bool ReadImaxRice(CBitReader& bits, unsigned int k, unsigned int maxBits, uint32_t& value)
+{
+  unsigned int quotient = 0;
+  while (!bits.Read(1))
+  {
+    if (bits.Failed() || ++quotient > maxBits)
+      return false;
+  }
+  if ((static_cast<uint64_t>(quotient) << k) > 0xFFFFFFFFull)
+    return false;
+  value = (quotient << k) | bits.Read(k);
+  return !bits.Failed();
+}
+
+uint32_t ImaxMagnitude(uint32_t code)
+{
+  // zigzag-coded residual
+  return (code >> 1) + (code & 1);
+}
+
+unsigned int ImaxSampleIndexBits(const ImaxSet& set)
+{
+  unsigned int bits = 0;
+  while ((1u << bits) < IMAX_FRAME_SAMPLES / set.segments)
+    ++bits;
+  return bits;
+}
+
+// Parses one segment's band data, as a decoder would with the carried coding
+// parameters. Gives the bits used and whether any residual is non-zero.
+bool ParseImaxSegment(const uint8_t* segment,
+                      unsigned int bytes,
+                      const ImaxSet& set,
+                      unsigned int segIndex,
+                      ImaxCoding& c,
+                      unsigned int& usedBits,
+                      bool& nonZero)
+{
+  CBitReader bits(segment, bytes);
+  const unsigned int samples = IMAX_FRAME_SAMPLES / set.segments;
+  const unsigned int indexBits = ImaxSampleIndexBits(set);
+  if (!(segIndex && bits.Read(1))) // not reusing the previous segment's parameters
+  {
+    c.common = bits.Read(1);
+    const unsigned int params = c.common ? 1 : set.channels;
+    for (unsigned int i = 0; i < params; ++i)
+    {
+      c.rice[i] = bits.Read(1);
+      c.isolatedBits[i] = (!c.common && c.rice[i] && bits.Read(1)) ? bits.Read(IMAX_ABITS) + 1 : 0;
+    }
+    for (unsigned int i = 0; i < params; ++i)
+    {
+      c.partA[i] = segIndex ? 0 : bits.Read(IMAX_ABITS);
+      if (!c.rice[i] && c.partA[i])
+        ++c.partA[i];
+      c.partASamples[i] = segIndex ? 0 : c.common ? set.highestOrder : set.adaptOrder[i];
+      c.partB[i] = bits.Read(IMAX_ABITS);
+      if (!c.rice[i] && c.partB[i])
+        ++c.partB[i];
+    }
+  }
+  nonZero = false;
+  const unsigned int maxBits = bytes * 8;
+  for (unsigned int ch = 0; ch < set.channels && !bits.Failed(); ++ch)
+  {
+    const unsigned int p = c.common ? 0 : ch;
+    const unsigned int partASamples = c.partASamples[p];
+    if (partASamples > samples)
+      return false;
+    const unsigned int partBSamples = samples - partASamples;
+    uint32_t code = 0;
+    if (!c.rice[p])
+    {
+      for (unsigned int i = 0; i < partASamples; ++i)
+        nonZero |= bits.Read(c.partA[p]) != 0;
+      for (unsigned int i = 0; i < partBSamples; ++i)
+        nonZero |= bits.Read(c.partB[p]) != 0;
+      continue;
+    }
+    for (unsigned int i = 0; i < partASamples; ++i)
+    {
+      if (!ReadImaxRice(bits, c.partA[p], maxBits, code))
+        return false;
+      nonZero |= ImaxMagnitude(code) != 0;
+    }
+    std::vector<bool> isolated(partBSamples, false);
+    if (c.isolatedBits[p])
+    {
+      const unsigned int count = bits.Read(indexBits);
+      for (unsigned int i = 0; i < count; ++i)
+      {
+        const unsigned int index = bits.Read(indexBits);
+        if (index >= partBSamples)
+          return false;
+        isolated[index] = true;
+      }
+    }
+    for (unsigned int i = 0; i < partBSamples; ++i)
+    {
+      if (isolated[i])
+        code = bits.Read(c.isolatedBits[p]);
+      else if (!ReadImaxRice(bits, c.partB[p], maxBits, code))
+        return false;
+      nonZero |= ImaxMagnitude(code) != 0;
+    }
+  }
+  usedBits = bits.Pos();
+  return !bits.Failed();
+}
+
+// One channel's zero-residual coding: linear with no bits, Rice, or Rice with some
+// samples coded as isolated linear zeros
+struct ImaxFill
+{
+  enum Mode
+  {
+    LINEAR0,
+    RICE,
+    HYBRID
+  };
+  Mode mode = LINEAR0;
+  unsigned int kA = 0;
+  unsigned int kB = 0;
+  unsigned int isolatedBits = 1;
+  unsigned int isolated = 0;
+};
+
+unsigned int ImaxFillBits(const ImaxFill& f,
+                          bool firstSegment,
+                          unsigned int partASamples,
+                          unsigned int samples,
+                          unsigned int indexBits)
+{
+  const unsigned int partBSamples = samples - partASamples;
+  unsigned int bits = 1 + (f.mode != ImaxFill::LINEAR0 ? 1 : 0) +
+                      (f.mode == ImaxFill::HYBRID ? IMAX_ABITS : 0) +
+                      (firstSegment ? IMAX_ABITS : 0) + IMAX_ABITS;
+  if (f.mode == ImaxFill::LINEAR0)
+    return bits;
+  bits += partASamples * (f.kA + 1);
+  if (f.mode == ImaxFill::RICE)
+    return bits + partBSamples * (f.kB + 1);
+  return bits + indexBits + f.isolated * (indexBits + f.isolatedBits) +
+         (partBSamples - f.isolated) * (f.kB + 1);
+}
+
+void WriteImaxFillSamples(CBitWriter& writer,
+                          const ImaxFill& f,
+                          unsigned int partASamples,
+                          unsigned int samples,
+                          unsigned int indexBits)
+{
+  if (f.mode == ImaxFill::LINEAR0)
+    return;
+  for (unsigned int i = 0; i < partASamples; ++i)
+  {
+    writer.Write(1, 1); // Rice code of zero: no quotient, then kA zero bits
+    writer.Write(f.kA, 0);
+  }
+  if (f.mode == ImaxFill::HYBRID)
+  {
+    writer.Write(indexBits, f.isolated);
+    for (unsigned int i = 0; i < f.isolated; ++i)
+      writer.Write(indexBits, i);
+  }
+  for (unsigned int i = 0; i < samples - partASamples; ++i)
+  {
+    if (f.mode == ImaxFill::HYBRID && i < f.isolated)
+      writer.Write(f.isolatedBits, 0);
+    else
+    {
+      writer.Write(1, 1);
+      writer.Write(f.kB, 0);
+    }
+  }
+}
+
+// Writes a zero-residual segment of exactly the source's size, checked by parsing it
+bool WriteImaxSegment(uint8_t* segment,
+                      unsigned int bytes,
+                      const ImaxSet& set,
+                      unsigned int segIndex,
+                      bool common,
+                      const std::vector<ImaxFill>& fills)
+{
+  const bool first = segIndex == 0;
+  const unsigned int samples = IMAX_FRAME_SAMPLES / set.segments;
+  const unsigned int indexBits = ImaxSampleIndexBits(set);
+  std::vector<uint8_t> out;
+  CBitWriter writer(out);
+  if (!first)
+    writer.Write(1, 0); // new parameters
+  writer.Write(1, common ? 1 : 0);
+  for (const ImaxFill& f : fills)
+  {
+    writer.Write(1, f.mode != ImaxFill::LINEAR0 ? 1 : 0);
+    if (!common && f.mode != ImaxFill::LINEAR0)
+    {
+      writer.Write(1, f.mode == ImaxFill::HYBRID ? 1 : 0);
+      if (f.mode == ImaxFill::HYBRID)
+        writer.Write(IMAX_ABITS, f.isolatedBits - 1);
+    }
+  }
+  for (const ImaxFill& f : fills)
+  {
+    if (first)
+      writer.Write(IMAX_ABITS, f.kA);
+    writer.Write(IMAX_ABITS, f.kB);
+  }
+  for (unsigned int ch = 0; ch < fills.size(); ++ch)
+    WriteImaxFillSamples(writer, fills[ch], first ? set.adaptOrder[ch] : 0, samples, indexBits);
+  if (out.size() > bytes)
+    return false;
+  out.resize(bytes, 0);
+
+  ImaxCoding c;
+  unsigned int used = 0;
+  bool nonZero = true;
+  if (!ParseImaxSegment(out.data(), bytes, set, segIndex, c, used, nonZero) || nonZero ||
+      used > bytes * 8 || bytes * 8 - used > 7)
+    return false;
+  std::copy(out.begin(), out.end(), segment);
+  return true;
+}
+
+// Chooses a zero-residual coding per channel that fills the segment to within its last
+// byte. Channels after the first take a linear or Rice option each; the reachable bit
+// totals are enumerated, preferring a balanced split, and the first channel takes the
+// remainder at bit resolution, with isolated samples if needed.
+bool SilentImaxSegment(uint8_t* segment,
+                       unsigned int bytes,
+                       const ImaxSet& set,
+                       unsigned int segIndex,
+                       unsigned int& trials)
+{
+  const bool first = segIndex == 0;
+  const unsigned int samples = IMAX_FRAME_SAMPLES / set.segments;
+  const unsigned int indexBits = ImaxSampleIndexBits(set);
+  const unsigned int kMax = (1u << IMAX_ABITS) - 1;
+  const unsigned int total = bytes * 8;
+  const unsigned int flagBits = (first ? 0 : 1) + 1; // new parameters, common
+  if (total < flagBits)
+    return false;
+  const unsigned int budget = total - flagBits;
+
+  // A segment with room only for shared parameters gets the encoder's own silence:
+  // one linear code with no bits
+  const unsigned int commonBits = 1 + (first ? IMAX_ABITS : 0) + IMAX_ABITS;
+  if (commonBits <= budget && budget - commonBits <= 7)
+    return WriteImaxSegment(segment, bytes, set, segIndex, true, {ImaxFill{}});
+
+  const unsigned int chs = set.channels;
+  std::vector<ImaxFill> options{ImaxFill{}};
+  for (unsigned int k = 0; k <= kMax; ++k)
+    options.push_back(ImaxFill{ImaxFill::RICE, k, k, 1, 0});
+
+  // Per channel layer and reachable total: the option and the previous total
+  constexpr unsigned int NONE = ~0u;
+  std::vector<std::vector<unsigned int>> option(chs), previous(chs);
+  std::vector<unsigned int> totals{0};
+  for (unsigned int ch = 1; ch < chs; ++ch)
+  {
+    option[ch].assign(budget + 1, NONE);
+    previous[ch].assign(budget + 1, NONE);
+    std::vector<unsigned int> next;
+    const unsigned int partASamples = first ? set.adaptOrder[ch] : 0;
+    for (unsigned int sum : totals)
+    {
+      for (unsigned int o = 0; o < options.size(); ++o)
+      {
+        const unsigned int bits =
+            sum + ImaxFillBits(options[o], first, partASamples, samples, indexBits);
+        if (bits > budget || option[ch][bits] != NONE)
+          continue;
+        option[ch][bits] = o;
+        previous[ch][bits] = sum;
+        next.push_back(bits);
+      }
+    }
+    totals.swap(next);
+  }
+  const unsigned int ideal = chs > 1 ? budget / chs * (chs - 1) : 0;
+  const auto distance = [ideal](unsigned int sum) { return sum > ideal ? sum - ideal : ideal - sum; };
+  std::sort(totals.begin(), totals.end(), [&distance](unsigned int a, unsigned int b) {
+    return distance(a) != distance(b) ? distance(a) < distance(b) : a < b;
+  });
+
+  const unsigned int partA0 = first ? set.adaptOrder[0] : 0;
+  const unsigned int maxIsolated = std::min(samples - partA0, (1u << indexBits) - 1);
+  for (unsigned int sum : totals)
+  {
+    const unsigned int remain = budget - sum;
+    const auto fits = [remain](unsigned int bits) { return bits <= remain && remain - bits <= 7; };
+    ImaxFill best;
+    bool found = fits(ImaxFillBits(best, first, partA0, samples, indexBits));
+    // Smallest Rice parameters first, then fewest isolated samples
+    for (unsigned int kB = 0; kB <= kMax && !found; ++kB)
+    {
+      const unsigned int kAFirst = partA0 ? 0 : kB, kALast = partA0 ? kMax : kB;
+      for (unsigned int kA = kAFirst; kA <= kALast && !found; ++kA)
+      {
+        if (++trials > IMAX_MAX_FILL_TRIALS)
+          return false;
+        ImaxFill f{ImaxFill::RICE, kA, kB, 1, 0};
+        const unsigned int base = ImaxFillBits(f, first, partA0, samples, indexBits);
+        if (fits(base))
+        {
+          best = f;
+          found = true;
+          break;
+        }
+        f.mode = ImaxFill::HYBRID;
+        const unsigned int hybridBase = ImaxFillBits(f, first, partA0, samples, indexBits);
+        for (unsigned int h = 1; h <= kMax + 1 && !found && hybridBase <= remain; ++h)
+        {
+          // each isolated sample costs this many more bits than a Rice zero
+          if (indexBits + h <= kB + 1)
+            continue;
+          const unsigned int step = indexBits + h - kB - 1;
+          const unsigned int count = (remain - hybridBase) / step;
+          if (count <= maxIsolated && remain - hybridBase - count * step <= 7)
+          {
+            best = ImaxFill{ImaxFill::HYBRID, kA, kB, h, count};
+            found = true;
+          }
+        }
+      }
+    }
+    if (!found)
+      continue;
+    std::vector<ImaxFill> fills(chs);
+    fills[0] = best;
+    for (unsigned int ch = chs - 1, at = sum; ch >= 1; --ch)
+    {
+      fills[ch] = options[option[ch][at]];
+      at = previous[ch][at];
+    }
+    return WriteImaxSegment(segment, bytes, set, segIndex, false, fills);
+  }
+  return false;
+}
+
+struct ImaxPayload
+{
+  uint32_t sync = 0;
+  unsigned int firstSpan = 0; // from after the set mask to the inner marker, 4-byte units
+};
+
+bool IsImaxMarker(const uint8_t* data, uint8_t first)
+{
+  return data[0] == first && std::equal(IMAX_MARKER, IMAX_MARKER + 5, data + 1);
+}
+
+// Silences both channel sets of an IMAX payload in place, or leaves it untouched
+bool SilentImaxPayload(uint8_t* data, unsigned int size, ImaxPayload& payload)
+{
+  if (size < 32 || !IsImaxSync(Be32(data)))
+    return false;
+  payload.sync = Be32(data);
+  const bool d1 = payload.sync == IMAX_PROFILE_D1;
+
+  // The CRC-protected prefix ends in a set mask and a marker, at one place only
+  unsigned int prefixEnd = 0, prefixes = 0;
+  for (unsigned int pos = 16; pos + 6 <= size && pos < IMAX_MAX_PREFIX; ++pos)
+  {
+    if ((data[pos] == 1 || data[pos] == 3) && IsImaxMarker(data + pos, data[pos]) &&
+        DtsHDCrc16(data, pos) == 0)
+    {
+      prefixEnd = pos;
+      ++prefixes;
+    }
+  }
+  // Both sets must be present: one alone hasn't been seen
+  if (prefixes != 1 || data[prefixEnd] != 3 || prefixEnd != (d1 ? 49u : 48u))
+    return false;
+
+  // The control after the marker ends in a CRC over the marker's last byte and itself
+  const unsigned int control = prefixEnd + 6;
+  if (control + 9 > size)
+    return false;
+  const uint8_t tag = data[control];
+  const unsigned int controlSize = tag == 0xB2 ? 7 : (tag == 0xC4 || tag == 0xC5) ? 8 : 0;
+  if (!controlSize || DtsHDCrc16(data + prefixEnd + 5, controlSize + 1) != 0)
+    return false;
+
+  ImaxSet set1, set2;
+  unsigned int geometryBit = 0;
+  if (!ParseImaxSetHeader(data, size, control + controlSize, set1) ||
+      set1.channels != (d1 ? 2u : 1u) ||
+      !FindImaxGeometry(data + control, controlSize, 18, 25, geometryBit, set1) ||
+      !ParseImaxNavi(data, size, set1))
+    return false;
+
+  // Zero padding, then the inner marker, control and the second set's header
+  unsigned int inner = 0, markers = 0;
+  for (unsigned int pos = set1.audioEnd;
+       pos + 6 <= size && pos <= set1.audioEnd + IMAX_MAX_INTERSTITIAL; ++pos)
+  {
+    if (IsImaxMarker(data + pos, 0x02))
+    {
+      inner = pos;
+      ++markers;
+    }
+  }
+  if (markers != 1 || std::any_of(data + set1.audioEnd, data + inner, [](uint8_t b) { return b; }))
+    return false;
+  unsigned int headers = 0, innerSize = 0;
+  for (unsigned int candidate = 8; candidate <= 9; ++candidate)
+  {
+    ImaxSet t;
+    if (ParseImaxSetHeader(data, size, inner + 6 + candidate, t) &&
+        t.channels == IMAX_SET2_CHANNELS)
+    {
+      set2 = t;
+      innerSize = candidate;
+      ++headers;
+    }
+  }
+  if (headers != 1 || DtsHDCrc16(data + inner + 5, innerSize + 1) != 0)
+    return false;
+  // The outer control gives the second set's start, in 2-byte units
+  {
+    CBitReader bits(data + control, controlSize);
+    bits.Skip(9);
+    const unsigned int nominal = bits.Read(geometryBit - 14) * 2 + control + 12;
+    if (bits.Failed() || (set2.offset != nominal && set2.offset + 1 != nominal))
+      return false;
+  }
+  unsigned int geometryBit2 = 0;
+  if (!FindImaxGeometry(data + inner + 6, innerSize, d1 ? 19 : 18, 26, geometryBit2, set2) ||
+      set2.offset - set1.audioEnd > IMAX_MAX_INTERSTITIAL || !ParseImaxNavi(data, size, set2) ||
+      size - set2.audioEnd > IMAX_MAX_TRAILER ||
+      std::any_of(data + set2.audioEnd, data + size, [](uint8_t b) { return b; }))
+    return false;
+  // Only matching sample depths have been seen and decoded
+  if ((inner - prefixEnd - 1) % 4 || set1.pcmBits != set2.pcmBits)
+    return false;
+  payload.firstSpan = (inner - prefixEnd - 1) / 4;
+
+  // Every source segment must parse, so nothing is rewritten that isn't understood
+  const ImaxSet* sets[2] = {&set1, &set2};
+  for (const ImaxSet* set : sets)
+  {
+    ImaxCoding c;
+    unsigned int pos = set->audioStart;
+    for (unsigned int seg = 0; seg < set->segments; ++seg)
+    {
+      unsigned int used = 0;
+      bool nonZero = false;
+      if (!ParseImaxSegment(data + pos, set->segSize[seg], *set, seg, c, used, nonZero) ||
+          used > set->segSize[seg] * 8 ||
+          set->segSize[seg] * 8 - used > IMAX_MAX_SOURCE_SLACK_BITS)
+        return false;
+      pos += set->segSize[seg];
+    }
+  }
+
+  std::vector<uint8_t> silent(data, data + size);
+  unsigned int trials = 0;
+  for (const ImaxSet* set : sets)
+  {
+    unsigned int pos = set->audioStart;
+    for (unsigned int seg = 0; seg < set->segments; ++seg)
+    {
+      if (!SilentImaxSegment(silent.data() + pos, set->segSize[seg], *set, seg, trials))
+        return false;
+      pos += set->segSize[seg];
+    }
+  }
+  // Decoded in order, with parameters carried between segments, every sample is zero
+  for (const ImaxSet* set : sets)
+  {
+    ImaxCoding c;
+    unsigned int pos = set->audioStart;
+    for (unsigned int seg = 0; seg < set->segments; ++seg)
+    {
+      unsigned int used = 0;
+      bool nonZero = true;
+      if (!ParseImaxSegment(silent.data() + pos, set->segSize[seg], *set, seg, c, used,
+                            nonZero) ||
+          nonZero || used > set->segSize[seg] * 8 || set->segSize[seg] * 8 - used > 7)
+        return false;
+      pos += set->segSize[seg];
+    }
+  }
+  std::copy(silent.begin(), silent.end(), data);
+  return true;
+}
+
+// Checks the asset descriptor's IMAX fields against the payload; they stay valid because
+// the payload keeps its size and layout: payload start (14 bits, 4-byte units), a
+// profile value (26), a constant (13), 2 bits, the first span (14), 1 bit and the rest
+// of the payload after the first span and 13 units (14)
+bool ImaxDescriptorMatches(const uint8_t* exss,
+                           unsigned int exssSize,
+                           unsigned int offsetPos,
+                           unsigned int descriptorEnd,
+                           const ImaxPayload& payload,
+                           unsigned int payloadOffset,
+                           unsigned int payloadSize)
+{
+  if (offsetPos + IMAX_DESCRIPTOR_BITS > descriptorEnd || payloadOffset % 4 || payloadSize % 4)
+    return false;
+  CBitReader bits(exss, exssSize);
+  bits.Skip(offsetPos);
+  const unsigned int offset = bits.Read(14);
+  const unsigned int profile = bits.Read(26);
+  const unsigned int fixed = bits.Read(13);
+  bits.Read(2);
+  const unsigned int span1 = bits.Read(14);
+  bits.Read(1);
+  const unsigned int span2 = bits.Read(14);
+  return !bits.Failed() && offset == payloadOffset / 4 &&
+         profile == ImaxDescriptorProfileField(payload.sync) && fixed == IMAX_DESCRIPTOR_FIXED &&
+         span1 == payload.firstSpan && span1 + span2 + 13 == payloadSize / 4;
+}
+
 struct DtsXData
 {
   unsigned int sourceOffset = 0; // bytes from the XLL sync word
   unsigned int offset = 0;
   unsigned int size = 0;
+  uint32_t sync = 0;
+  ImaxPayload imaxPayload;
 };
 
 // Rewrites an XLL frame with the source's headers and zero residuals in every segment.
-// The data after the band data (DTS:X metadata) is kept, so the stream type is unchanged.
+// Supported DTS:X tails are silenced with retention enabled. Unknown tails are
+// carried forward unchanged, subject to the extension descriptor checks.
 bool SilentXllFrame(const uint8_t* data,
                     unsigned int size,
                     bool oneToOne,
+                    bool keepDtsX,
                     std::vector<uint8_t>& out,
                     DtsXData& dtsX)
 {
@@ -1013,6 +1852,17 @@ bool SilentXllFrame(const uint8_t* data,
   const unsigned int tailStart =
       std::min((pos + naviSize + static_cast<unsigned int>(bandData) + 3) & ~3u, frameSize);
   const unsigned int tailSize = frameSize > tailStart ? frameSize - tailStart : 0;
+  dtsX.sync = tailSize >= 4 ? Be32(data + tailStart) : 0;
+  const bool standardDtsX = dtsX.sync == DTSX_SYNC;
+  const bool imax = IsImaxSync(dtsX.sync);
+  const bool unsupportedImax = dtsX.sync >= 0xF14000D2 && dtsX.sync <= 0xF14000D4;
+  if (!keepDtsX && (standardDtsX || imax || unsupportedImax))
+  {
+    CLog::Log(LOGDEBUG, "DTS:X pause silence using DTS core only");
+    return false;
+  }
+  if (unsupportedImax)
+    return false;
 
   out.assign(data, data + subHeadersEnd);
   std::vector<uint8_t> segmentData;
@@ -1029,24 +1879,7 @@ bool SilentXllFrame(const uint8_t* data,
           continue;
         std::vector<uint8_t> msb;
         CBitWriter writer(msb);
-        if (seg == 0)
-        {
-          writer.Write(1, 1); // common coding parameters for all channels
-          writer.Write(1, 0); // linear code
-          writer.Write(2 * set.abits, 0); // no bits for parts A and B
-          if (band == 1)
-          {
-            writer.Write(5, 0); // 1-bit decimator history
-            writer.Write(set.channels * (XLL_DECI_HISTORY - 1), 0);
-          }
-        }
-        else
-        {
-          // New all-zero parameters as the reference encoder writes them
-          writer.Write(1, 0);
-          writer.Write(1, 1);
-          writer.Write(1 + set.abits, 0);
-        }
+        WriteSilentSegmentParameters(writer, set, band, seg);
         const unsigned int segSize = msb.size() + set.lsbBytes[band];
         if (segSize - 1 >= (1ull << segSizeBits) || segmentData.size() + segSize > frameSize)
           return false;
@@ -1061,8 +1894,19 @@ bool SilentXllFrame(const uint8_t* data,
   out.insert(out.end(), naviBits.begin(), naviBits.end());
   out.insert(out.end(), segmentData.begin(), segmentData.end());
   out.resize((out.size() + 3) & ~3u, 0);
-  dtsX = {tailStart, static_cast<unsigned int>(out.size()), tailSize};
+  dtsX.sourceOffset = tailStart;
+  dtsX.offset = static_cast<unsigned int>(out.size());
+  dtsX.size = tailSize;
   out.insert(out.end(), data + tailStart, data + tailStart + tailSize);
+  if (standardDtsX || imax)
+  {
+    uint8_t* tail = out.data() + dtsX.offset;
+    if (bands != 1 ||
+        !(imax ? SilentImaxPayload(tail, tailSize, dtsX.imaxPayload)
+               : SilentDtsXHeights(tail, tailSize, oneToOne, chMaskBits, segSizeBits, scalableLsbs,
+                                   sets[0], channelSets, segments)))
+      return false;
+  }
   out.resize((out.size() + 3) & ~3u, 0);
 
   if (out.size() - 1 >= (1ull << frameSizeBits))
@@ -1260,6 +2104,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
                               unsigned int coreBlocks,
                               bool coreSyncEverySubsubframe,
                               bool keepDtsX,
+                              bool coreHasXch,
                               std::vector<uint8_t>& out)
 {
   CBitReader bits(data, size);
@@ -1356,9 +2201,12 @@ bool SilentExtensionSubstream(const uint8_t* data,
     return false;
 
   const unsigned int hdExtensions = extensions & ~CORE_SUBSTREAM_COMPONENTS;
+  // XCH with other HD extensions has not been validated.
+  if (coreHasXch && hdExtensions != EXSS_XBR)
+    return false;
   if (hdExtensions == EXSS_XXCH || hdExtensions == EXSS_XBR)
   {
-    // DTS-HD HRA. DTS:X data follows the asset and is kept, as with XLL.
+    // DTS-HD HRA. Data after the asset, such as DTS:X, can't be checked and falls back below.
     const unsigned int componentSizePos = bits.Pos();
     const unsigned int componentSize = bits.Read(14) + 1;
     if (bits.Failed() || bits.Pos() > descriptorEnd || componentSize > assetSize ||
@@ -1432,7 +2280,7 @@ bool SilentExtensionSubstream(const uint8_t* data,
 
   std::vector<uint8_t> xll;
   DtsXData dtsX;
-  if (!SilentXllFrame(data + headerSize, xllSize, oneToOne, xll, dtsX))
+  if (!SilentXllFrame(data + headerSize, xllSize, oneToOne, keepDtsX, xll, dtsX))
     return false;
 
   out.assign(data, data + headerSize);
@@ -1446,24 +2294,20 @@ bool SilentExtensionSubstream(const uint8_t* data,
     PutBits(out.data(), xllDelayPos, xllDelayBits, 0);
     PutBits(out.data(), xllSyncOffsetPos, sizeBits, 0);
   }
-  const bool dtsXMatches = hasDtsXFields && !bits.Failed() && dtsX.size >= 24 &&
-                           dtsX.size % 4 == 0 && dtsX.sourceOffset % 4 == 0 &&
-                           dtsXOffset == dtsX.sourceOffset / 4 && dtsXSize == dtsX.size / 4 - 6;
+  // An IMAX payload's descriptor fields describe its layout instead of the size
+  const bool dtsXMatches =
+      hasDtsXFields && !bits.Failed() && dtsX.size >= 24 && dtsX.size % 4 == 0 &&
+      dtsX.sourceOffset % 4 == 0 && dtsXOffset == dtsX.sourceOffset / 4 &&
+      (IsImaxSync(dtsX.sync) ? ImaxDescriptorMatches(data, headerSize, dtsXOffsetPos, descriptorEnd,
+                                                    dtsX.imaxPayload, dtsX.sourceOffset, dtsX.size)
+                            : dtsXSize == dtsX.size / 4 - 6);
   // Moved DTS:X data whose start can't be confirmed and rewritten would be misread
   if (dtsX.size && !dtsXMatches)
     return false;
   if (dtsXMatches)
   {
-    // Match FFmpeg's XLL sync words only at the verified metadata offset. Other
-    // DTS-HD streams (including Auro-3D) still need their silent HD extension.
-    const uint32_t sync = CBitReader(xll.data() + dtsX.offset, dtsX.size).Read(32);
-    if (sync == 0x02000850 || (sync >= 0xF14000D0 && sync <= 0xF14000D4))
-    {
-      CLog::Log(LOGDEBUG, "DTS:X pause silence using {}",
-                keepDtsX ? "DTS-HD with DTS:X metadata" : "DTS core only");
-      if (!keepDtsX)
-        return false;
-    }
+    if (dtsX.sync == DTSX_SYNC || IsImaxSync(dtsX.sync))
+      CLog::Log(LOGDEBUG, "DTS:X pause silence using DTS-HD with DTS:X metadata");
     PutBits(out.data(), dtsXOffsetPos, 14, dtsX.offset / 4);
   }
   PutDtsHDCrc16(out.data() + 5, headerSize - 7);
@@ -1473,11 +2317,12 @@ bool SilentExtensionSubstream(const uint8_t* data,
 
 // A DTS-HD packet is a core frame followed by an extension substream. Its silent
 // packet is a silent copy of the core followed by a silent copy of a lossless
-// (DTS-HD MA), XXCH or XBR (DTS-HD HRA) extension, keeping any DTS:X data, so the
-// receiver keeps decoding the stream's own format across a pause. With the core
+// (DTS-HD MA, with any DTS:X height channels) or XXCH or XBR (DTS-HD HRA) extension,
+// so the receiver keeps decoding the stream's own format across a pause. With the core
 // alone, some receivers drop an Auro-3D DTS-HD MA stream to plain DTS during the
 // pause and don't return to Auro-3D after it. Other extensions, or ones that can't
 // be parsed, give the silent core alone, which the packer still sends as DTS-HD.
+// XCH cores instead reject unsupported extensions, as they did before XCH support.
 bool GenerateDTSHD(const CAEStreamInfo& info,
                    const uint8_t* data,
                    unsigned int size,
@@ -1504,10 +2349,14 @@ bool GenerateDTSHD(const CAEStreamInfo& info,
   const bool coreSyncEverySubsubframe = (data[10] >> 3) & 1; // ASPF
   const unsigned int amode = ((data[7] & 0x0F) << 2) | (data[8] >> 6);
   std::vector<uint8_t> silentExss;
-  if (amode < 10 && SilentExtensionSubstream(exss, size - coreSize, DTS_CHANNELS[amode],
+  const bool coreHasXch = (data[10] & 0x10) != 0;
+  const unsigned int coreChannels = amode < 10 ? DTS_CHANNELS[amode] + coreHasXch : 0;
+  if (amode < 10 && SilentExtensionSubstream(exss, size - coreSize, coreChannels,
                                              coreBlocks, coreSyncEverySubsubframe, keepDtsX,
-                                             silentExss))
+                                             coreHasXch, silentExss))
     out.insert(out.end(), silentExss.begin(), silentExss.end());
+  else if (coreHasXch)
+    return false;
   return true;
 }
 } // namespace
