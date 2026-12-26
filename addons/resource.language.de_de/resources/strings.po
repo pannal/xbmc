@@ -20415,6 +20415,16 @@ msgctxt "#60672"
 msgid "Send Dolby Vision video to a display-led TV with the title's own colour format and metadata, without converting it first. Turn it off if colours look wrong on your TV. Applies to Dolby Vision titles only."
 msgstr "Dolby-Vision-Video mit dem eigenen Farbformat und den eigenen Metadaten des Titels und ohne vorherige Umwandlung an einen Fernseher mit TV-geführtem Dolby Vision senden. Ausschalten, falls der Fernseher falsche Farben zeigt. Gilt nur für Dolby-Vision-Titel."
 
+#. Notification title when the DV type falls back from Display-LED at startup
+msgctxt "#60674"
+msgid "Dolby Vision type changed"
+msgstr "Dolby-Vision-Typ geändert"
+
+#. Notification text when the DV type falls back from Display-LED at startup
+msgctxt "#60675"
+msgid "This display has no Dolby Vision: Player-LED (HDR10) instead of Display-LED"
+msgstr "Dieses Display hat kein Dolby Vision: Player-LED (HDR10) statt Display-LED"
+
 
 msgctxt "#69196"
 msgid "Convert DV Profile 7 FEL to MEL or to Profile 8.1"
