@@ -105,17 +105,24 @@ bool CGUIWindowSettingsCategory::OnMessage(CGUIMessage &message)
       {
         if (!IsActive())
           break;
-        const auto resolution = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
 #if defined(HAS_LIBAMCODEC)
-        // A resize during HDMI recovery is not a user preference change.
-        if (resolution == AML::HDMI::TemporaryGuiMode())
-          break;
-#endif
+        // This sync follows a windowed/fullscreen toggle, which Amlogic does
+        // not have. Its output mode also follows playback (refresh rate
+        // switching, "On start" keeping the playback mode after a stop, mode
+        // re-applies for Dolby Vision), and a real GUI resolution change sets
+        // the current resolution before the resize. A playback closing under
+        // an open settings window (e.g. a failed open) re-applied the kept
+        // 2160p24.00 mode and got it saved as the GUI resolution, with the
+        // "keep this resolution" prompt. Skipping the sync also covers a
+        // resize during HDMI recovery (AML::HDMI::TemporaryGuiMode()).
+#else
+        const auto resolution = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
         if (CDisplaySettings::GetInstance().GetCurrentResolution() != resolution)
         {
           CDisplaySettings::GetInstance().SetCurrentResolution(resolution, true);
           CreateSettings();
         }
+#endif
       }
       break;
     }
