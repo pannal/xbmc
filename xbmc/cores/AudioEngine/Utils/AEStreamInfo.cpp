@@ -1872,24 +1872,40 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
       // set the type according to core or not
       if (m_coreOnly)
         dataType = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
-      else if (ext_sub_sync == DTS_SYNC_EXT_XLL)
+      // At its peak bit rate an MA stream lets XLL frames straddle substream frames, so the word
+      // after the header is then XLL payload, not a sync word. That payload is low-entropy and
+      // regularly contains 0x5a5a5a5a, the XCH sync. Taking it as an HRA stream switches the
+      // packer to a 2048 period whose burst the frame does not fit. One parser serves one stream
+      // (Reset() only flushes), so once the stream is known to be MA - from the codec, which has
+      // it from the demuxer's profile, or from an XLL sync seen here - it stays MA.
+      else if (ext_sub_sync == DTS_SYNC_EXT_XLL || m_dtsHDMA)
+      {
         dataType = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
+        m_dtsHDMA = true;
+      }
       else if (ext_sub_sync == DTS_SYNC_EXT_XCH ||  ext_sub_sync == DTS_SYNC_EXT_XXCH ||
                ext_sub_sync == DTS_SYNC_EXT_X96K || ext_sub_sync == DTS_SYNC_EXT_XBR ||
                ext_sub_sync == DTS_SYNC_EXT_LBR)
         dataType = CAEStreamInfo::STREAM_TYPE_DTSHD;
       else
       {
-        // Unknown extension sub sync - only use previous type if we had a valid one,
-        // otherwise keep the core DTS type (DTS_512/1024/2048) to avoid STREAM_TYPE_NULL
-        // which causes ALSA sink to fail with 0 channels on audio track switches
+        // Unknown extension sub sync. Without a type from before use the core, which always fits a
+        // burst: as plain DTS the whole frame can be too large, and would be dropped. The type must
+        // not be STREAM_TYPE_NULL, as the ALSA sink fails with 0 channels on audio track switches.
         if (m_info.m_type != CAEStreamInfo::STREAM_TYPE_NULL)
           dataType = m_info.m_type;
+        else
+          dataType = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
       }
 
       m_coreSize = m_fsize;
       m_fsize += ext_size;
     }
+    // While acquiring, a core frame counts only if the next frame starts where it ends. A flush
+    // can leave a core cut from its extension, and taking that for a plain DTS stream switches
+    // the output format and back again.
+    else if (!m_hasSync && ext_sync != header)
+      continue;
     
     unsigned int sampleRate = DTSSampleRates[sfreq];
 

@@ -102,6 +102,7 @@ public:
   unsigned int GetSyncLostCount() const { return m_syncLostCount; }
 
   void SetCoreOnly(bool value) { m_coreOnly = value; }
+  void SetDTSHDMA(bool value) { m_dtsHDMA = value; }
   void SetDefeatTrueHDDialNorm(bool value) { m_defeatTrueHDDialNorm = value; }
   void SetDefeatAC3DialNorm(bool value) { m_defeatAC3DialNorm = value; }
   void SetDefeatEAC3AtmosDialNorm(bool value) { m_defeatEAC3AtmosDialNorm = value; }
@@ -143,6 +144,7 @@ private:
   CAEStreamInfo m_info;
   SyncFamily m_syncFamily = SyncFamily::Any;
   unsigned int m_syncLostCount = 0;
+  bool m_dtsHDMA = false; /* stream is dtsHD MA for this parser's lifetime */
   bool m_coreOnly = false;
   bool m_defeatTrueHDDialNorm = false;
   bool m_defeatAC3DialNorm = false;
