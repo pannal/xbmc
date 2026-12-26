@@ -15,6 +15,7 @@ manual will explain each and every control in detail.
 - \subpage Game_Control - used to display the currently playing game, with optional effects, whilst in the GUI.
 - \subpage Game_Controller - used to display a game controller, with optional effects
 - \subpage Game_Controller_List - used to give special behavior to a list of Game Controller controls
+- \subpage Graph_Control - used to show what an equalizer does.
 - \subpage Group_Control -  used to group controls together.
 - \subpage Group_List_Control - special case of the group control that forms a scrolling list of controls.
 - \subpage Image_Control - used to show an image.

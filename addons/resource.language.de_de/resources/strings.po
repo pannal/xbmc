@@ -17349,6 +17349,178 @@ msgctxt "#38209"
 msgid "Reset resume position"
 msgstr "Position zurücksetzen"
 
+msgctxt "#38210"
+msgid "Equalizer"
+msgstr "Equalizer"
+
+msgctxt "#38211"
+msgid "Parametric equalizer"
+msgstr "Parametrischer Equalizer"
+
+msgctxt "#38212"
+msgid "Apply the filters of an equalizer preset to all sound Kodi decodes, including binaural sound and GUI sounds. Where a preset boosts, the level stays the same and everything else gets quieter instead, to avoid distortion. Passthrough audio is not changed."
+msgstr "Wendet die Filter einer Equalizer-Voreinstellung auf den gesamten von Kodi decodierten Ton an, auch auf binauralen Kopfhörerton und die Töne der Benutzeroberfläche. Was eine Voreinstellung anhebt, wird nicht lauter; stattdessen wird alles andere leiser, um Verzerrungen zu vermeiden. Passthrough bleibt unverändert."
+
+msgctxt "#38213"
+msgid "- Stereo and headphones"
+msgstr "- Stereo und Kopfhörer"
+
+msgctxt "#38214"
+msgid "Equalizer preset"
+msgstr "Equalizer-Voreinstellung"
+
+msgctxt "#38215"
+msgid "- Surround speakers"
+msgstr "- Surround-Lautsprecher"
+
+msgctxt "#38216"
+msgid "The file contains no equalizer filters."
+msgstr "Die Datei enthält keine Equalizer-Filter."
+
+msgctxt "#38217"
+msgid "The file has more than {0:d} filters."
+msgstr "Die Datei enthält mehr als {0:d} Filter."
+
+msgctxt "#38218"
+msgid "GraphicEQ files are not supported. Choose the ParametricEQ file instead."
+msgstr "GraphicEQ-Dateien werden nicht unterstützt. Bitte stattdessen die ParametricEQ-Datei wählen."
+
+msgctxt "#38219"
+msgid "Line {0:d} is not supported:[CR]{1:s}"
+msgstr "Zeile {0:d} wird nicht unterstützt:[CR]{1:s}"
+
+msgctxt "#38220"
+msgid "The file could not be read."
+msgstr "Die Datei konnte nicht gelesen werden."
+
+msgctxt "#38221"
+msgid "The preset could not be saved."
+msgstr "Die Voreinstellung konnte nicht gespeichert werden."
+
+msgctxt "#38222"
+msgid "The preset for headphones and stereo speakers. Kodi uses it when binaural rendering is on, or when the number of channels is 2.0 and Dolby Digital transcoding is off. Choose a file in Equalizer APO format, for example a ParametricEQ file from AutoEq. Kodi keeps a copy of it."
+msgstr "Die Voreinstellung für Kopfhörer und Stereo-Lautsprecher. Kodi verwendet sie bei binauralem Rendering oder wenn die Anzahl der Audiokanäle auf 2.0 steht und die Dolby-Digital-Umwandlung ausgeschaltet ist. Eine Datei im Format von Equalizer APO wählen, zum Beispiel eine ParametricEQ-Datei von AutoEq. Kodi legt eine Kopie davon an."
+
+msgctxt "#38223"
+msgid "The preset for more than two speakers. Kodi uses it when the number of channels is higher than 2.0 or Dolby Digital transcoding is on, for stereo sound too, but not when binaural rendering is on. Choose a file in Equalizer APO format, for example filter settings exported as text from Room EQ Wizard (equaliser: Generic). Kodi keeps a copy of it."
+msgstr "Die Voreinstellung für mehr als zwei Lautsprecher. Kodi verwendet sie, wenn die Anzahl der Audiokanäle auf mehr als 2.0 steht oder die Dolby-Digital-Umwandlung eingeschaltet ist, auch bei Stereoton, aber nicht bei binauralem Rendering. Eine Datei im Format von Equalizer APO wählen, zum Beispiel die als Text exportierten Filter aus Room EQ Wizard (Equalizer: Generic). Kodi legt eine Kopie davon an."
+
+msgctxt "#38224"
+msgid "Adjust equalizer"
+msgstr "Equalizer anpassen"
+
+msgctxt "#38225"
+msgid "Open the window with the filters of the preset in use. Every change can be heard at once, so it is best to play something. During video playback the audio settings open the same window."
+msgstr "Öffnet das Fenster mit den Filtern der verwendeten Voreinstellung. Jede Änderung ist sofort zu hören, deshalb am besten etwas abspielen. Während der Videowiedergabe ist das Fenster auch über die Audioeinstellungen erreichbar."
+
+msgctxt "#38226"
+msgid "Compare with the original sound"
+msgstr "Mit dem Originalklang vergleichen"
+
+msgctxt "#38227"
+msgid "Preamp"
+msgstr "Vorverstärkung"
+
+msgctxt "#38228"
+msgid "Clipping protection"
+msgstr "Übersteuerungsschutz"
+
+msgctxt "#38229"
+msgid "Add filter"
+msgstr "Filter hinzufügen"
+
+msgctxt "#38230"
+msgid "Delete filter"
+msgstr "Filter löschen"
+
+msgctxt "#38231"
+msgid "Save as new preset"
+msgstr "Als neue Voreinstellung speichern"
+
+msgctxt "#38232"
+msgid "Undo changes"
+msgstr "Änderungen rückgängig machen"
+
+msgctxt "#38233"
+msgid "Frequency"
+msgstr "Frequenz"
+
+msgctxt "#38234"
+msgid "Gain"
+msgstr "Verstärkung"
+
+msgctxt "#38235"
+msgid "Width"
+msgstr "Breite"
+
+msgctxt "#38236"
+msgid "Channels"
+msgstr "Kanäle"
+
+msgctxt "#38237"
+msgid "Peak"
+msgstr "Glocke"
+
+msgctxt "#38238"
+msgid "Low shelf"
+msgstr "Tiefen-Shelf"
+
+msgctxt "#38239"
+msgid "High shelf"
+msgstr "Höhen-Shelf"
+
+msgctxt "#38240"
+msgid "Low pass"
+msgstr "Tiefpass"
+
+msgctxt "#38241"
+msgid "High pass"
+msgstr "Hochpass"
+
+msgctxt "#38242"
+msgid "Band pass"
+msgstr "Bandpass"
+
+msgctxt "#38243"
+msgid "Notch"
+msgstr "Kerbfilter"
+
+msgctxt "#38244"
+msgid "All pass"
+msgstr "Allpass"
+
+msgctxt "#38245"
+msgid "The current sound is passed through. The equalizer does not change it."
+msgstr "Der aktuelle Ton läuft über Passthrough. Der Equalizer verändert ihn nicht."
+
+msgctxt "#38246"
+msgid "There is already a preset of this name. Replace it?"
+msgstr "Es gibt schon eine Voreinstellung mit diesem Namen. Ersetzen?"
+
+msgctxt "#38247"
+msgid "Preset for stereo and headphones"
+msgstr "Voreinstellung für Stereo und Kopfhörer"
+
+msgctxt "#38248"
+msgid "Preset for surround speakers"
+msgstr "Voreinstellung für Surround-Lautsprecher"
+
+msgctxt "#38249"
+msgid "Low pass 6 dB/oct"
+msgstr "Tiefpass 6 dB/Okt."
+
+msgctxt "#38250"
+msgid "High pass 6 dB/oct"
+msgstr "Hochpass 6 dB/Okt."
+
+msgctxt "#38251"
+msgid "Delete the selected presets?"
+msgstr "Die ausgewählten Voreinstellungen löschen?"
+
+msgctxt "#38252"
+msgid "At least one preset could not be deleted."
+msgstr "Mindestens eine Voreinstellung konnte nicht gelöscht werden."
+
 msgctxt "#38300"
 msgid "Export Music Library"
 msgstr "Musikbibliothek exportieren"

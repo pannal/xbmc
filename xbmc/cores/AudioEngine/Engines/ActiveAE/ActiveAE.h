@@ -9,6 +9,7 @@
 #pragma once
 
 #include "ActiveAESink.h"
+#include "cores/AudioEngine/DSP/AEEqualizer.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
 #include "cores/AudioEngine/Interfaces/AESound.h"
 #include "cores/AudioEngine/Interfaces/AEStream.h"
@@ -42,6 +43,21 @@ class CActiveAESound;
 class CActiveAEStream;
 class CActiveAESettings;
 
+/*!
+ * \brief The two equalizer setups. A null pointer means no equalizer.
+ */
+struct EqualizerPresets
+{
+  std::shared_ptr<const AEEqualizerConfig> stereo; //!< for headphones and two speakers
+  std::shared_ptr<const AEEqualizerConfig> surround; //!< for more speakers
+};
+
+struct EqualizerPreset
+{
+  bool surround;
+  std::shared_ptr<const AEEqualizerConfig> config;
+};
+
 struct AudioSettings
 {
   std::string device;
@@ -68,6 +84,7 @@ struct AudioSettings
   float mixSubLevel;
   bool lowLatencyMode;
   bool btVolumeBoost;
+  bool binaural;
 };
 
 class CActiveAEControlProtocol : public Protocol
@@ -102,6 +119,8 @@ public:
     DISPLAYRESET,
     APPFOCUSED,
     KEEPCONFIG,
+    EQUALIZER,
+    EQUALIZERPRESET,
     TIMEOUT,
   };
   enum InSignal
@@ -211,6 +230,9 @@ public:
   void SetSinkNeedIec(bool needIEC) { m_sinkNeedIecPack = needIEC; }
   bool IsSuspended();
   AEAudioFormat GetCurrentSinkFormat();
+  void SetEqualizerSurround(bool surround);
+  void SetEqualizerLayout(const CAEChannelInfo& layout);
+  AEEqualizerState GetEqualizerState();
 
 private:
   void ResetCounters();
@@ -222,6 +244,7 @@ private:
   AEDelayStatus m_sinkDelay;
   bool m_suspended{false};
   AEAudioFormat m_sinkFormat;
+  AEEqualizerState m_equalizerState;
   bool m_pcmOutput{true};
   bool m_sinkNeedIecPack{false};
   mutable CCriticalSection m_lock;
@@ -254,6 +277,14 @@ public:
   bool Resume() override;
   bool IsSuspended() override;
   void OnSettingsChange();
+  void LoadEqualizer() override;
+  /*!
+   * \brief Equalize the audio with one of \p presets from now on. The engine knows which one.
+   * Playback carries on undisturbed: nothing is configured again.
+   */
+  void SetEqualizer(EqualizerPresets presets);
+  void SetEqualizerPreset(bool surround, std::shared_ptr<const AEEqualizerConfig> config) override;
+  AEEqualizerState GetEqualizerState() override;
 
   float GetVolume() override;
   void SetVolume(const float volume) override;
@@ -326,6 +357,7 @@ protected:
   void UnconfigureSink();
   void Dispose();
   void LoadSettings();
+  void SelectEqualizer();
   bool IsSinkA2DP();
   void ApplyA2DPBoost();
   void UpdateStreamAmplification(CActiveAEStream* stream);
@@ -407,7 +439,7 @@ protected:
   AEAudioFormat m_encoderFormat;
   AEAudioFormat m_internalFormat;
   AEAudioFormat m_inputFormat;
-  AudioSettings m_settings;
+  AudioSettings m_settings{};
   CEngineStats m_stats;
   IAEEncoder *m_encoder;
   std::string m_currDevice;
@@ -439,6 +471,9 @@ protected:
   float m_volumeScaled; // multiplier to scale samples in order to achieve the volume specified in m_volume
   bool m_muted;
   bool m_sinkHasVolume;
+
+  CAEEqualizer m_equalizer;
+  EqualizerPresets m_equalizerPresets;
 
   // viz
   std::vector<IAudioCallback*> m_audioCallback;
