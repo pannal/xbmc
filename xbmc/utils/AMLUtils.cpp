@@ -7331,6 +7331,98 @@ bool aml_display_mode_changing(const RESOLUTION_INFO &res)
   return false;
 }
 
+namespace
+{
+// Black output from the player's configure until the refresh change delay
+// takes it over (CWinSystemAmlogic::SetDelayDispReset). Kodi shows the video
+// plane and starts playback ~0.3 s before it sets the new mode, so without
+// this the first frames reach the display at the old rate.
+struct RefreshPreBlack
+{
+  std::mutex mutex;
+  std::shared_ptr<const void> owner;
+  std::chrono::steady_clock::time_point since;
+  bool published = false;
+};
+
+RefreshPreBlack& refresh_preblack()
+{
+  static RefreshPreBlack state;
+  return state;
+}
+
+// Longest wait between the configure and the mode set. Measured ~0.25 s; a
+// windowed start never sets the mode, so do not keep the picture black long.
+constexpr auto REFRESH_PREBLACK_MAX = std::chrono::seconds(2);
+
+void refresh_preblack_release(RefreshPreBlack& state, const char* reason)
+{
+  aml_video_mute_controller().Release(std::exchange(state.owner, {}));
+  CLog::Log(LOGINFO, "AMLUtils: refresh change delay - early black released ({})", reason);
+}
+} // namespace
+
+void aml_publish_refresh_delay(bool active)
+{
+  auto& state = refresh_preblack();
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.published == active)
+      return;
+    state.published = active;
+  }
+  // Posted, not set here: callers hold the graphics or window system locks,
+  // and window properties take the window lock (see aml_dv_open's PM4K note).
+  CServiceBroker::GetAppMessenger()->PostMsg(
+      TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
+      active ? "SetProperty(refreshchangedelay,1,home)" : "ClearProperty(refreshchangedelay,home)");
+}
+
+void aml_refresh_preblack_begin()
+{
+  auto& state = refresh_preblack();
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.owner)
+      return;
+    state.owner = aml_video_mute_controller().Acquire();
+    state.since = std::chrono::steady_clock::now();
+  }
+  CLog::Log(LOGINFO, "AMLUtils: refresh change delay - video output black before the mode change");
+  aml_publish_refresh_delay(true);
+}
+
+std::shared_ptr<const void> aml_refresh_preblack_take()
+{
+  auto& state = refresh_preblack();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  return std::exchange(state.owner, {});
+}
+
+void aml_refresh_preblack_end(const char* reason)
+{
+  auto& state = refresh_preblack();
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.owner)
+      return;
+    refresh_preblack_release(state, reason);
+  }
+  aml_publish_refresh_delay(false);
+}
+
+void aml_refresh_preblack_expire()
+{
+  auto& state = refresh_preblack();
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.owner || std::chrono::steady_clock::now() - state.since < REFRESH_PREBLACK_MAX)
+      return;
+    refresh_preblack_release(state, "no mode change came");
+  }
+  aml_publish_refresh_delay(false);
+}
+
 bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name,
   bool force_mode_switch)
 {
