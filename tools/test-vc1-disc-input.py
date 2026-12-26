@@ -447,9 +447,24 @@ struct am_packet_t {{
   int newflag = 0;
 }};
 
+constexpr int RW_WAIT_TIME = 5000;
+static int g_waits = 0;
+static void usleep(int us) {{ assert(us == RW_WAIT_TIME); ++g_waits; }}
+
 struct DllLibAmCodec {{
   std::vector<std::vector<uint8_t>> writes;
+  int busy = 0; // refuse this many writes first
+  int limit = 0; // take at most this many bytes a write
+  int tries = 0;
   int codec_write(codec_para_t*, uint8_t* d, int sz) {{
+    ++tries;
+    if (busy > 0) {{
+      --busy;
+      errno = EAGAIN;
+      return -1;
+    }}
+    if (limit)
+      sz = std::min(sz, limit);
     writes.emplace_back(d, d + sz);
     return sz;
   }}
@@ -709,6 +724,31 @@ int main() {{
     dll.writes.clear();
     assert(write_header(&para, &pkt) == PLAYER_SUCCESS);
     assert(dll.writes.size() == 1);
+
+    // A busy driver needs a pause between tries, or it cannot free a buffer.
+    // The header still goes out whole and once.
+    const std::vector<uint8_t> header(pkt.hdr->data, pkt.hdr->data + pkt.hdr->size);
+    for (int limit : {{0, 1, 3}})
+      for (int busy : {{0, 1, 100}}) {{
+        dll.writes.clear();
+        dll.limit = limit;
+        dll.busy = busy;
+        g_waits = 0;
+        assert(write_header(&para, &pkt) == PLAYER_SUCCESS);
+        assert(g_waits == busy);
+        std::vector<uint8_t> written;
+        for (const auto& w : dll.writes)
+          written.insert(written.end(), w.begin(), w.end());
+        assert(written == header);
+      }}
+    // A driver that never recovers is reported instead of waited for for ever.
+    dll.writes.clear();
+    dll.limit = 0;
+    dll.busy = 1000;
+    dll.tries = g_waits = 0;
+    assert(write_header(&para, &pkt) == PLAYER_WR_FAILED);
+    assert(dll.writes.empty() && dll.tries == 101 && g_waits == 100);
+    dll.busy = 0;
   }}
 
   // 3. force_frameint restored on normal close AND failed open
