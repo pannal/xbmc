@@ -3228,6 +3228,35 @@
           </constraints>
           <control type="spinner" format="string" />
         </setting>
+        <setting id="videoscreen.displayreadysource" type="integer" parent="videoscreen.delayrefreshchange" label="69401" help="69402">
+          <requirement>HAVE_AMCODEC</requirement>
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <options>
+              <option label="231">0</option> <!-- None -->
+              <option label="69403">1</option> <!-- Epson projector -->
+              <option label="69404">2</option> <!-- External -->
+            </options>
+          </constraints>
+          <dependencies>
+            <dependency type="enable" setting="videoscreen.delayrefreshchange" operator="!is">0</dependency>
+          </dependencies>
+          <control type="spinner" format="string" />
+        </setting>
+        <setting id="videoscreen.displayreadyhost" type="string" parent="videoscreen.displayreadysource" label="69405" help="69406">
+          <requirement>HAVE_AMCODEC</requirement>
+          <level>2</level>
+          <default></default>
+          <constraints>
+            <allowempty>true</allowempty>
+          </constraints>
+          <dependencies>
+            <dependency type="visible" setting="videoscreen.displayreadysource">1</dependency>
+            <dependency type="enable" setting="videoscreen.delayrefreshchange" operator="!is">0</dependency>
+          </dependencies>
+          <control type="edit" format="string" />
+        </setting>
         <setting id="videoscreen.10bitsurfaces" type="integer" label="36098" help="36578">
         <requirement>HAS_DX</requirement>
           <level>3</level>

@@ -21,6 +21,7 @@
 #include "utils/Variant.h"
 
 #ifdef HAS_LIBAMCODEC
+#include "utils/AMLUtils.h"
 #include "utils/PlaybackEndDiagnostics.h"
 #endif
 
@@ -123,6 +124,21 @@ JSONRPC_STATUS CApplicationOperations::TraceDisplay(const std::string& method,
   // This is a coalesced request, not proof that the main loop has started it.
   // Never touch the main-owned recorder or display from a JSON-RPC worker.
   result = PLAYBACK_DIAGNOSTICS::RequestDisplayTrace() ? "requested" : "disabled";
+#else
+  result = "unsupported";
+#endif
+  return OK;
+}
+
+JSONRPC_STATUS CApplicationOperations::DisplayReady(const std::string& method,
+                                                    ITransportLayer* transport,
+                                                    IClient* client,
+                                                    const CVariant& parameterObject,
+                                                    CVariant& result)
+{
+#ifdef HAS_LIBAMCODEC
+  // Only a flag: the window system ends the delay at its next frame.
+  result = aml_display_ready_signal() ? "accepted" : "ignored";
 #else
   result = "unsupported";
 #endif

@@ -245,6 +245,24 @@ CRenderLifecycle::Status CRenderManager::Configure(const VideoPicture& picture,
             picture.iWidth, picture.iHeight, picture.iDisplayWidth, picture.iDisplayHeight, fps, CStreamDetails::DynamicRangeToString(hdrType));
 
 #if defined(HAS_LIBAMCODEC)
+  // The video plane shows and playback starts before UpdateResolution sets
+  // the title's mode. When that mode set will run the black refresh change
+  // delay, start the black now so no frame goes out at the old rate.
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    if (fps > 0.0f && settings->GetInt("videoscreen.delayrefreshchange") > 0 &&
+        settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) !=
+            ADJUST_REFRESHRATE_OFF)
+    {
+      CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+      const RESOLUTION_INFO target = gfx.GetResInfo(CResolutionUtils::ChooseBestResolution(
+          fps, picture.iWidth, picture.iHeight, !picture.stereoMode.empty()));
+      if (aml_display_mode_changing(target))
+        aml_refresh_preblack_begin();
+    }
+  }
+#endif
+#if defined(HAS_LIBAMCODEC)
   std::shared_ptr<CAMLPresenterSession> presenter;
   {
     std::unique_lock<CCriticalSection> present(m_presentlock);
@@ -829,6 +847,7 @@ void CRenderManager::UnInitOnMain()
   StopAMLPresenter(false);
 #endif
   aml_set_disc_menu_visible(false);
+  aml_refresh_preblack_end("playback ended");
   // Playback is ending: no disc menu graphics any more. Render thread only,
   // which owns the disc menu composite's state.
   if (CServiceBroker::GetAppMessenger()->IsProcessThread())
@@ -1856,6 +1875,9 @@ void CRenderManager::UpdateResolution(bool force)
         }
       }
 #if defined(HAS_LIBAMCODEC)
+      // The mode work is done: a delayed mode set took the early black over,
+      // otherwise (no mode change after all) give the picture back.
+      aml_refresh_preblack_end("no delayed mode change");
       // Without a refresh switch above, the native GUI still has to make way
       // for a DV FEL stream at the current mode (aml_native_gui_prepare).
       {
