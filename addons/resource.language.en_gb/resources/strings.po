@@ -27710,6 +27710,32 @@ msgctxt "#60651"
 msgid "Use only if scene-dependent dimming of SDR subtitles or controls is unwanted in display-led Dolby Vision. Leave disabled for dovi5’s native graphics tone mapping (SDR-only adjustment)."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#60652"
+msgid "Hide the Dolby Vision signal in LLDV output"
+msgstr ""
+
+#. Help text for setting "Hide the Dolby Vision signal in LLDV output" of label #60652
+#: system/settings/settings.xml
+msgctxt "#60653"
+msgid "Sends low-latency Dolby Vision (LLDV) without its Dolby Vision tag (the LLDV vendor-specific infoframe). The picture is still processed and sent as LLDV, but the display only sees a BT.2020 signal without HDR signalling, so its HDR (PQ) mode must be set by hand. For manually set-up LLDV displays such as older JVC projectors, where leaving out the tag can stop the display resyncing when switching to or from Dolby Vision; leave off for displays that must see the tag to show Dolby Vision. The tag is still sent when the video timing can't be declared without it, e.g. 4K at 30 Hz or below when the display doesn't list that timing. Other Dolby Vision, HDR10+ and ALLM signalling is unchanged. While on, 4K timings the display lists are declared in the AVI infoframe instead of an HDMI 1.4 VSIF, also outside Dolby Vision. Shown for Player-Led (LLDV) and the LLDV video processor modes, and whenever it is on; requires a kernel with LLDV VSIF suppression support."
+msgstr ""
+
+#. Notification when the kernel rejects the LLDV VSIF suppression setting
+msgctxt "#60654"
+msgid "The kernel did not accept the LLDV VSIF setting. See the log."
+msgstr ""
+
+#. Notification when LLDV VSIF suppression is enabled but the kernel lacks support
+msgctxt "#60655"
+msgid "This kernel does not support LLDV VSIF suppression; the VSIF is still sent."
+msgstr ""
+
+#. Notification when the kernel's LLDV VSIF suppression setting cannot be read
+msgctxt "#60658"
+msgid "Cannot read the kernel's LLDV VSIF setting. See the log."
+msgstr ""
+
 
 #. Title of Dolby Vision RPU conversion setting
 #: system/settings/settings.xml
