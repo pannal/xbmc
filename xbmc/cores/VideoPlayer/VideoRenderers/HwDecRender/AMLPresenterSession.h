@@ -23,9 +23,13 @@
 
 inline bool IsAMLTimedText(const OVERLAY::CRenderer::SElement& item)
 {
+  // FFmpeg emits IMAGE for bitmap subtitles and NONE to clear them.
+  // Both need the same GUI lookahead as text when video is presented independently.
   return item.overlay_dvd && !item.overlay_dvd->IsDiscMenuOverlay() &&
          (item.overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_SSA) ||
-          item.overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_TEXT));
+          item.overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_TEXT) ||
+          item.overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ||
+          item.overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_NONE));
 }
 
 inline bool IsAMLTimedTextBatch(const OVERLAY::CRenderer::OverlayBatch& overlays)
