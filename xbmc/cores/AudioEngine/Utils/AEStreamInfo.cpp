@@ -1889,11 +1889,13 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
         dataType = CAEStreamInfo::STREAM_TYPE_DTSHD;
       else
       {
-        // Unknown extension sub sync - only use previous type if we had a valid one,
-        // otherwise keep the core DTS type (DTS_512/1024/2048) to avoid STREAM_TYPE_NULL
-        // which causes ALSA sink to fail with 0 channels on audio track switches
+        // Unknown extension sub sync. Without a type from before use the core, which always fits a
+        // burst: as plain DTS the whole frame can be too large, and would be dropped. The type must
+        // not be STREAM_TYPE_NULL, as the ALSA sink fails with 0 channels on audio track switches.
         if (m_info.m_type != CAEStreamInfo::STREAM_TYPE_NULL)
           dataType = m_info.m_type;
+        else
+          dataType = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
       }
 
       m_coreSize = m_fsize;
