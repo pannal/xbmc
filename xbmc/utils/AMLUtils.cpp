@@ -7377,7 +7377,25 @@ bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuf
     if (amhdmitx0_frac_rate_policy.Exists())
       cur_fractional_rate = amhdmitx0_frac_rate_policy.Get<int>().value();
 
-    if ((cur_fractional_rate != fractional_rate) || force_mode_switch)
+    // Same mode, only the 1000/1001 pull-down changes: a kernel with
+    // frac_seamless retunes the HDMI PLL live when the same mode is written
+    // again, so the sink keeps lock. Going through "null" there tears HDMI
+    // down and costs a full re-sync on the sink.
+    CSysfsPath amhdmitx0_frac_seamless{"/sys/class/amhdmitx/amhdmitx0/frac_seamless"};
+    const bool frac_live = !force_mode_switch && cur_mode == mode &&
+                           cur_fractional_rate != fractional_rate &&
+                           amhdmitx0_frac_seamless.Exists() &&
+                           amhdmitx0_frac_seamless.Get<int>().value_or(0) == 1;
+    if (frac_live)
+    {
+      CLog::Log(LOGINFO, "{}: {} frac {} -> {} without a mode drop", __FUNCTION__, mode,
+                cur_fractional_rate, fractional_rate);
+      if (amhdmitx0_frac_rate_policy.Exists())
+        amhdmitx0_frac_rate_policy.Set(fractional_rate);
+      if (display_mode.Exists())
+        display_mode.Set(mode);
+    }
+    else if ((cur_fractional_rate != fractional_rate) || force_mode_switch)
     {
       cur_mode = "null";
       if (display_mode.Exists())
