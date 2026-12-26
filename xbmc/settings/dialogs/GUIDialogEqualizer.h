@@ -32,6 +32,7 @@ public:
   bool OnMessage(CGUIMessage& message) override;
   bool OnBack(int actionID) override;
   void FrameMove() override;
+  void AllocResources(bool forceLoad = false) override;
 
 protected:
   // specialization of CGUIWindow
@@ -68,6 +69,9 @@ private:
 
   /*! \brief Play the changed setup and update what depends on it. */
   void Apply();
+
+  /*! \brief Draw the response of the filters, if the skin has a graph for it. */
+  void DrawResponse();
 
   /*! \brief Add a row that shows \p value and opens something. */
   void AddAction(const std::shared_ptr<CSettingGroup>& group,

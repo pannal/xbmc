@@ -19,6 +19,7 @@
 #include "GUIFadeLabelControl.h"
 #include "GUIFixedListContainer.h"
 #include "GUIFontManager.h"
+#include "GUIGraphControl.h"
 #include "GUIImage.h"
 #include "GUIInfoManager.h"
 #include "GUILabelControl.h"
@@ -77,6 +78,7 @@ static const ControlMapping controls[] = {
     {"gamecontroller", CGUIControl::GUICONTROL_GAMECONTROLLER},
     {"gamecontrollerlist", CGUIControl::GUICONTROL_GAMECONTROLLERLIST},
     {"gamewindow", CGUIControl::GUICONTROL_GAME},
+    {"graph", CGUIControl::GUICONTROL_GRAPH},
     {"group", CGUIControl::GUICONTROL_GROUP},
     {"group", CGUIControl::GUICONTROL_LISTGROUP},
     {"grouplist", CGUIControl::GUICONTROL_GROUPLIST},
@@ -1486,6 +1488,16 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
       control =
           new CGUIRangesControl(parentID, id, posX, posY, width, height, textureBackground,
                                 textureLeft, textureMid, textureRight, textureOverlay, singleInfo);
+      break;
+    }
+    case CGUIControl::GUICONTROL_GRAPH:
+    {
+      CGUIGraphControl::Colors colors;
+      GetInfoColor(pControlNode, "backgroundcolor", colors.background, parentID);
+      GetInfoColor(pControlNode, "gridcolor", colors.grid, parentID);
+      GetInfoColor(pControlNode, "linecolor", colors.line, parentID);
+      GetInfoColor(pControlNode, "areacolor", colors.area, parentID);
+      control = new CGUIGraphControl(parentID, id, posX, posY, width, height, labelInfo, colors);
       break;
     }
     case CGUIControl::GUICONTROL_IMAGE:

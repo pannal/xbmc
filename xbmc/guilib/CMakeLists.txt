@@ -24,6 +24,7 @@ set(SOURCES DDSImage.cpp
             GUIFontCache.cpp
             GUIFontManager.cpp
             GUIFontTTF.cpp
+            GUIGraphControl.cpp
             GUIImage.cpp
             GUIIncludes.cpp
             GUIKeyboardFactory.cpp
@@ -102,6 +103,7 @@ set(HEADERS DDSImage.h
             GUIFontCache.h
             GUIFontManager.h
             GUIFontTTF.h
+            GUIGraphControl.h
             GUIImage.h
             GUIIncludes.h
             GUIKeyboard.h

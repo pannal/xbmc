@@ -10,6 +10,7 @@
 
 #include "GUIUserMessages.h"
 #include "ServiceBroker.h"
+#include "addons/Skin.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "cores/AudioEngine/DSP/AEEqualizer.h"
@@ -19,6 +20,7 @@
 #include "dialogs/GUIDialogKaiToast.h"
 #include "dialogs/GUIDialogNumeric.h"
 #include "guilib/GUIComponent.h"
+#include "guilib/GUIGraphControl.h"
 #include "guilib/GUIMessage.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/LocalizeStrings.h"
@@ -39,6 +41,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 namespace
 {
@@ -60,6 +63,8 @@ constexpr auto SETTING_BAND_GAIN = "band.gain";
 constexpr auto SETTING_BAND_WIDTH = "band.width";
 constexpr auto SETTING_BAND_CHANNELS = "band.channels";
 constexpr auto SETTING_BAND_DELETE = "band.delete";
+
+constexpr int CONTROL_GRAPH = 20;
 
 // In the order of AEEqualizerBand::Type.
 constexpr std::array<int, 10> TYPE_LABELS{38237, 38238, 38239, 38240, 38241,
@@ -191,6 +196,40 @@ AEEqualizerState GetState()
   return state;
 }
 
+/*!
+ * \brief The gains of each channel at \p frequencies. A peak or a dip between two of them would be
+ * cut off if it is narrow, so the nearest one gets its gain.
+ */
+std::vector<CGUIGraphControl::Gains> GetResponse(const AEEqualizerConfig& config,
+                                                 const CAEChannelInfo& layout,
+                                                 std::vector<double> frequencies)
+{
+  const size_t count = frequencies.size();
+  for (const AEEqualizerBand& band : config.bands)
+    frequencies.push_back(band.frequency);
+  std::vector<CGUIGraphControl::Gains> response =
+      CAEEqualizer::GetResponse(config, DISPLAY_RATE, layout, frequencies);
+
+  for (size_t i = count; i < frequencies.size(); ++i)
+  {
+    const auto begin = frequencies.begin();
+    const size_t next = std::lower_bound(begin, begin + count, frequencies[i]) - begin;
+    if (next == 0 || next == count)
+      continue;
+    const size_t previous = next - 1;
+    const bool isNext = frequencies[i] - frequencies[previous] > frequencies[next] - frequencies[i];
+    for (CGUIGraphControl::Gains& gains : response)
+    {
+      // Only if it is one: on the slope of another filter this would make a step.
+      if ((gains[i] > gains[previous]) == (gains[i] > gains[next]))
+        gains[isNext ? next : previous] = gains[i];
+    }
+  }
+  for (CGUIGraphControl::Gains& gains : response)
+    gains.resize(count);
+  return response;
+}
+
 template<typename Setting>
 auto GetValue(const std::shared_ptr<const CSetting>& setting)
 {
@@ -278,6 +317,16 @@ void CGUIDialogEqualizer::FrameMove()
   CGUIDialogSettingsManualBase::FrameMove();
 }
 
+void CGUIDialogEqualizer::AllocResources(bool forceLoad)
+{
+  // A skin can have a window with a graph for this. In any other skin it looks like the other
+  // settings dialogs.
+  constexpr auto OWN_FILE = "DialogEqualizer.xml";
+  SetProperty("xmlfile",
+              g_SkinInfo && g_SkinInfo->HasSkinFile(OWN_FILE) ? OWN_FILE : "DialogSettings.xml");
+  CGUIDialogSettingsManualBase::AllocResources(forceLoad);
+}
+
 void CGUIDialogEqualizer::OnInitWindow()
 {
   m_band = NO_BAND;
@@ -357,12 +406,58 @@ void CGUIDialogEqualizer::Apply()
 {
   EndComparison();
   Play();
+  DrawResponse();
   if (m_band != NO_BAND)
     return;
 
   GetSettingsManager()->SetString(SETTING_REDUCTION, GetReduction());
   if (const auto undo = GetSetting(SETTING_UNDO))
     undo->SetEnabled(m_config != m_original);
+}
+
+void CGUIDialogEqualizer::DrawResponse()
+{
+  auto* graph = dynamic_cast<CGUIGraphControl*>(GetControl(CONTROL_GRAPH));
+  if (!graph)
+    return;
+
+  // Without the gain of the preamps, so that 0 dB is where the filters change nothing. Their
+  // channels still count, because whether a filter for the back pair is used can depend on them.
+  AEEqualizerConfig config;
+  if (m_enabled)
+  {
+    config = m_config;
+    config.preamp = 0.0;
+    for (AEEqualizerConfig::ChannelGain& preamp : config.channelPreamps)
+      preamp.gain = 0.0;
+  }
+
+  // Channels with the same filters share a line. With more than one, each shows its channels.
+  const std::vector<double> frequencies = graph->GetFrequencies();
+  const std::vector<CGUIGraphControl::Gains> gains = GetResponse(config, m_speakers, frequencies);
+  const AEEqualizerChannels names = CAEEqualizer::GetChannelNames(config, m_speakers);
+  std::vector<CGUIGraphControl::Line> lines;
+  for (size_t i = 0; i < gains.size(); ++i)
+  {
+    const auto line = std::find_if(lines.begin(), lines.end(),
+                                   [&](const auto& other) { return other.gains == gains[i]; });
+    if (line == lines.end())
+      lines.push_back({gains[i], names[i]});
+    else
+      line->label += " " + names[i];
+  }
+  if (lines.size() == 1)
+    lines.front().label.clear();
+
+  CGUIGraphControl::Gains area;
+  if (m_band >= 0 && m_band < static_cast<int>(m_config.bands.size()))
+  {
+    AEEqualizerConfig filter;
+    filter.bands.push_back(m_config.bands[m_band]);
+    filter.bands.front().channels.clear();
+    area = GetResponse(filter, m_speakers, frequencies).front();
+  }
+  graph->SetGains(lines, area);
 }
 
 std::string CGUIDialogEqualizer::GetReduction() const
@@ -531,7 +626,7 @@ void CGUIDialogEqualizer::OnSettingAction(const std::shared_ptr<const CSetting>&
     if (m_band < 0 || m_band >= static_cast<int>(m_config.bands.size()))
       return;
     m_config.bands.erase(m_config.bands.begin() + m_band);
-    Apply();
+    Play();
     if (m_config.bands.empty())
       ShowPage(NO_BAND, SETTING_ADD);
     else
@@ -576,6 +671,7 @@ void CGUIDialogEqualizer::SetupView()
   SET_CONTROL_HIDDEN(CONTROL_SETTINGS_OKAY_BUTTON);
   SET_CONTROL_HIDDEN(CONTROL_SETTINGS_CUSTOM_BUTTON);
   SET_CONTROL_LABEL(CONTROL_SETTINGS_CANCEL_BUTTON, 15067);
+  DrawResponse();
 }
 
 void CGUIDialogEqualizer::InitializeSettings()
