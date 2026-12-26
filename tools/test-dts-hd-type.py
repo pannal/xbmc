@@ -129,6 +129,32 @@ int main()
   Check(fresh, CORE, 1024, "start among such frames");
   play(fresh, Frame(XLL));
   Check(fresh, MA, 2092, "first sync word");
+  // A core cut from its extension is not a plain DTS stream, not even for one frame
+  for (const bool known : {false, true})
+  {
+    Stream s;
+    s.parser.SetDTSHDMA(known);
+    play(s, Frame(XLL));
+    s.parser.Reset();
+    s.frames = 0;
+    Bytes cut(silent.begin(), silent.begin() + 1024);
+    cut.insert(cut.end(), silent.begin() + 1500, silent.end()); // what a flush left of the extension
+    s.Feed(cut);
+    for (int n = 0; n < 6 && (!s.frames || s.parser.GetStreamInfo().m_type == MA); ++n)
+      s.Feed(Frame(XLL));
+    Check(s, MA, 2092, "core cut from its extension");
+  }
+  // Plain DTS is still found, from the start and from the middle of a frame
+  Stream dts;
+  const Bytes core(silent.begin(), silent.begin() + 1024);
+  for (const bool partial : {false, true})
+  {
+    dts.parser.Reset();
+    if (partial)
+      dts.Feed(Bytes(core.begin() + 500, core.end()));
+    play(dts, core);
+    Check(dts, CAEStreamInfo::STREAM_TYPE_DTS_512, 1024, "plain DTS");
+  }
   if (!failures)
     std::cout << "PASS: DTS-HD keeps its type across seeks\n";
   return failures ? 1 : 0;
@@ -208,6 +234,7 @@ def main():
         if args.negative_controls:
             for name, change in {
                 'type forgotten at a seek': ('DTS_SYNC_EXT_XLL || m_dtsHDMA)', 'DTS_SYNC_EXT_XLL)'),
+                'cut core taken as DTS': ('else if (!m_hasSync && ext_sync != header)', 'else if (false)'),
                 'type of the file not used': ('m_dtsHDMA = true;', ''),
                 'unknown frame sent as plain DTS': (
                     '          dataType = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;\n      }', '          ;\n      }'),
