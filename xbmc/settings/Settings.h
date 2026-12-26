@@ -461,6 +461,7 @@ public:
   static constexpr auto SETTING_AUDIOOUTPUT_EQUALIZER = "audiooutput.equalizer";
   static constexpr auto SETTING_AUDIOOUTPUT_EQUALIZERSTEREO = "audiooutput.equalizerstereo";
   static constexpr auto SETTING_AUDIOOUTPUT_EQUALIZERSURROUND = "audiooutput.equalizersurround";
+  static constexpr auto SETTING_AUDIOOUTPUT_EQUALIZERADJUST = "audiooutput.equalizeradjust";
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONY = "audiooutput.omniphony";
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYOBJECTS = "audiooutput.omniphonyobjects";
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYROOM = "audiooutput.omniphonyroom";

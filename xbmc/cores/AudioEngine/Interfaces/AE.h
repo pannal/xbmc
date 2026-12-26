@@ -33,6 +33,7 @@ class IAEPacketizer;
 class IAudioCallback;
 class IAEClockCallback;
 class CAEStreamInfo;
+struct AEEqualizerConfig;
 
 namespace ADDON
 {
@@ -73,6 +74,15 @@ struct SampleConfig
   int sample_rate;
   int bits_per_sample;
   int dither_bits;
+};
+
+/*!
+ * \brief What the equalizer works on.
+ */
+struct AEEqualizerState
+{
+  bool surround{false}; //!< the preset for surround speakers is in use, not the one for stereo
+  CAEChannelInfo layout; //!< the channels it gets, empty as long as it got none
 };
 
 /*!
@@ -162,6 +172,21 @@ public:
    * For changes the settings do not announce: another profile, or an edited preset file.
    */
   virtual void LoadEqualizer() {}
+
+  /*!
+   * \brief Use \p config in place of one of the two presets, until \ref LoadEqualizer
+   *
+   * For trying a setup while something plays: it can be called for every step of a control.
+   *
+   * \param surround which preset it replaces, see \ref AEEqualizerState
+   * \param config the setup, or a null pointer for none
+   */
+  virtual void SetEqualizerPreset(bool surround, std::shared_ptr<const AEEqualizerConfig> config) {}
+
+  /*!
+   * \brief Get what the equalizer works on right now
+   */
+  virtual AEEqualizerState GetEqualizerState() { return {}; }
 
   /*!
    * \brief Creates and returns a new IAEStream in the format specified, this function should never fail

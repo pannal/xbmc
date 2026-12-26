@@ -23313,12 +23313,14 @@ msgstr ""
 
 #. Settings > System > Audio: name of the group of equalizer settings
 #: system/settings/settings.xml
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
 msgctxt "#38210"
 msgid "Equalizer"
 msgstr ""
 
 #. Setting
 #: system/settings/settings.xml
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
 msgctxt "#38211"
 msgid "Parametric equalizer"
 msgstr ""
@@ -23337,6 +23339,7 @@ msgstr ""
 
 #. Heading of the dialogs about an equalizer preset
 #: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
 msgctxt "#38214"
 msgid "Equalizer preset"
 msgstr ""
@@ -23379,6 +23382,7 @@ msgstr ""
 
 #. Answer to a file that was chosen as an equalizer preset
 #: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
 msgctxt "#38221"
 msgid "The preset could not be saved."
 msgstr ""
@@ -23395,7 +23399,152 @@ msgctxt "#38223"
 msgid "The preset for more than two speakers. Kodi uses it when the number of channels is higher than 2.0 or Dolby Digital transcoding is on, for stereo sound too, but not when binaural rendering is on. Choose a file in Equalizer APO format, for example filter settings exported as text from Room EQ Wizard (equaliser: Generic). Kodi keeps a copy of it."
 msgstr ""
 
-#empty strings from id 38224 to 38250
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogAudioSettings.cpp
+msgctxt "#38224"
+msgid "Adjust equalizer"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#38225"
+msgid "Open the window with the filters of the preset in use. Every change can be heard at once, so it is best to play something. During video playback the audio settings open the same window."
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38226"
+msgid "Compare with the original sound"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38227"
+msgid "Preamp"
+msgstr ""
+
+#. how far the sound is turned down so that it does not clip, a value in dB
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38228"
+msgid "Clipping protection"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38229"
+msgid "Add filter"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38230"
+msgid "Delete filter"
+msgstr ""
+
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38231"
+msgid "Save as new preset"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38232"
+msgid "Undo changes"
+msgstr ""
+
+#. of a filter of the equalizer, in Hz
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38233"
+msgid "Frequency"
+msgstr ""
+
+#. of a filter of the equalizer, in dB
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38234"
+msgid "Gain"
+msgstr ""
+
+#. of a filter of the equalizer, as its Q or in octaves
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38235"
+msgid "Width"
+msgstr ""
+
+#. of the sound, for example L and R
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38236"
+msgid "Channels"
+msgstr ""
+
+#. type of a filter of the equalizer: it raises or lowers the sound around its frequency
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38237"
+msgid "Peak"
+msgstr ""
+
+#. type of a filter of the equalizer: it raises or lowers everything below its frequency
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38238"
+msgid "Low shelf"
+msgstr ""
+
+#. type of a filter of the equalizer: it raises or lowers everything above its frequency
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38239"
+msgid "High shelf"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38240"
+msgid "Low pass"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38241"
+msgid "High pass"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38242"
+msgid "Band pass"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38243"
+msgid "Notch"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38244"
+msgid "All pass"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38245"
+msgid "The current sound is passed through. The equalizer does not change it."
+msgstr ""
+
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38246"
+msgid "There is already a preset of this name. Replace it?"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38247"
+msgid "Preset for stereo and headphones"
+msgstr ""
+
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38248"
+msgid "Preset for surround speakers"
+msgstr ""
+
+#. type of a filter of the equalizer: a gentle low pass, which falls by 6 dB per octave
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38249"
+msgid "Low pass 6 dB/oct"
+msgstr ""
+
+#. type of a filter of the equalizer: a gentle high pass, which falls by 6 dB per octave
+#: xbmc/settings/dialogs/GUIDialogEqualizer.cpp
+msgctxt "#38250"
+msgid "High pass 6 dB/oct"
+msgstr ""
 
 #. Question before the equalizer presets selected in the list are deleted
 #: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp

@@ -21,6 +21,7 @@
 #include "filesystem/Directory.h"
 #include "filesystem/File.h"
 #include "guilib/GUIComponent.h"
+#include "guilib/GUIKeyboardFactory.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/LocalizeStrings.h"
 #include "settings/Settings.h"
@@ -241,6 +242,54 @@ std::shared_ptr<const AEEqualizerConfig> CAEEqualizerPresets::Load(const std::st
   return std::make_shared<const AEEqualizerConfig>(std::move(result.config));
 }
 
+bool CAEEqualizerPresets::Save(const std::string& settingId,
+                               std::string& path,
+                               bool isUsable,
+                               const AEEqualizerConfig& config)
+{
+  const std::string content = CAEEqualizerFile::Write(config);
+  const std::string previous = path;
+  if (isUsable && IsKept(path))
+  {
+    if (!WritePreset(path, content))
+      path.clear();
+  }
+  else // none yet, or a file that is not ours to change
+    path = Keep(path.empty() ? g_localizeStrings.Get(636) : MakeName(path), content);
+
+  if (path.empty())
+  {
+    CLog::Log(LOGERROR, "CAEEqualizerPresets: {}: the preset could not be saved", settingId);
+    path = previous;
+    return false;
+  }
+  if (GetSettings()->GetString(settingId) == previous)
+    Use(settingId, path);
+  return true;
+}
+
+bool CAEEqualizerPresets::SaveAs(const std::string& settingId, const AEEqualizerConfig& config)
+{
+  std::string name = GetName(settingId);
+  if (!CGUIKeyboardFactory::ShowAndGetInput(name, CVariant{38231}, false))
+    return false;
+  name = CUtil::MakeLegalFileName(StringUtils::Trim(name));
+  if (name.empty())
+    return false;
+
+  const std::string path = FOLDER + name + EXTENSION;
+  if (XFILE::CFile::Exists(path, false) &&
+      !CGUIDialogYesNo::ShowAndGetInput(CVariant{name}, CVariant{38246}))
+    return false;
+  if (!WritePreset(path, CAEEqualizerFile::Write(config)))
+  {
+    CGUIDialogOK::ShowAndGetInput(CVariant{38214}, CVariant{38221});
+    return false;
+  }
+  Use(settingId, path);
+  return true;
+}
+
 bool CAEEqualizerPresets::Choose(const std::string& settingId)
 {
   auto* dialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(
@@ -314,4 +363,9 @@ bool CAEEqualizerPresets::Choose(const std::string& settingId)
   }
   Use(settingId, path);
   return true;
+}
+
+std::string CAEEqualizerPresets::GetName(const std::string& settingId)
+{
+  return MakeName(GetSettings()->GetString(settingId));
 }

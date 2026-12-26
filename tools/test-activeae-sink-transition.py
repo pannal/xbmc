@@ -85,6 +85,8 @@ struct CAESyncInfo {
   double delay, error, rr;
   unsigned errortime;
 };
+struct CAEChannelInfo {};
+struct AEEqualizerState { bool surround = false; CAEChannelInfo layout; };
 struct CActiveAEStream {
   unsigned m_id = 1;
   double m_bufferedTime = 0;

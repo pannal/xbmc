@@ -136,6 +136,7 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_EQUALIZER);
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSTEREO);
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSURROUND);
+  settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_EQUALIZERADJUST);
   settings->GetSettingsManager()->RegisterCallback(this, settingSet);
 
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("aequalitylevels", SettingOptionsAudioQualityLevelsFiller);
@@ -170,6 +171,8 @@ void CActiveAESettings::OnSettingAction(const std::shared_ptr<const CSetting>& s
   else if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSTEREO ||
            setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSURROUND)
     CAEEqualizerPresets::Choose(setting->GetId());
+  else if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_EQUALIZERADJUST)
+    CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_DIALOG_EQUALIZER);
 }
 
 void CActiveAESettings::LoadEqualizer()

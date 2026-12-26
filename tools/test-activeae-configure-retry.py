@@ -158,6 +158,7 @@ struct Stats {
   void Flush(){++resets;}
   template<class T> void AddSamples(int,T&){}
   double GetMaxDelay(){return 0;}
+  template<class L> void SetEqualizerLayout(const L&){}
 };
 struct CActiveAE {
   enum {MODE_RAW,MODE_PCM,MODE_TRANSCODE};int m_mode=MODE_RAW;

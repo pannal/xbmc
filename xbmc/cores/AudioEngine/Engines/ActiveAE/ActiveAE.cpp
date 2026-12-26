@@ -281,6 +281,24 @@ AEAudioFormat CEngineStats::GetCurrentSinkFormat()
   return m_sinkFormat;
 }
 
+void CEngineStats::SetEqualizerSurround(bool surround)
+{
+  std::unique_lock<CCriticalSection> lock(m_lock);
+  m_equalizerState.surround = surround;
+}
+
+void CEngineStats::SetEqualizerLayout(const CAEChannelInfo& layout)
+{
+  std::unique_lock<CCriticalSection> lock(m_lock);
+  m_equalizerState.layout = layout;
+}
+
+AEEqualizerState CEngineStats::GetEqualizerState()
+{
+  std::unique_lock<CCriticalSection> lock(m_lock);
+  return m_equalizerState;
+}
+
 CActiveAE::CActiveAE() :
   CThread("ActiveAE"),
   m_controlPort("OutputControlPort", &m_inMsgEvent, &m_outMsgEvent),
@@ -400,6 +418,18 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           if (presets)
           {
             m_equalizerPresets = *presets->GetPlayload();
+            SelectEqualizer();
+          }
+          return;
+        }
+        case CActiveAEControlProtocol::EQUALIZERPRESET:
+        {
+          auto* preset = dynamic_cast<CPayloadWrap<EqualizerPreset>*>(msg->payloadObj.get());
+          if (preset)
+          {
+            const EqualizerPreset& edited = *preset->GetPlayload();
+            (edited.surround ? m_equalizerPresets.surround : m_equalizerPresets.stereo) =
+                edited.config;
             SelectEqualizer();
           }
           return;
@@ -1512,7 +1542,10 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
   ConfigureLowLatency();
 
   if (m_internalFormat.m_dataFormat != AE_FMT_RAW)
+  {
     m_equalizer.SetFormat(m_internalFormat.m_sampleRate, m_internalFormat.m_channelLayout);
+    m_stats.SetEqualizerLayout(m_internalFormat.m_channelLayout);
+  }
 
   // reset gui sounds
   if (!CompareFormat(oldInternalFormat, m_internalFormat))
@@ -3337,6 +3370,7 @@ void CActiveAE::SelectEqualizer()
   const bool surround =
       !m_settings.binaural && (m_settings.channels > AE_CH_LAYOUT_2_0 || transcode);
   m_equalizer.SetConfig(surround ? m_equalizerPresets.surround : m_equalizerPresets.stereo);
+  m_stats.SetEqualizerSurround(surround);
 }
 
 void CActiveAE::ValidateOutputDevices(bool saveChanges)
@@ -3490,6 +3524,18 @@ void CActiveAE::SetEqualizer(EqualizerPresets presets)
 {
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::EQUALIZER,
                                new CPayloadWrap<EqualizerPresets>(presets));
+}
+
+void CActiveAE::SetEqualizerPreset(bool surround, std::shared_ptr<const AEEqualizerConfig> config)
+{
+  m_controlPort.SendOutMessage(
+      CActiveAEControlProtocol::EQUALIZERPRESET,
+      new CPayloadWrap<EqualizerPreset>(new EqualizerPreset{surround, std::move(config)}));
+}
+
+AEEqualizerState CActiveAE::GetEqualizerState()
+{
+  return m_stats.GetEqualizerState();
 }
 
 bool CActiveAE::SupportsRaw(AEAudioFormat &format)

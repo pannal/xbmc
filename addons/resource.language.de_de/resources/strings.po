@@ -17405,6 +17405,114 @@ msgctxt "#38223"
 msgid "The preset for more than two speakers. Kodi uses it when the number of channels is higher than 2.0 or Dolby Digital transcoding is on, for stereo sound too, but not when binaural rendering is on. Choose a file in Equalizer APO format, for example filter settings exported as text from Room EQ Wizard (equaliser: Generic). Kodi keeps a copy of it."
 msgstr "Die Voreinstellung für mehr als zwei Lautsprecher. Kodi verwendet sie, wenn die Anzahl der Audiokanäle auf mehr als 2.0 steht oder die Dolby-Digital-Umwandlung eingeschaltet ist, auch bei Stereoton, aber nicht bei binauralem Rendering. Eine Datei im Format von Equalizer APO wählen, zum Beispiel die als Text exportierten Filter aus Room EQ Wizard (Equalizer: Generic). Kodi legt eine Kopie davon an."
 
+msgctxt "#38224"
+msgid "Adjust equalizer"
+msgstr "Equalizer anpassen"
+
+msgctxt "#38225"
+msgid "Open the window with the filters of the preset in use. Every change can be heard at once, so it is best to play something. During video playback the audio settings open the same window."
+msgstr "Öffnet das Fenster mit den Filtern der verwendeten Voreinstellung. Jede Änderung ist sofort zu hören, deshalb am besten etwas abspielen. Während der Videowiedergabe ist das Fenster auch über die Audioeinstellungen erreichbar."
+
+msgctxt "#38226"
+msgid "Compare with the original sound"
+msgstr "Mit dem Originalklang vergleichen"
+
+msgctxt "#38227"
+msgid "Preamp"
+msgstr "Vorverstärkung"
+
+msgctxt "#38228"
+msgid "Clipping protection"
+msgstr "Übersteuerungsschutz"
+
+msgctxt "#38229"
+msgid "Add filter"
+msgstr "Filter hinzufügen"
+
+msgctxt "#38230"
+msgid "Delete filter"
+msgstr "Filter löschen"
+
+msgctxt "#38231"
+msgid "Save as new preset"
+msgstr "Als neue Voreinstellung speichern"
+
+msgctxt "#38232"
+msgid "Undo changes"
+msgstr "Änderungen rückgängig machen"
+
+msgctxt "#38233"
+msgid "Frequency"
+msgstr "Frequenz"
+
+msgctxt "#38234"
+msgid "Gain"
+msgstr "Verstärkung"
+
+msgctxt "#38235"
+msgid "Width"
+msgstr "Breite"
+
+msgctxt "#38236"
+msgid "Channels"
+msgstr "Kanäle"
+
+msgctxt "#38237"
+msgid "Peak"
+msgstr "Glocke"
+
+msgctxt "#38238"
+msgid "Low shelf"
+msgstr "Tiefen-Shelf"
+
+msgctxt "#38239"
+msgid "High shelf"
+msgstr "Höhen-Shelf"
+
+msgctxt "#38240"
+msgid "Low pass"
+msgstr "Tiefpass"
+
+msgctxt "#38241"
+msgid "High pass"
+msgstr "Hochpass"
+
+msgctxt "#38242"
+msgid "Band pass"
+msgstr "Bandpass"
+
+msgctxt "#38243"
+msgid "Notch"
+msgstr "Kerbfilter"
+
+msgctxt "#38244"
+msgid "All pass"
+msgstr "Allpass"
+
+msgctxt "#38245"
+msgid "The current sound is passed through. The equalizer does not change it."
+msgstr "Der aktuelle Ton läuft über Passthrough. Der Equalizer verändert ihn nicht."
+
+msgctxt "#38246"
+msgid "There is already a preset of this name. Replace it?"
+msgstr "Es gibt schon eine Voreinstellung mit diesem Namen. Ersetzen?"
+
+msgctxt "#38247"
+msgid "Preset for stereo and headphones"
+msgstr "Voreinstellung für Stereo und Kopfhörer"
+
+msgctxt "#38248"
+msgid "Preset for surround speakers"
+msgstr "Voreinstellung für Surround-Lautsprecher"
+
+msgctxt "#38249"
+msgid "Low pass 6 dB/oct"
+msgstr "Tiefpass 6 dB/Okt."
+
+msgctxt "#38250"
+msgid "High pass 6 dB/oct"
+msgstr "Hochpass 6 dB/Okt."
+
 msgctxt "#38251"
 msgid "Delete the selected presets?"
 msgstr "Die ausgewählten Voreinstellungen löschen?"

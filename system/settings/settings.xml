@@ -4304,6 +4304,13 @@
           </dependencies>
           <control type="button" format="action" />
         </setting>
+        <setting id="audiooutput.equalizeradjust" type="action" label="38224" help="38225">
+          <level>1</level>
+          <dependencies>
+            <dependency type="visible" setting="audiooutput.equalizer" operator="is">true</dependency>
+          </dependencies>
+          <control type="button" format="action" />
+        </setting>
       </group>
     </category>
     <category id="input" label="14125" help="36374">

@@ -52,6 +52,12 @@ struct EqualizerPresets
   std::shared_ptr<const AEEqualizerConfig> surround; //!< for more speakers
 };
 
+struct EqualizerPreset
+{
+  bool surround;
+  std::shared_ptr<const AEEqualizerConfig> config;
+};
+
 struct AudioSettings
 {
   std::string device;
@@ -114,6 +120,7 @@ public:
     APPFOCUSED,
     KEEPCONFIG,
     EQUALIZER,
+    EQUALIZERPRESET,
     TIMEOUT,
   };
   enum InSignal
@@ -223,6 +230,9 @@ public:
   void SetSinkNeedIec(bool needIEC) { m_sinkNeedIecPack = needIEC; }
   bool IsSuspended();
   AEAudioFormat GetCurrentSinkFormat();
+  void SetEqualizerSurround(bool surround);
+  void SetEqualizerLayout(const CAEChannelInfo& layout);
+  AEEqualizerState GetEqualizerState();
 
 private:
   void ResetCounters();
@@ -234,6 +244,7 @@ private:
   AEDelayStatus m_sinkDelay;
   bool m_suspended{false};
   AEAudioFormat m_sinkFormat;
+  AEEqualizerState m_equalizerState;
   bool m_pcmOutput{true};
   bool m_sinkNeedIecPack{false};
   mutable CCriticalSection m_lock;
@@ -272,6 +283,8 @@ public:
    * Playback carries on undisturbed: nothing is configured again.
    */
   void SetEqualizer(EqualizerPresets presets);
+  void SetEqualizerPreset(bool surround, std::shared_ptr<const AEEqualizerConfig> config) override;
+  AEEqualizerState GetEqualizerState() override;
 
   float GetVolume() override;
   void SetVolume(const float volume) override;
