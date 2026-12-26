@@ -528,6 +528,10 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_HDR10_LIMITER = "coreelec.amlogic.hdr10.limiter";
   static constexpr auto SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE = "coreelec.amlogic.hdr10.max.luminance";
   static constexpr auto SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL = "coreelec.amlogic.hdr10.max.cll";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_SEAMLESS_MODE_REFRESH =
+      "coreelec.amlogic.seamless.mode.refresh";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_HDR10_SEAMLESS_SWITCHING =
+      "coreelec.amlogic.hdr10.seamless.switching";
   static constexpr auto SETTING_COREELEC_AMLOGIC_LIMIT_CD = "coreelec.amlogic.limitcd";
   static constexpr auto SETTING_COREELEC_AMLOGIC_FORCE_CS = "coreelec.amlogic.forcecs";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DISABLEGUISCALING = "coreelec.amlogic.disableguiscaling";

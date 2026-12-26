@@ -54,6 +54,7 @@ bool forceModes=false;
 static bool force_modes(){return forceModes;}
 struct Localize {std::string Get(int id){return std::to_string(id);}} g_localizeStrings;
 enum DV_TYPE {DV_TYPE_DISPLAY_LED,DV_TYPE_PLAYER_LED_LLDV,DV_TYPE_PLAYER_LED_HDR,DV_TYPE_PLAYER_LED_HDR2,DV_TYPE_VS10_ONLY};
+enum HDR10_SEAMLESS_MODE {HDR10_SEAMLESS_OFF=0,HDR10_SEAMLESS_ON=1};
 constexpr int DOLBY_VISION_OUTPUT_MODE_BYPASS=5,DOLBY_VISION_OUTPUT_MODE_SDR10=4,DOLBY_VISION_OUTPUT_MODE_HDR10=2,DOLBY_VISION_OUTPUT_MODE_IPT=1;
 CAMLSession decoder;
 std::map<std::string,std::optional<std::string>> files;
@@ -127,6 +128,12 @@ void policy(){
  expect(dv_type_filler,{0,1,2,3,4});expect(dv_processor_filler,{0,2,1,4,3});
  expect(vs10_sdr_filler,{5,4,2,1});expect(vs10_hdr10_filler,{5,4,2,1});expect(vs10_hdr_hlg_filler,{5,4,2,1});expect(vs10_dv_filler,{4,1});assert(reads==before);forceModes=false;
 }
+void seamless(){
+ for(int saved:{0,1,2,-1}){
+  std::vector<IntegerSettingOption> list;int current=saved;hdr10_seamless_filler(nullptr,list,current,nullptr);
+  assert(values(list)==std::vector<int>({0,1}));assert(current==(saved==1?1:0));
+ }
+}
 void pending(){
  files[dvPath]="DV_RGB_444_8BIT";files[hdrPath]="SMPTE ST 2084: 1";
  auto setting=std::make_shared<CSettingInt>();setting->m_optionsFiller=dv_type_filler;
@@ -163,7 +170,7 @@ void partial(const SettingConstPtr&,IntegerSettingOptions& options,int& current,
 int main(){
  auto display=CAMLSession::FenceDisplay();assert(CAMLSession::TryBeginDisplay(display));assert(CAMLSession::EndDisplay(display,CAMLSession::DisplayPhase::READY));
  auto stream=decoder.Fence();assert(decoder.BeginMutation(stream)&&decoder.Complete(stream,true));
- policy();pending();auto setting=std::make_shared<CSettingInt>();setting->m_optionsFiller=partial;
+ policy();seamless();pending();auto setting=std::make_shared<CSettingInt>();setting->m_optionsFiller=partial;
  bool resultPending=false;assert(setting->UpdateDynamicOptions(&resultPending).empty()&&resultPending&&setting->m_value==42&&setting->writes==0);
  assert(setting->DynamicOptionsPending());
  setting->m_optionsFiller=ready;assert(values(setting->UpdateDynamicOptions(&resultPending))==std::vector<int>({7}));
@@ -179,7 +186,7 @@ def source():
     parts=[function(dv,'struct AMLDVOptions')+';',
            function(dv,'static std::string read_dv_option_file(').replace('std::ifstream stream(path);','FixtureFile stream(path);'),
            function(dv,'static AMLDVOptions read_dv_options()')]
-    names=['dv_type_filler','dv_processor_filler','add_vs10_bypass','add_vs10_dv_bypass','add_vs10_sdr','add_vs10_hdr10','add_vs10_dv','vs10_sdr_filler','vs10_hdr10_filler','vs10_hdr_hlg_filler','vs10_dv_filler']
+    names=['dv_type_filler','dv_processor_filler','add_vs10_bypass','add_vs10_dv_bypass','add_vs10_sdr','add_vs10_hdr10','add_vs10_dv','vs10_sdr_filler','vs10_hdr10_filler','vs10_hdr_hlg_filler','vs10_dv_filler','hdr10_seamless_filler']
     parts += [function(dv,'void '+name+'(') for name in names]
     code=PREFIX
     for key,value in [('FILLERS','\n'.join(parts)),('UPDATE',function(setting,'IntegerSettingOptions CSettingInt::UpdateDynamicOptions(')),('SPIN',function(gui,'void CGUIControlSpinExSetting::Update(')),('RETRY',function(dialog,'void CGUIDialogSettingsBase::RetryPendingOptions('))]:
@@ -204,6 +211,7 @@ def main():
           ('lose pending retry','m_dynamicOptionsPending = true;','m_dynamicOptionsPending = false;'),
           ('cache prior sink','const auto dv = read_dv_option_file(','static const auto dv = read_dv_option_file('),
           ('force mode consults native','if (force_modes())','if (false && force_modes())'),
+          ('keep dropped BT.709 value','current = HDR10_SEAMLESS_OFF;','(void)current;'),
           ('failed open becomes unsupported','if (!stream.is_open())','if (false && !stream.is_open())'),
         ]:
             assert old in code,label
