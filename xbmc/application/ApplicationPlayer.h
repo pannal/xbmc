@@ -73,6 +73,12 @@ public:
   // The player plays the video item of the last open. The player can report the
   // video stream later.
   bool IsPlayingOpenedVideo() const;
+  // Main thread only. HasVideo can precede the first fullscreen resolution selection.
+  bool IsStartingFullscreenVideo(bool fullscreen) const
+  {
+    return m_waitingForFullscreen || (fullscreen && m_waitingForRenderer);
+  }
+  void FullscreenRequestHandled() { m_waitingForFullscreen = false; }
   // Every open that reaches OpenFile advances the generation
   uint64_t GetOpenGeneration() const { return m_openGeneration; }
   // The newest intent before the end or stop notification of the player: a
@@ -210,6 +216,9 @@ public:
   bool SeekScene(bool bPlus = true);
   void SeekTime(int64_t iTime = 0);
   void SeekTimeRelative(int64_t iTime = 0);
+  void SeekTimeRelative(int64_t iTime,
+                        std::optional<int64_t> origin,
+                        std::optional<uint64_t> expectedIntent);
   void SetAudioStream(int iStream);
   void SetAVDelay(float fValue = 0.0f);
   void SetDynamicRangeCompression(long drc);
@@ -280,6 +289,8 @@ private:
   uint64_t m_lastAcceptedIntent{0};
   std::vector<uint64_t> m_openIntents;
   bool m_openedVideo{false};
+  bool m_waitingForFullscreen{false};
+  bool m_waitingForRenderer{false};
   uint64_t m_openGeneration{0};
   std::optional<uint64_t> m_cleanupGeneration;
   bool m_cleanupPending{false};

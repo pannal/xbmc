@@ -59,6 +59,7 @@ void CGLTexture::DestroyTextureObject()
     else
       // GL context teardown reclaims the name after the deletion queue is gone.
       m_externalBacking.reset();
+    m_externalBytes = 0;
     m_texture = 0;
   }
 }
@@ -243,6 +244,7 @@ void CGLTexture::LoadToGPU()
     {
       glDeleteTextures(1, &m_texture);
       m_texture = backing->TakeTexture();
+      m_externalBytes = backing->GetAllocationSize();
       m_externalBacking = std::move(backing);
       glBindTexture(GL_TEXTURE_2D, m_texture);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);

@@ -43,6 +43,9 @@ struct CGUIWindow:CCriticalSection {
 struct CFileItem {
  std::string path;std::map<std::string,CVariant>properties;
  CFileItem(const std::string& p,bool):path(p){}void SetPath(const char* p){path=p;}
+ void CaptureDetectorBinding(){}
+ void SetDetectorBinding(std::shared_ptr<const void>){}
+ void ClearProperty(const char* p){properties.erase(p);}
  bool HasProperty(const char* p)const{return properties.count(p);}
  bool IsAudio()const{return path.find(".mp3")!=std::string::npos;}bool IsVideo()const{return path.find(".mkv")!=std::string::npos;}
  bool IsGame()const{return false;}bool IsPicture()const{return false;}bool IsPlayList()const{return false;}bool IsSmartPlayList()const{return false;}

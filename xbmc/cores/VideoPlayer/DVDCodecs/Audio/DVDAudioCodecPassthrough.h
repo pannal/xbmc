@@ -60,9 +60,10 @@ public:
   // Reset LAV sync state (for GENERAL_RESYNC without full codec reset)
   void ResetLavSyncState();
 
-  // Sync internal clock to VideoPlayer's coordinated RESYNC timestamp
-  // This is the AUTHORITATIVE clock value that accounts for both audio and video
-  // Call this from GENERAL_RESYNC handler AFTER ResetLavSyncState()
+  // A timestamped MAT sequence can continue across a coordinated seek resync.
+  bool HasTrueHDMatClock() const;
+
+  // Seed the codec when there is no content timeline to preserve.
   void SyncToResyncPts(double pts);
 
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;

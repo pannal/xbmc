@@ -109,7 +109,7 @@ public:
   void Flush();
   void SetDrain(bool drain);
   bool IsDrained();
-  void SetRR(double rr, double atempoThreshold);
+  void SetRR(double rr, double atempoThreshold, bool keepTempo = false);
   double GetRR();
   void FillBuffer();
   bool DoesNormalize();
@@ -158,7 +158,7 @@ public:
   double GetMaxDelay() override;
 
   void Pause() override;
-  void Resume() override;
+  void Resume(AEStreamResume reason = AEStreamResume::NORMAL) override;
   void Drain(bool wait) override;
   bool IsDraining() override;
   bool IsDrained() override;
@@ -248,6 +248,7 @@ protected:
   IAEClockCallback *m_pClock;
   CSyncError m_syncError;
   double m_lastSyncError;
+  AEStreamResume m_resumeReason{AEStreamResume::NORMAL};
   CAESyncInfo::AESyncState m_syncState;
 };
 }

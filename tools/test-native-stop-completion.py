@@ -4,7 +4,7 @@
 Runs SendMsg/ProcessMessages, the media-stop handler, Application stop/cleanup and
 ApplicationPlayer retirement methods. Replay unchanged PM4K final credits/monitor
 methods using observed native Stop return state; PM4K is a clone of
-https://github.com/pannal/plex-for-kodi beside this tree, named script.plexmod. GUI, renderer and worker completion
+https://github.com/pannal/plex-for-kodi beside this tree or at PM4K_ROOT. GUI, renderer and worker completion
 are controlled boundaries, not a device or media-decoder test.
 """
 import argparse
@@ -18,7 +18,11 @@ import tempfile
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-PM4K = ROOT.parent / 'script.plexmod'
+PM4K = Path(os.environ.get('PM4K_ROOT', ROOT.parent / 'script.plexmod'))
+if 'PM4K_ROOT' not in os.environ and not PM4K.is_dir():
+    PM4K = ROOT.parent / 'plex-for-kodi'
+if not PM4K.is_dir():
+    raise SystemExit('Missing PM4K checkout: set PM4K_ROOT')
 fixture = runpy.run_path(str(ROOT / 'tools/test-autoplay-fullscreen.py'))
 function = fixture['function']
 

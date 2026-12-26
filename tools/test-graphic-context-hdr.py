@@ -24,6 +24,7 @@ EX=importlib.util.module_from_spec(SPEC);SPEC.loader.exec_module(EX)
 HEADER='xbmc/windowing/GraphicContext.h';CPP='xbmc/windowing/GraphicContext.cpp';ENUM='xbmc/cores/VideoPlayer/Interface/StreamInfo.h';STEREO='xbmc/rendering/RenderSystemTypes.h'
 PRELUDE=r'''
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,8 @@ struct OVERSCAN {};
 namespace UTILS {namespace COLOR {using Color=uint32_t;}}
 @ENUM@
 @STEREO@
+#define HAS_LIBAMCODEC 1
+constexpr unsigned D3DPRESENTFLAG_MODE3DFP=1;
 @CLASS@
 @LIFETIME@
 // Access the original protected member via a member pointer. Never instantiate

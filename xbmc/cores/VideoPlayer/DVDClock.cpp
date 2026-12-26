@@ -57,13 +57,25 @@ double CDVDClock::GetAbsoluteClock(bool interpolated /*= true*/)
 
 double CDVDClock::GetClock(bool interpolated /*= true*/)
 {
+  bool paused;
+  int64_t advanceCount;
+  return GetClock(paused, advanceCount, interpolated);
+}
+
+double CDVDClock::GetClock(bool& paused, int64_t& advanceCount, bool interpolated, uint64_t* serial)
+{
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
   int64_t current = m_videoRefClock->GetTime(interpolated);
   m_systemAdjust += m_speedAdjust * (current - m_lastSystemTime);
   m_lastSystemTime = current;
 
-  return SystemToPlaying(current);
+  const auto clock = SystemToPlaying(current);
+  if (serial)
+    *serial = m_diagnosticHistory.Serial();
+  paused = m_pauseClock != 0;
+  advanceCount = m_advanceCount;
+  return clock;
 }
 
 double CDVDClock::GetClock(double& absolute, bool interpolated /*= true*/)
@@ -120,13 +132,16 @@ void CDVDClock::Pause(bool pause)
   }
 }
 
-void CDVDClock::Advance(double time)
+void CDVDClock::Advance(double time, int frames)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
   if (m_pauseClock)
   {
+    const auto previous = m_pauseClock;
     m_pauseClock += time / DVD_TIME_BASE * m_systemFrequency;
+    if (m_pauseClock != previous)
+      m_advanceCount += frames;
   }
 }
 
@@ -320,10 +335,23 @@ double CDVDClock::SystemToPlaying(int64_t system)
   return DVD_TIME_BASE * (double)(current - m_startClock + m_systemAdjust) / m_systemUsed + m_iDisc;
 }
 
+double CDVDClock::GetPlaySpeed()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+
+  return static_cast<double>(m_systemFrequency) / m_systemUsed;
+}
+
 double CDVDClock::GetClockSpeed()
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
   double speed = (double)m_systemFrequency / m_systemUsed;
   return m_videoRefClock->GetSpeed() * speed + m_speedAdjust;
+}
+
+bool CDVDClock::IsPaused()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  return m_pauseClock != 0;
 }

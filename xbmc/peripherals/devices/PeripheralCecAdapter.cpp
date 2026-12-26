@@ -24,6 +24,8 @@
 #include "input/remote/IRRemote.h"
 #include "messaging/ApplicationMessenger.h"
 #include "pictures/GUIWindowSlideShow.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 #include "utils/JobManager.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
@@ -31,7 +33,10 @@
 #include "xbmc/interfaces/legacy/configini.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <fstream>
 #include <mutex>
+#include <string_view>
 
 #include <libcec/cec.h>
 
@@ -55,6 +60,7 @@ using namespace XBMCAddon;
 #define ACTIVATE_SOURCE_COOLDOWN 5
 #define VOLUME_CHANGE_TIMEOUT 250
 #define VOLUME_REFRESH_TIMEOUT 100
+#define VOLUME_RECOVERY_INTERVAL 1000
 
 #define LOCALISED_ID_TV 36037
 #define LOCALISED_ID_AVR 36038
@@ -77,6 +83,24 @@ using namespace XBMCAddon;
 
 namespace
 {
+// CoreELEC matches the restart job across ExecStop and ExecStartPre.
+// Each half applies only to its own systemd service invocation.
+bool IsCecServiceRestart(std::string_view phase)
+{
+  const char* invocation = std::getenv("INVOCATION_ID");
+  if (!invocation || !*invocation)
+    return false;
+
+  std::ifstream marker("/run/kodi-cec-restart");
+  std::string action, owner;
+  if (!(marker >> action >> owner) || action != phase || owner != invocation)
+    return false;
+
+  // Reopening a native adapter later is independent of service startup.
+  static std::atomic<bool> started{false};
+  return phase != "start" || !started.exchange(true);
+}
+
 void DrainCecCallbacks(ICECAdapter* adapter)
 {
   if (!adapter)
@@ -185,8 +209,11 @@ void CPeripheralCecAdapter::ResetMembers(void)
   m_bPowerOffScreensaverPaused = false;
   m_bShutdownOnStandby = false;
 
-  m_currentButton.iButton = 0;
-  m_currentButton.iDuration = 0;
+  m_currentButton = {};
+  m_heldButton = 0;
+  m_heldRepeating = false;
+  m_heldInterval = 0;
+  m_holdReleasePending = false;
   m_standbySent.SetValid(false);
   m_ScreensaverStandbySent.SetValid(false);
   m_tvStandbyReceived.SetValid(false);
@@ -546,9 +573,9 @@ bool CPeripheralCecAdapter::HasAudioControl(void)
 
 bool CPeripheralCecAdapter::HasAudioControlLocked(void) const
 {
+  // Send failures do not close admission; see OnVolumeSendFailure.
   return m_volumeEnabled && !m_volumeConnectionLost && !m_bStop &&
-         !m_retired.load(std::memory_order_acquire) && m_volumeTarget != CECDEVICE_UNKNOWN &&
-         m_volumeReleaseFailures < 3;
+         !m_retired.load(std::memory_order_acquire) && m_volumeTarget != CECDEVICE_UNKNOWN;
 }
 
 void CPeripheralCecAdapter::InvalidateVolumeControl(void)
@@ -560,6 +587,7 @@ void CPeripheralCecAdapter::InvalidateVolumeControl(void)
   m_volumeChangeQueue = {};
   m_bIsMuted = false;
   m_audioNormalizationPending = false;
+  m_volumeTargetUnresponsive = false;
 }
 
 void CPeripheralCecAdapter::ResetVolumeControl(void)
@@ -577,6 +605,7 @@ void CPeripheralCecAdapter::ResetVolumeControl(void)
   m_lastChange = VOLUME_CHANGE_NONE;
   m_lastKeypress = {};
   m_lastVolumeInput = {};
+  m_volumeTargetSeen = false;
 }
 
 void CPeripheralCecAdapter::SetTvVolumeControl(bool enabled)
@@ -625,16 +654,51 @@ bool CPeripheralCecAdapter::ReleaseVolumeKey(std::unique_lock<CCriticalSection>&
     m_pressedVolumeTarget = CECDEVICE_UNKNOWN;
     m_lastChange = VOLUME_CHANGE_NONE;
     m_lastKeypress = {};
-    m_volumeReleaseFailures = 0;
+    OnVolumeSendSuccess(target);
   }
   else
   {
-    // Preserve the recipient for a later release attempt, but admit no new keys.
-    InvalidateVolumeControl();
+    // Preserve the recipient for a later release attempt. The next key, or a
+    // frame from the target, retries the release before any new press.
     ++m_volumeReleaseFailures;
     m_lastKeypress = std::chrono::steady_clock::now();
+    OnVolumeSendFailure(target);
   }
   return released;
+}
+
+void CPeripheralCecAdapter::OnVolumeSendFailure(cec_logical_address target)
+{
+  // Caller holds m_volumeSection. A detected target that stops acknowledging
+  // (for example a soundbar that drops off the bus for a moment) keeps the
+  // route. Kodi's local output was set to maximum when routing started, so a
+  // local fallback would change Kodi's output level, and the next
+  // normalization would undo that change. Drop queued keys instead of replaying
+  // them later, and claim no mute state for a device that may have restarted.
+  m_volumeChangeQueue = {};
+  m_bIsMuted = false;
+  if (m_volumeTargetUnresponsive)
+    return;
+  m_volumeTargetUnresponsive = true;
+  CLog::Log(LOGWARNING,
+            "CEC volume: target {} did not acknowledge; keeping CEC routing, Kodi volume unchanged",
+            static_cast<int>(target));
+  if (m_bStop || !m_volumeEnabled)
+    return;
+  // The toast queue only takes its own leaf lock.
+  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, g_localizeStrings.Get(36000),
+                                        g_localizeStrings.Get(36064));
+}
+
+void CPeripheralCecAdapter::OnVolumeSendSuccess(cec_logical_address target)
+{
+  // Caller holds m_volumeSection.
+  m_volumeReleaseFailures = 0;
+  if (!m_volumeTargetUnresponsive)
+    return;
+  m_volumeTargetUnresponsive = false;
+  CLog::Log(LOGINFO, "CEC volume: target {} acknowledged again; CEC routing restored",
+            static_cast<int>(target));
 }
 
 void CPeripheralCecAdapter::OnVolumeControlConnected(cec_logical_address target,
@@ -667,7 +731,7 @@ void CPeripheralCecAdapter::OnVolumeControlConnected(cec_logical_address target,
     {
       m_volumeTarget = target;
       m_audioNormalizationPending = false;
-      CLog::Log(LOGDEBUG, "CEC volume: target {} routing enabled after local normalization",
+      CLog::Log(LOGINFO, "CEC volume: target {} routing enabled after local normalization",
                 static_cast<int>(target));
     }
   }
@@ -709,11 +773,13 @@ void CPeripheralCecAdapter::ProcessVolumeChange(bool stopping)
        m_pressedVolumeGeneration != m_volumeGeneration || !ready ||
        sinceInput.count() > VOLUME_CHANGE_TIMEOUT))
   {
-    // Bound failed releases to three attempts at the refresh interval. Shutdown
-    // makes one final attempt; a failed bus cannot guarantee a physical key-up.
+    // Bound failed releases to three attempts at the refresh interval. After
+    // that, only a new key or a frame from the target retries. Shutdown makes
+    // one final attempt; a failed bus cannot guarantee a physical key-up.
     if (!stopping && m_volumeReleaseFailures >= 3)
       return;
-    if (!stopping && sincePress.count() < VOLUME_REFRESH_TIMEOUT && !ready)
+    if (!stopping && (!ready || m_volumeReleaseFailures > 0) &&
+        sincePress.count() < VOLUME_REFRESH_TIMEOUT)
       return;
     if (!ReleaseVolumeKey(lock))
       return;
@@ -730,7 +796,8 @@ void CPeripheralCecAdapter::ProcessVolumeChange(bool stopping)
 
   if (m_pressedVolumeTarget != CECDEVICE_UNKNOWN)
   {
-    if (change == m_lastChange)
+    // After a failed release, release the saved recipient before any new press.
+    if (change == m_lastChange && m_volumeReleaseFailures == 0)
     {
       // Mute is a toggle; a held key must not repeatedly toggle it.
       if (change == VOLUME_CHANGE_MUTE || sincePress.count() < VOLUME_REFRESH_TIMEOUT)
@@ -761,14 +828,16 @@ void CPeripheralCecAdapter::ProcessVolumeChange(bool stopping)
   lock.lock();
   CLog::Log(sent ? LOGDEBUG : LOGERROR, "CEC volume: key {:02x} target {} {}",
             static_cast<int>(key), static_cast<int>(m_pressedVolumeTarget),
-            sent ? "accepted by libCEC" : "failed; reverting to local volume");
+            sent ? "accepted by libCEC" : "failed");
   if (!sent)
   {
-    InvalidateVolumeControl();
+    OnVolumeSendFailure(target);
     if (!m_volumeConnectionLost)
       ReleaseVolumeKey(lock);
+    return;
   }
-  else if (change == VOLUME_CHANGE_MUTE && !m_tvVolumeControl && generation == m_volumeGeneration)
+  OnVolumeSendSuccess(target);
+  if (change == VOLUME_CHANGE_MUTE && !m_tvVolumeControl && generation == m_volumeGeneration)
     m_bIsMuted = !m_bIsMuted; // Legacy AVR estimate; never presented as TV status.
 }
 
@@ -933,6 +1002,12 @@ void CPeripheralCecAdapter::CecCommand(void* cbParam, const cec_command* command
   if (!adapter)
     return;
 
+  // A frame from the volume target shows that the target is on the bus again.
+  // Callbacks never take Kodi locks; the query thread consumes this observation.
+  if (command->initiator ==
+      (adapter->m_tvVolumeControl ? CECDEVICE_TV : CECDEVICE_AUDIOSYSTEM))
+    adapter->m_volumeTargetSeen = true;
+
   if (adapter->m_bIsReady)
   {
     switch (command->opcode)
@@ -1082,6 +1157,12 @@ void CPeripheralCecAdapter::GetNextKey(void)
   m_bHasButton = false;
   if (m_bIsReady)
   {
+    // A held key's release in the queue is no key: pass it on as a stop signal, in order.
+    while (!m_buttonQueue.empty() && m_buttonQueue.front().bHoldRelease)
+    {
+      m_holdReleasePending = true;
+      m_buttonQueue.erase(m_buttonQueue.begin());
+    }
     std::vector<CecButtonPress>::iterator it = m_buttonQueue.begin();
     if (it != m_buttonQueue.end())
     {
@@ -1092,22 +1173,32 @@ void CPeripheralCecAdapter::GetNextKey(void)
   }
 }
 
-void CPeripheralCecAdapter::PushCecKeypress(const CecButtonPress& key)
+void CPeripheralCecAdapter::PushCecKeypress(const CecButtonPress& received)
 {
-  CLog::Log(LOGDEBUG, "{} - received key {:2x} duration {}", __FUNCTION__, key.iButton,
-            key.iDuration);
+  CLog::Log(LOGDEBUG, "{} - received key {:2x} duration {}", __FUNCTION__, received.iButton,
+            received.iDuration);
+
+  // Read before taking m_critSection: no settings lock is taken under it.
+  bool smoothHold = false;
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  if (settingsComponent && settingsComponent->GetSettings())
+    smoothHold =
+        settingsComponent->GetSettings()->GetBool(CSettings::SETTING_LOOKANDFEEL_SMOOTHHOLDSCROLL);
 
   std::unique_lock<CCriticalSection> lock(m_critSection);
+  CecButtonPress key = received;
   // Recheck after mapping under the same lock used to clear received keys on a
   // policy change. A callback may have passed the raw-key guard before opt-in.
   if (m_tvVolumeControl &&
       (key.iButton == XINPUT_IR_REMOTE_VOLUME_PLUS ||
        key.iButton == XINPUT_IR_REMOTE_VOLUME_MINUS || key.iButton == XINPUT_IR_REMOTE_MUTE))
     return;
+  if (TrackHeldKey(key, smoothHold))
+    return;
   // avoid the queue getting too long
   if (m_configuration.iButtonRepeatRateMs && m_buttonQueue.size() > 5)
     return;
-  if (m_configuration.iButtonRepeatRateMs == 0 && key.iDuration > 0)
+  if (m_configuration.iButtonRepeatRateMs == 0 && key.iDuration > 0 && !key.bHoldRepeat)
   {
     if (m_currentButton.iButton == key.iButton && m_currentButton.iDuration == 0)
     {
@@ -1138,6 +1229,78 @@ void CPeripheralCecAdapter::PushCecKeypress(const CecButtonPress& key)
 
   m_lastCecKeypressTime = std::chrono::steady_clock::now();
   m_buttonQueue.push_back(key);
+}
+
+bool CPeripheralCecAdapter::TrackHeldKey(CecButtonPress& key, bool smoothHold)
+{
+  // With no repeat rate set, libCEC passes every "pressed" repeat of a held key on as a new
+  // press; only the release carries a duration. A direction key pressed again before its
+  // release is held: its repeats get the time held, so lists take the hold path, and its
+  // release becomes a stop signal instead of a key. A press followed by its release (a tap)
+  // stays a press.
+  const bool direction = key.iButton == XINPUT_IR_REMOTE_UP ||
+                         key.iButton == XINPUT_IR_REMOTE_DOWN ||
+                         key.iButton == XINPUT_IR_REMOTE_LEFT ||
+                         key.iButton == XINPUT_IR_REMOTE_RIGHT;
+  if (!smoothHold || m_configuration.iButtonRepeatRateMs != 0 || !direction)
+  {
+    m_heldButton = 0;
+    m_heldRepeating = false;
+    m_heldInterval = 0;
+    return false;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (key.iDuration == 0)
+  {
+    // libCEC forgets a key without a repeat or release for this long
+    const std::chrono::milliseconds releaseDelay(m_configuration.iButtonReleaseDelayMs
+                                                     ? m_configuration.iButtonReleaseDelayMs
+                                                     : CEC_BUTTON_TIMEOUT);
+    // Many TVs send no release after a hold, so a new press of the same key can come within
+    // that time: once the repeats show their pace, a press more than twice as long after the
+    // last one is a new press. The first repeat comes after the remote's repeat delay, so only
+    // the time between repeats counts.
+    const auto gap = static_cast<unsigned int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - m_heldLastPress).count());
+    const bool fresh = m_heldInterval > 0 && gap > 2 * m_heldInterval;
+    if (m_heldButton == key.iButton && now - m_heldLastPress <= releaseDelay && !fresh)
+    {
+      if (m_heldRepeating)
+        m_heldInterval = m_heldInterval ? (3 * m_heldInterval + gap) / 4 : gap;
+      const auto held = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_heldStart);
+      key.iDuration = std::max<unsigned int>(1, static_cast<unsigned int>(held.count()));
+      key.bHoldRepeat = true;
+      m_heldRepeating = true;
+    }
+    else
+    {
+      m_heldButton = key.iButton;
+      m_heldStart = now;
+      m_heldRepeating = false;
+      m_heldInterval = 0;
+    }
+    m_heldLastPress = now;
+    return false;
+  }
+
+  if (key.iButton != m_heldButton)
+    return false;
+  const bool repeating = m_heldRepeating;
+  m_heldButton = 0;
+  m_heldRepeating = false;
+  m_heldInterval = 0;
+  if (!repeating)
+  {
+    // While the GUI is busy, the release of a tap replaces its press in the queue. Its duration
+    // (libCEC's, from the first press of the key: the start of the hold before, when that had no
+    // release) must not send the tap down the hold path.
+    key.iDuration = 1;
+    return false;
+  }
+  key.bHoldRelease = true;
+  m_buttonQueue.push_back(key);
+  return true;
 }
 
 void CPeripheralCecAdapter::PushCecKeypress(const cec_keypress& key)
@@ -1438,6 +1601,14 @@ unsigned int CPeripheralCecAdapter::GetHoldTime(void)
     GetNextKey();
 
   return m_bHasButton ? m_currentButton.iDuration : 0;
+}
+
+bool CPeripheralCecAdapter::TakeHoldRelease(void)
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  const bool release = m_holdReleasePending;
+  m_holdReleasePending = false;
+  return release;
 }
 
 void CPeripheralCecAdapter::ResetButton(void)
@@ -1977,6 +2148,39 @@ void CPeripheralCecAdapterUpdateThread::RefreshAudioControl(void)
   m_audioControlRefreshPending = true;
 }
 
+void CPeripheralCecAdapterUpdateThread::RecoverAudioControl(void)
+{
+  // Keep a frame seen within the interval for a later pass. This bounds the
+  // bus work if the target transmits while it still fails to acknowledge.
+  const auto now = std::chrono::steady_clock::now();
+  if (now - m_lastAudioRecovery < std::chrono::milliseconds(VOLUME_RECOVERY_INTERVAL) ||
+      !m_adapter->m_volumeTargetSeen.exchange(false))
+    return;
+  m_lastAudioRecovery = now;
+  bool discover = false;
+  {
+    std::unique_lock<CCriticalSection> lock(m_adapter->m_volumeSection);
+    if (!m_adapter->m_volumeEnabled || m_adapter->m_volumeConnectionLost || m_adapter->m_bStop ||
+        m_adapter->m_retired.load(std::memory_order_acquire))
+      return;
+    if (m_adapter->m_volumeTarget == CECDEVICE_UNKNOWN)
+    {
+      // No route: discovery found no target, or the target was removed. A
+      // pending normalization already owns the route.
+      discover = !m_adapter->m_audioNormalizationPending;
+    }
+    else if (m_adapter->m_volumeReleaseFailures > 0)
+    {
+      // The worker retries the saved release at once; that send proves the route.
+      CLog::Log(LOGINFO, "CEC volume: target {} sent a frame; retrying the key release",
+                static_cast<int>(m_adapter->m_volumeTarget));
+      m_adapter->m_volumeReleaseFailures = 0;
+    }
+  }
+  if (discover)
+    UpdateAudioSystemStatus();
+}
+
 bool CPeripheralCecAdapterUpdateThread::UpdateConfiguration(libcec_configuration* configuration)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
@@ -2084,7 +2288,7 @@ std::string CPeripheralCecAdapterUpdateThread::UpdateAudioSystemStatus(void)
     return tv ? "" : name;
   }
   m_adapter->m_volumeTarget = selectedTarget;
-  CLog::Log(LOGDEBUG, "CEC volume: {} target {} ({}); {}", tv ? "TV speakers" : "audio system",
+  CLog::Log(LOGINFO, "CEC volume: {} target {} ({}); {}", tv ? "TV speakers" : "audio system",
             static_cast<int>(target), name,
             present ? "external control available" : "unavailable; using local volume");
   return present && !tv ? name : "";
@@ -2110,28 +2314,34 @@ bool CPeripheralCecAdapterUpdateThread::SetInitialConfiguration(void)
     bIsColdBoot = true;
   }
 
-  bool bIsActiveSource = false;
-
-  // On cold boot, respect the GUI setting.
-  // On soft restart, respect our previous state (bStealFocus) regardless of the setting.
-  // This prevents libcec's internal blast and gives us control over active source behavior
-  if ((bIsColdBoot && m_adapter->GetSettingBool("activate_source")) || (!bIsColdBoot && bStealFocus))
+  const bool serviceRestart = IsCecServiceRestart("start");
+  bool activate = bIsColdBoot ? m_adapter->GetSettingBool("activate_source") : bStealFocus;
+  if (serviceRestart)
   {
-    m_adapter->m_cecAdapter->SetActiveSource();
-    bIsActiveSource = true;
+    // SetActiveSource can itself wake the TV and request system audio.
+    // Reclaim a previously active route only when its receivers are on.
+    activate = !bIsColdBoot && bStealFocus &&
+               m_adapter->m_cecAdapter->GetDevicePowerStatus(CECDEVICE_TV) == CEC_POWER_STATUS_ON &&
+               (!m_configuration.bAutoWakeAVR ||
+                m_adapter->m_cecAdapter->GetDevicePowerStatus(CECDEVICE_AUDIOSYSTEM) ==
+                    CEC_POWER_STATUS_ON);
   }
 
-  // devices to wake are set
-  cec_logical_addresses tvOnly;
-  tvOnly.Clear();
-  tvOnly.Set(CECDEVICE_TV);
-  if (!m_configuration.wakeDevices.IsEmpty() &&
-      (m_configuration.wakeDevices != tvOnly || !bIsActiveSource))
-    m_adapter->m_cecAdapter->PowerOnDevices(CECDEVICE_BROADCAST);
+  if (activate)
+    m_adapter->m_cecAdapter->SetActiveSource();
 
-  // wait until devices are powered up
-  if (!WaitReady())
-    return false;
+  if (!serviceRestart)
+  {
+    cec_logical_addresses tvOnly;
+    tvOnly.Clear();
+    tvOnly.Set(CECDEVICE_TV);
+    if (!m_configuration.wakeDevices.IsEmpty() &&
+        (m_configuration.wakeDevices != tvOnly || !activate))
+      m_adapter->m_cecAdapter->PowerOnDevices(CECDEVICE_BROADCAST);
+
+    if (!WaitReady())
+      return false;
+  }
 
   UpdateMenuLanguage();
 
@@ -2169,6 +2379,7 @@ void CPeripheralCecAdapterUpdateThread::Process(void)
   {
     if (m_audioControlRefreshPending.exchange(false))
       UpdateAudioSystemStatus();
+    RecoverAudioControl();
 
     // update received
     if (bUpdate || m_event.Wait(500ms))
@@ -2365,7 +2576,8 @@ void CPeripheralCecAdapter::UnregisterDevice(void)
 {
   {
     std::unique_lock<CCriticalSection> lock(m_critSection);
-    if (m_iExitCode == EXITCODE_RESTARTAPP || m_iExitCode == EXITCODE_REBOOT || m_bDeviceRemoved)
+    if (m_iExitCode == EXITCODE_RESTARTAPP || m_iExitCode == EXITCODE_REBOOT || m_bDeviceRemoved ||
+        (m_iExitCode == EXITCODE_QUIT && IsCecServiceRestart("stop")))
       return;
   }
 

@@ -142,7 +142,7 @@ struct CGUIWindowManager {
  int GetActiveWindowOrDialog(){++activeReads;return active;}
  CGUIWindow* AddWindow(int n){auto w=std::make_unique<CGUIWindow>(n);auto* raw=w.get();windows[n]=std::move(w);return raw;}
  void Add(CGUIWindow*){} // Mirror the real member name so unqualified timing Add cannot compile.
- void OnApplicationMessage(ThreadMessage*);bool Render();void ForwardDirty();
+ void OnApplicationMessage(ThreadMessage*);bool m_playerDebugRendered=false;bool Render(bool* = nullptr);void ForwardDirty();
  void RenderPass(){++passes;}void PublishRenderBounds(){++published;}
  void Send(int action,int target=WINDOW_INVALID){ThreadMessage m{TMSG_GUI_ACTION,target,new CAction(action)};OnApplicationMessage(&m);}
 };
@@ -301,7 +301,8 @@ def source(files, historical=False):
     start = process.index('  const bool observeDirty') if '  const bool observeDirty' in process else process.index('  for (auto& itr : m_dirtyregions)')
     tail = process[start:process.rindex('  PublishRenderBounds();')+len('  PublishRenderBounds();')]
     forward = 'void CGUIWindowManager::ForwardDirty() {\n' + tail + '\n}'
-    return PRE + '\n' + block(files[GROUP], 'CGUIControl *CGUIControlGroup::GetFocusedControl() const') + '\n' + dispatch + '\n' + forward + '\n' + block(wm, 'bool CGUIWindowManager::Render()') + '\n' + block(files[GLES], 'void CRenderSystemGLES::PresentRender(') + '\n' + TESTS
+    pre = PRE if 'Render(bool* playerDebugRendered)' in wm else PRE.replace('Render(bool* = nullptr)', 'Render()')
+    return pre + '\n' + block(files[GROUP], 'CGUIControl *CGUIControlGroup::GetFocusedControl() const') + '\n' + dispatch + '\n' + forward + '\n' + block(wm, 'bool CGUIWindowManager::Render(') + '\n' + block(files[GLES], 'void CRenderSystemGLES::PresentRender(') + '\n' + TESTS
 
 
 def replace_once(text, old, new):

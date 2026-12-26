@@ -44,6 +44,15 @@ public:
       "lookandfeel.delaybackgroundimages";
   static constexpr auto SETTING_LOOKANDFEEL_DELAYSELECTIONIMAGES =
       "lookandfeel.delayselectionimages";
+  static constexpr auto SETTING_LOOKANDFEEL_SMOOTHHOLDSCROLL = "lookandfeel.smoothholdscroll";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLSTYLE = "lookandfeel.holdscrollstyle";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLMODE = "lookandfeel.holdscrollmode";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLSPEED = "lookandfeel.holdscrollspeed";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLLONGLISTS =
+      "lookandfeel.holdscrolllonglists";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLRAMPTIME = "lookandfeel.holdscrollramptime";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLSTARTSPEED =
+      "lookandfeel.holdscrollstartspeed";
   static constexpr auto SETTING_LOCALE_LANGUAGE = "locale.language";
   static constexpr auto SETTING_LOCALE_COUNTRY = "locale.country";
   static constexpr auto SETTING_LOCALE_CHARSET = "locale.charset";
@@ -107,6 +116,7 @@ public:
       "videolibrary.showvideoversionsasfolder";
   static constexpr auto SETTING_LOCALE_AUDIOLANGUAGE = "locale.audiolanguage";
   static constexpr auto SETTING_VIDEOPLAYER_PREFERDEFAULTFLAG = "videoplayer.preferdefaultflag";
+  static constexpr auto SETTING_VIDEOPLAYER_PREFERFORCEDSUBTITLES = "videoplayer.preferforcedsubtitles";
   static constexpr auto SETTING_VIDEOPLAYER_AUTOPLAYNEXTITEM = "videoplayer.autoplaynextitem";
   static constexpr auto SETTING_VIDEOPLAYER_SEEKSTEPS = "videoplayer.seeksteps";
   static constexpr auto SETTING_VIDEOPLAYER_SEEKDELAY = "videoplayer.seekdelay";
@@ -458,6 +468,7 @@ public:
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYHRTFMODE = "audiooutput.omniphonyhrtfmode";
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYHRTF = "audiooutput.omniphonyhrtf";
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYBRIR = "audiooutput.omniphonybrir";
+  static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYROOMLEVEL = "audiooutput.omniphonyroomlevel";
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYCASCADE = "audiooutput.omniphonycascade";
   static constexpr auto SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE = "audiooutput.passthroughdevice";
   static constexpr auto SETTING_AUDIOOUTPUT_AC3PASSTHROUGH = "audiooutput.ac3passthrough";
@@ -466,6 +477,7 @@ public:
   static constexpr auto SETTING_AUDIOOUTPUT_DTSPASSTHROUGH = "audiooutput.dtspassthrough";
   static constexpr auto SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH = "audiooutput.truehdpassthrough";
   static constexpr auto SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH = "audiooutput.dtshdpassthrough";
+  static constexpr auto SETTING_AUDIOOUTPUT_DTSXPAUSE = "audiooutput.dtsxpause";
   static constexpr auto SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK = "audiooutput.dtshdcorefallback";
   static constexpr auto SETTING_AUDIOOUTPUT_VOLUMESTEPS = "audiooutput.volumesteps";
   static constexpr auto SETTING_AUDIOOUTPUT_LOWLATENCY = "audiooutput.lowlatency";
@@ -532,6 +544,7 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_MODE_ON_LUMINANCE = "coreelec.amlogic.dolbyvision.mode.on.luminance";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_OSD_BRIGHTNESS = "coreelec.amlogic.dolbyvision.osd.brightness";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE = "coreelec.amlogic.dolbyvision.graphics.stable";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_SOURCE_FORMAT = "coreelec.amlogic.dolbyvision.source.format";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR = "coreelec.amlogic.dolbyvision.video.processor";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR_TM = "coreelec.amlogic.dolbyvision.video.processor.tm";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_TYPE = "coreelec.amlogic.dolbyvision.type";
@@ -575,6 +588,7 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_RESTRICT_SUBS_ACTIVE_AREA = "coreelec.amlogic.dolbyvision.restrict.subs.active.area";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_RESTRICT_SUBS_USER_POS = "coreelec.amlogic.dolbyvision.restrict.subs.user.pos";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA = "coreelec.amlogic.dolbyvision.detect.active.area";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5 = "coreelec.amlogic.dolbyvision.l5.clamp";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DETECT_THROTTLE = "coreelec.amlogic.dolbyvision.detect.throttle";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_L5_AUTO_LETTERBOX = "coreelec.amlogic.dolbyvision.l5.auto.letterbox";
   static constexpr auto SETTING_COREELEC_RESET_PTS_ON_SEEK = "coreelec.resetptsonseek";

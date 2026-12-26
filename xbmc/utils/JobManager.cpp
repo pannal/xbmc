@@ -269,7 +269,8 @@ unsigned int CJobManager::AddJob(CJob *job, IJobCallback *callback, CJob::PRIORI
   CWorkItem work(job, m_jobCounter, priority, callback);
   m_jobQueue[priority].push_back(work);
 
-  StartWorkers(priority);
+  if (priority != CJob::PRIORITY_LOW_PAUSABLE || !m_pauseJobs)
+    StartWorkers(priority);
   return work.m_id;
 }
 
@@ -346,7 +347,13 @@ void CJobManager::PauseJobs()
 void CJobManager::UnPauseJobs()
 {
   std::unique_lock<CCriticalSection> lock(m_section);
+  if (!m_pauseJobs)
+    return;
+
   m_pauseJobs = false;
+  // All workers may have timed out while a video was playing.
+  if (m_running && !m_jobQueue[CJob::PRIORITY_LOW_PAUSABLE].empty())
+    StartWorkers(CJob::PRIORITY_LOW_PAUSABLE);
 }
 
 bool CJobManager::IsProcessing(const CJob::PRIORITY &priority) const

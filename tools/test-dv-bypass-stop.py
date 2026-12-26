@@ -40,7 +40,8 @@ struct CLog { template<class... T> static void Log(T&&...) {} };
 struct CStreamDetails { template<class T> static const char* DynamicRangeToString(T) { return ""; } };
 enum class StreamHdrType { HDR_TYPE_NONE, HDR_TYPE_HDR10, HDR_TYPE_HDR10PLUS, HDR_TYPE_HLG, HDR_TYPE_DOLBYVISION };
 enum DV_MODE { DV_MODE_OFF, DV_MODE_ON, DV_MODE_ON_DEMAND };
-enum DV_TYPE { DV_TYPE_DISPLAY_LED, DV_TYPE_VS10_ONLY, DV_TYPE_PLAYER_LED_HDR2, DV_TYPE_PLAYER_LED_LLDV };
+enum DV_TYPE { DV_TYPE_DISPLAY_LED, DV_TYPE_VS10_ONLY, DV_TYPE_PLAYER_LED_HDR2, DV_TYPE_PLAYER_LED_LLDV,
+ DV_TYPE_PLAYER_LED_HDR };
 constexpr unsigned DOLBY_VISION_OUTPUT_MODE_IPT=0, DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL=1,
  DOLBY_VISION_OUTPUT_MODE_HDR10=2, DOLBY_VISION_OUTPUT_MODE_SDR10=3,
  DOLBY_VISION_OUTPUT_MODE_SDR8=4, DOLBY_VISION_OUTPUT_MODE_BYPASS=5;
@@ -75,6 +76,9 @@ bool dolby_vision_wait_on=false, dolby_vision_on_in_uboot=false;
 int dolby_vision_status=BYPASS_PROCESS, vsync_count=0, sdr_delay=0;
 signal_format_enum dolby_vision_src_format=FORMAT_HDR10, last_dst_format=FORMAT_SDR;
 bool videoPresent=true, vsyncRuns=true;
+enum class Race { None, Clear, PublishOldMode, AlreadyRetired, RetireDuringRead };
+Race race=Race::None;
+bool haveStatus=true, failStatus=false;
 int disabledWithLiveCore=0, exits=0, packetRequests=0;
 struct {unsigned video_width=3840,video_height=2160;} dovi_setting;
 unsigned dolby_vision_mask=7;bool dovi_setting_video_flag=true;
@@ -91,6 +95,7 @@ void enable_dolby_vision(int enable) {
  dolby_vision_on=dolby_vision_core1_on=dolby_vision_enable=false;
  dolby_vision_wait_on=dolby_vision_on_in_uboot=false;
  dolby_vision_status=BYPASS_PROCESS;
+ dolby_vision_flags&=~FLAG_MUTE;
  dolby_vision_mode=dolby_vision_target_mode=DOLBY_VISION_OUTPUT_MODE_BYPASS;
 }
 @KERNEL@
@@ -131,10 +136,17 @@ const std::string base="/sys/module/amdolby_vision/parameters/";
 struct CSysfsPath {
  std::string path;explicit CSysfsPath(std::string p):path(std::move(p)){}
  template<class T> CSysfsPath(std::string p,T value):path(std::move(p)){if(Exists())Set(value);}
- bool Exists()const{return true;}
+ bool Exists()const{return path!=base+"dolby_vision_status"||haveStatus;}
  template<class T> std::optional<T> Get()const {
   std::ostringstream out;
   if(path==base+"dolby_vision_mode")out<<dolby_vision_mode;
+  else if(path==base+"dolby_vision_status"){
+   if(failStatus)return std::nullopt;
+   if(race==Race::RetireDuringRead&&(dolby_vision_flags&FLAG_TOGGLE_FRAME)){
+    KernelStep();race=Race::None;
+   }
+   out<<dolby_vision_status;
+  }
   else if(path==base+"dolby_vision_flags")out<<dolby_vision_flags;
   else if(path=="/sys/class/amdolby_vision/dv_video_on")out<<is_dolby_vision_video_on();
   else out<<(nodes.count(path)?nodes.at(path):"0");
@@ -145,7 +157,21 @@ struct CSysfsPath {
   std::ostringstream out;out<<value;nodes[path]=out.str();
   if(path==base+"dolby_vision_policy")dolby_vision_policy=std::stoi(out.str());
   if(path==base+"dolby_vision_mode")dolby_vision_mode=std::stoul(out.str());
-  if(path==base+"dolby_vision_flags")dolby_vision_flags=std::stoul(out.str());
+  if(path==base+"dolby_vision_flags"){
+   dolby_vision_flags=std::stoul(out.str());
+   if((dolby_vision_flags&FLAG_TOGGLE_FRAME)&&race!=Race::None){
+    // A previous frame can clear a new request before the bypass vsync.
+    // Or the exit can complete between the mode write and the flag write.
+    if(race==Race::RetireDuringRead)return;
+    if(race==Race::AlreadyRetired){
+     KernelStep();dolby_vision_flags|=FLAG_TOGGLE_FRAME;
+    }else{
+     if(race==Race::PublishOldMode)dolby_vision_mode=DOLBY_VISION_OUTPUT_MODE_HDR10;
+     dolby_vision_flags&=~FLAG_TOGGLE_FRAME;
+    }
+    race=Race::None;
+   }
+  }
   if(path==base+"dolby_vision_enable"){
    const bool enable=out.str()=="Y"||out.str()=="1";
    if(!enable&&dolby_vision_core1_on)++disabledWithLiveCore;
@@ -190,8 +216,9 @@ struct AdvancedSettings {
 struct SettingsComponent {
  auto* GetAdvancedSettings() { return &advanced; }
 };
+float videoFps=23.976f;
 struct DataCache {
- float GetVideoFps() const { return 23.976f; }
+ float GetVideoFps() const { return videoFps; }
  StreamHdrType GetVideoHdrType() const {
   return dolby_vision_src_format==FORMAT_HDR10PLUS ? StreamHdrType::HDR_TYPE_HDR10PLUS :
                                                   StreamHdrType::HDR_TYPE_HDR10;
@@ -225,6 +252,7 @@ struct RESOLUTION_INFO {};
 struct CDisplaySettings {static CDisplaySettings& GetInstance(){static CDisplaySettings s;return s;}
  RESOLUTION_INFO GetResolutionInfo(int){return {};}int GetCurrentResolution(){return 0;}};
 void write_resolution_ini(const RESOLUTION_INFO&) { stagedColour=requestedColour; }
+bool aml_display_support_12bit(int) { return true; }
 bool vs10_conversion=false,vs10_conversion_reset_hdr10=false,aml_linux_force_422=false;
 bool s_dvPlaybackActive=true,s_dvDiscHold=false,s_dvDiscDeferred=false;
 std::atomic<bool>s_pm4kActive{false};std::atomic<int64_t>s_dvDiscDeferredSinceMs{0};
@@ -244,22 +272,25 @@ void aml_display_mode_round_trip(const char*){aml_dv_display_auto_now();}
 std::string aml_dv_output_mode_to_string(unsigned){return {};}
 void aml_reset_audio_from_vs10_change(){}
 bool aml_is_dv_enable(){return dolby_vision_enable;}
+bool aml_dv_playback_active(){return s_dvPlaybackActive;}
 DV_MODE aml_dv_mode(){return guiMode;}
-int aml_dv_dolby_vision_mode(){return dolby_vision_mode;}
+unsigned int aml_dv_dolby_vision_mode(){return dolby_vision_mode;}
 @OFF_DECLARATION@
-void aml_kodi_set_cd_cs(int);
-unsigned aml_dv_on(unsigned mode){
+void aml_kodi_set_cd_cs(int,unsigned);
+unsigned aml_dv_on(unsigned mode,bool=false,int colour_mode=-1){
+ const unsigned requestedMode=mode;
  if(mode==DOLBY_VISION_OUTPUT_MODE_IPT)mode=DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL;
  dolby_vision_enable=dolby_vision_on=true;dolby_vision_core1_on=videoPresent;
  dolby_vision_mode=mode;dolby_vision_policy=DOLBY_VISION_FORCE_OUTPUT_MODE;
  dolby_vision_status=1;last_dst_format=mode<=1?FORMAT_DOVI:FORMAT_HDR10;
  if(mode<=1)aml_dv_trigger_update_resolution(StreamHdrType::HDR_TYPE_DOLBYVISION);
- aml_kodi_set_cd_cs(1);
+ aml_kodi_set_cd_cs(1,colour_mode<0?requestedMode:colour_mode);
  aml_dv_display_auto_now();
  return mode;
 }
 @KODI@
 void Reset(){
+ race=Race::None;haveStatus=true;failStatus=false;
  nodes.clear();TestClock::current={};vsyncRuns=true;videoPresent=true;
  dolby_vision_enable=dolby_vision_on=dolby_vision_core1_on=false;
  dolby_vision_wait_on=dolby_vision_on_in_uboot=false;
@@ -314,10 +345,51 @@ int main(int argc,char** argv){try{
   }
   check(vs10_conversion_reset_hdr10,"always-on idle restoration remains pending for close");
  }
+ for (const ColourFormat& original : {ColourFormat{3, 2}, ColourFormat{0, 0}, ColourFormat{1, 1}}) {
+  // VS10 SDR from bypass goes through HDR10. Neither step sends the HDR10 4:4:4 colour.
+  Reset();
+  dvType=DV_TYPE_PLAYER_LED_HDR;
+  requestedColour=stagedColour=activeColour=original;
+  aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_SDR10,StreamHdrType::HDR_TYPE_HDR10,true);
+  check(hdmiRefreshes==std::vector<ColourFormat>(2,original)&&!advanced.GetForceCS(),
+        "VS10 SDR from bypass keeps the user's colour in both steps");
+  // DV mode On: live bypass, then the close starts DV for the GUI.
+  for (float fps : {23.976f,59.94f})
+  for (DV_TYPE type : {DV_TYPE_PLAYER_LED_HDR,DV_TYPE_PLAYER_LED_HDR2}) {
+   Reset();
+   videoFps=fps;
+   guiMode=DV_MODE_ON;
+   dvType=type;
+   requestedColour=stagedColour=activeColour=original;
+   aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_HDR10,StreamHdrType::HDR_TYPE_HDR10,true);
+   check(activeColour==(type==DV_TYPE_PLAYER_LED_HDR?ColourFormat{4,3}:hdr2Colour),"player-led colour while playing");
+   aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_BYPASS,StreamHdrType::HDR_TYPE_HDR10,true);
+   hdmiRefreshes.clear();
+   aml_kodi_reset_cd_cs();
+   check(hdmiRefreshes.size()==1&&requestedColour==original&&stagedColour==original&&
+         hdmiRefreshes[0]==(type==DV_TYPE_PLAYER_LED_HDR?original:hdr2Colour),
+         "the close sends and keeps the GUI's colour");
+   // A plain stop: DV starts for the GUI after playback, with the rate of the last title.
+   Reset();
+   videoFps=fps;
+   guiMode=DV_MODE_ON;
+   dvType=type;
+   requestedColour=stagedColour=activeColour=original;
+   aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_HDR10,StreamHdrType::HDR_TYPE_HDR10,true);
+   aml_kodi_reset_cd_cs();
+   s_dvPlaybackActive=false;
+   hdmiRefreshes.clear();
+   aml_dv_on(DOLBY_VISION_OUTPUT_MODE_IPT);
+   check(hdmiRefreshes.size()==1&&requestedColour==original&&
+         hdmiRefreshes[0]==(type==DV_TYPE_PLAYER_LED_HDR?original:hdr2Colour),
+         "the GUI start after a plain stop sends the GUI's colour");
+  }
+  videoFps=23.976f;
+ }
  Reset();
  dvType=DV_TYPE_PLAYER_LED_HDR2;
  dolby_vision_src_format=FORMAT_HDR10PLUS;
- aml_kodi_set_cd_cs(2);
+ aml_kodi_set_cd_cs(2,DOLBY_VISION_OUTPUT_MODE_HDR10);
  aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_HDR10,StreamHdrType::HDR_TYPE_HDR10PLUS,true);
  aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_BYPASS,StreamHdrType::HDR_TYPE_HDR10PLUS,true);
  check(activeColour==hdr2Colour&&advanced.GetLimitCD(),"native HDR10+ retains its 422 override");
@@ -338,6 +410,27 @@ int main(int argc,char** argv){try{
   check(disabledWithLiveCore==0,"repeated toggles never disable live cores");check(Stop()==0,"repeated stop");
  }
  Reset();check(Stop()==0&&!is_dolby_vision_on(),"plain HDR10 bypass stop");
+ for(auto event:{Race::None,Race::Clear,Race::PublishOldMode,Race::AlreadyRetired}){
+  Reset();aml_dv_on(2);race=event;
+  const int ms=Stop();
+  check(exits==1&&packetRequests==1&&OrdinaryHDRPath(),"HDR close must retire before disable");
+  check(!(dolby_vision_flags&FLAG_TOGGLE_FRAME),"late toggle must not leak");
+  check(ms==(event==Race::AlreadyRetired?0:event==Race::PublishOldMode?20:10),
+        "wait for retirement without a fixed delay");
+ }
+ Reset();aml_dv_on(2);dolby_vision_mode=5;videoPresent=false;dolby_vision_core1_on=false;
+ aml_dv_close();check(exits==1&&packetRequests==1,"mode alone cannot acknowledge bypass");
+ Reset();aml_dv_on(2);haveStatus=false;
+ check(Stop()==10&&exits==1,"legacy kernel without status keeps toggle wait");
+ Reset();aml_dv_on(2);failStatus=true;race=Race::Clear;
+ check(Stop()==10&&exits==1,"failed status read requires kernel disable");
+ Reset();aml_dv_on(2);dolby_vision_mode=5;failStatus=true;race=Race::Clear;
+ aml_dv_close();check(exits==1&&packetRequests==1,"unknown status cannot acknowledge bypass");
+ Reset();aml_dv_on(2);race=Race::RetireDuringRead;dolby_vision_flags|=FLAG_MUTE;
+ check(Stop()==0&&exits==1&&!(dolby_vision_flags&FLAG_MUTE),"preserve kernel mute cleanup");
+ Reset();aml_dv_on(2);vsyncRuns=false;aml_dv_off();
+ check(TestClock::now().time_since_epoch()==std::chrono::seconds(3)&&
+       !(dolby_vision_flags&FLAG_TOGGLE_FRAME),"missing vsync bounds bypass wait");
  Reset();aml_dv_on(0);check(Stop()<5000&&!is_dolby_vision_on(),"DV stop drains and exits");
  Reset();guiMode=DV_MODE_ON;aml_dv_on(0);check(Stop()==0&&dolby_vision_enable,"always-on GUI retains DV");
  Reset();keepSDR=true;aml_dv_on(3);check(Stop()==0&&dolby_vision_enable,"keep-SDR retains its pipeline");
@@ -378,12 +471,17 @@ def main():
         'static void aml_dv_toggle_frame(', 'void aml_dv_off(',
         'void aml_dv_set_vs10_mode(', 'void aml_dv_wait_video_off(', 'void aml_dv_close()',
         'void aml_kodi_set_cd_cs(', 'void aml_kodi_reset_cd_cs()'])
+    if 'unsigned int output_mode' not in aml:  # a baseline without the output mode
+        kodi += '\nvoid aml_kodi_set_cd_cs(int type,unsigned){aml_kodi_set_cd_cs(type);}\n'
     off_declaration = 'void aml_dv_off(bool skip_hdmi_update=false);'
     if 'static void aml_restore_cd_cs(' in aml:
         kodi = extract(aml, 'static void aml_restore_cd_cs(') + '\n' + kodi
+        if 'static void aml_override_cd_cs(' in aml:
+            kodi = ('static int s_cd_cs_override = 0;\n' +
+                    extract(aml, 'static void aml_override_cd_cs(') + '\n' + kodi)
         off_declaration = 'void aml_dv_off(bool skip_hdmi_update=false,bool restore_vs10_colour=false);'
     # Time only is controlled: production wait conditions and timeouts are retained.
-    kodi = kodi.replace('std::chrono::system_clock','TestClock')
+    kodi = kodi.replace('std::chrono::system_clock','TestClock').replace('std::chrono::steady_clock','TestClock')
     trigger = extract((ROOT/'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp').read_text(),
                       'void CRenderManager::TriggerUpdateResolutionHdr(')
     source = (PRELUDE.replace('@KERNEL@',policy).replace('@BYPASS@',bypass)
@@ -405,6 +503,12 @@ def main():
     run(source)
     if args.negative_controls:
         for name,old,new in [
+            ('accept a frame clear as retirement','hasStatus ? &status : nullptr','nullptr'),
+            ('ignore displaced mode','if (bypassStatus && aml_dv_dolby_vision_mode() != mode)','if (false)'),
+            ('accept unknown initial status','status.Get<unsigned int>() != 0',
+             'status.Get<unsigned int>().value_or(0) != 0'),
+            ('ignore completed late toggle','(!pending || disabled)','!pending'),
+            ('accept a failed status read','*status == 0 : disabled','*status == 0 : true'),
             ('source policy instead of bypass','dolby_vision_policy", DOLBY_VISION_FORCE_OUTPUT_MODE);\n  if (modeChange)',
              'dolby_vision_policy", DOLBY_VISION_FOLLOW_SOURCE);\n  if (modeChange)'),
             ('missing renderer target','    aml_dv_trigger_update_resolution(hdrType);',''),
@@ -413,6 +517,10 @@ def main():
              '    CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_enable", "N");\n    dolby_vision_mode.Set(DOLBY_VISION_OUTPUT_MODE_BYPASS);'),
             ('retain conversion bookkeeping','    vs10_conversion = false;\n    // The IPT action',
              '    // The IPT action'),
+            ('HDR10 colour on the way to SDR','/*colour_mode=*/mode','/*colour_mode=*/-1'),
+            ('playback colour for the GUI after the close',
+             '/*colour_mode=*/DOLBY_VISION_OUTPUT_MODE_BYPASS','/*colour_mode=*/-1'),
+            ('GUI 4:2:2 depends on the last title','(!playback || ','('),
             ('retain stale chroma during refresh',
              'aml_dv_off(/*skip_hdmi_update=*/false, /*restore_vs10_colour=*/true);',
              'aml_dv_off();'),

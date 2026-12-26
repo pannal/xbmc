@@ -37,14 +37,15 @@ def main():
     dv = (ROOT / 'xbmc/windowing/amlogic/DolbyVisionAML.cpp').read_text()
     conditions = (ROOT / 'xbmc/settings/SettingConditions.cpp').read_text()
     for key, name, offset in [('amlogic.dv.backend', 'PLAYER_PROCESS_AML_DV_BACKEND', 138),
-                              ('amlogic.dv.backend.available', 'PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE', 139)]:
+                              ('amlogic.dv.backend.available', 'PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE', 139),
+                              ('amlogic.dv.source.format', 'PLAYER_PROCESS_AML_DV_SOURCE_FORMAT', 141)]:
         assert manager.count('{"' + key + '", ' + name + ' }') == 1
         assert f'#define {name} (PLAYER_PROCESS + {offset})' in labels
         offsets = re.findall(r'^#define (\w+) \(PLAYER_PROCESS \+ ' + str(offset) + r'\)', labels, re.M)
         assert offsets == [name], offsets
     cases = gui[gui.index('    case PLAYER_PROCESS_AML_DV_BACKEND:'):gui.index('    case PLAYER_PROCESS_AML_PIXELFORMAT:')]
-    assert cases.count('#ifdef HAS_LIBAMCODEC') == 2
-    for name in ['aml_dv_backend_label(', 'aml_dv_backend_available_label(']:
+    assert cases.count('#ifdef HAS_LIBAMCODEC') == 3
+    for name in ['aml_dv_backend_label(', 'aml_dv_backend_available_label(', 'aml_dv_source_format_label(']:
         body = function(aml, name if name.startswith('std::') else
                         ('std::string ' if 'label' in name else 'int ') + name)
         assert 'CSysfsPath' not in body and 'CDVCoreGuard' not in body
@@ -82,6 +83,7 @@ def main():
 #include <string>
 #include <optional>
 #include <type_traits>
+enum {DV_TYPE_PLAYER_LED_LLDV=1,DV_TYPE_PLAYER_LED_HDR,DV_TYPE_PLAYER_LED_HDR2=4};
 static int64_t clock_ms=1000;
 static int64_t aml_steady_ms(){return clock_ms;}
 static std::shared_ptr<const void> s_dvPlaybackSession;
@@ -105,6 +107,7 @@ bool aml_dv_new_backend_available();
 int main(){
  const char* path="/sys/class/amdolby_vision/backend_state";
  const char* capability="/sys/module/amdolby_vision/parameters/dv_new_backend_available";
+ const char* applied="/sys/module/amdolby_vision/parameters/xbmc_dv_source_applied";
  const char* enable="/sys/module/amdolby_vision/parameters/dv_new_blob_enable";
  auto& nodes=CSysfsPath::nodes;
  for(auto text:{"", "0 1 1", "-1 1 1", "1 2 1", "1 -2 1", "1 1 2", "1 1", "1 1 1x", "18446744073709551616 1 1", "1 1 1 0"})assert(!DVBackendState::Parse(text));
@@ -121,13 +124,19 @@ int main(){
  aml_dv_backend_sample(first,10,sampled);assert(aml_dv_backend_label().empty());assert(aml_dv_backend_available_label()=="1");
  nodes[path]="11 0 1";clock_ms+=250;aml_dv_backend_sample(first,10,sampled);
  assert(aml_dv_backend_label()=="dovi"); // available newer, actual original
+ assert(aml_dv_source_format_label()=="0"); // kernel without the node
+ nodes[applied]="Y";clock_ms+=250;aml_dv_backend_sample(first,10,sampled);assert(aml_dv_source_format_label()=="1");
  int reads=CSysfsPath::reads;
- for(int i=0;i<100;++i){assert(aml_dv_backend_label()=="dovi");assert(aml_dv_backend_available_label()=="1");aml_dv_backend_sample(first,10,sampled);}
+ for(int i=0;i<100;++i){assert(aml_dv_backend_label()=="dovi");assert(aml_dv_source_format_label()=="1");assert(aml_dv_backend_available_label()=="1");aml_dv_backend_sample(first,10,sampled);}
  assert(CSysfsPath::reads==reads); // CPU readers and sampling throttle
  nodes[path]="11 1 1";clock_ms+=250;aml_dv_backend_sample(first,10,sampled);assert(aml_dv_backend_label()=="dovi5");
+ aml_dv_backend_pause(first,true);clock_ms+=5000;assert(aml_dv_source_format_label()=="1"); // kept while paused
+ aml_dv_backend_pause(first,false);assert(aml_dv_source_format_label().empty());
+ nodes[applied]="N";clock_ms+=250;aml_dv_backend_sample(first,10,sampled);assert(aml_dv_source_format_label()=="0");
+ clock_ms+=1001;assert(aml_dv_source_format_label().empty()); // expires with the backend
  nodes[path]="11 0 1";clock_ms+=250;aml_dv_backend_sample(first,10,sampled);assert(aml_dv_backend_label()=="dovi");
  nodes[path]="11 1 1";clock_ms+=250;aml_dv_backend_sample(first,10,sampled);assert(aml_dv_backend_label()=="dovi5");
- std::atomic_store(&s_dvPlaybackSession,std::shared_ptr<const void>{});assert(aml_dv_backend_label().empty());
+ std::atomic_store(&s_dvPlaybackSession,std::shared_ptr<const void>{});assert(aml_dv_backend_label().empty());assert(aml_dv_source_format_label().empty());
  auto second=std::make_shared<const int>(2);std::atomic_store(&s_dvPlaybackSession,std::shared_ptr<const void>(second));
  assert(aml_dv_backend_label().empty());sampled=0;uint64_t baseline=aml_dv_backend_epoch();
  aml_dv_backend_sample(second,baseline,sampled);assert(aml_dv_backend_label().empty()); // unchanged last applied value
@@ -177,7 +186,7 @@ struct CAMLCodec {
  CDVDVideoCodec::VCReturn GetPicture(VideoPicture&);
  CAMLCodec(){auto r=m_session.Fence();assert(m_session.BeginMutation(r));assert(m_session.Complete(r,true));}
 };
-''' + speed + '\n' + picture[:picture.index('  struct vdec_info vi;')] + 'return CDVDVideoCodec::VC_NONE;\n}\n'
+''' + speed + '\n' + picture[:picture.index('  struct vdec_info vi')] + 'return CDVDVideoCodec::VC_NONE;\n}\n'
     pause_tests = r'''
 int main(){
  const char* path="/sys/class/amdolby_vision/backend_state";
@@ -269,13 +278,16 @@ int main(){
 #include <fstream>
 #include <map>
 #include <string>
+struct URIUtils {
+ static std::string GetDirectory(const std::string& path){return path.substr(0,path.rfind('/')+1);}
+};
 int directoryReads=0;
 std::map<std::string,bool> modules;
 namespace XFILE {struct CDirectory {static bool Exists(const char* path){++directoryReads;return modules[path];}};}
 struct CGUIWindowSystemInfo {
  std::chrono::steady_clock::time_point m_dvModuleStatusUpdated{};
  bool m_doviLoaded=false,m_dovi5Loaded=false;
- std::string m_doviModulePath,m_dovi5ModulePath;
+ std::string m_doviModuleFolder,m_dovi5ModuleFolder;
  void UpdateDVModuleStatus();
 };
 '''
@@ -290,8 +302,8 @@ int main(){
   modules["/sys/module/dovi"]=old;modules["/sys/module/dovi5"]=newer;
   window.m_dvModuleStatusUpdated={};window.UpdateDVModuleStatus();
   assert(window.m_doviLoaded==old&&window.m_dovi5Loaded==newer);
-  assert(window.m_doviModulePath==(old?"/flash/dovi.ko":""));
-  assert(window.m_dovi5ModulePath==(newer?"/storage/.dovi5/generations/example/dovi5.ko":""));
+  assert(window.m_doviModuleFolder==(old?"/flash/":""));
+  assert(window.m_dovi5ModuleFolder==(newer?"/storage/.dovi5/generations/example/":""));
   const int reads=directoryReads;
   modules["/sys/module/dovi"]=!old;modules["/sys/module/dovi5"]=!newer;
   window.UpdateDVModuleStatus();assert(directoryReads==reads); // per-frame calls stay cached
@@ -303,7 +315,7 @@ int main(){
  std::remove(first);std::ofstream(second)<<"relative/candidate.ko\n";
  window.m_dvModuleStatusUpdated={};window.UpdateDVModuleStatus();
  assert(window.m_doviLoaded&&window.m_dovi5Loaded); // residency survives unknown provenance
- assert(window.m_doviModulePath.empty()&&window.m_dovi5ModulePath.empty());
+ assert(window.m_doviModuleFolder.empty()&&window.m_dovi5ModuleFolder.empty());
 }
 '''.replace('@ROOT@',str(tmp))
         adapted_module = module_method.replace('/run/',str(tmp)+'/')
@@ -323,16 +335,17 @@ int main(){
             source = ('#define HAS_LIBAMCODEC\n' if supported else '') + r'''
 #include <cassert>
 #include <string>
-constexpr int PLAYER_PROCESS_AML_DV_BACKEND=1,PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE=2;
+constexpr int PLAYER_PROCESS_AML_DV_BACKEND=1,PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE=2,PLAYER_PROCESS_AML_DV_SOURCE_FORMAT=3;
 struct Player {bool playing=false;bool IsPlayingVideo(){return playing;}};
 int calls=0;
 std::string aml_dv_backend_label(){++calls;return "dovi5";}
 std::string aml_dv_backend_available_label(){++calls;return "1";}
+std::string aml_dv_source_format_label(){++calls;return "0";}
 struct GUI {Player player;Player* m_appPlayer=&player;
 bool Get(int info,std::string& value){switch(info){
 ''' + cases + r'''default:return false;}}};
 int main(){GUI gui;std::string value="stale";assert(gui.Get(1,value)&&value.empty());gui.player.playing=true;assert(gui.Get(1,value));
-''' + ('assert(value=="dovi5");assert(gui.Get(2,value)&&value=="1");assert(calls==2);' if supported else 'assert(value.empty());assert(gui.Get(2,value)&&value.empty());assert(calls==0);') + '}'
+''' + ('assert(value=="dovi5");assert(gui.Get(2,value)&&value=="1");assert(gui.Get(3,value)&&value=="0");assert(calls==3);' if supported else 'assert(value.empty());assert(gui.Get(2,value)&&value.empty());value="stale";assert(gui.Get(3,value)&&value.empty());assert(calls==0);') + '}'
             run(source, 'gui-' + str(supported))
         if args.negative_controls:
             for name, old, new in [('stale-session', 'snapshot->session != std::atomic_load(&s_dvPlaybackSession)', 'false'),
@@ -341,12 +354,13 @@ int main(){GUI gui;std::string value="stale";assert(gui.Get(1,value)&&value.empt
                 run(preamble + state.replace(old, new) + tests, name, False)
             for name, old, new in [
                     ('resume-keeps-paused', 'expected->paused != paused', 'expected->paused != paused && paused'),
+                    ('pause-loses-format', 'expected->sourceFormat, true', 'false, true'),
                     ('pause-samples-unknown', 'if (!m_dvBackendPaused)', 'if (true)'),
                     ('pause-revives-expired', 'paused && aml_steady_ms() - expected->sampled <= 1000', 'paused')]:
                 source = preamble + state + pause_codec
                 assert old in source
                 # Expired retention is exercised by the original running-expiry checks.
-                suffix = tests if name == 'pause-revives-expired' else pause_tests
+                suffix = tests if name in ('pause-revives-expired', 'pause-loses-format') else pause_tests
                 run(source.replace(old, new) + suffix, name, False)
     print('Backend label IDs, GUI build guards, native admission and DV-tree wiring passed')
 

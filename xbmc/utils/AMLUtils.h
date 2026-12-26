@@ -125,10 +125,13 @@ bool aml_dv_new_sdr_route_available();
 bool aml_dv_sdr_new_backend_type_ok(int type);
 bool aml_dv_graphics_stability_supported();
 void aml_dv_apply_graphics_stability();
+bool aml_dv_source_format_supported();
+void aml_dv_apply_source_format();
 // Enables automatic eligible routing; caller holds native Setup admission.
 void aml_dv_enable_new_backend();
 // CPU-only GUI accessors; bounded sampling belongs to the admitted AML decoder.
 std::string aml_dv_backend_label();
+std::string aml_dv_source_format_label();
 std::string aml_dv_backend_available_label();
 void aml_dv_backend_invalidate(const std::shared_ptr<const void>& session);
 // Explicit speed-zero pause retains a fresh observation; resume requires sampling.
@@ -143,7 +146,8 @@ std::string aml_dv_type_to_string(enum DV_TYPE type);
 void aml_dv_set_vs10_mode(unsigned int mode, StreamHdrType hdrType, bool hardwareDecoder);
 void aml_dv_wait_video_off(int timeout);
 int aml_blackout_policy(int new_blackout);
-unsigned int aml_dv_on(unsigned int mode, bool force_hdmi = false);
+// colour_mode: the output mode to choose the HDMI colour for, when it is not mode.
+unsigned int aml_dv_on(unsigned int mode, bool force_hdmi = false, int colour_mode = -1);
 void aml_dv_off(bool skip_hdmi_update = false, bool restore_vs10_colour = false);
 // Push the L5-related sysfs flags from current Kodi settings. Called from
 // aml_dv_on() at playback start, and from CDolbyVisionAML::OnSettingChanged
@@ -202,6 +206,9 @@ unsigned int aml_dv_dolby_vision_mode();
 // conservative default prevents callers without provenance selecting a new backend.
 // startupBlackout opts a masked native-DV decoder into coordinated output startup.
 void aml_dv_open(StreamHdrType hdrType, unsigned int bitDepth, AVColorPrimaries colorPrimaries = AVCOL_PRI_UNSPECIFIED, bool swDecoded = false, std::shared_ptr<const void> session = {}, StreamHdrType originalSourceHdrType = StreamHdrType::HDR_TYPE_NONE, bool startupBlackout = false);
+// This playback's metadata is no longer the title's own: the driver goes on without
+// what is for native DV only. No-op unless session is the one that is open.
+void aml_dv_clear_source_native(const std::shared_ptr<const void>& session);
 void aml_dv_close();
 bool aml_dv_playback_active();
 // Hold DV_MODE_ON_DEMAND's DV output across the decoder closes of a Blu-ray
@@ -219,6 +226,8 @@ bool aml_dv_deferred_disc_pending(const std::shared_ptr<const void>& session, bo
 // display-ready renderer continuation; neither is physical HDMI acknowledgement.
 bool aml_dv_output_transition_pending(const std::shared_ptr<const void>& session);
 void aml_dv_complete_output_transition(const std::shared_ptr<const void>& session);
+void aml_dv_begin_startup_output_transition(const std::shared_ptr<const void>& session,
+                                          bool startupBlackout);
 // Last resort, polled per GUI frame: engage a deferral no mode set took up.
 void aml_dv_engage_stale_deferred_disc(const std::shared_ptr<const void>& session);
 void aml_dv_set_osd_max(int max);
@@ -275,6 +284,8 @@ bool aml_subtitle_detect_active_area_get(int width, int height, uint16_t& top,
 bool aml_dv_get_l5_override(uint16_t& top, uint16_t& bottom, uint16_t& left, uint16_t& right);
 bool aml_dv_detect_active_area_enabled();
 bool aml_dv_active_area_detection_requested();
+bool aml_dv_l5_clamp_supported();
+bool aml_dv_live_l5_clamp_eligible(const std::shared_ptr<const void>& session);
 bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session);
 // Invariant all-scene native detection may supersede authored L5. Manual wins.
 bool aml_dv_detect_active_area_override_get(int width, int height, uint16_t& top,
@@ -372,6 +383,7 @@ bool aml_hdr10_metadata_limits_supported();
 void aml_apply_hdr10_metadata_limits();
 void aml_dv_send_el_type();
 void aml_dv_send_profile(int dvprofile);
+void aml_set_chroma_loc_type(int type);
 void set_vsvdb_payload_ver(enum DV_TYPE dv_type, int max_lum_nits_value, int source_max_pq,
                            const AMLDVCapability& cap);
 void aml_dv_refresh_vsvdb_live();
@@ -393,6 +405,7 @@ void aml_set_3d_video_mode(unsigned int mode, bool framepacking_support, int vie
 bool aml_mode_to_resolution(const char *mode, RESOLUTION_INFO *res);
 bool aml_get_native_resolution(RESOLUTION_INFO *res);
 bool aml_set_native_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name, const int stereo_mode, bool force_mode_switch);
+bool aml_is_vesa_resolution(int width, int height);
 bool aml_probe_resolutions(std::vector<RESOLUTION_INFO> &resolutions);
 bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name, bool force_mode_switch);
 bool aml_display_mode_changing(const RESOLUTION_INFO &res);
@@ -400,7 +413,7 @@ void aml_handle_scale(const RESOLUTION_INFO &res);
 // Playback properties used to decide whether to suspend the native GUI on kernel 4.9.
 void aml_native_gui_set_video(bool above1080p, bool fel);
 void aml_native_gui_set_vnc_viewers(bool connected);
-bool aml_native_gui_needs_update(RESOLUTION res);
+bool aml_native_gui_needs_update(RESOLUTION res, bool fromGraphicsPump = false);
 void aml_native_gui_prepare(RESOLUTION res);
 void aml_native_gui_prepare_failed();
 // inside the admitted display transaction, before the window is recreated
@@ -433,5 +446,5 @@ void aml_reset_audio_from_player_pause();
 void aml_reset_audio_from_window_home();
 void aml_reset_audio_from_play_from_beginning();
 void aml_reset_audio_from_play_from_resume();
-void aml_kodi_set_cd_cs(int cd_cs_type);
+void aml_kodi_set_cd_cs(int cd_cs_type, unsigned int output_mode);
 void aml_kodi_reset_cd_cs();

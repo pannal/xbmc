@@ -19,6 +19,7 @@
 #include "filesystem/FileFactory.h"
 #include "guilib/Texture.h"
 #include "imagefiles/SpecialImageLoaderFactory.h"
+#include "pictures/ImageBlur.h"
 #include "pictures/Picture.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
@@ -130,9 +131,13 @@ bool CTextureCacheJob::CacheTexture(std::unique_ptr<CTexture>* out_texture)
 {
   // unwrap the URL as required
   std::string additional_info;
-  unsigned int width, height;
+  unsigned int width, height, blur;
   CPictureScalingAlgorithm::Algorithm scalingAlgorithm;
-  std::string image = DecodeImageURL(m_url, width, height, scalingAlgorithm, additional_info);
+  std::string image =
+      DecodeImageURL(m_url, width, height, scalingAlgorithm, additional_info, blur);
+
+  if (image.empty())
+    return false;
 
   m_details.updateable = ShouldCheckForChanges(additional_info, image);
 
@@ -151,7 +156,9 @@ bool CTextureCacheJob::CacheTexture(std::unique_ptr<CTexture>* out_texture)
   }
 
   std::unique_ptr<CTexture> texture =
-      LoadImage(image, width, height, additional_info, true, m_readInterrupt);
+      LoadImage(image, width, height, additional_info, true, m_readInterrupt, blur);
+  if (blur > 0 && m_readInterrupt && m_readInterrupt())
+    return false;
   if (texture)
   {
     if (texture->HasAlpha())
@@ -204,13 +211,15 @@ bool CTextureCacheJob::ResizeTexture(const std::string &url, uint8_t* &result, s
 
   // unwrap the URL as required
   std::string additional_info;
-  unsigned int width, height;
+  unsigned int width, height, blur;
   CPictureScalingAlgorithm::Algorithm scalingAlgorithm;
-  std::string image = DecodeImageURL(url, width, height, scalingAlgorithm, additional_info);
+  std::string image =
+      DecodeImageURL(url, width, height, scalingAlgorithm, additional_info, blur);
   if (image.empty())
     return false;
 
-  std::unique_ptr<CTexture> texture = LoadImage(image, width, height, additional_info, true);
+  std::unique_ptr<CTexture> texture =
+      LoadImage(image, width, height, additional_info, true, {}, blur);
   if (texture == NULL)
     return false;
 
@@ -220,12 +229,17 @@ bool CTextureCacheJob::ResizeTexture(const std::string &url, uint8_t* &result, s
   return success;
 }
 
-std::string CTextureCacheJob::DecodeImageURL(const std::string &url, unsigned int &width, unsigned int &height, CPictureScalingAlgorithm::Algorithm& scalingAlgorithm, std::string &additional_info)
+std::string CTextureCacheJob::DecodeImageURL(const std::string& url,
+                                             unsigned int& width,
+                                             unsigned int& height,
+                                             CPictureScalingAlgorithm::Algorithm& scalingAlgorithm,
+                                             std::string& additional_info,
+                                             unsigned int& blur)
 {
   // unwrap the URL as required
   std::string image(url);
   additional_info.clear();
-  width = height = 0;
+  width = height = blur = 0;
   scalingAlgorithm = CPictureScalingAlgorithm::NoAlgorithm;
   if (StringUtils::StartsWith(url, "image://"))
   {
@@ -259,6 +273,9 @@ std::string CTextureCacheJob::DecodeImageURL(const std::string &url, unsigned in
 
     if (thumbURL.HasOption("scaling_algorithm"))
       scalingAlgorithm = CPictureScalingAlgorithm::FromString(thumbURL.GetOption("scaling_algorithm"));
+
+    if (thumbURL.HasOption("blur"))
+      blur = KODI::PICTURES::ParseBlurRadius(thumbURL.GetOption("blur"));
   }
 
   if (StringUtils::StartsWith(url, "chapter://"))
@@ -284,36 +301,56 @@ std::unique_ptr<CTexture> CTextureCacheJob::LoadImage(const std::string& image,
                                                       unsigned int height,
                                                       const std::string& additional_info,
                                                       bool requirePixels,
-                                                      const std::function<bool()>& interrupt)
+                                                      const std::function<bool()>& interrupt,
+                                                      unsigned int blur)
 {
+  std::unique_ptr<CTexture> texture;
   if (!additional_info.empty())
   {
     IMAGE_FILES::CSpecialImageLoaderFactory specialImageLoader{};
-    auto texture = specialImageLoader.Load(additional_info, image, width, height);
-    if (texture)
-      return texture;
+    texture = specialImageLoader.Load(additional_info, image, width, height);
   }
 
-  // Probe the path CFile will open. Pass the original path to the read below so it maps once.
-  CFileItem file(URIUtils::SubstitutePath(CURL(image)), false);
-  file.FillInMimeType(true, interrupt);
-  // A stopped lookup leaves an unknown type; never go on to the download.
-  if (interrupt && interrupt())
-    return NULL;
-  if (!(file.IsPicture() && !(file.IsZIP() || file.IsRAR() || file.IsCBR() || file.IsCBZ() ))
-      && !StringUtils::StartsWithNoCase(file.GetMimeType(), "image/") && !StringUtils::EqualsNoCase(file.GetMimeType(), "application/octet-stream")) // ignore non-pictures
-    return NULL;
-
-  std::unique_ptr<CTexture> texture =
-      CTexture::LoadFromFile(image, width, height, requirePixels, file.GetMimeType(), interrupt);
   if (!texture)
-    return NULL;
+  {
+    // Probe the path CFile will open. Pass the original path to the read below so it maps once.
+    CFileItem file(URIUtils::SubstitutePath(CURL(image)), false);
+    file.FillInMimeType(true, interrupt);
+    // A stopped lookup leaves an unknown type; never go on to the download.
+    if (interrupt && interrupt())
+      return NULL;
+    if (!(file.IsPicture() && !(file.IsZIP() || file.IsRAR() || file.IsCBR() || file.IsCBZ())) &&
+        !StringUtils::StartsWithNoCase(file.GetMimeType(), "image/") &&
+        !StringUtils::EqualsNoCase(file.GetMimeType(),
+                                   "application/octet-stream")) // ignore non-pictures
+      return NULL;
 
-  // EXIF bits are interpreted as: <flipXY><flipY*flipX><flipX>
-  // where to undo the operation we apply them in reverse order <flipX>*<flipY*flipX>*<flipXY>
-  // When flipped we have an additional <flipX> on the left, which is equivalent to toggling the last bit
-  if (additional_info == "flipped")
-    texture->SetOrientation(texture->GetOrientation() ^ 1);
+    texture =
+        CTexture::LoadFromFile(image, width, height, requirePixels, file.GetMimeType(), interrupt);
+    if (!texture)
+      return NULL;
+
+    // EXIF bits are interpreted as: <flipXY><flipY*flipX><flipX>
+    // where to undo the operation we apply them in reverse order <flipX>*<flipY*flipX>*<flipXY>
+    // When flipped we have an additional <flipX> on the left, which is equivalent to toggling the last bit
+    if (additional_info == "flipped")
+      texture->SetOrientation(texture->GetOrientation() ^ 1);
+  }
+
+  if (blur > 0)
+  {
+    // A padded pitch alone doesn't establish the pixel format. Never publish
+    // the sharp source or a partially filtered image under a blur URL.
+    if ((interrupt && interrupt()) || !texture->EnsureBGRA())
+      return nullptr;
+
+    const unsigned int effective = KODI::PICTURES::EffectiveBlurRadius(
+        blur, texture->GetWidth(), texture->GetHeight(), width, height);
+    if (!KODI::PICTURES::BlurBGRA(texture->GetPixels(), texture->GetWidth(), texture->GetHeight(),
+                                  texture->GetPitch(), effective, interrupt))
+      return nullptr;
+    texture->ClampToEdge();
+  }
 
   return texture;
 }

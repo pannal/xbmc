@@ -24,13 +24,18 @@ function = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['
 def harness():
     header = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h').read_text()
     source = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp').read_text()
+    order = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLReturnOrder.h').read_text().replace('#pragma once', '')
     buffer = function(header, 'class CAMLVideoBuffer :') + ';'
     methods = '\n'.join(function(source, signature) for signature in [
         'void CAMLVideoBuffer::Set(', 'CAMLSession::Permit CAMLVideoBuffer::AcquirePresentation()',
         'void CAMLVideoBuffer::Commit(', 'bool CAMLVideoBuffer::Submit(',
         'void CAMLVideoBuffer::ApplyGeometry(', 'bool CAMLVideoBuffer::Poll(',
-        'bool CAMLVideoBuffer::Drop()', 'void CAMLVideoBufferPool::Return('])
-    return PRELUDE + buffer + POOL + methods + TESTS
+        'bool CAMLVideoBuffer::Drop()', 'void CAMLVideoBufferPool::Return(',
+        'bool CAMLVideoBuffer::IsInvalidated() const', 'bool CAMLVideoBufferPool::HasPendingReturns()',
+        'void CAMLVideoBufferPool::ProcessPendingReturns()',
+        'std::vector<AML_RETURN_ORDER::Candidate> CAMLVideoBufferPool::PendingCandidates()',
+        'void CAMLVideoBufferPool::DrainPendingLocked('])
+    return PRELUDE + order + buffer + POOL + methods + TESTS
 
 
 def main():
@@ -135,6 +140,12 @@ public:
   std::vector<CAMLVideoBuffer*> m_videoBuffers;
   std::vector<int> m_freeBuffers;
   std::set<int> m_pendingReturns;
+  std::mutex m_drainMutex;
+  std::atomic<uint64_t> m_returnSerial{0};
+  void ProcessPendingReturns();
+  void DrainPendingLocked(const AML_RETURN_ORDER::Candidate* direct = nullptr);
+  std::vector<AML_RETURN_ORDER::Candidate> PendingCandidates();
+  bool HasPendingReturns();
   // These original normal-return tests must never defer. The dedicated display
   // fixture executes real QueueReturns/ProcessReturns with retained real pools.
   static void QueueReturns(const std::shared_ptr<CAMLVideoBufferPool>&){assert(false);}

@@ -74,6 +74,7 @@ bool CApplicationPlayer::ClosePlayer(bool shutdown, std::shared_ptr<CEvent> comp
 
 void CApplicationPlayer::ResetPlayer(std::shared_ptr<CEvent> completion)
 {
+  m_seekHandler.Reset();
   if (!m_closingPlayer)
   {
     std::unique_lock<CCriticalSection> lock(m_playerLock);
@@ -196,6 +197,7 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
 {
   if (m_shutdown)
     return false;
+  m_seekHandler.Reset();
   // A queued open keeps the intent of the request; a later open is newer.
   m_lastAcceptedIntent = std::max(m_lastAcceptedIntent, intent);
   // Every new intent, including a failed or deferred open, supersedes terminal
@@ -244,6 +246,8 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
     return false;
   m_waitForPlaybackStop = ret;
   m_openedVideo = ret && item.IsVideo();
+  m_waitingForRenderer = m_openedVideo && player->m_type == "video";
+  m_waitingForFullscreen = m_waitingForRenderer && options.fullscreen;
   // Only a request newer than the request of this playback supersedes the
   // notification of the playback, also a request that is still in progress.
   m_supersededBy = Supersession::NONE;
@@ -568,6 +572,28 @@ void CApplicationPlayer::SeekTimeRelative(int64_t iTime)
       int64_t abstime = GetTime() + iTime;
       player->SeekTime(abstime);
     }
+  }
+}
+
+void CApplicationPlayer::SeekTimeRelative(int64_t iTime,
+                                          std::optional<int64_t> origin,
+                                          std::optional<uint64_t> expectedIntent)
+{
+  if (!origin && !expectedIntent)
+  {
+    SeekTimeRelative(iTime);
+    return;
+  }
+  if (origin ? SeekWaitingItem(*origin + iTime, false) : SeekWaitingItem(iTime, true))
+    return;
+  if (auto player = GetControllable())
+  {
+    if (player->SeekTimeRelative(iTime, origin, expectedIntent))
+      return;
+    if (origin)
+      player->SeekTime(*origin + iTime);
+    else if (!player->SeekTimeRelative(iTime))
+      player->SeekTime(GetTime() + iTime);
   }
 }
 
@@ -1051,6 +1077,10 @@ void CApplicationPlayer::FrameMove()
   std::shared_ptr<IPlayer> player = GetInternal();
   if (player)
   {
+    // Later playlist items inherit the current window without requesting
+    // fullscreen. Give their renderer the first choice of output mode too.
+    if (m_waitingForRenderer && !m_waitingForFullscreen && player->IsRenderingVideo())
+      m_waitingForRenderer = false;
     if (CDataCacheCore::GetInstance().IsPlayerStateChanged())
       // CApplicationMessenger would be overhead because we are already in gui thread
       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_STATE_CHANGED);

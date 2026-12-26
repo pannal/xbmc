@@ -26,7 +26,7 @@ source = source.replace('bool IsInited() const', '''
   bool IsInited() const''')
 source = source.replace('struct CVideoPlayerAudio {', '\n'.join((
     f.block(queue, 'bool CDVDMessageQueue::PutIfNoMessages('),
-    f.block(messages, 'class CDVDMsgPlayerSeek :') + ';',
+    *([] if 'class CDVDMsgPlayerSeek :' in source else [f.block(messages, 'class CDVDMsgPlayerSeek :') + ';']),
     f.block(messages, 'class CDVDMsgPlayerSeekChapter :') + ';',
     'struct CVideoPlayerAudio {')))
 source = source.replace('struct {bool streamsReady=false; double time_offset=0;} m_State;',
@@ -39,6 +39,7 @@ source = source.replace('  CDVDMessageQueue queue;\n  bool m_bAbortRequest', '''
   CDVDMessageQueue& m_messenger=queue;
   CCriticalSection m_StateSection;
   std::shared_ptr<CDVDMsgPlayerSeek> m_pendingLargeSkip;
+  std::optional<bool> m_rewindResync;
   bool m_waitingForVideoFlush=false;
   long GetUpdatedTime() {return -76;}
   CVideoSeekQueueState GetVideoSeekQueueState();
@@ -57,6 +58,8 @@ superseded = parent[parent.index('      bool seekSuperseded;'):parent.index('   
 superseded += f.block(parent, '      if (seekSuperseded)')
 chapter_branch = parent.split('else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER))')[1]
 chapter_superseded = chapter_branch[chapter_branch.index('      m_videoRecoveryGate.CancelPending();'):chapter_branch.index('      m_processInfo->SeekFinished(0);')]
+if 'owedResync' in chapter_superseded:
+    chapter_superseded += '      (void)owedResync;\n'
 guard = f.block(parent, '      if (m_CurrentVideo.id >= 0 &&\n          m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC)')
 # Both production audio switch paths must request recovery without appending a seek.
 audio_branch = parent.split('else if (pMsg->IsType(CDVDMsg::PLAYER_SET_AUDIOSTREAM))')[1].split('else if (pMsg->IsType(CDVDMsg::PLAYER_SET_VIDEOSTREAM))')[0]
@@ -162,14 +165,12 @@ int main() {
     go=true;p.QueueAudioRecoverySeek();producer.join();
     p.DrainControls();assert(p.targets==std::vector<double>{50});finish(p,v);
   }
-  // Startup trickplay guard may reject recovery; retry remains one per pump.
+  // Synchronized recovery is not a scan: a recent seek cannot discard it.
   {
     CVideoPlayerVideo v;Parent p(v);p.m_clock.absolute=2100000;
     p.queue.Put(audioChange());p.DrainControls();p.DrainControls();
-    assert(p.targets.empty() && p.m_audioRecoveryPending);
-    assert(p.queue.GetPacketCount(CDVDMsg::PLAYER_SEEK)==1);
-    p.m_clock.absolute=6000000;p.DrainControls();
-    assert(p.targets==std::vector<double>{-76});finish(p,v);
+    assert(p.targets==std::vector<double>{-76} && !p.m_audioRecoveryPending);
+    assert(p.queue.GetPacketCount(CDVDMsg::PLAYER_SEEK)==0);finish(p,v);
   }
   // Refused chapter and non-sync scan do not discharge audio recovery.
   for(bool chapter : {false,true}) {

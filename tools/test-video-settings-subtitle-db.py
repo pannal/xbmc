@@ -74,6 +74,7 @@ struct Dataset {
   sqlite3* db = nullptr;
   sqlite3_stmt* stmt = nullptr;
   int result = SQLITE_DONE;
+  int prepareErrors = 0;
   Dataset() { assert(sqlite3_open(":memory:", &db) == SQLITE_OK); }
   ~Dataset() { close(); sqlite3_close(db); }
   void exec(const std::string& sql) {
@@ -83,7 +84,10 @@ struct Dataset {
   void query(const std::string& sql) {
     close();
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
+    {
+      ++prepareErrors;
       throw std::runtime_error(sqlite3_errmsg(db));
+    }
     result = sqlite3_step(stmt);
     assert(result == SQLITE_ROW || result == SQLITE_DONE);
   }
@@ -101,6 +105,7 @@ struct Dataset {
   }
 };
 struct CVideoDatabase {
+  bool m_sqlite = true;
   Dataset dataset;
   Dataset* m_pDS = &dataset;
   SqliteDatabase sqlite;
@@ -126,13 +131,42 @@ CASES = r'''
 int main() {
   CVideoDatabase db;
   db.Create();
+
+  // A missing optional column must not cause an SQL error, even one HasColumn catches.
+  db.dataset.exec("CREATE TABLE streamdetails (strAudioCodec text)");
+  assert(!db.HasColumn("streamdetails", "strAudioProfile"));
+  assert(db.dataset.prepareErrors == 0);
+  db.dataset.exec("ALTER TABLE streamdetails ADD straudioprofile text");
+  assert(db.HasColumn("streamdetails", "strAudioProfile"));
+
+  CVideoSettings chosen{}, loaded{};
+  chosen.m_SubtitleStream = 1;
+  chosen.m_SubtitleOn = true;
+  chosen.m_subtitleIdentity = SubtitleIdentity{false, "eng", "", false};
+  db.SetVideoSettings(4, chosen);
+  assert(db.GetVideoSettings(4, loaded) && loaded.m_SubtitleStream == -1);
+  assert(loaded.m_subtitleIdentity == chosen.m_subtitleIdentity);
+
+  // A previous p3i database still supports the original identity columns.
+  db.dataset.exec("ALTER TABLE settings DROP COLUMN SubtitleForced");
+  chosen.m_subtitleIdentity->forced = true;
+  db.SetVideoSettings(4, chosen);
+  assert(db.GetVideoSettings(4, loaded) && loaded.m_subtitleIdentity);
+  assert(!loaded.m_subtitleIdentity->forced.has_value() && loaded.m_SubtitleStream == -1);
+  db.Migrate();
+  assert(db.GetVideoSettings(4, loaded) && loaded.m_subtitleIdentity);
+  assert(!loaded.m_subtitleIdentity->forced.has_value() && loaded.m_subtitleIdentity->language == "eng");
+  db.SetVideoSettings(4, loaded);
+  db.dataset.query("SELECT SubtitleForced FROM settings WHERE idFile=4");
+  assert(db.dataset.fv("SubtitleForced").get_isNull());
+  db.dataset.close();
+
   // Simulate a pre-extension table, preserving all its original columns.
+  db.dataset.exec("ALTER TABLE settings DROP COLUMN SubtitleForced");
   db.dataset.exec("ALTER TABLE settings DROP COLUMN SubtitleExternal");
   db.dataset.exec("ALTER TABLE settings DROP COLUMN SubtitleLanguage");
   db.dataset.exec("ALTER TABLE settings DROP COLUMN SubtitleFilename");
-  CVideoSettings chosen{}, loaded{};
   chosen.m_SubtitleStream = 3;
-  chosen.m_SubtitleOn = true;
   chosen.m_subtitleIdentity = SubtitleIdentity{true, "dut", "L'été 100% (v2).srt"};
   db.SetVideoSettings(1, chosen);
   assert(db.GetVideoSettings(1, loaded));
@@ -161,6 +195,17 @@ int main() {
   db.SetVideoSettings(1, chosen);
   assert(db.GetVideoSettings(1, loaded) && loaded.m_subtitleIdentity && !loaded.m_subtitleIdentity->external);
   assert(loaded.m_subtitleIdentity->language == "eng" && loaded.m_subtitleIdentity->filename.empty());
+  assert(!loaded.m_subtitleIdentity->forced.has_value());
+  for (bool forced : {true, false}) {
+    chosen.m_subtitleIdentity->forced = forced;
+    for (int id : {1, 5}) {
+      db.SetVideoSettings(id, chosen);
+      assert(db.GetVideoSettings(id, loaded) && loaded.m_SubtitleStream == -1);
+      assert(loaded.m_subtitleIdentity == chosen.m_subtitleIdentity);
+    }
+  }
+  db.dataset.exec("UPDATE settings SET SubtitleStream=2 WHERE idFile=5");
+  assert(db.GetVideoSettings(5, loaded) && loaded.m_SubtitleStream == 2 && !loaded.m_subtitleIdentity);
   chosen.m_subtitleIdentity.reset();
   chosen.m_SubtitleOn = false;
   for (int id : {1, 3}) {
@@ -169,10 +214,12 @@ int main() {
     assert(!loaded.m_SubtitleOn && !loaded.m_subtitleIdentity && loaded.m_SubtitleStream == 4);
     db.dataset.query("SELECT * FROM settings WHERE idFile=" + std::to_string(id));
     assert(db.dataset.fv("SubtitleExternal").get_isNull());
+    assert(db.dataset.fv("SubtitleForced").get_isNull());
     db.dataset.close();
   }
   assert(!db.GetVideoSettings(9, loaded));
-  std::puts("SQLite subtitle identity: creation, partial schema, migration, insert, update and stock numeric override passed");
+  assert(db.dataset.prepareErrors == 0);
+  std::puts("SQLite subtitle identity: forced/full replay, migration, partial schema, reset and numeric override passed");
 }
 '''
 

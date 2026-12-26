@@ -1205,6 +1205,14 @@ const infomap player_times[] =   {{ "seektime",         PLAYER_SEEKTIME },
 ///     alone cannot prove the current decoder lifetime.
 ///     Example skin label: `<label>$INFO[Player.Process(amlogic.dv.backend)]</label>`.
 ///   }
+///   \table_row3{   <b>`Player.Process(amlogic.dv.source.format)`</b>,
+///                  \anchor Player_Process_aml_dv_source_format
+///                  _string_,
+///     @return `1` while display-led Dolby Vision leaves the box in the original
+///     colour format of the title, `0` while a Dolby library converts it. Sampled,
+///     expired and emptied together with \link Player_Process_aml_dv_backend
+///     `Player.Process(amlogic.dv.backend)`\endlink.
+///   }
 ///   \table_row3{   <b>`Player.Process(amlogic.dv.backend.available)`</b>,
 ///                  \anchor Player_Process_aml_dv_backend_available
 ///                  _string_,
@@ -1402,6 +1410,7 @@ const infomap player_process[] = {{"videodecoder", PLAYER_PROCESS_VIDEODECODER},
                                   {"video.dovi.vsvdb.max.lum", PLAYER_PROCESS_VIDEO_DOVI_VSVDB_MAX_LUM },
                                   {"amlogic.dv.target.max.nits", PLAYER_PROCESS_VIDEO_DOVI_VSVDB_MAX_LUM },
                                   {"amlogic.dv.backend", PLAYER_PROCESS_AML_DV_BACKEND },
+                                  {"amlogic.dv.source.format", PLAYER_PROCESS_AML_DV_SOURCE_FORMAT },
                                   {"amlogic.dv.backend.available", PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE },
 
                                   {"video.dovi.l1.min.pq", PLAYER_PROCESS_VIDEO_DOVI_L1_MIN_PQ },
@@ -2192,6 +2201,14 @@ const infomap weather[] =        {{ "isfetched",        WEATHER_IS_FETCHED },
 ///     @skinning_v19 **[New Boolean Condition]** \link  System_SupportsCPUUsage `
 ///     System.SupportsCPUUsage`\endlink <p>
 ///   }
+///   \table_row3{   <b>`System.SupportsImageBlur`</b>,
+///                  \anchor System_SupportsImageBlur
+///                  _boolean_,
+///     @return **True** if `image://` transform URLs support the <b>`blur`</b> query option.
+///     <p><hr>
+///     @skinning_v21 **[New Boolean Condition]** \link System_SupportsImageBlur
+///     `System.SupportsImageBlur`\endlink <p>
+///   }
 ///   \table_row3{   <b>`System.SupportedHDRTypes`</b>,
 ///                  \anchor System_SupportedHDRTypes
 ///                  _string_,
@@ -2288,6 +2305,7 @@ const infomap system_labels[] = {
     {"haspvraddon", SYSTEM_HAS_PVR_ADDON},
     {"addonupdatecount", SYSTEM_ADDON_UPDATE_COUNT},
     {"supportscpuusage", SYSTEM_SUPPORTS_CPU_USAGE},
+    {"supportsimageblur", SYSTEM_SUPPORTS_IMAGE_BLUR},
     {"supportedhdrtypes", SYSTEM_SUPPORTED_HDR_TYPES},
     {"isscreensaverinhibited", SYSTEM_IS_SCREENSAVER_INHIBITED}};
 

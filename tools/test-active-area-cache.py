@@ -347,6 +347,7 @@ LIFECYCLE = r'''
 #include <iostream>
 #include <memory>
 #include <mutex>
+constexpr int AV_CODEC_ID_H264=27;
 enum {DV_DETECT_FAILED=0,DV_DETECT_SKIP_NON16X9=1,DV_DETECT_SKIP_IMAX=2,
  DV_DETECT_OK=3,DV_DETECT_SKIPPED=4,DV_DETECT_INACTIVE=5,DV_DETECT_RUNNING=6,DV_DETECT_TIMED_OUT=7,
  LOGDEBUG=0,LOGERROR=1,LOGINFO=2};
@@ -354,6 +355,11 @@ namespace PERFORMANCE_CORES {bool allowed=true;bool ApplyDetectionCurrentThread(
 struct DetectResult {uint16_t top,bottom,left,right;bool highConfidence=false;};
 struct DetectSource {
  std::string path;int streamIndex=0,codecHint=173,width=1920,height=1080;
+ bool subtitleOnly=false,liveFELWithL5Scan=false,hevcFrameL5=false;
+ unsigned decoderBorderToken=0;
+ bool LiveBordersBlocked()const{return false;}
+ std::shared_ptr<const void> dvSession;
+ std::shared_ptr<const DetectResult> liveResult;
  bool nativeDV=false,allowProbe=true,codedCrop=false,boundUsable=false;double displayAspect=0.0;
  std::shared_ptr<DETECTOR_ADMISSION::PlaybackPolicy> policy=std::make_shared<DETECTOR_ADMISSION::PlaybackPolicy>();
  std::atomic<bool> timedOut{false},uniqueStream{false};
@@ -369,7 +375,12 @@ struct CAMLNativeWorker {
  struct Run {bool Cancelled() const {return workerCancelled;}};
  void Stop() {} bool Closed() const {return false;}
  template<class F,class T>void Start(F f,T) {f(Run{});}
-} s_detectWorker;
+} s_detectWorker,s_liveFELWorker;
+bool detect_native_fill_only(const DetectSource&){return false;}
+bool detect_can_use_vdin(const DetectSource&){return false;}
+bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>&){return false;}
+bool detect_from_live_decoder(const std::shared_ptr<DetectSource>&, const CAMLNativeWorker::Run&){std::abort();}
+void detect_from_vdin(const std::shared_ptr<DetectSource>&, const CAMLNativeWorker::Run&){std::abort();}
 std::mutex s_detectSourceMutex;
 std::shared_ptr<DetectSource> s_detectSource;
 std::atomic<bool> s_detectThrottleActive{false},s_detectCacheStarved{false},s_detectStable{false};
@@ -381,6 +392,8 @@ struct Settings {
 } setting;
 Settings* settings(){return &setting;}
 bool aml_dv_detect_active_area_enabled(){return setting.dvEnabled;}
+bool aml_dv_active_area_detection_requested(){return setting.dvEnabled;}
+bool detect_native_result_enabled(const std::shared_ptr<DetectSource>&){return setting.dvEnabled;}
 void detect_clear_injection(bool){}
 void detect_clear_injection_locked(bool){}
 void detect_binding_failed_locked(const std::shared_ptr<DetectSource>&){assert(false);}

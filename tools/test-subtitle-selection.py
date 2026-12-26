@@ -11,6 +11,7 @@ Requires Python 3 and g++; temporary build files are removed automatically.
 import pathlib
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -34,6 +35,17 @@ def declaration(source, signature, include_return_type=False):
 
 
 def main():
+    settings = ET.parse(ROOT / "system/settings/settings.xml")
+    toggle, = settings.findall(".//category[@id='language']//setting[@id='videoplayer.preferforcedsubtitles']")
+    assert toggle.get("type") == "boolean" and toggle.findtext("default") == "false"
+    assert toggle.find("control").get("type") == "toggle"
+    conditions = toggle.findall("./dependencies/dependency[@type='enable']/and/condition")
+    assert {c.text for c in conditions if c.get("setting") == "locale.subtitlelanguage"
+            and c.get("operator") == "!is"} == {"none", "original", "forced_only"}
+    assert any(c.get("setting") == "accessibility.subhearing" and c.get("operator") == "is"
+               and c.text == "false" for c in conditions)
+    subtitle_language = declaration(read("xbmc/LangInfo.cpp"),
+                                    "const std::string& CLangInfo::GetSubtitleLanguage(")
     player = read("xbmc/cores/VideoPlayer/VideoPlayer.cpp")
     player_h = read("xbmc/cores/VideoPlayer/VideoPlayer.h")
     download = declaration(read("xbmc/cores/IPlayer.h"), "struct SubtitleDownload") + ";\n"
@@ -66,8 +78,8 @@ def main():
                                              "PLAYER_SET_SUBTITLESTREAM_VISIBLE", "SUBTITLE_ADDFILE"))
     runtime = "\n".join(declaration(player, f"CVideoPlayer::{name}(", include_return_type=True)
                         .replace("CVideoPlayer::", "")
-                        for name in ("SetEnableStream", "ReopenSubtitleStream", "SetSubtitle",
-                                     "AdaptForcedSubtitles", "OrderDownloadedSubtitle"))
+                        for name in ("SetEnableStream", "ReopenSubtitleStream", "SeekForSubtitleData",
+                                     "SetSubtitle", "AdaptForcedSubtitles", "OrderDownloadedSubtitle"))
 
     source = r'''
 #include <algorithm>
@@ -95,10 +107,14 @@ struct SelectionStream {
 struct CSettings {
   static constexpr int SETTING_LOCALE_SUBTITLELANGUAGE = 0;
   static constexpr int SETTING_ACCESSIBILITY_SUBHEARING = 1;
+  static constexpr int SETTING_VIDEOPLAYER_PREFERFORCEDSUBTITLES = 2;
   std::string preference = "original";
   bool hearing = false;
+  bool preferForced = false;
   std::string GetString(int) const { return preference; }
-  bool GetBool(int) const { return hearing; }
+  bool GetBool(int setting) const {
+    return setting == SETTING_VIDEOPLAYER_PREFERFORCEDSUBTITLES ? preferForced : hearing;
+  }
 };
 struct SettingsComponent {
   std::shared_ptr<CSettings> settings = std::make_shared<CSettings>();
@@ -128,15 +144,14 @@ struct URIUtils {
     return path.substr(path.find_last_of("/\\") + 1);
   }
 };
-struct LangInfo {
-  std::string audio, subtitle;
+struct CLangInfo {
+  std::string audio, m_subtitleLanguage, m_languageCodeGeneral = "eng";
   std::string GetAudioLanguage(bool fallback) const {
-    return audio.empty() && fallback ? "eng" : audio;
+    return audio.empty() && fallback ? m_languageCodeGeneral : audio;
   }
-  std::string GetSubtitleLanguage(bool fallback) const {
-    return subtitle.empty() && fallback ? "eng" : subtitle;
-  }
+  const std::string& GetSubtitleLanguage(bool allowFallback) const;
 } g_langInfo;
+''' + subtitle_language + r'''
 struct LangCodeExpander {
   // Tests supply canonical ISO codes; identical empty codes also compare equal.
   bool CompareISO639Codes(const std::string& a, const std::string& b) const {
@@ -225,6 +240,7 @@ struct Queue {
   void PutIfNoMessages(std::shared_ptr<CDVDMsgPlayerSeek>, std::initializer_list<CDVDMsg::Type> types) {
     if (std::find(types.begin(), types.end(), pending) == types.end()) ++seeks;
   }
+  int GetPacketCount(CDVDMsg::Type type) const { return pending == type ? 1 : 0; }
 };
 constexpr double DVD_NOPTS_VALUE = -1;
 double DVD_TIME_TO_MSEC(double pts) { return pts / 1000; }
@@ -248,6 +264,9 @@ struct Player {
   Queue m_messenger;
   CCurrentStream m_CurrentVideo, m_CurrentAudio;
   bool m_audioRecoveryPending = false;
+  bool rereadable = false;
+  int rereads = 0;
+  bool RereadSubtitleData() { ++rereads; return rereadable; }
   struct { double dts = DVD_NOPTS_VALUE, time_offset = 0; } m_State;
   struct { int iSelectedSPUStream = -1, iSelectedAudioStream = -1; } m_dvd;
   int opens = 0;
@@ -347,7 +366,8 @@ SelectionStream sub(int id, std::string language, int flags = FLAG_NONE,
 void configure(const std::string& preference, const std::string& audio, bool hearing) {
   component.settings->preference = preference;
   component.settings->hearing = hearing;
-  g_langInfo.subtitle = preference == "eng" || preference == "jpn" ? preference : "";
+  g_langInfo.m_subtitleLanguage = preference == "eng" || preference == "jpn" || preference == "chi"
+                                    ? preference : "";
   g_langInfo.audio = audio;
 }
 void check(const std::string& label, const std::string& preference, const std::string& played,
@@ -370,6 +390,54 @@ void check(const std::string& label, const std::string& preference, const std::s
     std::reverse(streams.begin(), streams.end());
   }
 }
+void checkForcedPreference() {
+  const auto forcedDefault = sub(0, "chi", FLAG_FORCED | FLAG_DEFAULT);
+  const auto full = sub(1, "chi");
+  const auto english = sub(2, "eng");
+  const auto forced = sub(3, "chi", FLAG_FORCED);
+  const auto regularDefault = sub(4, "chi", FLAG_DEFAULT);
+  for (auto played : {"eng", "chi"}) {
+    component.settings->preferForced = false;
+    check("full Chinese by default", "chi", played, true, {forcedDefault, full, english}, 1, true);
+    component.settings->preferForced = true;
+    check("prefer forced Chinese", "chi", played, true, {forcedDefault, full, english}, 0, true);
+    check("forced default wins among forced tracks", "chi", played, true,
+          {forced, forcedDefault, regularDefault}, 0, true);
+    check("forced beats regular default", "chi", played, true, {regularDefault, forced}, 3, true);
+    check("regular default fallback", "chi", played, true, {regularDefault, full}, 4, true);
+    check("failed forced open falls back to full", "chi", played, true,
+          {forcedDefault, full}, 1, true, false, -1, "", {0});
+    check("foreign forced default rejected", "eng", played, true, {forcedDefault, english}, 2, true);
+    check("saved full Chinese wins", "chi", played, true, {forcedDefault, full}, 1, true, false, 1);
+    check("external preference retained", "chi", played, true,
+          {forcedDefault, sub(5, "chi", FLAG_NONE, STREAM_SOURCE_TEXT)}, 5, true);
+    check("hearing preference retained", "chi", played, true,
+          {forcedDefault, sub(6, "chi", FLAG_HEARING_IMPAIRED)}, 6, true, true);
+    check("off stays off with only regular tracks", "chi", played, false, {full}, 1, false);
+    check("off retains automatic forced selection", "chi", played, false,
+          {forcedDefault, full}, 0, true);
+  }
+  // "default" follows the interface even when neither audio language matches it.
+  g_langInfo.m_languageCodeGeneral = "chi";
+  component.settings->preferForced = false;
+  check("UI language prefers full by default", "default", "jpn", true,
+        {forcedDefault, full, english}, 1, true, false, -1, "eng");
+  component.settings->preferForced = true;
+  check("UI language prefers forced default", "default", "jpn", true,
+        {forced, forcedDefault, full, english}, 0, true, false, -1, "eng");
+  check("UI language falls back to full", "default", "jpn", true,
+        {full, sub(5, "jpn", FLAG_FORCED)}, 1, true);
+  check("saved full beats UI forced preference", "default", "jpn", true,
+        {forcedDefault, full}, 1, true, false, 1);
+  g_langInfo.m_languageCodeGeneral = "eng";
+  check("UI language follows interface change", "default", "chi", true,
+        {forcedDefault, full, english, sub(5, "eng", FLAG_FORCED)}, 5, true);
+  check("none still rejects forced", "none", "chi", true, {forcedDefault}, 0, false);
+  check("forced only still rejects full", "forced_only", "chi", true, {full}, 1, false);
+  check("original retains forced priority", "original", "chi", true,
+        {forced, regularDefault}, 3, true);
+  component.settings->preferForced = false;
+}
 void checkOrdering() {
   std::vector<SelectionStream> streams;
   std::vector<int> flagSets{FLAG_NONE};
@@ -382,7 +450,7 @@ void checkOrdering() {
     for (int flags : flagSets)
       for (int source : {STREAM_SOURCE_DEMUX, STREAM_SOURCE_TEXT, STREAM_SOURCE_VIDEOMUX})
         streams.push_back(sub(static_cast<int>(streams.size()), lang, flags, source));
-  for (const auto& preference : {"original", "eng", "forced_only", "none"})
+  for (const auto& preference : {"original", "eng", "default", "forced_only", "none"})
     for (bool on : {false, true})
       for (bool hearing : {false, true})
         for (int saved : {-1, 0}) {
@@ -417,7 +485,9 @@ void checkOrdering() {
 void checkRuntimeVisibility() {
   for (bool supportsDisable : {false, true}) {
     for (auto pending : {CDVDMsg::NONE, CDVDMsg::PLAYER_SEEK, CDVDMsg::PLAYER_SEEK_CHAPTER}) {
+     for (bool rereadable : {false, true}) {
       Player p;
+      p.rereadable = rereadable;
       p.m_pDemuxer->supportsDisable = supportsDisable;
       p.m_messenger.pending = pending;
       const int source = STREAM_SOURCE_DEMUX + 1;
@@ -430,8 +500,11 @@ void checkRuntimeVisibility() {
       expect(p.opens == (supportsDisable ? 2 : 1), "show reopens only a disabled stream, once");
       expect(p.m_CurrentSubtitle.id == 7 && p.m_CurrentSubtitle.demuxerId == 19 &&
              p.m_CurrentSubtitle.source == source, "reopen preserves stream identity");
-      expect(p.m_messenger.seeks == (supportsDisable && pending == CDVDMsg::NONE ? 1 : 0),
+      expect(p.m_messenger.seeks == (supportsDisable && pending == CDVDMsg::NONE && !rereadable ? 1 : 0),
              "queued time and chapter seeks take precedence over subtitle resync");
+      expect(p.rereads == (supportsDisable && pending == CDVDMsg::NONE ? 1 : 0),
+             "subtitle reread is tried only without a queued seek, and replaces the seek");
+     }
     }
   }
 
@@ -701,6 +774,54 @@ void checkSubtitleIdentity() {
          "an explicit reset clears the saved identity and index");
 }
 
+void checkEmbeddedForcedReplay() {
+  const auto forced = sub(0, "eng", FLAG_FORCED);
+  const auto full = sub(1, "eng");
+  for (const auto& preference : {"original", "forced_only", "eng"}) {
+    configure(preference, "eng", false);
+    for (int chosen : {0, 1}) {
+      Player playing;
+      playing.m_SelectionStreams.audio.language = "eng";
+      playing.m_SelectionStreams.streams = {forced, full};
+      playing.Start();
+      playing.UpdateContent();
+      playing.Select(chosen);
+      const auto identity = playing.m_processInfo->settings.m_subtitleIdentity;
+      expect(identity && playing.GetSubtitle() == chosen, "manual English selection took effect");
+      for (bool reversed : {false, true}) {
+        Player replay;
+        replay.m_SelectionStreams.audio.language = "eng";
+        auto& streams = replay.m_SelectionStreams.streams;
+        streams = {forced, full};
+        if (reversed) {
+          std::reverse(streams.begin(), streams.end());
+          replay.m_SelectionStreams.ReindexSubtitles();
+        }
+        // The database stores -1 instead of the previous playback's stream index.
+        replay.m_processInfo->settings = {true, -1, identity};
+        replay.Start();
+        expect(replay.visible && replay.GetSubtitle() == (reversed ? 1 - chosen : chosen),
+               std::string("restore ") + (chosen ? "full" : "forced") + " English under " +
+                   preference + (reversed ? " after reordering" : ""));
+      }
+    }
+  }
+
+  SelectionStreams catalog;
+  catalog.streams = {forced, full};
+  expect(!(forced.GetSubtitleIdentity() == full.GetSubtitleIdentity()),
+         "forced and full embedded tracks have distinct identities");
+  expect(catalog.ResolveSubtitle({false, "eng", {}}) == -1,
+         "a legacy choice cannot distinguish forced from full English");
+  catalog.streams.push_back(sub(2, "eng", FLAG_HEARING_IMPAIRED));
+  expect(catalog.ResolveSubtitle(full.GetSubtitleIdentity()) == -1 &&
+         catalog.ResolveSubtitle(forced.GetSubtitleIdentity()) == 0,
+         "two non-forced tracks remain ambiguous while the forced track is unique");
+  catalog.streams = {forced};
+  expect(catalog.ResolveSubtitle(full.GetSubtitleIdentity()) == -1,
+         "a missing full track must not mark the forced track as the saved choice");
+}
+
 void checkTwoDownloads() {
   const std::string dutch = "episode.nl.srt";
   const std::string german = "episode.de.srt";
@@ -813,7 +934,13 @@ int main() {
         {def, sub(0, "jpn", FLAG_DEFAULT)}, 0, true, false, -1, "", {1});
   check("failed default cannot enable unflagged fallback", "original", "eng", true,
         {def, regular}, 0, false, false, -1, "", {1});
-  checkOrdering();
+  checkForcedPreference();
+  for (bool enabled : {false, true}) {
+    component.settings->preferForced = enabled;
+    checkOrdering();
+    checkEmbeddedForcedReplay();
+  }
+  component.settings->preferForced = false;
   checkRuntimeVisibility();
   checkParadiseAutoplay();
   checkNativeDownloadReplay();

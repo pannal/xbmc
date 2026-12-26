@@ -64,6 +64,110 @@ TEST(TestStreamDetails, General)
   EXPECT_STREQ("left_right", a.GetStereoMode().c_str());
 }
 
+namespace
+{
+class TestDiscHdrType : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    base->m_strCodec = layer->m_strCodec = "hevc";
+    base->m_iWidth = 3840;
+    base->m_iHeight = 2160;
+    base->m_strHdrType = "hdr10";
+    layer->m_iWidth = 1920;
+    layer->m_iHeight = 1080;
+    layer->m_strHdrType = "dolbyvision";
+    details.AddStream(base);
+    details.AddStream(new CStreamDetailAudio());
+    details.AddStream(layer);
+    details.DetermineBestStreams();
+  }
+
+  CStreamDetails details;
+  CStreamDetailVideo* base = new CStreamDetailVideo();
+  CStreamDetailVideo* layer = new CStreamDetailVideo();
+};
+} // namespace
+
+TEST_F(TestDiscHdrType, DiscBadgePreservesStreamMetadata)
+{
+  // pannal/CoreELEC#172. Emby supplies both video rows but no DV profile.
+  EXPECT_EQ("dolbyvision", details.GetVideoHdrTypeForFile("smb://server/movies/Movie.ISO"));
+  EXPECT_EQ("dolbyvision", details.GetVideoHdrTypeForFile("/movie/BDMV/index.bdmv"));
+  EXPECT_EQ("hdr10", details.GetVideoHdrType());
+  EXPECT_EQ("hdr10", details.GetVideoHdrType(1));
+  EXPECT_EQ("dolbyvision", details.GetVideoHdrType(2));
+  EXPECT_TRUE(details.GetVideoDvProfile().empty());
+  EXPECT_TRUE(details.GetVideoHdrTypeAlt().empty());
+  EXPECT_EQ(3840, details.GetVideoWidth());
+  EXPECT_EQ(2160, details.GetVideoHeight());
+
+  CStreamDetails reversed;
+  reversed.AddStream(new CStreamDetailVideo(*layer));
+  reversed.AddStream(new CStreamDetailVideo(*base));
+  reversed.DetermineBestStreams();
+  EXPECT_EQ("dolbyvision", reversed.GetVideoHdrTypeForFile("Movie.iso"));
+  EXPECT_EQ("hdr10", reversed.GetVideoHdrType(2));
+  EXPECT_EQ(3840, reversed.GetVideoWidth());
+}
+
+TEST_F(TestDiscHdrType, IndependentVideoTracks)
+{
+  for (const auto* path : {"Movie.mkv", "Movie.mp4", "Movie.m2ts", "Movie.strm", "",
+                           "Movie.iso.mkv", "plugin://video/movie.iso", "videodb://movies/a.iso",
+                           "stack://Movie.mkv , Other.iso", "multipath://Movie.iso"})
+  {
+    EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile(path)) << path;
+  }
+  layer->m_strDvProfile = "7.6 FEL";
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.mkv"));
+  EXPECT_EQ("dolbyvision", details.GetVideoHdrTypeForFile("Movie.iso"));
+  details.AddStream(new CStreamDetailVideo(*layer));
+  details.DetermineBestStreams();
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso"));
+}
+
+TEST_F(TestDiscHdrType, ConflictingDiscMetadata)
+{
+  base->m_strHdrTypeAlt = "hlg";
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso"));
+  base->m_strHdrTypeAlt.clear();
+  layer->m_strHdrTypeAlt = "hdr10plus";
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso"));
+  layer->m_strHdrTypeAlt.clear();
+  base->m_fAspect = 2.39f;
+  layer->m_fAspect = 1.78f;
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso"));
+  base->m_fAspect = 1.78f;
+  layer->m_strStereoMode = "left_right";
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso"));
+  layer->m_strStereoMode.clear();
+  for (const auto* profile : {"5.0", "8.1", "7.60", "7.6 unknown"})
+  {
+    layer->m_strDvProfile = profile;
+    EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso")) << profile;
+  }
+  layer->m_strDvProfile.clear();
+  layer->m_strCodec = "av1";
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso"));
+  layer->m_strCodec = "hevc";
+  layer->m_iHeight = 800;
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso"));
+  layer->m_iHeight = 1080;
+  base->m_iDuration = 6500;
+  layer->m_iDuration = 300;
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso"));
+  layer->m_iDuration = 6500;
+  base->m_strLanguage = "eng";
+  layer->m_strLanguage = "fra";
+  EXPECT_EQ("hdr10", details.GetVideoHdrTypeForFile("Movie.iso"));
+  layer->m_strLanguage = "eng";
+  EXPECT_EQ("dolbyvision", details.GetVideoHdrTypeForFile("Movie.iso"));
+  base->m_strHdrType = "hdr10plus";
+  EXPECT_EQ("hdr10plus", details.GetVideoHdrTypeForFile("Movie.iso"));
+}
+
 TEST(TestStreamDetails, VideoDimsToResolutionDescription)
 {
   EXPECT_STREQ("1080",

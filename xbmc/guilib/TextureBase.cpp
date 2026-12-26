@@ -107,6 +107,21 @@ bool CTextureBase::SwapBlueRed(
   return true;
 }
 
+bool CTextureBase::EnsureBGRA()
+{
+  if (!m_pixels || m_loadedToGPU)
+    return false;
+  if (m_textureFormat == KD_TEX_FMT_SDR_BGRA8)
+    return true;
+  if (m_textureFormat != KD_TEX_FMT_SDR_RGBA8)
+    return false;
+
+  SwapBlueRed(m_pixels, m_imageHeight, GetPitch());
+  m_format = XB_FMT_A8R8G8B8;
+  SetKDFormat(m_format);
+  return true;
+}
+
 void CTextureBase::ClampToEdge()
 {
   if (m_pixels == nullptr)

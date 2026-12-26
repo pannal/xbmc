@@ -186,6 +186,11 @@ public:
    */
   void Unload();
 
+  /*! \brief Stop delayed saves permanently before replacing this skin.
+   * The caller handles the final save after window unload actions.
+   */
+  void StopSettingsTimer();
+
   /*! \brief Saves a pending settings change now and ignores later changes.
    * Called during shutdown before the add-on manager is destroyed.
    */

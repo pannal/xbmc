@@ -20,7 +20,6 @@ using namespace std::chrono_literals;
 CDVDMessageQueue::CDVDMessageQueue(const std::string &owner) : m_hEvent(true), m_owner(owner)
 {
   m_iDataSize     = 0;
-  m_bInitialized = false;
 
   m_TimeBack = DVD_NOPTS_VALUE;
   m_TimeFront = DVD_NOPTS_VALUE;
@@ -36,27 +35,45 @@ CDVDMessageQueue::~CDVDMessageQueue()
 
 void CDVDMessageQueue::Init()
 {
+  // Display callbacks may already be posting while the stream opens.
+  std::unique_lock<CCriticalSection> lock(m_section);
   m_iDataSize = 0;
   m_bAbortRequest = false;
-  m_bInitialized = true;
   m_TimeBack = DVD_NOPTS_VALUE;
   m_TimeFront = DVD_NOPTS_VALUE;
   m_drain = false;
+  m_bInitialized = true;
 }
 
 void CDVDMessageQueue::Flush(CDVDMsg::Message type)
 {
+  // A queued stream change can own a decoder. Closing it may wait for a
+  // display callback that posts to this queue, so release messages after unlock.
+  std::list<DVDMessageListItem> removed;
   std::unique_lock<CCriticalSection> lock(m_section);
+  FlushLocked(type, removed);
+}
 
-  m_messages.remove_if([type](const DVDMessageListItem &item){
-    return type == CDVDMsg::NONE || item.message->IsType(type);
-  });
+void CDVDMessageQueue::FlushLocked(CDVDMsg::Message type, std::list<DVDMessageListItem>& removed)
+{
+  const auto detach = [&](auto& messages) {
+    if (type == CDVDMsg::NONE)
+    {
+      removed.splice(removed.end(), messages);
+      return;
+    }
 
-  m_prioMessages.remove_if([type](const DVDMessageListItem &item){
-    return type == CDVDMsg::NONE || item.message->IsType(type);
-  });
+    for (auto it = messages.begin(); it != messages.end();)
+    {
+      auto current = it++;
+      if (current->message->IsType(type))
+        removed.splice(removed.end(), messages, current);
+    }
+  };
+  detach(m_messages);
+  detach(m_prioMessages);
 
-  if (type == CDVDMsg::DEMUXER_PACKET ||  type == CDVDMsg::NONE)
+  if (type == CDVDMsg::DEMUXER_PACKET || type == CDVDMsg::NONE)
   {
     m_iDataSize = 0;
     m_TimeBack = DVD_NOPTS_VALUE;
@@ -76,12 +93,14 @@ void CDVDMessageQueue::Abort()
 
 void CDVDMessageQueue::End()
 {
+  // Mark the queue closed atomically with detaching its messages. As in
+  // Flush(), removed must outlive the lock.
+  std::list<DVDMessageListItem> removed;
   std::unique_lock<CCriticalSection> lock(m_section);
 
-  Flush(CDVDMsg::NONE);
+  FlushLocked(CDVDMsg::NONE, removed);
 
   m_bInitialized = false;
-  m_iDataSize = 0;
   m_bAbortRequest = false;
 }
 
@@ -201,15 +220,19 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
       // Search both queues so an unrelated priority request cannot strand a
       // normal-priority startup/abort message needed by the pending operation.
       const auto allowed = [lifecyclePending](const auto& item) {
+        if (lifecyclePending == PRIORITY_CONTROLS)
+          return item.priority > 0 && !item.message->IsType(CDVDMsg::DEMUXER_PACKET);
         if (lifecyclePending == 2)
           return item.message->IsType(CDVDMsg::PLAYER_STARTED) ||
+                 item.message->IsType(CDVDMsg::PLAYER_REPORT_STATE) ||
                  item.message->IsType(CDVDMsg::PLAYER_ABORT);
         return item.message->IsType(CDVDMsg::GENERAL_RESYNC) ||
+               item.message->IsType(CDVDMsg::VIDEO_RESYNC_NO_PTS) ||
                item.message->IsType(CDVDMsg::GENERAL_PAUSE);
       };
       msgs = &m_prioMessages;
       selected = std::find_if(msgs->rbegin(), msgs->rend(), allowed);
-      if (selected == msgs->rend())
+      if (selected == msgs->rend() && lifecyclePending != PRIORITY_CONTROLS)
       {
         msgs = &m_messages;
         selected = std::find_if(msgs->rbegin(), msgs->rend(), allowed);

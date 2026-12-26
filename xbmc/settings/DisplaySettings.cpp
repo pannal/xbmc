@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <float.h>
 #include <fstream>
@@ -811,6 +812,38 @@ RESOLUTION CDisplaySettings::FindBestMatchingResolution(const std::map<RESOLUTIO
   return bestRes;
 }
 
+std::vector<CVariant> CDisplaySettings::GetWhitelist() const
+{
+  auto modes = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(
+      CSettings::SETTING_VIDEOSCREEN_WHITELIST);
+#if defined(HAS_LIBAMCODEC)
+  // A saved VESA timing can disappear when VESA is disabled or the sink
+  // changes. GetResolutionFromString would silently whitelist a different
+  // mode in its place. Honor explicit overrides only at their actual rates.
+  std::unique_lock lock(m_critical);
+  const auto unavailable = [this](const CVariant& entry) {
+    const auto id = entry.asString();
+    int width, height;
+    float rate;
+    if (id.size() < 20 || std::sscanf(id.c_str(), "%5d%5d%9f", &width, &height, &rate) != 3 ||
+        !aml_is_vesa_resolution(width, height))
+      return false;
+
+    for (size_t i = RES_CUSTOM; i < m_resolutions.size(); ++i)
+    {
+      const auto& mode = m_resolutions[i];
+      if (mode.iScreenWidth == width && mode.iScreenHeight == height &&
+          std::abs(mode.fRefreshRate - rate) < 0.001f &&
+          id.compare(19, std::string::npos, ModeFlagsToString(mode.dwFlags, true)) == 0)
+        return false;
+    }
+    return true;
+  };
+  modes.erase(std::remove_if(modes.begin(), modes.end(), unavailable), modes.end());
+#endif
+  return modes;
+}
+
 RESOLUTION CDisplaySettings::GetResolutionFromString(const std::string &strResolution)
 {
 
@@ -1098,6 +1131,7 @@ void CDisplaySettings::SettingOptionsMonitorsFiller(const SettingConstPtr& setti
 
 void CDisplaySettings::ClearCustomResolutions()
 {
+  std::unique_lock lock(m_critical);
   if (m_resolutions.size() > RES_CUSTOM)
   {
     std::vector<RESOLUTION_INFO>::iterator firstCustom = m_resolutions.begin()+RES_CUSTOM;

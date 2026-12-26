@@ -70,7 +70,7 @@ public:
 
   void OnTimeout() override;
   void TriggerSave();
-  void Close();
+  bool Close();
 private:
   CAddon &m_addon;
   CCriticalSection m_critical;
@@ -432,9 +432,15 @@ void CSkinInfo::Unload()
   m_skinTimerManager->Stop();
 }
 
-void CSkinInfo::FlushSettings()
+void CSkinInfo::StopSettingsTimer()
 {
   m_settingsUpdateHandler->Close();
+}
+
+void CSkinInfo::FlushSettings()
+{
+  if (m_settingsUpdateHandler->Close() && !SaveSettings())
+    CLog::LogF(LOGERROR, "failed to save skin settings");
 }
 
 void CSkinInfo::SettingChanged()
@@ -941,7 +947,7 @@ void CSkinSettingUpdateHandler::TriggerSave()
   std::unique_lock<CCriticalSection> lock(m_critical);
   if (m_closed)
   {
-    CLog::LogF(LOGDEBUG, "ignoring skin setting change during shutdown");
+    CLog::LogF(LOGDEBUG, "skipping delayed save for a closing skin");
     return;
   }
 
@@ -951,18 +957,16 @@ void CSkinSettingUpdateHandler::TriggerSave()
     m_timer.Start(DELAY);
 }
 
-void CSkinSettingUpdateHandler::Close()
+bool CSkinSettingUpdateHandler::Close()
 {
   {
     std::unique_lock<CCriticalSection> lock(m_critical);
     m_closed = true;
   }
 
-  // Waits for a save that is already running. One that hasn't fired yet is
-  // done here, while the add-on manager it notifies still exists.
+  // Wait for an in-flight save before checking whether a change is still pending.
   m_timer.Stop(true);
-  if (m_pending.exchange(false) && !m_addon.SaveSettings())
-    CLog::LogF(LOGERROR, "failed to save skin settings");
+  return m_pending.exchange(false);
 }
 
 } /*namespace ADDON*/

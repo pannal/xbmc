@@ -49,6 +49,8 @@ enum MsgQueueReturnCode
 class CDVDMessageQueue
 {
 public:
+  static constexpr int PRIORITY_CONTROLS = 3;
+
   explicit CDVDMessageQueue(const std::string &owner);
   virtual ~CDVDMessageQueue();
 
@@ -69,7 +71,8 @@ public:
    * msg,       message type from DVDMessage.h
    * timeout,   total wait budget in msec, including ineligible-message wakeups
    * priority,  minimum priority to get, outputs returned packets priority
-   * lifecyclePending, 0: normal, 1: decode resync/pause only, 2: parent started/abort only
+   * lifecyclePending, 0: normal, 1: decode resync/pause only, 2: parent started/abort only,
+   *                   3: priority controls while a video picture awaits output
    */
   MsgQueueReturnCode Get(std::shared_ptr<CDVDMsg>& pMsg,
                          std::chrono::milliseconds timeout,
@@ -101,6 +104,18 @@ public:
            std::any_of(m_prioMessages.begin(), m_prioMessages.end(), other);
   }
   unsigned GetPacketCount(CDVDMsg::Message type);
+  unsigned GetUserTimeSeekCount() const
+  {
+    std::unique_lock<CCriticalSection> lock(m_section);
+    if (!m_bInitialized)
+      return 0;
+    const auto userSeek = [](const auto& item) {
+      return item.message->IsType(CDVDMsg::PLAYER_SEEK) &&
+             !std::static_pointer_cast<CDVDMsgPlayerSeek>(item.message)->GetTrickPlay();
+    };
+    return std::count_if(m_messages.begin(), m_messages.end(), userSeek) +
+           std::count_if(m_prioMessages.begin(), m_prioMessages.end(), userSeek);
+  }
   bool ReceivedAbortRequest() { return m_bAbortRequest; }
   void WaitUntilEmpty();
 
@@ -132,6 +147,7 @@ public:
 
 private:
   MsgQueueReturnCode Put(const std::shared_ptr<CDVDMsg>& pMsg, int priority, bool front);
+  void FlushLocked(CDVDMsg::Message type, std::list<DVDMessageListItem>& removed);
   void UpdateTimeFront();
   void UpdateTimeBack();
 
@@ -139,7 +155,7 @@ private:
   mutable CCriticalSection m_section;
 
   std::atomic<bool> m_bAbortRequest = false;
-  bool m_bInitialized;
+  std::atomic<bool> m_bInitialized{false};
   bool m_drain = false;
   std::atomic<bool> m_timeBound = false;
 

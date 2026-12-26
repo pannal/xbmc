@@ -202,13 +202,8 @@ def sources():
     header = (ROOT / 'xbmc/dialogs/GUIDialogExtendedProgressBar.h').read_text()
     aml = (ROOT / 'xbmc/utils/AMLUtils.cpp').read_text()
     player = (ROOT / 'xbmc/cores/VideoPlayer/VideoPlayer.cpp').read_text()
-    window = (ROOT / 'xbmc/guilib/GUIWindow.cpp').read_text()
-    after = function(window, 'void CGUIWindow::AfterRender()')
-    close = function(window, 'void CGUIWindow::Close_Internal(')
-    assert 'if (m_closing && !CGUIControlGroup::IsAnimating(ANIM_TYPE_WINDOW_CLOSE))' in after
-    assert 'Close(true);' in after
-    assert close.index('if (!forceClose && HasAnimation(ANIM_TYPE_WINDOW_CLOSE))') < close.index('CGUIMessage msg(GUI_MSG_WINDOW_DEINIT')
-    assert 'm_closing = true;' in close and 'return;' in close[:close.index('CGUIMessage msg(GUI_MSG_WINDOW_DEINIT')]
+    # test-gui-window-close-animation.py exercises GUIWindow close timing.
+    # This fixture tracks the marker through the dialog's real deinit.
     # Pause does not stop the real GUI's OSD publication path.
     manager = function((ROOT / 'xbmc/guilib/GUIWindowManager.cpp').read_text(),
                        'void CGUIWindowManager::AfterRender(')

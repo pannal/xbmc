@@ -41,7 +41,7 @@ unsigned int existingMode=DOLBY_VISION_OUTPUT_MODE_IPT;
 void aml_dv_dump_state(const char*){assert(session&&!session->AcquireDecoder());nativeOwner=std::this_thread::get_id();++dumps;if(nativeHook)nativeHook();}
 int aml_dv_output_mode_to_string(unsigned int v){return v;}
 struct CSysfsPath{explicit CSysfsPath(const char*){}template<class T>std::optional<T> Get(){return existingMode;}};
-void aml_dv_on(unsigned int v){modes.push_back(v);existingMode=v;}
+void aml_dv_on(unsigned int v,bool=false,int=-1){modes.push_back(v);existingMode=v;}
 bool aml_is_dv_enable(){return enabled;}
 void aml_dv_off(bool,bool){modes.push_back(DOLBY_VISION_OUTPUT_MODE_BYPASS);existingMode=DOLBY_VISION_OUTPUT_MODE_BYPASS;}
 void aml_dv_trigger_update_resolution(StreamHdrType){assert(session&&!session->AcquireDecoder());}
@@ -160,7 +160,7 @@ def main():
         for label,old,new in [
           ('ignore software decoder','!hardwareDecoder)','((void)hardwareDecoder, false))'),
           ('apply during startup','m_CurrentVideo.syncState != IDVDStreamPlayer::SYNC_INSYNC','false'),
-          ('lose HDR10 transition','aml_dv_on(DOLBY_VISION_OUTPUT_MODE_HDR10);','(void)0;'),
+          ('lose HDR10 transition','aml_dv_on(DOLBY_VISION_OUTPUT_MODE_HDR10, /*force_hdmi=*/false, /*colour_mode=*/mode);','(void)0;'),
         ]:
             assert old in code
             run(code.replace(old,new),negative=True);print('REJECTED:',label)

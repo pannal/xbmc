@@ -23,6 +23,7 @@
 #include "ServiceBroker.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/AMLDecoderPts.h"
 #include "utils/StringUtils.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
@@ -31,7 +32,9 @@
 #endif
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <fmt/format.h>
 
 extern "C"
@@ -299,13 +302,6 @@ static bool has_sei_recovery_point(const uint8_t *p, const uint8_t *end)
 namespace
 {
 
-constexpr char PTS_MARKER[] = "PTS_US64=";
-
-bool IsValidPtsForInjection(double pts)
-{
-  return std::isfinite(pts) && pts >= 0.0;
-}
-
 /* Append a "PTS_US64=<16 hex>;" trailer into the DV RPU NAL's payload, right
  * before the final rbsp_trailing_bits byte (0x80).  The kernel hevc decoder
  * parses this out of the aux data and uses it to recover the correct PTS for
@@ -313,20 +309,18 @@ bool IsValidPtsForInjection(double pts)
  * on DV P7 FEL DT-DL after a seek — BL output zigzags in decode order with
  * invalid PTS until the next seek/reset).  Injection is gated to DT-DL FEL at
  * the call site so single-stream P7 and MEL never see it. */
-bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>& nalu, uint64_t ptsUs64)
+bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>& nalu, double pts)
 {
-  if (nalu.empty() || nalu.back() != 0x80)
+  const double decoderPts = AML::PTS::ToDecoder(pts);
+  if (decoderPts == DVD_NOPTS_VALUE || nalu.empty() || nalu.back() != 0x80)
     return false;
 
-  std::vector<uint8_t> trailer;
-  trailer.reserve(sizeof(PTS_MARKER) - 1 + 16 + 1);
-  trailer.insert(trailer.end(), reinterpret_cast<const uint8_t*>(PTS_MARKER),
-                 reinterpret_cast<const uint8_t*>(PTS_MARKER) + (sizeof(PTS_MARKER) - 1));
-  const std::string ptsHex = fmt::format("{:016X}", ptsUs64);
-  trailer.insert(trailer.end(), ptsHex.begin(), ptsHex.end());
-  trailer.push_back(static_cast<uint8_t>(';'));
-
-  nalu.insert(nalu.end() - 1, trailer.begin(), trailer.end());
+  char trailer[sizeof("PTS_US64=0000000000000000;")];
+  const int length = std::snprintf(trailer, sizeof(trailer), "PTS_US64=%016" PRIX64 ";",
+                                   static_cast<uint64_t>(decoderPts));
+  if (length != static_cast<int>(sizeof(trailer) - 1))
+    return false;
+  nalu.insert(nalu.end() - 1, trailer, trailer + length);
   return true;
 }
 
@@ -495,7 +489,8 @@ inline void PopulateDoviRpuInfo(DoviRpuOpaque* opaque,
     DOVIStreamInfo doviStreamInfo;
     const DoviRpuDataHeader* header = dovi_rpu_get_header(opaque);
     doviElType = DOVIELType::TYPE_NONE;
-    aml_dv_send_profile(header->guessed_profile);
+    if (header)
+      aml_dv_send_profile(header->guessed_profile);
 
     if (header && ((header->guessed_profile == 4) || (header->guessed_profile == 7)) &&
         header->el_type)
@@ -1549,7 +1544,7 @@ void CBitstreamConverter::ProcessSeiPrefix(uint8_t *buf, int32_t nal_size, uint8
 
   if (auto res = CHevcSei::ExtractHdr10Plus(messages, clearBuf)) {
 
-    aml_kodi_set_cd_cs(2);
+    aml_kodi_set_cd_cs(2, DOLBY_VISION_OUTPUT_MODE_HDR10);
 
     bool isDual = (m_intial_hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION); // Original is DV and now also found HDR10+ so is dual.
     bool considerAsHdr10Plus = (!isDual || m_dual_priority_Hdr10Plus || m_prefer_Hdr10Plus_conversion);
@@ -1569,6 +1564,7 @@ void CBitstreamConverter::ProcessSeiPrefix(uint8_t *buf, int32_t nal_size, uint8
     if (convert) {      
       meta = res.value();
       convert_hdr10plus_meta = true;
+      m_hdr10PlusConverted = true;
     }
 
     if (convert || m_removeHdr10Plus) {
@@ -1587,13 +1583,15 @@ void CBitstreamConverter::ProcessSeiPrefix(uint8_t *buf, int32_t nal_size, uint8
 }
 
 void CBitstreamConverter::ProcessDoViRpuWrap(uint8_t *nal_buf, int32_t nal_size, uint8_t **poutbuf, uint32_t& poutbuf_size, double pts) {
-  
+
   int int_poutbuf_size = poutbuf_size;
   ProcessDoViRpu(nal_buf, nal_size, poutbuf, &int_poutbuf_size, pts);
   poutbuf_size = static_cast<uint32_t>(int_poutbuf_size);
 }
 
-void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uint8_t **poutbuf, int *poutbuf_size, double pts) {
+void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uint8_t **poutbuf,
+                                        int *poutbuf_size, double pts, bool missingEl)
+{
 
 #ifdef HAVE_LIBDOVI
   const DoviData* rpuData = nullptr;
@@ -1601,7 +1599,8 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
   bool appended = false;
 
   // Cache: if input NAL matches previous frame, skip all parsing
-  if (!m_first_frame && CachedRpuInputMatches(m_cached_dovi_rpu_in_nal, nal_buf, nal_size))
+  if (!m_first_frame && missingEl == m_cachedMissingEl &&
+      CachedRpuInputMatches(m_cached_dovi_rpu_in_nal, nal_buf, nal_size))
   {
     m_cached_dovi_frame_metadata.pts = pts;
     m_dataCacheCore.SetVideoDoViFrameMetadata(m_cached_dovi_frame_metadata);
@@ -1612,6 +1611,7 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
   else
   {
     m_cached_dovi_rpu_in_nal.assign(nal_buf, nal_buf + nal_size);
+    m_cachedMissingEl = missingEl;
 
     // Single parse
     DoviRpuOpaque* opaque = dovi_parse_unspec62_nalu(nal_buf, nal_size);
@@ -1727,6 +1727,25 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
         CLog::Log(LOGINFO, "CBitstreamConverter::ProcessDoViRpu - CMv4.0 stripped to CMv2.9");
     }
 
+    // Repair only this picture's composer metadata. Keep the source hints and
+    // decoder in FEL stream mode so a later EL is always usable. Do this after
+    // CM edits and metadata publication, reusing the already parsed RPU.
+    if (missingEl && header && header->guessed_profile == 7 && header->el_type &&
+        StringUtils::EqualsNoCase(header->el_type, "FEL"))
+    {
+      if (dovi_convert_rpu_with_mode(opaque, DOVIMode::MODE_TOMEL) >= 0)
+        rpuData = dovi_write_unspec62_nalu(opaque);
+      if (rpuData)
+      {
+        nal_buf = const_cast<uint8_t*>(rpuData->data);
+        nal_size = static_cast<int32_t>(rpuData->len);
+        if (m_first_frame)
+          CLog::Log(LOGINFO, "DV Profile 7 FEL without EL, repairing picture metadata as MEL");
+      }
+      else
+        m_cached_dovi_rpu_in_nal.clear();
+    }
+
     if (header) dovi_rpu_free_header(header);
     if (vdrDmData) dovi_rpu_free_vdr_dm_data(vdrDmData);
     if (opaque) dovi_rpu_free(opaque);
@@ -1738,23 +1757,19 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
    * the EL's RPU payload so the kernel hevc decoder can recover BL PTS post-
    * seek.  Gated tight so everything else is untouched:
    *   - DOVIMode::MODE_NONE: never inject during a P7→P8/MEL conversion
-   *   - m_is_dt_dl: only the 4-arg Convert(BL, EL, pts) overload, not the
-   *     single-stream path (which handles P7 via MKV side data — untested,
-   *     no reported issue)
-   *   - dovi_el_type == FEL: MEL doesn't need this (its pipeline isn't
-   *     affected by the seek-induced zigzag)
-   *   - finite, non-negative pts
+   *   - m_is_dt_dl: only the two-layer Convert overload
+   *   - dovi_el_type == FEL: MEL does not use this recovery path
+   *   - a valid timestamp, including negative starts on the decoder base
    * Cache stores the pre-injection NAL so repeat frames still hit the cache,
    * and each frame gets a fresh PTS trailer appended below. */
   std::vector<uint8_t> injectedNal;
   if (m_convert_dovi == DOVIMode::MODE_NONE &&
       m_is_dt_dl &&
       m_hints.dovi_el_type == DOVIELType::TYPE_FEL &&
-      IsValidPtsForInjection(pts) &&
       nal_buf && nal_size > 0)
   {
     injectedNal.assign(nal_buf, nal_buf + nal_size);
-    if (AppendPtsToDoviRpuNalu(injectedNal, static_cast<uint64_t>(pts)))
+    if (AppendPtsToDoviRpuNalu(injectedNal, pts))
     {
       nal_buf = injectedNal.data();
       nal_size = static_cast<int32_t>(injectedNal.size());
@@ -1770,7 +1785,56 @@ void CBitstreamConverter::ProcessDoViRpu(uint8_t *nal_buf, int32_t nal_size, uin
 #endif
 }
 
-bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **poutbuf, int *poutbuf_size, double pts) 
+// Inspect only length fields and HEVC headers in the current demux packet.
+// Neither the container EL flag nor the position of the RPU proves EL presence.
+// Require one base-layer picture and one RPU. Any EL permanently vetoes repair.
+static bool PictureWithoutEl(const uint8_t* data, int size, int lengthSize)
+{
+  if (lengthSize < 1 || lengthSize > 4)
+    return false;
+
+  bool picture = false;
+  bool rpu = false;
+  // Bound work even for pathological packets containing thousands of tiny NALs.
+  for (int count = 0; size > 0 && count < 128; ++count)
+  {
+    if (size < lengthSize)
+      return false;
+    uint32_t length = 0;
+    for (int i = 0; i < lengthSize; ++i)
+      length = (length << 8) | *data++;
+    size -= lengthSize;
+    if (length < 3 || length > static_cast<uint32_t>(size))
+      return false;
+
+    const uint8_t type = (data[0] >> 1) & 0x3f;
+    if (type == HEVC_NAL_UNSPEC63)
+      return false;
+    // Reject forbidden bits, nonzero layer IDs and invalid temporal IDs.
+    if ((data[0] & 0x81) || (data[1] & 0xf8) || !(data[1] & 7))
+      return false;
+    if (type == HEVC_NAL_UNSPEC62)
+    {
+      if (rpu)
+        return false;
+      rpu = true;
+    }
+    else if (type <= HEVC_NAL_RASL_R || (type >= HEVC_NAL_BLA_W_LP && type <= HEVC_NAL_CRA_NUT))
+    {
+      const bool firstSlice = (data[2] & 0x80) != 0;
+      if (firstSlice == picture) // missing first slice or a second picture
+        return false;
+      picture = true;
+    }
+    else if (type < HEVC_NAL_VPS || type > HEVC_NAL_SEI_SUFFIX)
+      return false;
+    data += length;
+    size -= length;
+  }
+  return size == 0 && picture && rpu;
+}
+
+bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **poutbuf, int *poutbuf_size, double pts)
 {
   // based on h264_mp4toannexb_bsf.c (ffmpeg)
   // which is Copyright (c) 2007 Benoit Fouet <benoit.fouet@free.fr>
@@ -1862,12 +1926,20 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
         case HEVC_NAL_UNSPEC62: // DoVi RPU
           if (!m_removeDovi && !convert_hdr10plus_meta)
           {
-            ProcessDoViRpu(buf, nal_size, poutbuf, poutbuf_size, pts);
+            // EL before the RPU already disabled this check. Also look for EL
+            // after the RPU before changing any bytes of the current picture.
+            const bool missingEl =
+                m_repairMissingEl && !au_has_rpu && !m_is_dt_dl &&
+                m_convert_dovi == DOVIMode::MODE_NONE &&
+                m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
+                PictureWithoutEl(pData, iSize, m_sps_pps_context.length_size);
+            ProcessDoViRpu(buf, nal_size, poutbuf, poutbuf_size, pts, missingEl);
             au_has_rpu = true;
           }
           break;
 
         case HEVC_NAL_UNSPEC63: // DoVi EL
+          m_repairMissingEl = false;
           if (!m_removeDovi && !convert_hdr10plus_meta && (m_convert_dovi == DOVIMode::MODE_NONE))
             BitstreamAllocAndCopy(poutbuf, poutbuf_size, NULL, 0, buf, nal_size, unit_type);
           break;
@@ -2542,4 +2614,466 @@ bool CBitstreamConverter::h264_sequence_header(const uint8_t *data, const uint32
     }
 
     return changed;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+// chroma_sample_loc_type of an H.264 or HEVC stream
+namespace
+{
+// Bounds of the SPS fields walked below (H.264 7.4.2.1.1, H.265 7.4.3.2.1).
+// A value past them means a damaged SPS, whose chroma location is then unknown (-1).
+constexpr int MAX_HEVC_SUB_LAYERS = 7;
+constexpr int MAX_HEVC_ST_RPS = 64;
+constexpr int MAX_HEVC_DELTA_POCS = 16;
+constexpr int MAX_HEVC_LT_REFS = 32;
+constexpr int MAX_HEVC_DELTA_POC_MINUS1 = 32767;
+constexpr int MAX_H264_POC_CYCLE = 255;
+
+// One bit, *ok false when the data has ended: nal_bs_read() then returns 0 instead.
+uint32_t read_bit(nal_bitstream* bs, bool* ok)
+{
+  const bool cached = bs->head > 0;
+  const uint32_t bit = nal_bs_read(bs, 1);
+  // Without a cached bit, the read had to load a byte; head stays 0 when there was none.
+  if (!cached && bs->head == 0)
+    *ok = false;
+  return bit;
+}
+
+// ue(v) up to 2^31 - 2, or -1 for a longer code (a damaged SPS), where
+// nal_bs_read_ue() would overflow, and for a code that the data cuts off
+int read_ue(nal_bitstream* bs)
+{
+  bool ok = true;
+  int zeros = 0;
+  while (read_bit(bs, &ok) == 0)
+  {
+    if (!ok || ++zeros > 30)
+      return -1;
+  }
+  uint32_t suffix = 0;
+  for (int i = 0; i < zeros; i++)
+    suffix = (suffix << 1) | read_bit(bs, &ok);
+  return ok ? static_cast<int>((1u << zeros) - 1 + suffix) : -1;
+}
+
+int read_se(nal_bitstream* bs)
+{
+  const int k = read_ue(bs);
+  return k <= 0 ? 0 : ((k & 1) ? (k + 1) / 2 : -(k / 2));
+}
+
+void nal_bs_skip(nal_bitstream* bs, int n)
+{
+  for (; n > 16; n -= 16)
+    nal_bs_read(bs, 16);
+  nal_bs_read(bs, n);
+}
+
+// The VUI fields before the chroma location are the same in H.264 and HEVC.
+int vui_chroma_sample_loc_type(nal_bitstream* bs, bool* signalled)
+{
+  if (nal_bs_read(bs, 1)) // aspect_ratio_info_present_flag
+  {
+    if (nal_bs_read(bs, 8) == 255) // aspect_ratio_idc == EXTENDED_SAR
+      nal_bs_skip(bs, 32); // sar_width, sar_height
+  }
+  if (nal_bs_read(bs, 1)) // overscan_info_present_flag
+    nal_bs_read(bs, 1); // overscan_appropriate_flag
+  bool bt2100 = false;
+  if (nal_bs_read(bs, 1)) // video_signal_type_present_flag
+  {
+    nal_bs_read(bs, 4); // video_format, video_full_range_flag
+    if (nal_bs_read(bs, 1)) // colour_description_present_flag
+    {
+      const int primaries = nal_bs_read(bs, 8);
+      const int transfer = nal_bs_read(bs, 8);
+      const int matrix = nal_bs_read(bs, 8);
+      // BT.2020 with PQ or HLG, but not IPT-PQ-C2 (matrix 15): Dolby Vision profile 5 sites
+      // its chroma centre left when it does not signal the location
+      bt2100 = primaries == 9 && (transfer == 16 || transfer == 18) && matrix != 15 &&
+               !nal_bs_eos(bs);
+    }
+  }
+  if (nal_bs_read(bs, 1) && !nal_bs_eos(bs)) // chroma_loc_info_present_flag
+  {
+    const int top = read_ue(bs); // chroma_sample_loc_type_top_field
+    if (top >= 0 && top <= 5)
+    {
+      *signalled = true;
+      return top;
+    }
+    return -1;
+  }
+  // Not signalled: BT.2100 video (UHD Blu-ray, HLG) is sited top left by convention
+  return bt2100 ? 2 : -1;
+}
+
+void hevc_skip_profile_tier_level(nal_bitstream* bs, int max_sub_layers_minus1)
+{
+  nal_bs_skip(bs, 96); // general profile, tier, flags, level_idc
+  bool profile_present[MAX_HEVC_SUB_LAYERS] = {};
+  bool level_present[MAX_HEVC_SUB_LAYERS] = {};
+  for (int i = 0; i < max_sub_layers_minus1; i++)
+  {
+    profile_present[i] = nal_bs_read(bs, 1);
+    level_present[i] = nal_bs_read(bs, 1);
+  }
+  if (max_sub_layers_minus1 > 0)
+    nal_bs_skip(bs, 2 * (8 - max_sub_layers_minus1)); // reserved_zero_2bits
+  for (int i = 0; i < max_sub_layers_minus1; i++)
+  {
+    if (profile_present[i])
+      nal_bs_skip(bs, 88);
+    if (level_present[i])
+      nal_bs_skip(bs, 8);
+  }
+}
+
+void hevc_skip_scaling_list_data(nal_bitstream* bs)
+{
+  for (int sizeId = 0; sizeId < 4; sizeId++)
+  {
+    for (int matrixId = 0; matrixId < 6; matrixId += (sizeId == 3) ? 3 : 1)
+    {
+      if (!nal_bs_read(bs, 1)) // scaling_list_pred_mode_flag
+      {
+        read_ue(bs); // scaling_list_pred_matrix_id_delta
+        continue;
+      }
+      if (sizeId > 1)
+        read_se(bs); // scaling_list_dc_coef_minus8
+      for (int i = 0; i < std::min(64, 1 << (4 + (sizeId << 1))); i++)
+        read_se(bs); // scaling_list_delta_coef
+    }
+  }
+}
+
+struct HevcStRps
+{
+  int numNegative = 0;
+  int numPositive = 0;
+  int deltaPocS0[MAX_HEVC_DELTA_POCS] = {};
+  int deltaPocS1[MAX_HEVC_DELTA_POCS] = {};
+};
+
+// st_ref_pic_set() of an SPS (H.265 7.3.7, derivation 7-61 and 7-62).
+// The delta POCs are kept because a later set may be predicted from this one.
+bool hevc_parse_st_ref_pic_set(nal_bitstream* bs, int idx, HevcStRps* sets)
+{
+  HevcStRps& rps = sets[idx];
+  if (idx != 0 && nal_bs_read(bs, 1)) // inter_ref_pic_set_prediction_flag
+  {
+    const HevcStRps& ref = sets[idx - 1]; // delta_idx_minus1 is 0 in an SPS
+    const int sign = nal_bs_read(bs, 1); // delta_rps_sign
+    const int absMinus1 = read_ue(bs); // abs_delta_rps_minus1
+    if (absMinus1 < 0 || absMinus1 > MAX_HEVC_DELTA_POC_MINUS1)
+      return false;
+    const int abs = absMinus1 + 1;
+    const int deltaRps = sign ? -abs : abs;
+    const int numDelta = ref.numNegative + ref.numPositive;
+    bool useDelta[2 * MAX_HEVC_DELTA_POCS + 1];
+    for (int j = 0; j <= numDelta; j++)
+    {
+      const bool used = nal_bs_read(bs, 1); // used_by_curr_pic_flag
+      useDelta[j] = used || nal_bs_read(bs, 1); // use_delta_flag
+    }
+    int i = 0;
+    auto addS0 = [&](int dPoc) {
+      if (i < MAX_HEVC_DELTA_POCS)
+        rps.deltaPocS0[i] = dPoc;
+      i++;
+    };
+    for (int j = ref.numPositive - 1; j >= 0; j--)
+    {
+      const int dPoc = ref.deltaPocS1[j] + deltaRps;
+      if (dPoc < 0 && useDelta[ref.numNegative + j])
+        addS0(dPoc);
+    }
+    if (deltaRps < 0 && useDelta[numDelta])
+      addS0(deltaRps);
+    for (int j = 0; j < ref.numNegative; j++)
+    {
+      const int dPoc = ref.deltaPocS0[j] + deltaRps;
+      if (dPoc < 0 && useDelta[j])
+        addS0(dPoc);
+    }
+    rps.numNegative = i;
+    i = 0;
+    auto addS1 = [&](int dPoc) {
+      if (i < MAX_HEVC_DELTA_POCS)
+        rps.deltaPocS1[i] = dPoc;
+      i++;
+    };
+    for (int j = ref.numNegative - 1; j >= 0; j--)
+    {
+      const int dPoc = ref.deltaPocS0[j] + deltaRps;
+      if (dPoc > 0 && useDelta[j])
+        addS1(dPoc);
+    }
+    if (deltaRps > 0 && useDelta[numDelta])
+      addS1(deltaRps);
+    for (int j = 0; j < ref.numPositive; j++)
+    {
+      const int dPoc = ref.deltaPocS1[j] + deltaRps;
+      if (dPoc > 0 && useDelta[ref.numNegative + j])
+        addS1(dPoc);
+    }
+    rps.numPositive = i;
+  }
+  else
+  {
+    rps.numNegative = read_ue(bs); // num_negative_pics
+    rps.numPositive = read_ue(bs); // num_positive_pics
+    if (rps.numNegative < 0 || rps.numNegative > MAX_HEVC_DELTA_POCS ||
+        rps.numPositive < 0 || rps.numPositive > MAX_HEVC_DELTA_POCS)
+      return false;
+    int poc = 0;
+    for (int i = 0; i < rps.numNegative; i++)
+    {
+      const int delta = read_ue(bs); // delta_poc_s0_minus1
+      if (delta < 0 || delta > MAX_HEVC_DELTA_POC_MINUS1)
+        return false;
+      poc -= delta + 1;
+      rps.deltaPocS0[i] = poc;
+      nal_bs_read(bs, 1); // used_by_curr_pic_s0_flag
+    }
+    poc = 0;
+    for (int i = 0; i < rps.numPositive; i++)
+    {
+      const int delta = read_ue(bs); // delta_poc_s1_minus1
+      if (delta < 0 || delta > MAX_HEVC_DELTA_POC_MINUS1)
+        return false;
+      poc += delta + 1;
+      rps.deltaPocS1[i] = poc;
+      nal_bs_read(bs, 1); // used_by_curr_pic_s1_flag
+    }
+  }
+  return rps.numNegative <= MAX_HEVC_DELTA_POCS && rps.numPositive <= MAX_HEVC_DELTA_POCS &&
+         rps.numNegative + rps.numPositive <= MAX_HEVC_DELTA_POCS;
+}
+
+// seq_parameter_set_rbsp() up to vui_parameters() (H.265 7.3.2.2.1), from the NAL header
+int hevc_sps_chroma_sample_loc_type(const uint8_t* nal, size_t size, bool* signalled)
+{
+  nal_bitstream bs;
+  nal_bs_init(&bs, nal, size);
+  nal_bs_read(&bs, 16); // NAL unit header
+  nal_bs_read(&bs, 4); // sps_video_parameter_set_id
+  const int maxSubLayersMinus1 = nal_bs_read(&bs, 3); // sps_max_sub_layers_minus1
+  if (maxSubLayersMinus1 >= MAX_HEVC_SUB_LAYERS)
+    return -1;
+  nal_bs_read(&bs, 1); // sps_temporal_id_nesting_flag
+  hevc_skip_profile_tier_level(&bs, maxSubLayersMinus1);
+  read_ue(&bs); // sps_seq_parameter_set_id
+  if (read_ue(&bs) == 3) // chroma_format_idc
+    nal_bs_read(&bs, 1); // separate_colour_plane_flag
+  read_ue(&bs); // pic_width_in_luma_samples
+  read_ue(&bs); // pic_height_in_luma_samples
+  if (nal_bs_read(&bs, 1)) // conformance_window_flag
+  {
+    for (int i = 0; i < 4; i++)
+      read_ue(&bs); // conf_win_*_offset
+  }
+  read_ue(&bs); // bit_depth_luma_minus8
+  read_ue(&bs); // bit_depth_chroma_minus8
+  const int log2MaxPocLsbMinus4 = read_ue(&bs); // log2_max_pic_order_cnt_lsb_minus4
+  if (log2MaxPocLsbMinus4 < 0 || log2MaxPocLsbMinus4 > 12)
+    return -1;
+  const int log2MaxPocLsb = log2MaxPocLsbMinus4 + 4;
+  const bool orderingInfo = nal_bs_read(&bs, 1); // sps_sub_layer_ordering_info_present_flag
+  for (int i = orderingInfo ? 0 : maxSubLayersMinus1; i <= maxSubLayersMinus1; i++)
+  {
+    read_ue(&bs); // sps_max_dec_pic_buffering_minus1
+    read_ue(&bs); // sps_max_num_reorder_pics
+    read_ue(&bs); // sps_max_latency_increase_plus1
+  }
+  for (int i = 0; i < 6; i++)
+    read_ue(&bs); // coding block, transform block sizes and depths
+  if (nal_bs_read(&bs, 1) && nal_bs_read(&bs, 1)) // scaling_list_enabled_flag, sps_scaling_list_data_present_flag
+    hevc_skip_scaling_list_data(&bs);
+  nal_bs_read(&bs, 2); // amp_enabled_flag, sample_adaptive_offset_enabled_flag
+  if (nal_bs_read(&bs, 1)) // pcm_enabled_flag
+  {
+    nal_bs_read(&bs, 8); // pcm_sample_bit_depth_luma_minus1, _chroma_minus1
+    read_ue(&bs); // log2_min_pcm_luma_coding_block_size_minus3
+    read_ue(&bs); // log2_diff_max_min_pcm_luma_coding_block_size
+    nal_bs_read(&bs, 1); // pcm_loop_filter_disabled_flag
+  }
+  const int numStRps = read_ue(&bs); // num_short_term_ref_pic_sets
+  if (numStRps < 0 || numStRps > MAX_HEVC_ST_RPS)
+    return -1;
+  std::vector<HevcStRps> sets(numStRps);
+  for (int i = 0; i < numStRps; i++)
+  {
+    if (!hevc_parse_st_ref_pic_set(&bs, i, sets.data()))
+      return -1;
+  }
+  if (nal_bs_read(&bs, 1)) // long_term_ref_pics_present_flag
+  {
+    const int numLt = read_ue(&bs); // num_long_term_ref_pics_sps
+    if (numLt < 0 || numLt > MAX_HEVC_LT_REFS)
+      return -1;
+    for (int i = 0; i < numLt; i++)
+      nal_bs_read(&bs, log2MaxPocLsb + 1); // lt_ref_pic_poc_lsb_sps, used_by_curr_pic_lt_sps_flag
+  }
+  nal_bs_read(&bs, 2); // sps_temporal_mvp_enabled_flag, strong_intra_smoothing_enabled_flag
+  if (!nal_bs_read(&bs, 1) || nal_bs_eos(&bs)) // vui_parameters_present_flag
+    return -1;
+  return vui_chroma_sample_loc_type(&bs, signalled);
+}
+
+void h264_skip_scaling_list(nal_bitstream* bs, int size)
+{
+  int last = 8;
+  int next = 8;
+  for (int i = 0; i < size && next != 0; i++)
+  {
+    next = (last + read_se(bs) + 256) % 256; // delta_scale
+    if (next != 0)
+      last = next;
+  }
+}
+
+// seq_parameter_set_data() up to vui_parameters() (H.264 7.3.2.1.1), from the NAL header
+int h264_sps_chroma_sample_loc_type(const uint8_t* nal, size_t size, bool* signalled)
+{
+  nal_bitstream bs;
+  nal_bs_init(&bs, nal, size);
+  nal_bs_read(&bs, 8); // NAL unit header
+  const int profileIdc = nal_bs_read(&bs, 8);
+  nal_bs_read(&bs, 16); // constraint flags, level_idc
+  read_ue(&bs); // seq_parameter_set_id
+  switch (profileIdc)
+  {
+    case 100: case 110: case 122: case 244: case 44: case 83: case 86:
+    case 118: case 128: case 138: case 139: case 134: case 135:
+    {
+      const int chromaFormatIdc = read_ue(&bs);
+      if (chromaFormatIdc == 3)
+        nal_bs_read(&bs, 1); // separate_colour_plane_flag
+      read_ue(&bs); // bit_depth_luma_minus8
+      read_ue(&bs); // bit_depth_chroma_minus8
+      nal_bs_read(&bs, 1); // qpprime_y_zero_transform_bypass_flag
+      if (nal_bs_read(&bs, 1)) // seq_scaling_matrix_present_flag
+      {
+        for (int i = 0; i < (chromaFormatIdc != 3 ? 8 : 12); i++)
+        {
+          if (nal_bs_read(&bs, 1)) // seq_scaling_list_present_flag
+            h264_skip_scaling_list(&bs, i < 6 ? 16 : 64);
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  read_ue(&bs); // log2_max_frame_num_minus4
+  const int pocType = read_ue(&bs); // pic_order_cnt_type
+  if (pocType == 0)
+    read_ue(&bs); // log2_max_pic_order_cnt_lsb_minus4
+  else if (pocType == 1)
+  {
+    nal_bs_read(&bs, 1); // delta_pic_order_always_zero_flag
+    read_se(&bs); // offset_for_non_ref_pic
+    read_se(&bs); // offset_for_top_to_bottom_field
+    const int cycle = read_ue(&bs); // num_ref_frames_in_pic_order_cnt_cycle
+    if (cycle < 0 || cycle > MAX_H264_POC_CYCLE)
+      return -1;
+    for (int i = 0; i < cycle; i++)
+      read_se(&bs); // offset_for_ref_frame
+  }
+  read_ue(&bs); // max_num_ref_frames
+  nal_bs_read(&bs, 1); // gaps_in_frame_num_value_allowed_flag
+  read_ue(&bs); // pic_width_in_mbs_minus1
+  read_ue(&bs); // pic_height_in_map_units_minus1
+  if (!nal_bs_read(&bs, 1)) // frame_mbs_only_flag
+    nal_bs_read(&bs, 1); // mb_adaptive_frame_field_flag
+  nal_bs_read(&bs, 1); // direct_8x8_inference_flag
+  if (nal_bs_read(&bs, 1)) // frame_cropping_flag
+  {
+    for (int i = 0; i < 4; i++)
+      read_ue(&bs); // frame_crop_*_offset
+  }
+  if (!nal_bs_read(&bs, 1) || nal_bs_eos(&bs)) // vui_parameters_present_flag
+    return -1;
+  return vui_chroma_sample_loc_type(&bs, signalled);
+}
+
+bool is_sps(AVCodecID codec, const uint8_t* nal, size_t size)
+{
+  if (codec == AV_CODEC_ID_HEVC) // SPS of the base layer
+    return size > 2 && ((nal[0] >> 1) & 0x3f) == 33 && (nal[0] & 1) == 0 && (nal[1] >> 3) == 0;
+  return size > 1 && (nal[0] & 0x1f) == 7;
+}
+
+int sps_chroma_sample_loc_type(AVCodecID codec, const uint8_t* nal, size_t size, bool* signalled)
+{
+  return codec == AV_CODEC_ID_HEVC ? hevc_sps_chroma_sample_loc_type(nal, size, signalled)
+                                   : h264_sps_chroma_sample_loc_type(nal, size, signalled);
+}
+} // namespace
+
+int CBitstreamConverter::GetChromaSampleLocType(AVCodecID codec,
+                                                const uint8_t* extradata,
+                                                size_t size,
+                                                bool* signalled)
+{
+  bool dummy;
+  if (!signalled)
+    signalled = &dummy;
+  *signalled = false;
+  if (codec != AV_CODEC_ID_H264 && codec != AV_CODEC_ID_HEVC)
+    return -1;
+  if (!extradata)
+    return CHROMA_LOC_NO_SPS;
+
+  const uint8_t* end = extradata + size;
+  if (codec == AV_CODEC_ID_HEVC && size >= 23 && extradata[0] == 1) // hvcC
+  {
+    const uint8_t* p = extradata + 23;
+    for (int a = 0; a < extradata[22] && end - p >= 3; a++)
+    {
+      const int type = p[0] & 0x3f;
+      const int count = AV_RB16(p + 1);
+      p += 3;
+      for (int n = 0; n < count && end - p >= 2; n++)
+      {
+        const size_t len = AV_RB16(p);
+        p += 2;
+        if (static_cast<size_t>(end - p) < len)
+          return CHROMA_LOC_NO_SPS;
+        if (type == 33 && is_sps(codec, p, len))
+          return sps_chroma_sample_loc_type(codec, p, len, signalled);
+        p += len;
+      }
+    }
+    return CHROMA_LOC_NO_SPS; // MP4 hev1: the parameter sets are in-band
+  }
+  if (codec == AV_CODEC_ID_H264 && size >= 7 && extradata[0] == 1) // avcC
+  {
+    const uint8_t* p = extradata + 6;
+    if ((extradata[5] & 0x1f) == 0 || end - p < 2)
+      return CHROMA_LOC_NO_SPS; // MP4 avc3: the parameter sets are in-band
+    const size_t len = AV_RB16(p);
+    p += 2;
+    if (static_cast<size_t>(end - p) < len || !is_sps(codec, p, len))
+      return CHROMA_LOC_NO_SPS;
+    return sps_chroma_sample_loc_type(codec, p, len, signalled);
+  }
+
+  // Annex B
+  const uint8_t* nalStart = avc_find_startcode(extradata, end);
+  while (nalStart < end)
+  {
+    while (nalStart < end && !*nalStart)
+      nalStart++;
+    if (nalStart < end)
+      nalStart++; // the 1 of the start code
+    const uint8_t* nalEnd = avc_find_startcode(nalStart, end);
+    if (is_sps(codec, nalStart, nalEnd - nalStart))
+      return sps_chroma_sample_loc_type(codec, nalStart, nalEnd - nalStart, signalled);
+    nalStart = nalEnd;
+  }
+  return CHROMA_LOC_NO_SPS;
 }

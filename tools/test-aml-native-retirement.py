@@ -40,11 +40,15 @@ std::function<void()> nativeHook;
 std::thread::id nativeOwner;
 void aml_dv_start(){nativeOwner=std::this_thread::get_id();effects.push_back("dv-start");if(nativeHook)nativeHook();}
 bool aml_dv_restore_gui_ipt(const char*){nativeOwner=std::this_thread::get_id();effects.push_back("dv-restore");if(nativeHook)nativeHook();return true;}
+struct CSettings {enum {SETTING_COREELEC_AMLOGIC_AFBC_TWO_BUFFERS};};
 struct Settings {
+  Settings* GetSettings(){return this;}
+  bool GetBool(int){return false;}
   Settings* GetSettingsManager(){return this;}
   std::shared_ptr<CSettingCallbackRegistration> RevokeCallback(void*){return {};}
 };
 Settings* settings(){static Settings value;return &value;}
+struct CServiceBroker {static Settings* GetSettingsComponent(){return settings();}};
 struct CDolbyVisionAML: IAnnouncer {
   CAMLDeferredWork m_deferredWork;
   std::shared_ptr<CSettingCallbackRegistration> m_settingsRetirement;
@@ -98,12 +102,16 @@ struct EGL {
 };
 struct CRenderSystemGLES {bool DestroyRenderSystem(){effects.push_back("render-destroy");return true;}};
 struct CWinSystemAmlogicGLESContext:CWinSystemAmlogic,CRenderSystemGLES {
+''' + (ROOT / 'tools/aml-linear-display.inc').read_text() + r'''
   void GuiABFinish(const char*){}
   void SetNativeGuiWait(bool enabled){assert(!enabled);}
   CAMLDisplayLifecycle m_displayLifecycle;
   bool m_shutdownRequested=false,m_displayGeometryReady=true;
   std::unique_ptr<CAMLDisplayLifecycle::Mutation> m_shutdownAdmission;
   EGL m_pGLContext;
+  bool m_afbcAllowThirdBuffer=false;
+  std::string m_framebuffer_name="fb0";
+  bool IsPrimaryContextCurrent()const{return true;}
   enum class MenuRoute {NONE,OSD_VPP};MenuRoute m_menuRoute=MenuRoute::OSD_VPP;
   std::shared_ptr<int> m_compositeShader;
   void InvalidateRenderTarget(){effects.push_back("invalidate");}

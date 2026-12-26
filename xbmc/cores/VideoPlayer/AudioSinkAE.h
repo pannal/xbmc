@@ -35,7 +35,10 @@ public:
   void SetVolume(float fVolume);
   void SetDynamicRangeCompression(long drc);
   void Pause();
-  void Resume();
+  void Resume(AEStreamResume reason = AEStreamResume::NORMAL);
+  //! \brief A stream exists and plays nothing: it was created paused or Pause()d
+  //! since, and neither Resume() nor Drain() has started it
+  bool IsPaused();
   bool Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool needresampler);
   bool IsValidFormat(const DVDAudioFrame &audioframe);
   void Destroy(bool finish);
@@ -64,6 +67,7 @@ public:
 
   double GetClock() override;
   double GetClockSpeed() override;
+  double GetPlaySpeed() override;
 
   CAEStreamInfo::DataType GetPassthroughStreamType(AVCodecID codecId, int samplerate, int profile);
 
@@ -86,6 +90,6 @@ protected:
   CAEStreamInfo::DataType m_dataType;
   bool m_bPaused;
 
-  std::atomic_bool m_bAbort;
+  std::atomic_bool m_bAbort{false};
   CDVDClock *m_pClock;
 };

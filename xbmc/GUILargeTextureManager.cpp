@@ -18,6 +18,7 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/JobManager.h"
+#include "utils/MemUtils.h"
 #include "utils/TimeUtils.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
@@ -178,7 +179,6 @@ CGUILargeTextureManager::CLargeTexture::CLargeTexture(const std::string &path):
   m_path(path)
 {
   m_refCount = 1;
-  m_timeToDelete = 0;
 }
 
 CGUILargeTextureManager::CLargeTexture::~CLargeTexture()
@@ -203,15 +203,16 @@ bool CGUILargeTextureManager::CLargeTexture::DecrRef(bool deleteImmediately)
     if (deleteImmediately)
       delete this;
     else
-      m_timeToDelete = CTimeUtils::GetFrameTime() + TIME_TO_DELETE;
+      m_releasedAt = CTimeUtils::GetFrameTime();
     return true;
   }
   return false;
 }
 
-bool CGUILargeTextureManager::CLargeTexture::DeleteIfRequired(bool deleteImmediately)
+bool CGUILargeTextureManager::CLargeTexture::DeleteIfRequired(bool deleteImmediately,
+                                                              unsigned int keep)
 {
-  if (m_refCount == 0 && (deleteImmediately || m_timeToDelete < CTimeUtils::GetFrameTime()))
+  if (m_refCount == 0 && (deleteImmediately || CTimeUtils::GetFrameTime() - m_releasedAt > keep))
   {
     delete this;
     return true;
@@ -222,6 +223,7 @@ bool CGUILargeTextureManager::CLargeTexture::DeleteIfRequired(bool deleteImmedia
 void CGUILargeTextureManager::CLargeTexture::SetTexture(std::shared_ptr<CTexture> texture)
 {
   assert(!m_texture.size());
+  m_memoryUsage = texture ? texture->GetMemoryUsage() : 0;
   if (texture)
   {
     const auto width = texture->GetWidth();
@@ -241,9 +243,10 @@ CGUILargeTextureManager::~CGUILargeTextureManager()
   }
 }
 
-void CGUILargeTextureManager::CleanupUnusedImages(bool immediately)
+void CGUILargeTextureManager::CleanupUnusedImages(bool immediately, bool shortDelay)
 {
   std::unique_lock<CCriticalSection> lock(m_listSection);
+  const unsigned int keep = shortDelay ? CLargeTexture::TIME_TO_DELETE : CLargeTexture::KEEP_UNUSED;
   // check for items to remove from allocated list, and remove
   listIterator it = m_allocated.begin();
   while (it != m_allocated.end())
@@ -253,13 +256,54 @@ void CGUILargeTextureManager::CleanupUnusedImages(bool immediately)
     const std::string path = image->GetPath();
     if (image->m_refCount == 0)
       RemoveUpload(image);
-    if (image->DeleteIfRequired(immediately))
+    if (image->DeleteIfRequired(immediately, keep))
     {
       m_allocatedLookup.erase(path);
       it = m_allocated.erase(it);
     }
     else
       ++it;
+  }
+  LimitUnusedImages();
+}
+
+uint64_t CGUILargeTextureManager::UnusedImagesBudget()
+{
+  // 1 GiB, or 512 MiB with 2 GiB of RAM or less. The kernel keeps some, so a box with 2 GB
+  // reports less than 2 GiB.
+  static const uint64_t budget = []
+  {
+    KODI::MEMORY::MemoryStatus status{};
+    KODI::MEMORY::GetMemoryStatus(&status);
+    return status.totalPhys > (uint64_t{2} << 30) ? uint64_t{1} << 30 : uint64_t{512} << 20;
+  }();
+  return budget;
+}
+
+void CGUILargeTextureManager::LimitUnusedImages()
+{
+  uint64_t unused = 0;
+  for (const CLargeTexture* image : m_allocated)
+    if (image->m_refCount == 0)
+      unused += image->GetMemoryUsage();
+
+  const unsigned int now = CTimeUtils::GetFrameTime();
+  while (unused > UnusedImagesBudget())
+  {
+    auto oldest = m_allocated.end();
+    for (auto it = m_allocated.begin(); it != m_allocated.end(); ++it)
+    {
+      if ((*it)->m_refCount != 0)
+        continue;
+      if (oldest == m_allocated.end() || now - (*it)->m_releasedAt > now - (*oldest)->m_releasedAt)
+        oldest = it;
+    }
+    CLargeTexture* image = *oldest;
+    unused -= image->GetMemoryUsage();
+    RemoveUpload(image);
+    m_allocatedLookup.erase(image->GetPath());
+    m_allocated.erase(oldest);
+    image->DeleteIfRequired(true, 0);
   }
 }
 
@@ -736,7 +780,10 @@ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJ
       if (success)
         image->SetTexture(std::move(image->m_pendingTexture));
       else
+      {
         image->m_pendingTexture.reset(); // The job still owns any partially uploaded texture.
+        image->m_memoryUsage = 0;
+      }
       break;
     }
     StartNextUpload();
@@ -796,7 +843,10 @@ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJ
       {
         loader->m_texture->SetBackgroundTexture(image->m_backgroundTexture);
         if (image->m_asyncUpload)
+        {
+          image->m_memoryUsage = loader->m_texture->GetMemoryUsage();
           image->m_pendingTexture = std::move(loader->m_texture);
+        }
         else
           image->SetTexture(std::move(loader->m_texture));
       }

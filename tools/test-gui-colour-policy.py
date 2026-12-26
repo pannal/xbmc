@@ -112,7 +112,7 @@ def publication_contract(aml):
     getter = function(aml, 'unsigned int aml_gui_dv_output_mode()')
     assert 'return s_guiDvOutputMode.load(std::memory_order_relaxed);' in getter
     assert 'CSysfsPath' not in getter
-    on = function(aml, 'unsigned int aml_dv_on(unsigned int mode, bool force_hdmi)')
+    on = function(aml, 'unsigned int aml_dv_on(')
     off = function(aml, 'void aml_dv_off(')
     on_store = 's_guiDvOutputMode.store(mode, std::memory_order_relaxed);'
     off_store = 's_guiDvOutputMode.store(DOLBY_VISION_OUTPUT_MODE_BYPASS, std::memory_order_relaxed);'

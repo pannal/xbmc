@@ -165,12 +165,15 @@ void isolation(const char* font,const DetectResult& result){
   assert(aml_subtitle_active_area_configure(1920,1080,native,true,selected));
   auto scanCount=scans.load();aml_dv_detect_active_area_start();awaitEstimate();s_detectWorker.Stop();
   assert(scans==scanCount&&estimatedGet()&&!s_detectSource->result&&!s_detectStable&&s_detectState==DV_DETECT_SKIPPED);
-  assert(writes==before+(native?4:0)&&!s_detectInjected);
+  assert(writes==before+(native?NativeClearWrites:0)&&!s_detectInjected);
   detect_publish_subtitle(stale,old,DetectResult{100,100,0,0});assert(!old->subtitleResult&&estimatedGet());
   rect(manager.CalcPictureActiveArea(overlay.m_rs,overlay.m_rd,overlay.m_rv,500000,true),0,1080);
-  // Strict zero is authoritative, as is strict positive geometry.
+  // Full-frame evidence clears estimates. A positive native crop remains
+  // separate from the independent text envelope used for placement.
   CAMLNativeWorker::Run current(s_detectSource->superseded);detect_publish(current,s_detectSource,0,0,0,0);assert(estimatedGet(0));
-  detect_publish(current,s_detectSource,30,30,0,0);assert(estimatedGet(30));
+  detect_publish(current,s_detectSource,30,30,0,0);assert(estimatedGet(20));
+  assert(aml_subtitle_detect_active_area_get(1920,1080,t,b,l,r,false));
+  assert(t==30&&b==30&&l==0&&r==0);
  }
  for(int change=0;change<5;++change){
   select(false,1920,1080);onlyEstimate(result);auto selected=aml_subtitle_active_area_source();auto old=s_detectSource;CAMLNativeWorker::Run stale(old->superseded);

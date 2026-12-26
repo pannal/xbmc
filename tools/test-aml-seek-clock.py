@@ -48,15 +48,29 @@ struct Frame:CAMLPresenter::Frame {
  Submission Submit(int&)override{return Submission::SUBMITTED;}
  bool Poll()override{return true;}bool Retire()override{return true;}
 };
-void selection(TestClock& clock,bool correction){
+void selection(TestClock& clock,bool correction,bool trace){
+ if(trace)clock.EnableSyncTrace();
  clock.Discontinuity(1000000000,1000000);clock.SetVsyncAdjust(-30000);
  CAMLPresenter::Hooks hooks;hooks.adjustClock=[&](double value){clock.SetVsyncAdjust(value);};
  CAMLPresenter q(16,hooks);q.Show(true);q.m_syncOffset=30000;q.m_samples=12;
  for(int i=0;i<6;++i){auto f=std::make_shared<Frame>();f->epoch=3;f->pts=1000085000+i*(1e6*1001/24000);
   const auto serial=q.Reserve(std::chrono::milliseconds(0));assert(serial&&q.Publish(serial,f));}
  if(correction)assert(std::abs(clock.ErrorAdjust(30000,"test")-1e6*1001/24000)<0.001);
- q.Select({clock.GetClock(),1,24000.0/1001,135000,true});
+ CAMLPresenter::Timing t{0,1,24000.0/1001,135000,true};
+ t.trace=clock.GetSyncTrace();
+ t.clock=clock.GetClock(t.paused,t.advanceCount,true,t.trace?&t.clockSerial:nullptr);
+ q.Select(t);
  assert(q.Skipped()==(correction?1:0));
+ assert(q.m_current->pts==1000085000+q.Skipped()*(1e6*1001/24000));
+ if(trace){
+  assert(t.trace->video.Count()==1);
+  t.trace->video.Visit([&](const auto& v){
+   assert(v.clockSerial==clock.GetDiagnosticEvents(0).serial&&v.clock==t.clock);
+   assert(v.head==1000085000&&v.epoch==3&&v.samples==12&&v.depth==6);
+   assert(v.advanced&&v.skipped==q.Skipped()&&v.selected==q.m_current->pts);
+   assert(v.before==30000&&v.after==q.m_syncOffset&&(v.lateness>62000)==correction);
+  });
+ }else assert(!t.trace&&t.clockSerial==0);
  if(correction){auto events=q.TakeSkipEpisodes();assert(events.size()==1&&events[0].render-events[0].pts>62000);}
  // Show/discard retain phase state in current policy; this alone does not establish a defect.
  const double offset=q.m_syncOffset;const int samples=q.m_samples;
@@ -92,7 +106,9 @@ int main(){
  report=c.GetDiagnosticEvents(serial);assert(report.events.size()==8&&report.lost==4);
  assert(report.events.front().serial==serial+5&&report.events.back().serial==serial+12);
  assert(c.GetDiagnosticEvents(report.serial).events.empty());
- TestClock a,b;selection(a,false);selection(b,true);
+ for(bool trace:{false,true})for(bool correction:{false,true}){
+  TestClock clock;selection(clock,correction,trace);
+ }
  CVideoPlayerVideo video;video.m_pClock=&c;video.LogSyncTransition("resync",c.GetClock());
  std::cout<<"PASS actual DVDClock feedback/seek anchors, phase retention, correction-induced skip witness, bounded history and sync log formatter\n";
 }
@@ -101,7 +117,8 @@ int main(){
 def main():
     extract=runpy.run_path(str(ROOT/'tools/test-render-slot-publication.py'))['function']
     src=(ROOT/'xbmc/cores/VideoPlayer/DVDClock.cpp').read_text()
-    names=['double CDVDClock::GetClock(bool','double CDVDClock::GetClock(double&',
+    names=['double CDVDClock::GetClock(bool interpolated','double CDVDClock::GetClock(bool&',
+           'double CDVDClock::GetClock(double&',
            'double CDVDClock::GetAbsoluteClock(', 'double CDVDClock::SystemToAbsolute(',
            'int64_t CDVDClock::AbsoluteToSystem(', 'double CDVDClock::SystemToPlaying(',
            'void CDVDClock::SetVsyncAdjust(', 'double CDVDClock::GetVsyncAdjust(',
@@ -109,10 +126,13 @@ def main():
            'PLAYBACK_DIAGNOSTICS::ClockHistory::Report CDVDClock::GetDiagnosticEvents(']
     methods='\n'.join(extract(src,n) for n in names)
     video=(ROOT/'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
-    for name in ['resync','reset-complete','flush-complete','waitsync']:
+    for name in ['resync','reset-complete','flush-complete']:
         assert video.count('LogSyncTransition("'+name+'"')==1
-    waiting=video[video.index('m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;'):]
-    assert waiting.index('msg.timestamp = hasTimestamp') < waiting.index('LogSyncTransition("waitsync"') < waiting.index('m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>')
+    waiting=extract(video, 'bool CVideoPlayerVideo::OutputFrame(')
+    assert (waiting.index('m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;')
+            < waiting.index('msg.timestamp = timing.hasTimestamp')
+            < waiting.index('LogSyncTransition(lateVideoPts ? "late-disc-pts" : "waitsync"')
+            < waiting.index('m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>'))
     helper=extract(video,'void CVideoPlayerVideo::LogSyncTransition(')
     code=HARNESS.replace('@CLOCK@',methods).replace('@VIDEO@',helper)
     with tempfile.TemporaryDirectory(prefix='seek-clock-') as tmp:

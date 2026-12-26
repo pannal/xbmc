@@ -534,8 +534,8 @@ void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)
     // Sync to demuxer PTS when we need resync and have valid PTS.
     // This happens on codec creation and after seeks.
     // 
-    // If RESYNC arrives later (from VideoPlayer::Sync), SyncToResyncPts() will
-    // override this with the correct coordinated A/V clock value.
+    // A coordinated RESYNC may seed the clock later. Buffered DTS and
+    // timestamped TrueHD MAT after a seek keep their content timeline.
     // This approach handles display reset codec recreation gracefully - the new
     // codec syncs to demuxer PTS, which should be close to correct since the
     // stream is already playing.
@@ -587,13 +587,10 @@ void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)
     }
 
     //============================================================================
-    // STEP 3: Output PTS from internal clock (synced to RESYNC)
+    // STEP 3: Output PTS from the internal clock
     //============================================================================
-    // The whole point of LAV sync is to output PTS from our internal clock
-    // which has been synced to the RESYNC pts (coordinated A/V clock).
-    // 
     // The internal clock:
-    // - Is synced to RESYNC pts (from VideoPlayer::Sync, the authoritative A/V clock)
+    // - Starts from content PTS or a coordinated RESYNC
     // - Advances by frame duration each frame
     // - Tracks drift against demuxer PTS for discontinuity detection
     //
@@ -741,6 +738,11 @@ void CDVDAudioCodecPassthrough::ResetLavSyncState()
   m_jitterTracker.Reset();
 
   CLog::Log(LOGDEBUG, "CDVDAudioCodecPassthrough::ResetLavSyncState - Internal clock reset, will resync");
+}
+
+bool CDVDAudioCodecPassthrough::HasTrueHDMatClock() const
+{
+  return m_packerMAT && !m_needsResync && IsValidPts(m_lastOutputPts) && IsValidPts(m_internalClock);
 }
 
 void CDVDAudioCodecPassthrough::SyncToResyncPts(double pts)

@@ -52,6 +52,7 @@ struct CWinSystemAmlogicGLESContext {
   CAMLDisplayLifecycle m_displayLifecycle;
   std::unique_ptr<CAMLDisplayLifecycle::Mutation> m_shutdownAdmission;
   bool RetireNativeTransactions(){++retireCalls;return true;}
+  void StopVncGuiListener() {} // No VNC transport in this fixture.
   bool PrepareForShutdown();
 };
 @PREPARE@

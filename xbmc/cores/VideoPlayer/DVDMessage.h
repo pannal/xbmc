@@ -65,6 +65,7 @@ public:
     // video related messages
     VIDEO_SET_ASPECT,               // set aspectratio of video
     VIDEO_DRAIN,                    // wait for decoder to output last frame (bool: the input ended)
+    VIDEO_RESYNC_NO_PTS,            // provisional Blu-ray clock, report the first timestamped picture
 
     // subtitle related messages
     SUBTITLE_CLUTCHANGE,
@@ -165,9 +166,10 @@ struct CVideoFlushRequest
 class CDVDMsgStreamFlush : public CDVDMsgBool
 {
 public:
-  CDVDMsgStreamFlush(bool sync, uint64_t generation)
-    : CDVDMsgBool(GENERAL_FLUSH, sync), epoch(generation) {}
+  CDVDMsgStreamFlush(bool sync, uint64_t generation, bool seek = false)
+    : CDVDMsgBool(GENERAL_FLUSH, sync), epoch(generation), isSeek(seek) {}
   const uint64_t epoch;
+  const bool isSeek;
 };
 
 class CDVDMsgVideoFlush : public CDVDMsgStreamFlush
@@ -261,6 +263,7 @@ public:
     bool recovery = false; // internal stream-recovery reseek, not a user seek
     bool videoRecovery = false;
     uint64_t videoRecoveryGeneration = 0;
+    bool rewindResync = false; // clock resync queued when leaving rewind
   };
 
   explicit CDVDMsgPlayerSeek(CDVDMsgPlayerSeek::CMode mode)
@@ -278,6 +281,7 @@ public:
   bool GetRecovery() { return m_mode.recovery; }
   bool IsVideoRecovery() { return m_mode.videoRecovery; }
   uint64_t GetVideoRecoveryGeneration() { return m_mode.videoRecoveryGeneration; }
+  bool IsRewindResync() { return m_mode.rewindResync; }
 
 private:
   CMode m_mode;

@@ -15,6 +15,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,8 +26,9 @@
 // Mali AFBC decoder scan those same buffers out, instead of a linear EGL window
 // surface. Needs the kernel's AFBC scanout session (FBIOGET_OSD_AFBC_SCANOUT).
 //
-// The kernel allocates the contiguous buffers; each is the colour attachment of
-// one framebuffer object. Three are used when allowed and the kernel shows a
+// A worker requests the contiguous buffers while the GUI uses linear frames.
+// The render thread imports each as a framebuffer's colour attachment.
+// Three are used when allowed and the kernel shows a
 // flip queued right after the previous one with the next vsync
 // (afbc_scanout_queued_flips), otherwise two. A frame is drawn into a buffer
 // that is neither on screen nor queued. With three, one frame can wait for its
@@ -86,8 +89,8 @@ public:
     // order they were presented; Destroy() reports every frame not yet
     // taken as not shown, since its buffers are gone.
     std::vector<Frame> frames;
-    // A frame was lost, or the session was closed while one was shown: the
-    // plane shows an older frame or nothing, so the GUI must be drawn again.
+    // Draw the GUI again after a lost frame, a closed session that was
+    // showing one, or a new scanout session replacing linear frames.
     bool redraw{false};
   };
   // Replaces outcome with what became of the frames handed over since the
@@ -108,10 +111,15 @@ public:
 private:
   static constexpr unsigned int MAX_BUFFERS = 3;
 
-  bool Create(const std::string& framebuffer, int width, int height, int depthBits, int stencilBits,
-              bool allowThirdBuffer);
-  // Records why Create() failed; returns false.
-  bool Reject(std::string reason, int error, bool permanent);
+  enum class Setup
+  {
+    PENDING,
+    READY,
+    FAILED
+  };
+  Setup Create(const std::string& framebuffer, int width, int height, int depthBits, int stencilBits,
+               bool allowThirdBuffer);
+  Setup Reject(std::string reason, int error, bool permanent);
   void Fail(const char* reason, int error);
   void Run();
   // A buffer neither on screen nor queued; -1 if none. Caller holds m_mutex.
@@ -122,7 +130,6 @@ private:
 
   struct Buffer
   {
-    int fd{-1};
     CAMLAFBCImport import;
     GLuint texture{0};
     GLuint framebuffer{0};
@@ -130,8 +137,11 @@ private:
   std::array<Buffer, MAX_BUFFERS> m_buffers;
   unsigned int m_count{0};
   GLuint m_depthStencil{0};
-  int m_fb{-1};
-  int m_session{-1};
+  struct Scanout;
+  std::shared_ptr<Scanout> m_scanout;
+  // Only one kernel session can exist per framebuffer. A cancelled request
+  // must finish before we start another, even across a window recreation.
+  std::future<void> m_allocation;
   int m_width{0};
   int m_height{0};
   unsigned int m_retries{0};

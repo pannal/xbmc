@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,7 @@ public:
   virtual ~CDataCacheCore();
   static CDataCacheCore& GetInstance();
   void Reset();
+  void ResetVideoHdrMetadata();
   void ResetAudioCache();
   bool HasAVInfoChanges();
   void SignalVideoInfoChange();
@@ -282,6 +284,15 @@ public:
 
   void SetStateSeeking(bool active);
   bool IsSeeking();
+  // GUI intent in display milliseconds; never substitutes for the playback clock.
+  void SetSeekTarget(std::optional<int64_t> target);
+  // Publishes a newly admitted user seek or chapter request. Retiring a request
+  // with SetSeekTarget() keeps the intent generation.
+  void AdmitSeekTarget(std::optional<int64_t> target);
+  std::optional<int64_t> GetSeekTarget() const;
+  std::optional<int64_t> GetSeekTarget(uint64_t& intent) const;
+  uint64_t GetSeekIntent() const;
+  int64_t GetSeekTargetOffset() const;
 
   /*!
    * @brief Checks if a seek has been performed in the last provided seconds interval
@@ -509,6 +520,8 @@ protected:
   struct SStateInfo
   {
     bool m_stateSeeking{false};
+    std::optional<int64_t> m_seekTarget;
+    uint64_t m_seekIntent{0};
     bool m_renderGuiLayer{false};
     bool m_renderVideoLayer{false};
     float m_tempo{1.0f};

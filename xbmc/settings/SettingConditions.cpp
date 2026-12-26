@@ -159,6 +159,18 @@ bool DVGraphicsStableAvailable(const std::string&,
 #endif
 }
 
+bool DVSourceFormatAvailable(const std::string&,
+                             const std::string&,
+                             const SettingConstPtr&,
+                             void*)
+{
+#if defined(HAS_LIBAMCODEC)
+  return aml_dv_source_format_supported();
+#else
+  return false;
+#endif
+}
+
 bool SupportsDolbyVision(const std::string& condition,
                          const std::string& value,
                          const SettingConstPtr& setting,
@@ -563,6 +575,7 @@ void CSettingConditions::Initialize()
   m_complexConditions.emplace("dvnewbackendavailable", DVNewBackendAvailable);
   m_complexConditions.emplace("dvnewsdrrouteavailable", DVNewSdrRouteAvailable);
   m_complexConditions.emplace("dvgraphicsstableavailable", DVGraphicsStableAvailable);
+  m_complexConditions.emplace("dvsourceformatavailable", DVSourceFormatAvailable);
   m_complexConditions.emplace("ishdrdisplay", IsHDRDisplay);
   m_complexConditions.emplace("bluetoothconnected", IsBluetoothConnected);
   m_complexConditions.emplace("ismasteruser", IsMasterUser);

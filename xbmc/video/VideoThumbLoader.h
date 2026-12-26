@@ -15,6 +15,7 @@
 #include <map>
 #include <vector>
 
+class CJobQueue;
 class CStreamDetails;
 class CVideoDatabase;
 class EmbeddedArt;
@@ -32,6 +33,8 @@ public:
   void OnLoaderFinish() override;
 
   bool LoadItem(CFileItem* pItem) override;
+  //! Load art and cached flags now, deferring file probes until playback has stopped.
+  void LoadItemForPlayback(CFileItem& item, CJobQueue& jobs);
   bool LoadItemCached(CFileItem* pItem) override;
   bool LoadItemLookup(CFileItem* pItem) override;
 
@@ -108,4 +111,6 @@ protected:
   static void AppendParentArt(
       CFileItem& item, const std::function<const ArtMap&(const MediaType&, int)>& getArt);
 
+private:
+  bool LoadItemLookup(CFileItem* pItem, CJobQueue* jobs);
 };

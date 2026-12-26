@@ -28,12 +28,14 @@
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -126,6 +128,25 @@ public:
   int changes; // remembered counter from stream to track codec changes
   bool inited;
   bool demuxDisabled; // disabled in the demuxer since it was opened
+  bool replaying; // Demuxer re-reads what was already delivered, up to replayDts
+  double replayDts; // last dts delivered before the re-read
+  bool replayPasses; // a packet that can't be told apart went on during the replay
+  bool dtsFromPts; // dts isn't a decode timestamp, the packet had none
+  // pts and size of the last packets delivered since the last flush, a ring, to find replayed
+  // packets the re-read can't order by dts
+  struct RecentPacket
+  {
+    double pts;
+    int size;
+    int64_t position{-1};
+  };
+  std::array<RecentPacket, 64> recentPackets;
+  size_t recentPacketsNext;
+  bool evictedMissingPts;
+  double recentPacketsEvictedPts; // highest pts overwritten in recentPackets
+  RecentPacket lastPacket; // last packet delivered
+  RecentPacket replayEnd; // lastPacket before the re-read, the replay ends with it
+  size_t replayEndCount; // delivered packets with the pts and size of replayEnd still to come
   unsigned int packets;
   IDVDStreamPlayer::ESyncState syncState;
   double starttime;
@@ -152,6 +173,21 @@ public:
     Clear();
   }
 
+  void ResetReplayHistory()
+  {
+    replaying = false;
+    replayDts = DVD_NOPTS_VALUE;
+    replayPasses = false;
+    dtsFromPts = false;
+    // A negative size distinguishes unused slots from packets without a PTS.
+    recentPackets.fill({DVD_NOPTS_VALUE, -1});
+    evictedMissingPts = false;
+    recentPacketsNext = 0;
+    recentPacketsEvictedPts = DVD_NOPTS_VALUE;
+    lastPacket = replayEnd = {DVD_NOPTS_VALUE, 0};
+    replayEndCount = 0;
+  }
+
   void Clear()
   {
     id = -1;
@@ -164,6 +200,7 @@ public:
     changes = 0;
     inited = false;
     demuxDisabled = false;
+    ResetReplayHistory();
     packets = 0;
     syncState = IDVDStreamPlayer::SYNC_STARTING;
     starttime = DVD_NOPTS_VALUE;
@@ -203,6 +240,7 @@ struct SelectionStream
   std::string codec; // Codec name (name definition from ffmpeg)
   std::string codecDesc; // Codec description
   int channels = 0;
+  int samplerate = 0;
   int bitrate = 0;
   int width = 0;
   int height = 0;
@@ -346,6 +384,9 @@ public:
 
   void SeekTime(int64_t iTime) override;
   bool SeekTimeRelative(int64_t iTime) override;
+  bool SeekTimeRelative(int64_t iTime,
+                        std::optional<int64_t> origin,
+                        std::optional<uint64_t> expectedIntent) override;
   void SetSpeed(float speed) override;
   void SetTempo(float tempo) override;
   bool SupportsTempo() const override;
@@ -414,6 +455,7 @@ protected:
   bool OpenStream(CCurrentStream& current, int64_t demuxerId, int iStream, int source, bool reset = true);
   bool OpenAudioStream(CDVDStreamInfo& hint, bool reset = true);
   bool OpenVideoStream(CDVDStreamInfo& hint, bool reset = true);
+  void SyncDisplayPause(IDVDStreamPlayer& player);
   bool OpenSubtitleStream(const CDVDStreamInfo& hint);
   bool OpenTeletextStream(CDVDStreamInfo& hint);
   bool OpenRadioRDSStream(CDVDStreamInfo& hint);
@@ -426,6 +468,7 @@ protected:
   bool CloseStream(CCurrentStream& current, bool bWaitForBuffers);
 
   bool CheckIsCurrent(const CCurrentStream& current, CDemuxStream* stream, DemuxPacket* pkg);
+  bool IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet);
   void ProcessPacket(CDemuxStream* pStream, DemuxPacket* pPacket);
   void ProcessAudioData(CDemuxStream* pStream, DemuxPacket* pPacket);
   void ProcessVideoData(CDemuxStream* pStream, DemuxPacket* pPacket);
@@ -461,6 +504,17 @@ protected:
 
   void SetSubtitleVisibleInternal(bool bVisible);
   bool ReopenSubtitleStream(int64_t demuxerId, int id, int source);
+  bool RereadSubtitleData();
+  void SeekForSubtitleData();
+  // A re-read that can't tell replayed packets seeks instead; its flush ends the replay.
+  // Only read while replaying, a re-read starts it at NONE.
+  enum class SubtitleReplaySeek
+  {
+    NONE,
+    QUEUED,
+    SKIPPED, // the seek ended without a flush, the demuxer replays on
+  };
+  SubtitleReplaySeek m_subtitleReplaySeek{SubtitleReplaySeek::NONE};
 
   enum SubtitleChange
   {
@@ -528,8 +582,16 @@ protected:
   void CompleteFileReplacement();
   void SynchronizeStreams(bool allowRecovery);
   void FinishSeek(bool trickplay);
-  void QueueTimeSeek(const CDVDMsgPlayerSeek::CMode& mode, bool largeStep = false);
+  // Returns false only when expectedIntent no longer matches the admitted seek intent.
+  bool QueueTimeSeek(const CDVDMsgPlayerSeek::CMode& mode,
+                     bool largeStep = false,
+                     std::optional<uint64_t> expectedIntent = std::nullopt);
+  void SeekTimeAbsolute(int64_t iTime, std::optional<uint64_t> expectedIntent);
+  void QueueScanSeek(const CDVDMsgPlayerSeek::CMode& mode);
+  void QueueChapterSeek(int chapter);
+  void QueueRewindResync(bool backward);
   void ClearRejectedLargeSkip(const CDVDMsg* request);
+  void ClearSeekTarget();
   bool m_waitingForVideoFlush{false};
 
   CVideoSeekQueueState GetVideoSeekQueueState();
@@ -558,6 +620,7 @@ protected:
   void CheckStreamChanges(CCurrentStream& current, CDemuxStream* stream);
 
   bool OpenInputStream();
+  void ConfigureQueueReadAhead();
   bool OpenDemuxStream();
   void CloseDemuxer();
   void OpenDefaultStreams(bool reset = true);
@@ -650,6 +713,10 @@ protected:
   // Latest large time skip, protected by m_StateSection. Use its destination
   // until the player publishes the resynchronized playback position.
   std::shared_ptr<CDVDMsgPlayerSeek> m_pendingLargeSkip;
+  // GUI intent is independent of the playback clock until stream resynchronization.
+  std::shared_ptr<CDVDMsgPlayerSeek> m_pendingSeek;
+  // Direction of a return-from-FF/RW resync deferred behind a queued user seek.
+  std::optional<bool> m_rewindResync;
 
   CDVDMessageQueue m_messenger;
   std::unique_ptr<CJobQueue> m_outboundEvents;
@@ -740,8 +807,11 @@ protected:
   double m_videoRecoveryStartPts{DVD_NOPTS_VALUE};
   double m_videoRecoveryStartTime{DVD_NOPTS_VALUE};
 
-  // Video feed/drain wedge recovery (see HandlePlaySpeed): the render pts last
-  // seen while the video input byte-buffer was full, and when it froze.
+  // Display callbacks can run entirely between two HandlePlaySpeed samples.
+  // Only the player thread owns the watchdog's observations and timer.
+  std::atomic<unsigned int> m_displayResetGeneration{0};
+  unsigned int m_videoWedgeDisplayGeneration{0};
+  unsigned int m_videoWedgePackets{0};
   double m_videoWedgePts = DVD_NOPTS_VALUE;
   std::chrono::steady_clock::time_point m_videoWedgeStart;
 
@@ -758,17 +828,22 @@ protected:
 
   bool m_UpdateStreamDetails;
 
+  // Serialize pause messages with the state they announce. The player loop
+  // also reads the flag independently of queue publication.
+  std::mutex m_displayPauseMutex;
   std::atomic<bool> m_displayLost;
 
   void UpdateMenuDomainQueueDepth(bool segmentOpen);
   void DrainStreamsAtBoundary();
   bool HoldBoundaryForVideoStart();
   bool m_bdTimedStill{false};
+  std::atomic_bool m_bdjPopupPaused{false};
+  void SetBdjPopupPause(bool pause);
   bool m_bdAudioReuse{false};
   bool m_bdVideoReuse{false};
   double m_messageQueueTimeSize{0.0};
   bool m_menuDomainLowLatency{false};
-  bool m_discTimeBound{false};
+  bool m_inputTimeBound{false};
   bool m_boundaryStartWait{false};
   XbmcThreads::EndTime<> m_boundaryStartTimer;
   bool m_menuDomainClampPending{false};

@@ -44,7 +44,7 @@ def main():
     # The behavioral fixture exercises invalidation directly and through Flush/
     # DiscardBuffer. Check the real configure/init wiring too, without pretending
     # to emulate platform renderer creation or a display mode change.
-    for name in ['bool CRenderManager::Configure(const VideoPicture&',
+    for name in ['CRenderLifecycle::Status CRenderManager::Configure(const VideoPicture&',
                  'bool CRenderManager::Configure()', 'void CRenderManager::PreInitOnMain()',
                  'void CRenderManager::UnInitOnMain()']:
         method = function(rm, name)
@@ -60,6 +60,7 @@ def main():
     selection = function(header, 'struct FrameSelection\n') + ';'
     source = (PRELUDE.replace('@ELEMENT@', element).replace('@RESERVATION@', declaration)
               .replace('@SELECTION@', selection))
+    source += '\n' + function(rm, 'static OVERLAY::CRenderer::OverlayBatch SelectMenuStill(') + '\n'
     source += '\n'.join(function(rm, name) for name in [
         'CRenderManager::BufferReservation::~BufferReservation()',
         'CRenderManager::BufferReservation::BufferReservation(',
@@ -110,6 +111,7 @@ PRELUDE = r'''
 #include <utility>
 #include <vector>
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
+#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayMenuStill.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 using namespace std::chrono_literals;
 using CCriticalSection = std::recursive_mutex;
@@ -217,6 +219,7 @@ public:
   SPresent m_Queue[NUM_BUFFERS];
   @SELECTION@
   std::shared_ptr<const FrameSelection> m_frameSelection;
+  std::shared_ptr<const CDVDOverlayGroup> m_pausedMenu;
   void SelectFrame();
   void ClearFrameSelection();
   std::array<uint64_t,NUM_BUFFERS> m_reservations{};
@@ -256,6 +259,7 @@ struct OverlayContainer : CCriticalSection {
   VecOverlays items;VecOverlays& m_overlays=items;
   void CleanUp(double) {} // event delivery/container expiry covered by BD navigation harness
   VecOverlays* GetOverlays(){return &items;}
+  std::shared_ptr<CDVDOverlayMenuStill> GetMenuStill() const {return {};}
   std::shared_ptr<CDVDOverlay> GetDueDiscMenu(double pts);
   static bool IsDiscMenuDue(const CDVDOverlay& overlay, double pts);
 };

@@ -158,31 +158,73 @@ bool CAMLVideoBuffer::Drop()
   return false;
 }
 
+bool CAMLVideoBuffer::DropInOrder()
+{
+  if (const auto pool = std::static_pointer_cast<CAMLVideoBufferPool>(m_pool))
+    return pool->DropInOrder(this);
+  return Drop();
+}
+
+bool CAMLVideoBuffer::IsInvalidated() const
+{
+  return m_codec && m_codec->IsOperationInvalidated(m_operationEpoch);
+}
+
 std::atomic<size_t> CAMLVideoBufferPool::s_outstandingBuffers{0};
 std::mutex CAMLVideoBufferPool::s_returnMutex;
 bool CAMLVideoBufferPool::s_processingReturns{false};
 std::vector<std::shared_ptr<CAMLVideoBufferPool>> CAMLVideoBufferPool::s_returnPools;
 
+/*
+ * amlvideo publishes every older pending V4L index of the decoder when a newer
+ * one is queued, so dropping out of order shows those frames. Every drop QBUF
+ * of this pool (Return, the return pump, renderer release and presenter
+ * retirement) runs under m_drainMutex and picks the oldest pending index of
+ * its decoder operation. Indices still held by the renderer or presenter are
+ * not pending here, and presentation QBUFs are not ordered against drops.
+ */
 void CAMLVideoBufferPool::Return(int id)
 {
-  CAMLVideoBuffer* buffer;
   {
     std::unique_lock<CCriticalSection> lock(m_criticalSection);
-    buffer = m_videoBuffers[id];
+    m_pendingReturns.insert(id);
   }
-  const bool returned = buffer->Drop();
-  {
-    std::unique_lock<CCriticalSection> lock(m_criticalSection);
-    if (returned)
-    {
-      m_freeBuffers.push_back(id);
-      --s_outstandingBuffers;
-    }
-    else
-      m_pendingReturns.insert(id);
-  }
-  if (!returned)
+  ++m_returnSerial;
+  ProcessPendingReturns();
+  if (HasPendingReturns())
     QueueReturns(std::static_pointer_cast<CAMLVideoBufferPool>(shared_from_this()));
+}
+
+bool CAMLVideoBufferPool::DropInOrder(CAMLVideoBuffer* buffer)
+{
+  // Wait for a concurrent drain rather than refusing: a refusal would let the
+  // presenter drop a newer frame first. A drainer only waits for the codec
+  // session and presentation locks inside Drop(); the callers (renderer
+  // release, presenter retirement) never hold those while dropping.
+  bool dropped;
+  uint64_t serial;
+  {
+    std::unique_lock<std::mutex> drain(m_drainMutex);
+    serial = m_returnSerial;
+    const bool ordered = buffer->HoldsDriverIndex() && !buffer->IsInvalidated();
+    const AML_RETURN_ORDER::Candidate direct{AML_RETURN_ORDER::DIRECT_DROP,
+                                             {buffer->Codec().get(), buffer->OperationEpoch()},
+                                             buffer->m_bufferIndex,
+                                             false};
+    // Settle older pending returns now instead of waiting for the app-loop
+    // pump; newer ones of this operation wait for this drop. Only a fenced or
+    // blocked older return still holds this one back.
+    DrainPendingLocked(ordered ? &direct : nullptr);
+    if (ordered &&
+        AML_RETURN_ORDER::HasOlderPending(PendingCandidates(), direct.group, direct.bufferIndex))
+      dropped = false;
+    else
+      dropped = buffer->Drop();
+  }
+  // Newer returns held back for this drop may go now.
+  if (dropped || m_returnSerial != serial)
+    ProcessPendingReturns();
+  return dropped;
 }
 
 void CAMLVideoBufferPool::QueueReturns(const std::shared_ptr<CAMLVideoBufferPool>& pool)
@@ -203,22 +245,84 @@ bool CAMLVideoBufferPool::HasPendingReturns()
   return !m_pendingReturns.empty();
 }
 
-void CAMLVideoBufferPool::ProcessPendingReturns()
+std::vector<AML_RETURN_ORDER::Candidate> CAMLVideoBufferPool::PendingCandidates()
 {
+  // Caller holds m_drainMutex: only a drainer erases pending IDs, so the
+  // buffers stay acquired and their fields immutable outside the pool lock.
   std::vector<std::pair<int, CAMLVideoBuffer*>> pending;
   {
     std::unique_lock<CCriticalSection> lock(m_criticalSection);
+    pending.reserve(m_pendingReturns.size());
     for (int id : m_pendingReturns)
       pending.emplace_back(id, m_videoBuffers[id]);
   }
+  std::vector<AML_RETURN_ORDER::Candidate> candidates;
+  candidates.reserve(pending.size());
   for (const auto& [id, buffer] : pending)
   {
-    // Capacity cannot be republished until QBUF or actual epoch invalidation.
-    if (buffer->Drop())
+    const bool settled = !buffer->HoldsDriverIndex() || buffer->IsInvalidated();
+    candidates.push_back({id,
+                          {buffer->Codec().get(), buffer->OperationEpoch()},
+                          buffer->m_bufferIndex,
+                          settled});
+  }
+  return candidates;
+}
+
+void CAMLVideoBufferPool::ProcessPendingReturns()
+{
+  // Return() can run on any thread, so don't wait for a concurrent drain. The
+  // holder retries after unlocking if an ID arrived meanwhile; only IDs held
+  // back by a fence are left for the app-loop pump.
+  while (true)
+  {
+    const uint64_t serial = m_returnSerial;
+    {
+      std::unique_lock<std::mutex> drain(m_drainMutex, std::try_to_lock);
+      if (!drain.owns_lock())
+        return;
+      DrainPendingLocked();
+    }
+    if (m_returnSerial == serial)
+      return;
+  }
+}
+
+void CAMLVideoBufferPool::DrainPendingLocked(const AML_RETURN_ORDER::Candidate* direct)
+{
+  // Caller holds m_drainMutex. Pool slot IDs are recycled and unrelated to decode order. Select afresh
+  // each time, since returns may arrive during the drain.
+  std::vector<AML_RETURN_ORDER::Group> blocked;
+  while (true)
+  {
+    auto candidates = PendingCandidates();
+    if (direct)
+      candidates.push_back(*direct);
+    const int next = AML_RETURN_ORDER::SelectNext(candidates, blocked);
+    if (next < 0)
+      return;
+    const AML_RETURN_ORDER::Candidate& candidate = candidates[next];
+    if (candidate.id == AML_RETURN_ORDER::DIRECT_DROP)
+    {
+      blocked.push_back(candidate.group);
+      continue;
+    }
+    CAMLVideoBuffer* buffer;
     {
       std::unique_lock<CCriticalSection> lock(m_criticalSection);
-      m_pendingReturns.erase(id);
-      m_freeBuffers.push_back(id);
+      buffer = m_videoBuffers[candidate.id];
+    }
+    // Capacity cannot be republished until QBUF or actual epoch invalidation.
+    // Newer indices of the same operation wait; other operations continue.
+    if (!buffer->Drop())
+    {
+      blocked.push_back(candidate.group);
+      continue;
+    }
+    std::unique_lock<CCriticalSection> lock(m_criticalSection);
+    if (m_pendingReturns.erase(candidate.id))
+    {
+      m_freeBuffers.push_back(candidate.id);
       --s_outstandingBuffers;
     }
   }
@@ -767,6 +871,9 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
                         __MODULE_NAME__, __FUNCTION__, convertDovi);
               m_bitstream->SetConvertDovi(convertDovi);
             }
+            else if (!m_hints.is_dual_track && m_hints.dovi.bl_present_flag &&
+                     m_hints.dovi.rpu_present_flag)
+              m_bitstream->SetMissingElRepair(true);
           }
         }
 
@@ -911,15 +1018,190 @@ void CDVDVideoCodecAmlogic::Close(void)
   m_opened = false;
 }
 
+void CDVDVideoCodecAmlogic::PopLayer(bool enhancement)
+{
+  auto& layers = enhancement ? m_enhancements : m_baseLayers;
+  const auto& layer = layers.front();
+  m_packagesBytes -= layer.size;
+  KODI::MEMORY::AlignedFree(layer.data);
+  layers.pop_front();
+}
+
+bool CDVDVideoCodecAmlogic::SubmitLayer(const DemuxPacket* packet,
+                                        double dts,
+                                        double pts,
+                                        bool queued)
+{
+  // A null packet submits the queued base alone. Its storage (which may also
+  // be the converter output) stays alive until the native write completes.
+  if (!m_bitstream->CanStartDecode())
+  {
+    if (queued)
+      PopLayer(packet && !packet->isELPackage);
+    return true;
+  }
+  auto* data = m_bitstream->GetConvertBuffer();
+  const auto size = static_cast<uint32_t>(m_bitstream->GetConvertSize());
+  if (m_bitstream->Hdr10PlusConverted())
+    m_Codec->SetSourceConverted();
+  FrameRateTracking(data, size, dts, pts);
+  m_pendingInput = PendingInput{packet, data, size, queued, dts, pts};
+  return AddPreparedInput(packet);
+}
+
+bool CDVDVideoCodecAmlogic::SubmitBase(const DemuxPacket* packet)
+{
+  if (m_pendingInput)
+    return AddPreparedInput(packet);
+
+  // The incoming packet is consumed only for a rejected pair or an oversized
+  // base. For a gap or drain, retry the queued BL before processing more input.
+  const bool queued = !packet || packet->isELPackage;
+  auto* data = queued ? m_baseLayers.front().data : packet->pData;
+  const auto size = queued ? m_baseLayers.front().size : packet->iSize;
+  const double pts = queued ? m_baseLayers.front().pts : packet->pts;
+  const double dts = queued ? m_baseLayers.front().dts : packet->dts;
+  if (!m_bitstream->Convert(data, size, pts))
+  {
+    CLog::Log(LOGWARNING, "DV: failed to convert unpaired base at PTS {:.3f}", pts / DVD_TIME_BASE);
+    if (queued)
+      PopLayer(false);
+    return true;
+  }
+  return SubmitLayer(packet, dts, pts, queued);
+}
+
+bool CDVDVideoCodecAmlogic::AddLayer(const DemuxPacket& packet)
+{
+  if (packet.iSize <= 0)
+    return true;
+
+  const bool el = packet.isELPackage;
+  auto& same = el ? m_enhancements : m_baseLayers;
+  auto& other = el ? m_baseLayers : m_enhancements;
+  constexpr double tolerance = DVD_MSEC_TO_TIME(10);
+  constexpr double staleLead = 2 * DVD_TIME_BASE;
+  const double dts = packet.dvPairDts;
+  const double pts = packet.dvPairPts;
+
+  // Discard the previous playitem, never submit its pictures on a restarted
+  // timeline. A normal seek clears both queues in FinishReset.
+  if (dts != DVD_NOPTS_VALUE &&
+      ((!same.empty() && same.back().pairDts != DVD_NOPTS_VALUE &&
+        same.back().pairDts - dts > staleLead) ||
+       (!other.empty() && other.front().pairDts != DVD_NOPTS_VALUE &&
+        other.front().pairDts - dts > staleLead)))
+  {
+    while (!m_baseLayers.empty())
+      PopLayer(false);
+    while (!m_enhancements.empty())
+      PopLayer(true);
+    m_layerDtsOffset = 0;
+  }
+
+  // Compare only unmodified demux timestamps. Equal picture times identify
+  // partners even if one track has no DTS or a different decode lead. Never
+  // order by PTS: B pictures can run backwards several times within a GOP.
+  constexpr double ptsTolerance = DVD_MSEC_TO_TIME(1);
+  constexpr double maxDecodeOffset = DVD_MSEC_TO_TIME(250);
+  auto partner = other.end();
+  double matchedOffset = m_layerDtsOffset;
+  for (auto it = other.begin(); it != other.end(); ++it)
+  {
+    const bool timed = dts != DVD_NOPTS_VALUE && it->pairDts != DVD_NOPTS_VALUE;
+    const bool presented = pts != DVD_NOPTS_VALUE && it->pairPts != DVD_NOPTS_VALUE;
+    const double offset = el ? dts - it->pairDts : it->pairDts - dts;
+    if (presented && std::abs(pts - it->pairPts) <= ptsTolerance &&
+        (!timed || std::abs(offset) <= maxDecodeOffset))
+    {
+      partner = it;
+      if (timed)
+        matchedOffset = std::abs(offset) <= tolerance ? 0 : offset;
+      break;
+    }
+    // Preserve the original DTS path when the PTS clocks disagree. With
+    // missing DTS, use FIFO only if there are no comparable PTS either.
+    if (partner == other.end() &&
+        (timed ? std::abs(offset - m_layerDtsOffset) <= tolerance : !presented))
+      partner = it;
+  }
+
+  if (partner != other.end())
+  {
+    // The match anchors both decode orders. Earlier BLs have no partner.
+    // Send them first and retry this same incoming packet on backpressure.
+    const auto baseEnd = el ? partner : m_baseLayers.end();
+    const auto enhancementEnd = el ? m_enhancements.end() : partner;
+    while (m_baseLayers.begin() != baseEnd)
+    {
+      if (!SubmitBase())
+        return false;
+    }
+    while (m_enhancements.begin() != enhancementEnd)
+      PopLayer(true);
+
+    // Only a PTS match can change the offset. It never shifts the BL clock.
+    m_layerDtsOffset = matchedOffset;
+    const double basePts = el ? partner->pts : packet.pts;
+    const double baseDts = el ? partner->dts : packet.dts;
+    const bool converted =
+        el ? m_bitstream->Convert(partner->data, partner->size, packet.pData, packet.iSize, basePts)
+           : m_bitstream->Convert(packet.pData, packet.iSize, partner->data, partner->size, basePts);
+    if (!converted)
+    {
+      if (!el)
+        PopLayer(true);
+      return SubmitBase(&packet);
+    }
+    return SubmitLayer(&packet, baseDts, basePts, true);
+  }
+
+  // Don't guess which track has a hole. Keep both candidates until a
+  // subsequent match, queue pressure or drain resolves the ambiguity.
+  constexpr size_t maxBytes = 64 * 1024 * 1024;
+  constexpr size_t maxPackets = 512;
+  const auto size = static_cast<uint32_t>(packet.iSize);
+  if (el && size > maxBytes)
+    return true;
+  while (m_packagesBytes + size > maxBytes ||
+         m_baseLayers.size() + m_enhancements.size() >= maxPackets)
+  {
+    if (!m_enhancements.empty())
+      PopLayer(true);
+    else if (!m_baseLayers.empty())
+    {
+      if (!SubmitBase())
+        return false;
+    }
+    else
+      break;
+  }
+  if (size > maxBytes)
+    return SubmitBase(&packet);
+
+  auto* copy = static_cast<uint8_t*>(
+      KODI::MEMORY::AlignedMalloc(size + AV_INPUT_BUFFER_PADDING_SIZE, 16));
+  if (!copy)
+    return false;
+  memcpy(copy, packet.pData, size);
+  memset(copy + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+  same.push_back({copy, size, dts, packet.dts, packet.pts, pts});
+  m_packagesBytes += size;
+  return true;
+}
+
 bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 {
   if (!ContinueLifecycle())
     return false;
 
-  // A pause can interrupt a partially written, converted packet. The requeued
-  // message owns its raw data; keeping the converter untouched owns its output.
-  if (m_pendingInput && m_Codec && m_Codec->HasPendingInput())
-    return AddPreparedInput(packet);
+  // The requeued message owns the raw data. Preserve converter output while
+  // waiting for the first open or resuming a partially written packet.
+  if (m_pendingInput && !m_pendingInput->packet && !AddPreparedInput(nullptr))
+    return false;
+  if (m_pendingInput && m_Codec &&
+      (packet.isDualStream || !m_opened || m_Codec->HasPendingInput()))
+    return AddPreparedInput(&packet);
   m_pendingInput.reset();
 
   // More input after the end of the input (a growing file). The decoder ended
@@ -942,69 +1224,32 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
   uint8_t *pData(packet.pData);
   uint32_t iSize(packet.iSize);
-  int data_added = false;
-  bool dual_layer_converted = false;
-  bool set_osd_max = false;
+  double dts = packet.dts;
+  double pts = packet.pts;
   if (pData)
   {
     if (m_bitstream)
     {
+      if (packet.isDualStream)
+        m_bitstream->SetMissingElRepair(false);
       if (packet.isDualStream && aml_dolby_vision_enabled())
-      {
-        CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: {} package with dts: {:.3f}, pts: {:.3f} and size {} arrived, list {} empty", __FUNCTION__,
-          packet.isELPackage ? "EL" : "BL", packet.dts/DVD_TIME_BASE, packet.pts/DVD_TIME_BASE, iSize, m_packages.empty() ? "is" : "is not");
-
-        if (!m_packages.empty())
-        {
-          // convert bl and el package to single package
-          DLDemuxPacket dual_layer_packet = m_packages.front();
-          uint8_t *pDataBackup = std::get<0>(dual_layer_packet);
-          uint32_t iSizeBackup = std::get<1>(dual_layer_packet);
-          bool isELPackageBackup = std::get<2>(dual_layer_packet);
-          double ptsBackup = std::get<3>(dual_layer_packet);
-
-          if (isELPackageBackup != packet.isELPackage)
-          {
-            if (packet.isELPackage)
-            {
-              CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: found DT-DL BL package with dts: {:.3f}, pts: {:.3f} and size {} in list", __FUNCTION__,
-                packet.dts/DVD_TIME_BASE, packet.pts/DVD_TIME_BASE, iSizeBackup);
-              dual_layer_converted = m_bitstream->Convert(pDataBackup, iSizeBackup, pData, iSize, packet.pts);
-            }
-            else
-            {
-              CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: found DT-DL EL package with dts: {:.3f}, pts: {:.3f} and size {} in list", __FUNCTION__,
-                packet.dts/DVD_TIME_BASE, packet.pts/DVD_TIME_BASE, iSizeBackup);
-              dual_layer_converted = m_bitstream->Convert(pData, iSize, pDataBackup, iSizeBackup, packet.pts);
-            }
-            m_el_starvation_count = 0;
-          }
-        }
-
-        if (!dual_layer_converted)
-        {
-          // backup package and don't send to decoder yet
-          uint8_t *pDataBackup = static_cast<uint8_t*>(KODI::MEMORY::AlignedMalloc(packet.iSize + AV_INPUT_BUFFER_PADDING_SIZE, 16));
-          memcpy(pDataBackup, packet.pData, packet.iSize);
-          m_packages.push_back(std::make_tuple(pDataBackup, iSize, packet.isELPackage, packet.pts));
-          CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: did add {} package with dts: {:.3f}, pts: {:.3f} and size {} in list", __FUNCTION__,
-            packet.isELPackage ? "EL" : "BL", packet.dts/DVD_TIME_BASE, packet.pts/DVD_TIME_BASE, packet.iSize);
-
-          return true;
-        }
-      }
+        return AddLayer(packet);
       else
       {
         // Block Addition FEL: EL may be in AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL side data
         bool ba_el_found = false;
-        if (m_hints.dovi_el_type == DOVIELType::TYPE_FEL && aml_dolby_vision_enabled() &&
-            packet.pSideData && packet.iSideDataElems > 0)
+        if (packet.pSideData && packet.iSideDataElems > 0)
         {
           const auto* sd = static_cast<const AVPacketSideData*>(packet.pSideData);
           for (int i = 0; i < packet.iSideDataElems; i++)
           {
             if (sd[i].type == AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL && sd[i].size > 8)
             {
+              // Side data can carry EL before the first RPU identifies the stream as FEL.
+              m_bitstream->SetMissingElRepair(false);
+              if (m_hints.dovi_el_type != DOVIELType::TYPE_FEL || !aml_dolby_vision_enabled())
+                break;
+
               uint8_t* el_data = sd[i].data + 8; // skip 8-byte BlockAddID prefix
               int el_size = static_cast<int>(sd[i].size) - 8;
 
@@ -1029,6 +1274,9 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       }
       pData = m_bitstream->GetConvertBuffer();
       iSize = m_bitstream->GetConvertSize();
+      // Before the decoder opens or gets this packet, whichever packet is the first one.
+      if (m_bitstream->Hdr10PlusConverted())
+        m_Codec->SetSourceConverted();
     }
     else if (!m_has_keyframe && m_bitparser)
     {
@@ -1040,62 +1288,59 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       else
         m_has_keyframe = true;
     }
-    FrameRateTracking( pData, iSize, packet.dts, packet.pts);
-
-    if (!m_opened)
-    {
-      if (packet.pts == DVD_NOPTS_VALUE)
-        m_hints.ptsinvalid = true;
-
-      CLog::Log(LOGINFO, "CDVDVideoCodecAmlogic::{}: Open decoder: fps:{:d}/{:d}", __FUNCTION__, m_hints.fpsrate, m_hints.fpsscale);
-      if (!m_Codec || !m_Codec->OpenDecoder())
-      {
-        CLog::Log(LOGERROR, "CDVDVideoCodecAmlogic::{}: Failed to open Amlogic Codec", __FUNCTION__);
-        return false;
-      }
-
-      m_videoBufferPool = std::shared_ptr<CAMLVideoBufferPool>(new CAMLVideoBufferPool());
-      CAMLCodec::SetCaptureSource(m_Codec);
-
-      m_opened = true;
-      set_osd_max = true;
-    }
+    FrameRateTracking(pData, iSize, dts, pts);
   }
 
-  m_pendingInput = PendingInput{&packet, pData, iSize, dual_layer_converted};
-  data_added = AddPreparedInput(packet);
-
-  // Make change in luminance as late a possible to try and avoid starting change in luminance in menu.
-  if (set_osd_max)
-  {
-    // if DV_MODE_ON (i.e. on in Kodi Menu), then set graphics max to 0 (OSD luminance will be handled by amlogic).
-    if (aml_dv_mode() == DV_MODE_ON) aml_dv_set_osd_max(0);
-  }
-
-  return data_added;
+  m_pendingInput = PendingInput{&packet, pData, iSize, false, dts, pts};
+  return AddPreparedInput(&packet);
 }
 
-bool CDVDVideoCodecAmlogic::AddPreparedInput(const DemuxPacket& packet)
+bool CDVDVideoCodecAmlogic::AddPreparedInput(const DemuxPacket* packet)
 {
-  if (m_pendingInput->packet != &packet)
+  if (m_pendingInput->packet != packet)
   {
     CLog::Log(LOGERROR, "CDVDVideoCodecAmlogic::AddData - pending packet was replaced");
     ResetDecoder(true);
     return false;
   }
   const auto pending = *m_pendingInput;
-  const bool added = m_Codec->AddData(pending.data, pending.size, packet.dts,
-                                    m_hints.ptsinvalid ? DVD_NOPTS_VALUE : packet.pts,
-                                    m_inputPauseAllowed);
-  if (added && pending.dualLayer)
+  if (!m_Codec)
   {
-    KODI::MEMORY::AlignedFree(std::get<0>(m_packages.front()));
-    m_packages.pop_front();
+    CLog::Log(LOGERROR, "CDVDVideoCodecAmlogic::{}: No decoder", __FUNCTION__);
+    return false;
   }
-  // Normal rejection/recovery retains its existing retry policy. Only a pause
-  // continuation pins the original conversion and the native packet cursor.
-  if (added || !m_Codec->HasPendingInput())
+
+  const bool opening = pending.data && !m_opened;
+  if (opening)
+  {
+    // Continuity checks can suppress just the first BL timestamp. Preserve
+    // any stream-level invalid flag, but allow later pairs to supply PTS.
+    if (packet && !packet->isDualStream && pending.pts == DVD_NOPTS_VALUE)
+      m_hints.ptsinvalid = true;
+
+    // False also means admission is pending. ContinueLifecycle reports any
+    // terminal failure, including when completion happens between retries.
+    if (!m_Codec->OpenDecoder())
+      return false;
+
+    CLog::Log(LOGINFO, "CDVDVideoCodecAmlogic::{}: Open decoder: fps:{:d}/{:d}", __FUNCTION__,
+              m_hints.fpsrate, m_hints.fpsscale);
+    m_videoBufferPool = std::make_shared<CAMLVideoBufferPool>();
+    CAMLCodec::SetCaptureSource(m_Codec);
+    m_opened = true;
+  }
+
+  const bool added = m_Codec->AddData(pending.data, pending.size, pending.dts,
+                                    m_hints.ptsinvalid ? DVD_NOPTS_VALUE : pending.pts,
+                                    m_inputPauseAllowed);
+  if (added && pending.queuedLayer)
+    PopLayer(packet && !packet->isELPackage);
+  // Pin queued layer data and its conversion until the write succeeds.
+  if (added || (packet && !packet->isDualStream && !m_Codec->HasPendingInput()))
     m_pendingInput.reset();
+  // Delay luminance changes until after the first packet submission.
+  if (opening && aml_dv_mode() == DV_MODE_ON)
+    aml_dv_set_osd_max(0);
   return added;
 }
 
@@ -1146,14 +1391,11 @@ bool CDVDVideoCodecAmlogic::ContinueLifecycle()
 void CDVDVideoCodecAmlogic::FinishReset()
 {
   m_pendingInput.reset();
-  while (!m_packages.empty())
-  {
-    DLDemuxPacket dual_layer_packet= m_packages.front();
-    uint8_t *pDataBackup = std::get<0>(dual_layer_packet);
-    KODI::MEMORY::AlignedFree(pDataBackup);
-    m_packages.pop_front();
-  }
-  m_el_starvation_count = 0;
+  m_layerDtsOffset = 0;
+  while (!m_baseLayers.empty())
+    PopLayer(false);
+  while (!m_enhancements.empty())
+    PopLayer(true);
 
   m_mpeg2_sequence_pts = 0;
   m_has_keyframe = false;
@@ -1175,8 +1417,10 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
   if (!m_Codec)
     return VC_ERROR;
 
+  const bool feedingTail = (m_codecControlFlags & DVD_CODEC_CTRL_DRAIN) && !m_baseLayers.empty() &&
+                           (!m_pendingInput || !m_pendingInput->packet);
   if (!m_videoBufferPool)
-    return VC_BUFFER;
+    return feedingTail ? VC_NONE : VC_BUFFER;
   auto* reserved = static_cast<CAMLVideoBuffer*>(m_videoBufferPool->Get());
   if (!reserved)
     return VC_NONE;
@@ -1222,7 +1466,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
     }
   }
 
-  return retVal;
+  // ContinueDrain calls SetCodecControl again unless VC_BUFFER ends the drain.
+  return feedingTail && retVal == VC_BUFFER ? VC_NONE : retVal;
 }
 
 int CDVDVideoCodecAmlogic::GetDataLevel() const
@@ -1237,49 +1482,35 @@ void CDVDVideoCodecAmlogic::SetCodecControl(int flags)
     CLog::Log(LOGDEBUG, LOGVIDEO, "{} {:x}->{:x}",  __func__, m_codecControlFlags, flags);
     m_codecControlFlags = flags;
 
-    // On entering drain mode, flush any BL packets orphaned by the EL track ending early.
-    // During normal playback, BL packets are queued until their EL partner arrives — this
-    // is essential for m2ts FEL where separate PIDs cause bursty BL delivery (multiple BL
-    // packets can arrive before their corresponding EL packets at content transitions).
-    // At drain time we know no more EL packets are coming, so flush remaining BLs as
-    // single-layer to prevent end-of-file freezes with FEL MKV remuxes.
-    if ((flags & DVD_CODEC_CTRL_DRAIN) && !m_packages.empty() && m_bitstream && m_Codec)
-    {
-      while (!m_packages.empty())
-      {
-        DLDemuxPacket pkg = m_packages.front();
-        uint8_t* pData = std::get<0>(pkg);
-        uint32_t iSize = std::get<1>(pkg);
-        bool isEL = std::get<2>(pkg);
-        double pts = std::get<3>(pkg);
-        m_packages.pop_front();
-
-        if (!isEL && m_bitstream->Convert(pData, iSize, pts))
-        {
-          CLog::Log(LOGDEBUG, LOGVIDEO, "CDVDVideoCodecAmlogic::{}: drain flush orphaned BL pts:{:.3f}",
-                    __FUNCTION__, pts / DVD_TIME_BASE);
-          m_Codec->AddData(m_bitstream->GetConvertBuffer(), m_bitstream->GetConvertSize(),
-                           DVD_NOPTS_VALUE, m_hints.ptsinvalid ? DVD_NOPTS_VALUE : pts);
-        }
-        KODI::MEMORY::AlignedFree(pData);
-      }
-      m_el_starvation_count = 0;
-      // BL-only data was flushed — signal EOF approach so stream mode switches
-      // to poll behavior for a smooth EL-absent transition.
-      m_Codec->SetStreamEOF(true);
-    }
-
     if (flags & DVD_CODEC_CTRL_DROP)
       m_videobuffer.iFlags |= DVP_FLAG_DROPPED;
     else
       m_videobuffer.iFlags &= ~DVP_FLAG_DROPPED;
 
-    if (m_Codec)
+    if (m_Codec && !(flags & DVD_CODEC_CTRL_DRAIN))
+      m_Codec->SetDrain(false);
+  }
+
+  if ((flags & DVD_CODEC_CTRL_DRAIN) && m_Codec)
+  {
+    // ContinueDrain repeats this call between output polls. Never end input
+    // while a BL-only write is blocked or its decoder open is pending.
+    if (!m_baseLayers.empty() || !m_enhancements.empty())
     {
-      m_Codec->SetDrain((flags & DVD_CODEC_CTRL_DRAIN) != 0);
-      if ((flags & DVD_CODEC_CTRL_DRAIN) && (flags & DVD_CODEC_CTRL_END_OF_INPUT))
-        m_Codec->SetInputEnded();
+      if (!ContinueLifecycle() || (m_pendingInput && m_pendingInput->packet))
+        return;
+      while (!m_enhancements.empty())
+        PopLayer(true);
+      while (!m_baseLayers.empty())
+      {
+        if (!SubmitBase())
+          return;
+      }
+      m_Codec->SetStreamEOF(true);
     }
+    m_Codec->SetDrain(true);
+    if (flags & DVD_CODEC_CTRL_END_OF_INPUT)
+      m_Codec->SetInputEnded();
   }
 }
 

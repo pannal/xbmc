@@ -22,3 +22,24 @@ constexpr double DVD_MSEC_TO_TIME(double x) { return x * DVD_TIME_BASE / 1000; }
 
 #define DVD_PLAYSPEED_PAUSE       0       // frame stepping
 #define DVD_PLAYSPEED_NORMAL      1000
+
+#ifdef __cplusplus
+// A tempo ("playback speed") change runs the clock at 0.75x-1.55x but is still
+// normal playback: every frame is shown and decoded. Fast-forward starts at 2x,
+// so anything strictly between 0.75x and 2x, other than 1x, is tempo.
+constexpr bool DVD_IsTempoSpeed(int speed)
+{
+  return speed > DVD_PLAYSPEED_NORMAL * 3 / 4 && speed < DVD_PLAYSPEED_NORMAL * 2 &&
+         speed != DVD_PLAYSPEED_NORMAL;
+}
+// Normal playback, possibly at a tempo
+constexpr bool DVD_IsNormalSpeed(int speed)
+{
+  return speed == DVD_PLAYSPEED_NORMAL || DVD_IsTempoSpeed(speed);
+}
+// Fast-forward proper, not tempo
+constexpr bool DVD_IsFastForward(int speed)
+{
+  return speed > DVD_PLAYSPEED_NORMAL && !DVD_IsTempoSpeed(speed);
+}
+#endif

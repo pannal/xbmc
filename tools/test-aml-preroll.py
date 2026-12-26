@@ -18,7 +18,21 @@ CODEC = 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp'
 DEFAULT = ROOT / CODEC
 
 
+def decoder_pts_base(source):
+    """The production decoder pts base block, if the source has one."""
+    start = source.find('namespace\n{\n// The decoder takes 0 as no pts')
+    if start < 0:
+        return ''
+    end = source.index('} // namespace\n', start) + len('} // namespace\n')
+    # A fixture may not call every helper.
+    return source[start:end].replace('\ndouble ', '\n[[maybe_unused]] double ') + '\n'
+
+
 def method(source):
+    return decoder_pts_base(source) + get_picture(source)
+
+
+def get_picture(source):
     marker = 'CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)'
     start = source.index(marker)
     begin = source.index('{', start)
@@ -37,6 +51,7 @@ PREFIX = r'''
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include "cores/VideoPlayer/VideoRenderers/RenderLifecycle.h"
 #include <cerrno>
 #include <chrono>
 #include <cassert>
@@ -47,22 +62,24 @@ PREFIX = r'''
 #include <deque>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
-#include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "utils/AMLDecoderPts.h"
 constexpr int UNIT_FREQ = 96000;
 constexpr int STREAM_TYPE_STREAM = 1;
 constexpr int AV_CODEC_ID_HEVC = 1, AV_CODEC_ID_VC1 = 2, AV_CODEC_ID_WMV3 = 3;
 constexpr int DVP_FLAG_DROPPED = 1, DVP_FLAG_INTERLACED = 2, DVP_FLAG_STREAM_CORRUPTION = 4;
 constexpr int MIN_DECODER_VIDEO_RATE = 1, MAX_DECODER_VIDEO_RATE = 96000;
 constexpr int LOGERROR = 1, LOGWARNING = 2, LOGDEBUG = 3, LOGVIDEO = 4;
-struct CLog { template<typename... T> static void Log(T&&...) {} };
-enum class MPEG2OutputMode { UNKNOWN, INTERLACED_FIELD, PROGRESSIVE };
+int errors=0;
+struct CLog { template<typename... T> static void Log(int level,T&&...) {if(level==LOGERROR) ++errors;} };
+#include "cores/VideoPlayer/MPEG2Cadence.h"
 struct VideoPicture
 {
-  int iFlags = 0;
+  int iFlags = 0, amlFrameL5 = 0;
   MPEG2OutputMode mpeg2OutputMode = MPEG2OutputMode::UNKNOWN;
-  double iDuration = 0, dts = DVD_NOPTS_VALUE, pts = DVD_NOPTS_VALUE;
+  double iDuration = 0, iRepeatPicture = 0, dts = DVD_NOPTS_VALUE, pts = DVD_NOPTS_VALUE;
   std::shared_ptr<const void> amlDVSession;
   std::string stereoMode;
 };
@@ -102,7 +119,7 @@ struct Session { bool AcquireDecoder() { return true; } };
 class CAMLCodec
 {
 public:
-  struct Frame { uint64_t pts; uint32_t index; bool interlaced; };
+  struct Frame { uint64_t pts; uint32_t index; bool interlaced; int liveL5=0; };
   std::deque<Frame> incoming, m_reorderQueue;
   Private storage;
   Private* am_private = &storage;
@@ -114,7 +131,7 @@ public:
   struct { bool stills = false; int codec = AV_CODEC_ID_HEVC;
            double aspect = 1.78; std::string stereo_mode;
            std::shared_ptr<const void> subtitleProbeSource; } m_hints;
-  struct { bool pictureEmitted = false; } m_stillFrameDrain;
+  @STILL_FRAME_DRAIN@
   bool m_opened = true, m_dvBackendPaused = false, m_stream_eof = false;
   bool m_drain = false, m_no_data_since_reset = false, m_buffer_level_ready = true;
   bool m_abort = false, m_inputEnded = false;
@@ -129,6 +146,38 @@ public:
   uint32_t m_bufferIndex = 0;
   std::array<uint64_t, 8> m_outPtsRing{};
   size_t m_outPtsRingPos = 0, m_outPtsRingCount = 0, m_repairExcursionRun = 0;
+  int m_vc1Interlace = -1;
+  uint32_t m_vc1SkipConfirm = 0;
+  bool m_vc1SkipRevert = false;
+  int8_t m_vc1SkipHalf = 0;
+  uint32_t m_repairStartPictures = 0, m_repairStartAnchorRun = 0;
+  uint64_t m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+  bool m_repairStartAnchored = false, m_repairCatchup = false;
+  bool m_repairStartBehind = false;
+  uint32_t m_repairStartVerifyRun = 0;
+  bool m_vc1HasPts = false, m_vc1DtsOnly = false;
+  uint64_t m_vc1DtsShifted = 0;
+  uint32_t m_vc1DtsAlignFrames = 0, m_vc1DtsLeadCount = 0;
+  struct Vc1DtsLead { uint64_t lead = 0; uint32_t frame = 0; };
+  std::array<Vc1DtsLead, 16> m_vc1DtsLeads{};
+  uint32_t m_vc1DtsVerifyRemaining = 0;
+  uint32_t m_vc1DtsVerifyFrames = 0;
+  uint8_t m_vc1DtsRecoveryRemaining = 0;
+  unsigned m_vc1DtsOutputs = 0;
+  uint64_t m_vc1PendingAnchor = UINT64_MAX;
+  double m_repairFrameDuration = 0.0;
+  double m_vc1DtsRemainder = 0.0;
+  struct Vc1SkipSlot { uint64_t pts; uint64_t index; bool reordered; uint64_t inputTime = 0; };
+  std::mutex m_vc1SkipMutex;
+  std::deque<Vc1SkipSlot> m_vc1SkipSlots;
+  void ClearVc1SkipSlots()
+  {
+    std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
+    m_vc1SkipSlots.clear();
+    m_vc1DtsOutputs = 0;
+    m_vc1PendingAnchor = UINT64_MAX;
+    m_vc1DtsRemainder = 0.0;
+  }
   // Decoder-owned target; device and hold calls below are recording stubs.
   double m_prerollTarget = DVD_NOPTS_VALUE;
   std::chrono::system_clock::time_point m_tp_last_frame = std::chrono::system_clock::now();
@@ -138,7 +187,14 @@ public:
   int holdPolls = 0, dequeues = 0;
   bool LifecyclePending() { return false; }
   bool ContinueLifecycle() { return true; }
-  float GetBufferLevel() { return 20.0f; }
+  int bufferedBytes = 3145728;
+  float GetBufferLevel() { return 100.0f * bufferedBytes / 15728640; }
+  float GetBufferLevel(int chunk, int& data, int& free) {
+    assert(!chunk);
+    data = bufferedBytes;
+    free = 15728640 - data;
+    return GetBufferLevel();
+  }
   void CheckVideoHold() { ++holdPolls; }
   // Recording stub: observes whether production admits this output to the
   // decoded-hold boundary. It does not implement route/provider/hold policy.
@@ -165,36 +221,56 @@ void require(bool condition, const char* assertion)
 }
 '''
 
+HEADER = DEFAULT.with_suffix('.h').read_text()
+PREFIX = PREFIX.replace('@STILL_FRAME_DRAIN@',
+                        HEADER[HEADER.index('  struct StillFrameDrain'):HEADER.index('  // Green-flash mask state')])
+
 ADMISSION = r'''
 using namespace std::chrono_literals;
 constexpr int VideoPlayer_VIDEO=2, CODEC_INTERLACED=1;
 namespace MathUtils {bool FloatEquals(double a,double b,double t){return std::abs(a-b)<t;}}
 namespace PLAYBACK_DIAGNOSTICS {bool Enabled(){return false;}int64_t NowUs(){return 0;}}
 enum class EINTERLACEMETHOD {VS_INTERLACEMETHOD_NONE};
-struct SStartMsg {std::shared_ptr<const void> subtitleProbeSource;uint64_t epoch=0;int player=0;double cachetime=0,cachetotal=0,timestamp=0;};
+struct SStartMsg {bool lateVideoPts=false;std::shared_ptr<const void> subtitleProbeSource;uint64_t epoch=0;int player=0;double cachetime=0,cachetotal=0,timestamp=0;};
 struct CDVDMsg {enum {PLAYER_AVCHANGE,PLAYER_STARTED};explicit CDVDMsg(int){}virtual ~CDVDMsg()=default;};
 template<class T>struct CDVDMsgType:CDVDMsg {T value;CDVDMsgType(int t,T v):CDVDMsg(t),value(v){}};
-struct CSysfsPath {explicit CSysfsPath(const char*){}bool Exists(){return false;}};
+struct CSysfsPath {
+  static inline bool deinterlacer=false;
+  explicit CSysfsPath(const char*){}
+  bool Exists(){return deinterlacer;}
+};
 struct IDVDStreamPlayer {enum ESyncState {SYNC_STARTING,SYNC_WAITSYNC,SYNC_INSYNC};};
 struct CRenderManager {
   struct BufferReservation {};
-  int published=0,waits=0;bool configureOK=true;
-  bool Configure(const VideoPicture&,float,int,int,unsigned){return configureOK;}
-  int WaitForBuffer(BufferReservation&,bool&,std::chrono::milliseconds){++waits;return 1;}
+  int published=0,waits=0,capacity=1;
+  CRenderLifecycle::Status status=CRenderLifecycle::Status::COMPLETED;
+  auto Configure(const VideoPicture&,float,int,int,unsigned){return status;}
+  int WaitForBuffer(BufferReservation&,bool&,std::chrono::milliseconds){++waits;return capacity;}
   bool AddVideoPicture(BufferReservation&,const VideoPicture&,int,bool&,EINTERLACEMETHOD,bool){++published;return true;}
-  double GetDelay(){return 0;}
+  int delay=0;
+  int GetDelay(){return delay;}
 };
 struct CVideoPlayerVideo:IDVDStreamPlayer {
   enum EOutputState {OUTPUT_NORMAL,OUTPUT_AGAIN,OUTPUT_ABORT,OUTPUT_DROPPED};
+  bool m_waitForDiscPts=false;
   bool m_bAbortOutput=false,m_bFpsInvalid=false,m_stalled=false;
   double m_fFrameRate=24000./1001.;int m_speed=1000;
   uint64_t m_syncEpoch=7;ESyncState m_syncState=SYNC_STARTING;
-  EOutputState m_outputSate=OUTPUT_NORMAL;VideoPicture m_picture;
+  enum class DrainKind {NONE, STREAM_CHANGE};
+  struct {DrainKind kind=DrainKind::NONE;} m_drain;
+  VideoPicture m_picture;
+  bool m_bStop=false;
+  std::atomic<uint64_t> m_syncRequest{7};
+  int m_iDroppedFrames=0;
+  struct OutputTiming {double pts;bool hasTimestamp;};
+  std::optional<OutputTiming> m_retryOutput;
+  bool OutputFrame(double&,OutputTiming);
   struct Info {
     std::string stereo;
     struct Settings {int m_Orientation=0;EINTERLACEMETHOD m_InterlaceMethod=EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE;} settings;
     std::string GetVideoStereoMode(){return stereo;}void SetVideoStereoMode(std::string v){stereo=v;}
-    bool GetVideoInterlaced(){return false;}bool IsVideoHwDecoder(){return true;}
+    bool interlaced=false,hardware=true;
+    bool GetVideoInterlaced(){return interlaced;}bool IsVideoHwDecoder(){return hardware;}
     Settings& GetVideoSettings(){return settings;}
     bool Supports(EINTERLACEMETHOD){return true;}
     EINTERLACEMETHOD GetDeinterlacingMethodDefault(){return EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE;}
@@ -203,23 +279,23 @@ struct CVideoPlayerVideo:IDVDStreamPlayer {
           std::shared_ptr<const void> subtitleProbeSource;}m_hints;
   struct Codec {unsigned GetAllowedReferences(){return 0;}}codec;
   Codec* m_pVideoCodec=&codec;
-  struct {void Add(double){}}m_ptsTracker;
+  struct {void Add(double){}void Flush(){}}m_ptsTracker;
   struct {void AddOutputDropGain(double,int){}}m_droppingStats;
   struct Clock {void UpdateFramerate(double){}double GetClock(double& t,bool){t=0;return 3633254000.;}}clock;
   Clock* m_pClock=&clock;
   struct {struct Counter{void Add(int64_t){}}capacity,publish;int capacityRejected=0;}m_diagnostics;
-  struct Parent {int starts=0;void Put(std::shared_ptr<CDVDMsg> msg){if(auto p=std::dynamic_pointer_cast<CDVDMsgType<SStartMsg>>(msg)){++starts;assert(p->value.epoch==7);}}}m_messageParent;
+  struct Parent {bool late=false;double timestamp=0;int starts=0;void Put(std::shared_ptr<CDVDMsg> msg){if(auto p=std::dynamic_pointer_cast<CDVDMsgType<SStartMsg>>(msg)){++starts;late=p->value.lateVideoPts;timestamp=p->value.timestamp;assert(p->value.epoch==7);}}}m_messageParent;
   CRenderManager m_renderManager;
   void CalcFrameRate(){}int ProcessOverlays(const VideoPicture*,double){return 0;}
   void UpdateSubtitleProbe(const VideoPicture&){}
   void LogSyncTransition(const char*,double){}
   EOutputState OutputPicture(const VideoPicture*);
   void Accept(const VideoPicture& p) {
-    m_picture=p;double pts=p.pts+41708;bool hasTimestamp=true;
-    m_outputSate=OutputPicture(&m_picture);
-    @START@
+    m_picture=p;double frametime=0;
+    OutputFrame(frametime,{p.pts+41708,true});
   }
 };
+@START@
 @OUTPUT@
 '''
 
@@ -322,9 +398,79 @@ int main(int argc, char**)
     waiting.incoming={{77,1,false}};
     require(waiting.GetPicture(p)==CDVDVideoCodec::VC_PICTURE,"startup_wait_allows_first_decode");
     activeAreaPending=false;activeAreaHeld=false;
-    CVideoPlayerVideo failedRenderer;failedRenderer.m_renderManager.configureOK=false;
+    using Status=CRenderLifecycle::Status;
+    const auto previousErrors=errors;
+    {
+      CVideoPlayerVideo disc;
+      double frametime=0;
+      disc.m_syncState=IDVDStreamPlayer::SYNC_INSYNC;
+      disc.m_waitForDiscPts=true;
+      disc.m_picture.pts=0;
+      assert(disc.OutputFrame(frametime,{41708,false}));
+      assert(!disc.m_messageParent.starts && disc.m_waitForDiscPts);
+      disc.m_picture.pts=600000000;
+      disc.m_renderManager.status=Status::PENDING;
+      assert(disc.OutputFrame(frametime,{600041708,true}));
+      assert(!disc.m_messageParent.starts && disc.m_waitForDiscPts);
+      disc.m_renderManager.status=Status::COMPLETED;
+      assert(disc.OutputFrame(frametime,disc.m_retryOutput.value()));
+      assert(disc.m_messageParent.starts==1 && disc.m_messageParent.late);
+      assert(disc.m_messageParent.timestamp==600041708 && !disc.m_waitForDiscPts);
+      assert(disc.m_syncState==IDVDStreamPlayer::SYNC_INSYNC);
+      assert(disc.OutputFrame(frametime,{600083416,true}));
+      assert(disc.m_messageParent.starts==1);
+    }
+    {
+      CVideoPlayerVideo replacement;
+      double frametime=0;
+      replacement.m_drain.kind=CVideoPlayerVideo::DrainKind::STREAM_CHANGE;
+      replacement.m_renderManager.status=Status::PENDING;
+      assert(replacement.OutputFrame(frametime,{5000000,true}));
+      replacement.m_renderManager.status=Status::COMPLETED;
+      assert(replacement.OutputFrame(frametime,replacement.m_retryOutput.value()));
+      assert(replacement.m_renderManager.published==1 && !replacement.m_messageParent.starts);
+      assert(replacement.m_syncState==IDVDStreamPlayer::SYNC_STARTING);
+      replacement.m_drain={};
+      assert(replacement.OutputFrame(frametime,{0,true}));
+      assert(replacement.m_messageParent.starts==1 && replacement.m_messageParent.timestamp==0);
+    }
+    for (bool timestamp : {true,false}) {
+      CVideoPlayerVideo delayed;
+      auto& renderer=delayed.m_renderManager;
+      delayed.m_picture.pts=0;
+      renderer.status=Status::PENDING;
+      double frametime=0;
+      assert(delayed.OutputFrame(frametime,{41708,timestamp}));
+      for(int i=0;i<114;++i)
+        assert(delayed.OutputFrame(frametime,delayed.m_retryOutput.value()));
+      assert(!renderer.waits && !renderer.published && !delayed.m_messageParent.starts);
+      renderer.status=Status::COMPLETED;
+      renderer.capacity=-1;
+      assert(delayed.OutputFrame(frametime,delayed.m_retryOutput.value()));
+      assert(!renderer.published && !delayed.m_messageParent.starts);
+      renderer.capacity=1;
+      assert(delayed.OutputFrame(frametime,delayed.m_retryOutput.value()));
+      assert(!delayed.m_retryOutput && renderer.published==1);
+      assert(delayed.m_messageParent.starts==1 && delayed.m_syncState==IDVDStreamPlayer::SYNC_WAITSYNC);
+      assert(delayed.m_messageParent.timestamp==(timestamp ? 41708 : DVD_NOPTS_VALUE));
+    }
+    for(int reason : {0,1,2}) {
+      CVideoPlayerVideo closing;
+      closing.m_renderManager.status=Status::PENDING;
+      closing.Accept(p);
+      assert(closing.m_retryOutput);
+      closing.m_renderManager.status=reason==0 ? Status::CANCELLED : Status::COMPLETED;
+      if(reason==1) ++closing.m_syncRequest;
+      if(reason==2) closing.m_bStop=true;
+      double frametime=0;
+      assert(!closing.OutputFrame(frametime,closing.m_retryOutput.value()));
+      assert(!closing.m_retryOutput && !closing.m_messageParent.starts && !closing.m_renderManager.waits);
+    }
+    assert(errors==previousErrors);
+    CVideoPlayerVideo failedRenderer;failedRenderer.m_renderManager.status=Status::FAILED;
     activeAreaPending=true;
     require(failedRenderer.OutputPicture(&p)==CVideoPlayerVideo::OUTPUT_ABORT,"failed_config_aborts_output");
+    assert(errors==previousErrors+1);
     require(!activeAreaPending,"failed_config_resolves_probe_admission");
     waiting.m_tp_last_frame=std::chrono::system_clock::now()-std::chrono::seconds(10);
     require(waiting.GetPicture(p)==CDVDVideoCodec::VC_FLUSHED_TIMEOUT,"watchdog_returns_after_wait");
@@ -335,6 +481,44 @@ int main(int argc, char**)
     waiting.m_tp_last_frame=std::chrono::system_clock::now()-std::chrono::seconds(10);
     require(waiting.GetPicture(p)==CDVDVideoCodec::VC_FLUSHED_TIMEOUT,"normal_speed_watchdog_preserved");
     activeAreaPending=false;
+
+    // The Last Knight's shared FEL parser leaves 15395 bytes in a 15 MiB ring.
+    // Only a complete padded end marker and an idle decoder can end this wait.
+    CAMLCodec fel;
+    fel.m_drain = fel.m_inputEnded = true;
+    auto& still = fel.m_stillFrameDrain;
+    using State = CAMLCodec::StillFrameDrain::State;
+    const auto past = std::chrono::system_clock::now() - std::chrono::seconds(1);
+    fel.m_tp_last_frame = fel.m_tp_input_ended = fel.m_tp_drain_start = past;
+    still.state = State::DONE;
+    still.pictureEmitted = true;
+    fel.bufferedBytes = 15395;
+    for (unsigned sent : {0u, 6u, 16383u}) {
+      still.bytesWritten = sent;
+      require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "ordinary_and_partial_writes_wait");
+    }
+    still.bytesWritten = 16384;
+    fel.m_inputEnded = false;
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "temporary_drain_waits");
+    fel.m_inputEnded = true;
+    still.pictureEmitted = false;
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "no_output_yet_waits");
+    still.pictureEmitted = true;
+    fel.bufferedBytes = 16378;
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "unread_eos_nal_waits");
+    for (int residual : {16377, 15395, 1}) {
+      fel.bufferedBytes = residual;
+      require(fel.GetPicture(p)==CDVDVideoCodec::VC_EOF, "only_fel_padding_after_idle");
+    }
+    fel.bufferedBytes = 15395;
+    fel.m_tp_input_ended = std::chrono::system_clock::now();
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "input_end_starts_its_own_wait");
+    fel.m_tp_input_ended = past;
+    fel.incoming = {{target, 789, false}};
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_PICTURE, "reordered_picture_before_eof");
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "late_picture_restarts_idle_wait");
+    fel.m_tp_last_frame = past;
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_EOF, "idle_after_late_picture");
   }
   std::cout << (observeOriginal ? "ORIGINAL BAD BOUNDARY REPRODUCED" : "NATIVE GETPICTURE PREROLL CHECKS PASS") << std::endl;
 }
@@ -374,13 +558,12 @@ def main():
     if args.baseline:
         source = subprocess.check_output(['git', 'show', args.baseline + ':' + CODEC], cwd=ROOT, text=True)
     actual = method(source)
-    header = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h').read_text()
     # Run the actual production setter, not a second implementation of the policy.
     import runpy
     extract = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
-    setter = extract(header, 'void SetPrerollTarget(').replace('void SetPrerollTarget(', 'void CAMLCodec::SetPrerollTarget(')
+    setter = extract(HEADER, 'void SetPrerollTarget(').replace('void SetPrerollTarget(', 'void CAMLCodec::SetPrerollTarget(')
     owner=(ROOT / 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
-    start=extract(owner, 'if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&')
+    start=extract(owner, 'bool CVideoPlayerVideo::OutputFrame(')
     output=extract(owner, 'CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(')
     admission=ADMISSION.replace('@START@',start).replace('@OUTPUT@',output.replace('#if defined(HAS_LIBAMCODEC)', '#if 1'))
     run(actual, setter, admission, observe=args.observe_original, reject=bool(args.baseline) and not args.observe_original)

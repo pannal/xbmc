@@ -57,6 +57,25 @@ constexpr Matrix LMS_TO_ICTCP{{
   {6610.0 / 4096, -13613.0 / 4096, 7003.0 / 4096},
   {17933.0 / 4096, -17390.0 / 4096, -543.0 / 4096},
 }};
+// A title's own codes go by the matrices of its metadata. Profile 5 is the IPT
+// above, made from an LMS with 2% crosstalk. The first matrix takes the crosstalk
+// out of that LMS, the second gives the LMS without it from linear BT.2020 RGB.
+constexpr Matrix TITLE_UNMIX_LMS{{
+  {17081.0 / 16384, -349.0 / 16384, -349.0 / 16384},
+  {-349.0 / 16384, 17081.0 / 16384, -349.0 / 16384},
+  {-349.0 / 16384, -349.0 / 16384, 17081.0 / 16384},
+}};
+constexpr Matrix TITLE_RGB_TO_LMS{{
+  {7222.0 / 16384, 8771.0 / 16384, 390.0 / 16384},
+  {2654.0 / 16384, 12430.0 / 16384, 1300.0 / 16384},
+  {0.0, 422.0 / 16384, 15962.0 / 16384},
+}};
+// ITU-R BT.2020 non-constant luminance, YCbCr to RGB
+constexpr Matrix YCC_TO_RGB{{
+  {1.0, 0.0, 1.4746},
+  {1.0, -0.16455, -0.57135},
+  {1.0, 1.8814, 0.0},
+}};
 // ITU-R BT.2087, linear light
 constexpr Matrix BT709_TO_BT2020{{
   {0.6274039, 0.3292830, 0.0433131},
@@ -78,6 +97,9 @@ constexpr float VD1_I_SCALE = 256.0f;
 constexpr float VD1_PT_SCALE = 128.0f;
 constexpr float VD1_CT_SCALE = 64.0f;
 constexpr float VD1_CP_SCALE = 128.0f;
+// VD1 holds chroma at half its scale: a title's own IPT reads like VS10's, and
+// its YCbCr at 112 codes a unit instead of 224, checked against the file's codes.
+constexpr float VD1_TITLE_CHROMA_SCALE = 112.0f;
 constexpr float CHROMA_ZERO = 128.0f;
 
 // swscale widens 8-bit codes to YUV444P16 by a shift of 8
@@ -252,11 +274,13 @@ struct Tables
   std::vector<float> linearToBt1886 = MakeLogTable(LinearToBt1886);
   std::vector<float> hlgToScene = MakeTable(HLG_STEPS, HlgToScene);
   std::vector<float> hlgOotfGain = MakeLogTable(HlgOotfGain);
-  // IPT or ICtCp codes to PQ-coded LMS, and linear LMS to linear BT.709
+  // Codes to PQ-coded LMS or RGB, and those in linear light to linear BT.709
   Matrix iptToLms = Invert(LMS_TO_IPT);
   Matrix ictcpToLms = Invert(LMS_TO_ICTCP);
   Matrix lmsToBt709 = Multiply(Invert(BT709_TO_BT2020), Invert(RGB_TO_LMS));
   Matrix bt2020ToBt709 = Invert(BT709_TO_BT2020);
+  Matrix titleLmsToBt709 = Multiply(Multiply(Invert(BT709_TO_BT2020), Invert(TITLE_RGB_TO_LMS)),
+                                    TITLE_UNMIX_LMS);
 };
 
 const Tables& GetTables()
@@ -328,15 +352,33 @@ public:
   {
     if (signal == Signal::DV_TV_LED || signal == Signal::DV_MAPPED || signal == Signal::HLG)
       m_toneMap = MakeToneMap(peakNits);
-    const bool ictcp = chroma == Chroma::ICTCP;
-    m_chromaScale[0] = ictcp ? VD1_CT_SCALE : VD1_PT_SCALE;
-    m_chromaScale[1] = ictcp ? VD1_CP_SCALE : VD1_PT_SCALE;
-    const Matrix& toLms = ictcp ? m_tables.ictcpToLms : m_tables.iptToLms;
+    const Matrix* toLms = &m_tables.iptToLms;
+    const Matrix* toRgb = &m_tables.lmsToBt709;
+    switch (chroma)
+    {
+      case Chroma::IPT:
+        break;
+      case Chroma::ICTCP:
+        m_chromaScale[0] = VD1_CT_SCALE;
+        m_chromaScale[1] = VD1_CP_SCALE;
+        toLms = &m_tables.ictcpToLms;
+        break;
+      case Chroma::TITLE_IPT:
+        toRgb = &m_tables.titleLmsToBt709;
+        break;
+      case Chroma::TITLE_YCC:
+        m_lumaZero = LIMITED_BLACK;
+        m_lumaScale = LIMITED_LUMA_SPAN;
+        m_chromaScale[0] = m_chromaScale[1] = VD1_TITLE_CHROMA_SCALE;
+        toLms = &YCC_TO_RGB;
+        toRgb = &m_tables.bt2020ToBt709;
+        break;
+    }
     for (int r = 0; r < 3; r++)
       for (int c = 0; c < 3; c++)
       {
-        m_codesToLms[r][c] = static_cast<float>(toLms[r][c]);
-        m_lmsToRgb[r][c] = static_cast<float>(m_tables.lmsToBt709[r][c]);
+        m_codesToLms[r][c] = static_cast<float>((*toLms)[r][c]);
+        m_lmsToRgb[r][c] = static_cast<float>((*toRgb)[r][c]);
         m_bt2020ToRgb[r][c] = static_cast<float>(m_tables.bt2020ToBt709[r][c]);
       }
   }
@@ -379,7 +421,7 @@ public:
     }
     else
     {
-      const float codes[3] = {y / VD1_I_SCALE, (cb - CHROMA_ZERO) / m_chromaScale[0],
+      const float codes[3] = {(y - m_lumaZero) / m_lumaScale, (cb - CHROMA_ZERO) / m_chromaScale[0],
                               (cr - CHROMA_ZERO) / m_chromaScale[1]};
       float lms[3];
       for (int r = 0; r < 3; r++)
@@ -412,8 +454,11 @@ private:
   Signal m_signal;
   const Tables& m_tables;
   std::vector<float> m_toneMap;
-  // The codes per unit of the two chroma channels, and their matrix to LMS.
-  float m_chromaScale[2];
+  // The code of black, the codes per unit of luma and of the two chroma
+  // channels, and their matrix to LMS, or to RGB for a title's YCbCr.
+  float m_lumaZero{0.0f};
+  float m_lumaScale{VD1_I_SCALE};
+  float m_chromaScale[2]{VD1_PT_SCALE, VD1_PT_SCALE};
   float m_codesToLms[3][3];
   float m_lmsToRgb[3][3];
   float m_bt2020ToRgb[3][3];

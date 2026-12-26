@@ -3882,6 +3882,14 @@ msgctxt "#2204"
 msgid "Select this option if you want to passthrough DTS-HD formats as DTS, otherwise, DTS-HD formats will be played via PCM"
 msgstr "Diese Option auswählen, um DTS-HD-Formate als DTS zu behandeln. Andernfalls werden diese Formate als PCM wiedergegeben"
 
+msgctxt "#2205"
+msgid "Keep DTS:X during pause"
+msgstr "DTS:X beim Pausieren beibehalten"
+
+msgctxt "#2206"
+msgid "By default, Kodi sends only the silent DTS core when you pause DTS:X passthrough. Enable this to keep DTS:X metadata during pauses. Some receivers may buzz with this enabled. Normal playback is unchanged."
+msgstr "Bei pausierter DTS:X-Passthrough-Wiedergabe sendet Kodi standardmäßig nur den stummen DTS-Core. Diese Option aktivieren, um die DTS:X-Metadaten auch in der Pause beizubehalten. Bei manchen Receivern kann es dann brummen. Die normale Wiedergabe bleibt unverändert."
+
 msgctxt "#10000"
 msgid "Home"
 msgstr "Hauptmenü"
@@ -6827,16 +6835,16 @@ msgid "Force display colour depth"
 msgstr "Farbtiefe des Displays erzwingen"
 
 msgctxt "#14287"
-msgid "Force display colour depth to set value if display mode does support it. Requires resolution change to get active."
-msgstr "Farbtiefe des Displays auf den eingestellten Wert erzwingen, sofern der Anzeigemodus dies unterstützt. Eine Auflösungsänderung ist zur Aktivierung erforderlich."
+msgid "Last resort for displays that need it; ideally leave on Auto. Meant for playback resolutions. Where the display or HDMI bandwidth does not allow it, as for 4:4:4 or RGB above 8-bit at 2160p50/60, another format may be sent, usually a lower depth or 4:2:2. Applies from the next resolution change."
+msgstr "Letzter Ausweg für Displays, die es benötigen; idealerweise auf Auto lassen. Gedacht für Wiedergabeauflösungen. Wo Display oder HDMI-Bandbreite es nicht zulassen, etwa für 4:4:4 oder RGB über 8 Bit bei 2160p50/60, kann ein anderes Format gesendet werden, meist eine geringere Farbtiefe oder 4:2:2. Gilt ab dem nächsten Auflösungswechsel."
 
 msgctxt "#14288"
 msgid "Force colour subsampling"
 msgstr "Farbsampling erzwingen"
 
 msgctxt "#14289"
-msgid "Force colour subsampling to set value. Requires resolution change to get active."
-msgstr "Farbsampling auf den eingestellten Wert erzwingen. Eine Auflösungsänderung ist zur Aktivierung erforderlich."
+msgid "Last resort for displays that need it; ideally leave on Auto. Meant for playback resolutions. Where the display or HDMI bandwidth does not allow it, as for 4:4:4 or RGB above 8-bit at 2160p50/60, another format may be sent, usually 4:2:2 or a lower colour depth. Applies from the next resolution change."
+msgstr "Letzter Ausweg für Displays, die es benötigen; idealerweise auf Auto lassen. Gedacht für Wiedergabeauflösungen. Wo Display oder HDMI-Bandbreite es nicht zulassen, etwa für 4:4:4 oder RGB über 8 Bit bei 2160p50/60, kann ein anderes Format gesendet werden, meist 4:2:2 oder eine geringere Farbtiefe. Gilt ab dem nächsten Auflösungswechsel."
 
 msgctxt "#14290"
 msgid "Native 4K GUI"
@@ -13575,8 +13583,8 @@ msgid "7.1"
 msgstr "7.1"
 
 msgctxt "#34111"
-msgid "Select the behaviour when no sound is required for either playback or GUI sounds.[CR][Always] Continuous inaudible signal is output, this keeps the receiving audio device alive for any new sounds, however this might also block sound from other applications.[CR][1-10 Minutes] Same as [Always] except that after the selected period of time audio enters a suspended state.[CR][Off] Audio output enters a suspended state. Note: Sounds can be missed if audio enters suspended state."
-msgstr "Festlegen des Verhaltens, wenn gerade kein Ton wiedergegeben wird.[CR][Immer] Ein nicht wahrnehmbares Signal wird ausgegeben, welches das angeschlossene Audiogerät für weitere Tonsignale in Bereitschaft hält. Dies kann die Tonwiedergabe anderer Anwendungen unterdrücken.[CR][1-10 Minuten] Wie [Immer], jedoch wird das Audiogerät nach der angegebenen Zeit freigegeben und kann in den Ruhezustand wechseln.[CR][Aus] Das Audiogerät wird sofort freigegeben. Hinweis: Töne können verloren gehen, wenn das Audiogerät in den Ruhezustand wechselt."
+msgid "Select the behaviour when no sound is required for either playback or GUI sounds.[CR][Always] Continuous inaudible signal is output, this keeps the receiving audio device alive for any new sounds, however this might also block sound from other applications.[CR][1-10 Minutes] Same as [Always] except that after the selected period of time audio enters a suspended state. While playback is paused, the audio device is kept alive until playback resumes or stops, except for passthrough via AudioTrack (RAW).[CR][Off] Audio output enters a suspended state. Note: Sounds can be missed if audio enters suspended state."
+msgstr "Festlegen des Verhaltens, wenn gerade kein Ton wiedergegeben wird.[CR][Immer] Ein nicht wahrnehmbares Signal wird ausgegeben, welches das angeschlossene Audiogerät für weitere Tonsignale in Bereitschaft hält. Dies kann die Tonwiedergabe anderer Anwendungen unterdrücken.[CR][1-10 Minuten] Wie [Immer], jedoch wird das Audiogerät nach der angegebenen Zeit freigegeben und kann in den Ruhezustand wechseln. Während die Wiedergabe pausiert ist, bleibt das Audiogerät bis zum Fortsetzen oder Beenden der Wiedergabe aktiv, außer bei Passthrough über AudioTrack (RAW).[CR][Aus] Das Audiogerät wird sofort freigegeben. Hinweis: Töne können verloren gehen, wenn das Audiogerät in den Ruhezustand wechselt."
 
 msgctxt "#34112"
 msgid "Send low volume noise"
@@ -14649,8 +14657,13 @@ msgstr "TV-Lautsprecher über CEC steuern"
 
 #: system/peripherals.xml
 msgctxt "#36063"
-msgid "Send volume and mute keys to the TV over HDMI-CEC. Leave off for an AVR or soundbar. Kodi unmutes and sets its volume to maximum when CEC control starts. If CEC fails, the keys control Kodi."
-msgstr "Sendet Lautstärke- und Stummschalttasten per HDMI-CEC an den Fernseher. Für AV-Receiver oder Soundbar ausgeschaltet lassen. Sobald CEC die Steuerung übernimmt, hebt Kodi die Stummschaltung auf und stellt auf volle Lautstärke. Fällt CEC aus, steuern die Tasten Kodi."
+msgid "Send volume and mute keys to the TV over HDMI-CEC. Leave off for an AVR or soundbar. Kodi unmutes and sets its volume to maximum when CEC control starts. If no CEC target is found, the keys control Kodi. If the target stops responding, the keys stay with the target and Kodi shows a notice."
+msgstr "Sendet Lautstärke- und Stummschalttasten per HDMI-CEC an den Fernseher. Für AV-Receiver oder Soundbar ausgeschaltet lassen. Sobald CEC die Steuerung übernimmt, hebt Kodi die Stummschaltung auf und stellt auf volle Lautstärke. Wird kein CEC-Ziel gefunden, steuern die Tasten Kodi. Antwortet das Ziel nicht mehr, bleiben die Tasten beim Ziel und Kodi zeigt einen Hinweis."
+
+#: xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+msgctxt "#36064"
+msgid "Volume device does not respond over CEC. Kodi volume is not changed."
+msgstr "Das Lautstärkegerät antwortet nicht über CEC. Die Kodi-Lautstärke bleibt unverändert."
 
 msgctxt "#36096"
 msgid "Use system HDR/SDR brightness balance"
@@ -18200,6 +18213,14 @@ msgctxt "#39336"
 msgid "[B]Not usable.[/B] This is not a SOFA file this system can read: {0}"
 msgstr "[B]Nicht nutzbar.[/B] Dies ist keine SOFA-Datei, die dieses System lesen kann: {0}"
 
+msgctxt "#39337"
+msgid "- Room echo level"
+msgstr "- Nachhallpegel des Raums"
+
+msgctxt "#39338"
+msgid "How loud the room's echo plays against the sound coming straight from its speakers. 0 dB is the room as it was measured. Lower it if dialogue sounds distant: -6 dB brings most measured rooms close to the clarity of the built-in room. The room's bass stays as measured at every level."
+msgstr "Wie laut der Nachhall des Raums gegenüber dem Klang spielt, der direkt von seinen Lautsprechern kommt. 0 dB ist der Raum, wie er gemessen wurde. Bei entfernt klingenden Dialogen absenken: -6 dB bringt die meisten gemessenen Räume nahe an die Klarheit der integrierten Raumsimulation. Der Bass des Raums bleibt bei jedem Pegel wie gemessen."
+
 msgctxt "#39339"
 msgid "[B]Not an HRTF set.[/B] Look for a SOFA file of the SimpleFreeFieldHRIR type. A measured room goes under Custom Room (BRIR) instead."
 msgstr "[B]Kein HRTF-Satz.[/B] Eine SOFA-Datei vom Typ SimpleFreeFieldHRIR suchen. Ein gemessener Raum gehört stattdessen unter Eigener Raum (BRIR)."
@@ -18209,12 +18230,12 @@ msgid "[B]A copy could not be saved.[/B] Check that there is free space on this 
 msgstr "[B]Es konnte keine Kopie gespeichert werden.[/B] Prüfen, ob auf diesem Gerät genug Speicherplatz frei ist."
 
 msgctxt "#39341"
-msgid "- LFE boost"
-msgstr "- LFE-Anhebung"
+msgid "- LFE level"
+msgstr "- LFE-Pegel"
 
 msgctxt "#39342"
-msgid "Boost low-frequency effects such as explosions in the headphone mix. Too much boost can lower the overall volume in loud scenes."
-msgstr "Tieffrequente Effekte wie Explosionen im Kopfhörermix verstärken. Zu viel Anhebung kann in lauten Szenen den Gesamtpegel senken."
+msgid "How loud the bass effects channel (explosions, rumble) plays against the bass of the other channels. +10 dB is how films are mixed, also with a Custom Room. Too much can lower the overall volume in loud scenes."
+msgstr "Wie laut der Tieftonkanal für Effekte (Explosionen, Grollen) gegenüber dem Bass der übrigen Kanäle spielt. Filme werden für +10 dB gemischt, auch mit eigenem Raum. Zu viel kann in lauten Szenen den Gesamtpegel senken."
 
 msgctxt "#39343"
 msgid "Binaural rendering for headphones"
@@ -18347,6 +18368,86 @@ msgstr "Der HRTF-Satz {0} wird vorbereitet."
 msgctxt "#39379"
 msgid "{0} can no longer be used as an HRTF set. Choose one again in the settings."
 msgstr "{0} ist nicht mehr als HRTF-Satz verwendbar. In den Einstellungen erneut einen wählen."
+
+msgctxt "#39390"
+msgid "Custom scrolling when holding a key"
+msgstr "Angepasstes Scrollen bei gedrückter Taste"
+
+msgctxt "#39391"
+msgid "When you hold an arrow key, lists scroll equally fast and smoothly with every remote. Off: Kodi's normal scrolling, where the speed depends on the remote. Single presses are not affected."
+msgstr "Bei gedrückter Pfeiltaste scrollen Listen mit jeder Fernbedienung gleich schnell und flüssig. Aus: Kodis normales Scrollen, dessen Tempo von der Fernbedienung abhängt. Einzelne Tastendrücke bleiben gleich."
+
+msgctxt "#39392"
+msgid "Scrolling speed"
+msgstr "Scrollgeschwindigkeit"
+
+msgctxt "#39393"
+msgid "Speeds up: the longer you hold the key, the faster the list scrolls. Constant: the list scrolls at the top speed the whole time."
+msgstr "Wird schneller: Je länger die Taste gedrückt ist, desto schneller scrollt die Liste. Konstant: Die Liste scrollt die ganze Zeit mit der Höchstgeschwindigkeit."
+
+msgctxt "#39394"
+msgid "Speeds up"
+msgstr "Wird schneller"
+
+msgctxt "#39395"
+msgid "Constant"
+msgstr "Konstant"
+
+msgctxt "#39396"
+msgid "Top speed"
+msgstr "Höchstgeschwindigkeit"
+
+msgctxt "#39397"
+msgid "The fastest a list scrolls while you hold a key; long lists can go faster. Default and Skin use the nearest speed the screen can show evenly: 10, 12, 15, 20 or 30 at 60 Hz."
+msgstr "So schnell scrollt eine Liste bei gedrückter Taste höchstens, lange Listen eventuell schneller. Standard und Skin nehmen das nächstgelegene Tempo, das der Bildschirm gleichmäßig zeigen kann: 10, 12, 15, 20 oder 30 bei 60 Hz."
+
+msgctxt "#39398"
+msgid "{0:d} items/s"
+msgstr "{0:d} Einträge/s"
+
+msgctxt "#39399"
+msgid "Scrolling animation"
+msgstr "Scroll-Animation"
+
+msgctxt "#39400"
+msgid "Default: one item after another, like Kodi's normal fast scrolling. Glide: one even movement that slows down gently at the end. Skin: one item after another, with the skin's own scroll animation."
+msgstr "Standard: ein Eintrag nach dem anderen, wie Kodis normales schnelles Scrollen. Gleiten: eine gleichmäßige Bewegung, die am Ende sanft abbremst. Skin: ein Eintrag nach dem anderen mit der Scroll-Animation des Skins."
+
+msgctxt "#39401"
+msgid "Default"
+msgstr "Standard"
+
+msgctxt "#39402"
+msgid "Glide"
+msgstr "Gleiten"
+
+msgctxt "#39403"
+msgid "Skin"
+msgstr "Skin"
+
+msgctxt "#39404"
+msgid "Time to top speed"
+msgstr "Zeit bis zur Höchstgeschwindigkeit"
+
+msgctxt "#39405"
+msgid "How long you have to hold the key until the list scrolls at its top speed."
+msgstr "So lange muss die Taste gedrückt sein, bis die Liste mit der Höchstgeschwindigkeit scrollt."
+
+msgctxt "#39406"
+msgid "Starting speed"
+msgstr "Anfangsgeschwindigkeit"
+
+msgctxt "#39407"
+msgid "How fast the list scrolls when you start holding a key. A lower speed starts more gently."
+msgstr "So schnell scrollt die Liste am Anfang, wenn eine Taste gedrückt gehalten wird. Bei einem niedrigeren Wert beginnt das Scrollen sanfter."
+
+msgctxt "#39408"
+msgid "Faster in long lists (200+ items)"
+msgstr "Schneller in langen Listen (ab 200 Einträgen)"
+
+msgctxt "#39409"
+msgid "Lists with 200 or more items, including a single row of posters, scroll faster: at full speed, the whole list passes in about 7 seconds. Posters may stay empty meanwhile. In a wall view, each line counts as one item."
+msgstr "Listen ab 200 Einträgen, auch einzelne Posterreihen, scrollen schneller: Bei vollem Tempo läuft die ganze Liste in etwa 7 Sekunden durch. Poster bleiben dabei eventuell leer. In der Wandansicht zählt jede Zeile als ein Eintrag."
 
 msgctxt "#40000"
 msgid "Versions"
@@ -19113,6 +19214,16 @@ msgctxt "#55012"
 msgid "Disable dialogue normalisation during DTS and DTS-HD passthrough, including DTS:X. Only tracks that use it become louder."
 msgstr "Deaktiviert die Dialognormalisierung bei DTS- und DTS-HD-Passthrough einschließlich DTS:X. Nur Tonspuren mit Pegelabsenkung werden lauter."
 
+#: system/settings/settings.xml
+msgctxt "#55013"
+msgid "Prefer the native refresh rate"
+msgstr "Native Bildwiederholrate bevorzugen"
+
+#: system/settings/settings.xml
+msgctxt "#55014"
+msgid "When two resolutions match the video equally well, prefer the original frame rate over double the rate. For example, use 25 Hz instead of 50 Hz for 25 fps video."
+msgstr "Bei zwei gleich gut passenden Auflösungen die ursprüngliche Bildrate gegenüber der doppelten bevorzugen. So wird für Videos mit 25 Bildern pro Sekunde zum Beispiel 25 Hz statt 50 Hz gewählt."
+
 #. 60001 to 69999 are reserved for avdvplus
 msgctxt "#60001"
 msgid "Dolby Vision (DV)"
@@ -19557,6 +19668,16 @@ msgstr "Aktiven Dolby-Vision-Bereich erkennen"
 msgctxt "#60195"
 msgid "Detect black bars for Dolby Vision Level 5. Profile 8.1 fills missing or zero borders live when supported, otherwise from a file scan. Other profiles can replace existing borders after a reliable scan. Manual overrides take priority."
 msgstr "Schwarze Balken für Dolby Vision Level 5 erkennen. Bei Profil 8.1 ergänzt Kodi fehlende oder auf null gesetzte Randwerte nach Möglichkeit live, sonst per Dateianalyse. Bei anderen Profilen kann eine zuverlässige Analyse vorhandene Werte ersetzen. Manuelle Vorgaben haben Vorrang."
+
+#: system/settings/settings.xml
+msgctxt "#60353"
+msgid "Reduce oversized Dolby Vision borders"
+msgstr "Zu große Dolby-Vision-Randwerte reduzieren"
+
+#: system/settings/settings.xml
+msgctxt "#60354"
+msgid "Use the measured border when the Level 5 value on that side is more than 16 source pixels too large. Missing borders stay unchanged. Enable before playing native Profile 8.1 video at 1080p or 2160p in TV-led mode."
+msgstr "Für jede Seite den live gemessenen Rand übernehmen, wenn der Level-5-Wert um mehr als 16 Quellpixel zu groß ist. Fehlende Werte werden nicht ergänzt. Vor der Wiedergabe von nativem Profil 8.1 mit 1080p oder 2160p im TV-led-Modus aktivieren."
 
 msgctxt "#60196"
 msgid "Throttle detection I/O"
@@ -20183,8 +20304,8 @@ msgid "12-bit Deep Color pipeline"
 msgstr "12-Bit-Deep-Color-Pipeline"
 
 msgctxt "#60615"
-msgid "When enabled and the TV advertises 12-bit support on 4:4:4, 4:2:2, or RGB chroma in its EDID, Kodi forces 4:2:2 12-bit HDMI output and preserves full 12-bit precision through the DV VPP during VS10 playback. Because the HDMI output is already 12-bit, no 12→10 truncation happens at the HDMI TX — no dither noise reaches the wire, so there is no oversharpening side effect on TVs with aggressive detail/edge enhancement.[CR][CR]Improves 8-bit and 10-bit content too, not just 12-bit sources: VPP scaling, tone mapping, and colour/gain math generate sub-source-bit precision that Auto would otherwise crush to 10-bit. At 4K50/60 on TVs preferring 4:4:4, Auto additionally drops HDMI output to 8-bit due to a kernel bandwidth rule — this setting works around that.[CR][CR]Interaction with the colour-space and bit-depth settings: bit depth is forced to 12-bit while this is on (overrides the bit-depth setting — disable this toggle to use 8/10/16-bit). Colour space is set to 4:2:2 only when on Auto; an explicit RGB / 4:2:0 / 4:4:4 choice wins. 4:2:2 is preferred over 4:4:4 because it sidesteps the 4K50/60 bandwidth clamp; chroma-detail loss vs 4:4:4 is invisible on video content.[CR][CR]Falls back silently to Auto if the sink does not support 12-bit on a non-4:2:0 chroma. Enabled by default."
-msgstr "Wenn aktiviert und die EDID des Fernsehers 12-Bit auf 4:4:4, 4:2:2 oder RGB-Chroma meldet, erzwingt Kodi 4:2:2 12-Bit als HDMI-Ausgabe und hält bei VS10-Wiedergabe die volle 12-Bit-Präzision durch das DV-VPP. Da die HDMI-Ausgabe bereits 12-Bit ist, findet keine 12→10-Reduzierung am HDMI-TX statt — es gelangt kein Dither-Rauschen auf die Leitung, und die Überschärfungs-Nebenwirkung bei Fernsehern mit aggressiver Detail-/Kantenverstärkung entfällt.[CR][CR]Verbessert auch 8-Bit- und 10-Bit-Inhalte, nicht nur 12-Bit-Quellen: VPP-Skalierung, Tonemapping sowie Farb-/Gain-Berechnungen erzeugen Präzision unterhalb der Quell-Bittiefe, die Auto sonst auf 10-Bit reduzieren würde. Bei 4K50/60 auf Fernsehern, die 4:4:4 bevorzugen, fällt die HDMI-Ausgabe im Auto-Modus zusätzlich wegen einer Kernel-Bandbreitenregel auf 8-Bit zurück — diese Einstellung umgeht das.[CR][CR]Zusammenspiel mit Farbraum- und Bittiefe-Einstellung: Bittiefe wird auf 12-Bit erzwungen, solange diese Option aktiv ist (überschreibt die Bittiefe-Einstellung — für 8/10/16-Bit deaktivieren). Der Farbraum wird nur auf 4:2:2 gesetzt, wenn er auf Auto steht; eine explizite Wahl von RGB / 4:2:0 / 4:4:4 hat Vorrang. 4:2:2 wird gegenüber 4:4:4 bevorzugt, da es die 4K50/60-Bandbreitenbegrenzung umgeht; der Chroma-Detailverlust gegenüber 4:4:4 ist auf Videoinhalten unsichtbar.[CR][CR]Fällt lautlos auf Auto zurück, wenn das Gerät 12-Bit auf einer Nicht-4:2:0-Chroma nicht unterstützt. Standardmäßig aktiviert."
+msgid "When enabled and the TV advertises 12-bit support on 4:4:4, 4:2:2, or RGB chroma in its EDID, Kodi forces 4:2:2 12-bit HDMI output and preserves full 12-bit precision through the DV VPP during VS10 playback. Because the HDMI output is already 12-bit, no 12→10 truncation happens at the HDMI TX — no dither noise reaches the wire, so there is no oversharpening side effect on TVs with aggressive detail/edge enhancement.[CR][CR]Improves 8-bit and 10-bit content too, not just 12-bit sources: VPP scaling, tone mapping, and colour/gain math generate sub-source-bit precision that Auto would otherwise crush to 10-bit. At 4K50/60 on TVs preferring 4:4:4, Auto additionally drops HDMI output to 8-bit due to a kernel bandwidth rule — this setting works around that.[CR][CR]Interaction with the colour-space and bit-depth settings: bit depth is forced to 12-bit while this is on (overrides the bit-depth setting — disable this toggle to use 8/10/16-bit). Colour space is set to 4:2:2 only when on Auto; an explicit RGB / 4:2:0 / 4:4:4 choice wins where the display and HDMI bandwidth allow it (at 4K50/60, 4:4:4 is usually sent as 4:2:2 12-bit and RGB as 8-bit). 4:2:2 is preferred over 4:4:4 because it sidesteps the 4K50/60 bandwidth clamp; chroma-detail loss vs 4:4:4 is invisible on video content.[CR][CR]Falls back silently to Auto if the sink does not support 12-bit on a non-4:2:0 chroma. Enabled by default."
+msgstr "Wenn aktiviert und die EDID des Fernsehers 12-Bit auf 4:4:4, 4:2:2 oder RGB-Chroma meldet, erzwingt Kodi 4:2:2 12-Bit als HDMI-Ausgabe und hält bei VS10-Wiedergabe die volle 12-Bit-Präzision durch das DV-VPP. Da die HDMI-Ausgabe bereits 12-Bit ist, findet keine 12→10-Reduzierung am HDMI-TX statt — es gelangt kein Dither-Rauschen auf die Leitung, und die Überschärfungs-Nebenwirkung bei Fernsehern mit aggressiver Detail-/Kantenverstärkung entfällt.[CR][CR]Verbessert auch 8-Bit- und 10-Bit-Inhalte, nicht nur 12-Bit-Quellen: VPP-Skalierung, Tonemapping sowie Farb-/Gain-Berechnungen erzeugen Präzision unterhalb der Quell-Bittiefe, die Auto sonst auf 10-Bit reduzieren würde. Bei 4K50/60 auf Fernsehern, die 4:4:4 bevorzugen, fällt die HDMI-Ausgabe im Auto-Modus zusätzlich wegen einer Kernel-Bandbreitenregel auf 8-Bit zurück — diese Einstellung umgeht das.[CR][CR]Zusammenspiel mit Farbraum- und Bittiefe-Einstellung: Bittiefe wird auf 12-Bit erzwungen, solange diese Option aktiv ist (überschreibt die Bittiefe-Einstellung — für 8/10/16-Bit deaktivieren). Der Farbraum wird nur auf 4:2:2 gesetzt, wenn er auf Auto steht; eine explizite Wahl von RGB / 4:2:0 / 4:4:4 hat Vorrang, soweit Display und HDMI-Bandbreite es zulassen (bei 4K50/60 wird 4:4:4 meist als 4:2:2 12-Bit und RGB als 8-Bit gesendet). 4:2:2 wird gegenüber 4:4:4 bevorzugt, da es die 4K50/60-Bandbreitenbegrenzung umgeht; der Chroma-Detailverlust gegenüber 4:4:4 ist auf Videoinhalten unsichtbar.[CR][CR]Fällt lautlos auf Auto zurück, wenn das Gerät 12-Bit auf einer Nicht-4:2:0-Chroma nicht unterstützt. Standardmäßig aktiviert."
 
 msgctxt "#60616"
 msgid "TV preset"
@@ -20283,6 +20404,16 @@ msgstr "Helligkeit von SDR-Untertiteln und OSD stabilisieren"
 msgctxt "#60651"
 msgid "Use only if scene-dependent dimming of SDR subtitles or controls is unwanted in display-led Dolby Vision. Leave disabled for dovi5’s native graphics tone mapping (SDR-only adjustment)."
 msgstr "Nur bei störendem Abdunkeln von SDR-Untertiteln oder Bedienelementen in einzelnen Szenen mit TV-geführtem Dolby Vision einschalten. Ausgeschaltet gilt das native Grafik-Tonemapping von dovi5."
+
+#: system/settings/settings.xml
+msgctxt "#60671"
+msgid "Dolby Vision source colour format"
+msgstr "Dolby-Vision-Farbformat der Quelle"
+
+#: system/settings/settings.xml
+msgctxt "#60672"
+msgid "Send Dolby Vision video to a display-led TV with the title's own colour format and metadata, without converting it first. Turn it off if colours look wrong on your TV. Applies to Dolby Vision titles only."
+msgstr "Dolby-Vision-Video mit dem eigenen Farbformat und den eigenen Metadaten des Titels und ohne vorherige Umwandlung an einen Fernseher mit TV-geführtem Dolby Vision senden. Ausschalten, falls der Fernseher falsche Farben zeigt. Gilt nur für Dolby-Vision-Titel."
 
 
 msgctxt "#69196"
@@ -20406,8 +20537,8 @@ msgid "Allow BD-J menus during playback"
 msgstr "BD-J-Menüs während der Wiedergabe erlauben"
 
 msgctxt "#69243"
-msgid "Allow BD-J main and pop-up menus during playback. Some discs may stop responding. Startup menus work with this off."
-msgstr "Erlaubt BD-J-Haupt- und Pop-up-Menüs während der Wiedergabe. Manche Discs reagieren dann nicht mehr. Für das Startmenü ist die Option nicht erforderlich."
+msgid "Lets you open the main menu or pop-up menu during playback on Blu-ray discs that use Java (BD-J). Turn this off if a disc stops responding when you open a menu. This setting does not affect the disc's startup menu."
+msgstr "Ermöglicht bei Blu-rays mit Java-Menüs (BD-J) den Aufruf des Haupt- oder Pop-up-Menüs während der Wiedergabe. Deaktivieren Sie diese Option, wenn eine Disc beim Öffnen eines Menüs nicht mehr reagiert. Das Startmenü der Disc bleibt davon unberührt."
 
 msgctxt "#69244"
 msgid "BD-J menus during playback are disabled. Use the playback controls or restart the disc to open its startup menu."
@@ -20914,3 +21045,13 @@ msgstr "IPv4 erzwingen"
 msgctxt "#69394"
 msgid "Use only IPv4 when Kodi’s curl file layer connects to a hostname. If disableipv6 is set to true in the network section of advancedsettings.xml, Kodi uses IPv4 for these requests even when this setting is off."
 msgstr "Nur IPv4 verwenden, wenn Kodis curl-Dateizugriff eine Verbindung über einen Hostnamen herstellt. Ist disableipv6 im Abschnitt network der Datei advancedsettings.xml auf true gesetzt, verwendet Kodi für diese Anfragen auch bei ausgeschalteter Option IPv4."
+
+#: system/settings/settings.xml
+msgctxt "#69395"
+msgid "Prefer forced subtitles"
+msgstr "Erzwungene Untertitel bevorzugen"
+
+#: system/settings/settings.xml
+msgctxt "#69396"
+msgid "When subtitles are on, prefer forced tracks in the selected language. If several match, prefer the one marked as default. If none match, Kodi uses the usual selection rules. A saved choice for the video takes priority."
+msgstr "Bei eingeschalteten Untertiteln erzwungene Spuren in der gewählten Sprache bevorzugen. Sind mehrere solche Spuren vorhanden, hat die als Standard markierte Spur Vorrang. Fehlt eine passende erzwungene Spur, wählt Kodi wie gewohnt aus. Eine für das Video gespeicherte Auswahl hat immer Vorrang."

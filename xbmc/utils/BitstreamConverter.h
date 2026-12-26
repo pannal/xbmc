@@ -135,6 +135,7 @@ public:
   int               GetExtraSize() const;
   void              ResetStartDecode(void);
   bool              CanStartDecode() const;
+  void              SetMissingElRepair(bool enabled) { m_repairMissingEl = enabled; }
   void              SetConvertDovi(enum DOVIMode value) {
                       if (m_convert_dovi != value) InvalidateDoViCache();
                       m_convert_dovi = value;
@@ -193,11 +194,22 @@ public:
   void              SetPreferCovertHdr10Plus(bool value) { m_prefer_Hdr10Plus_conversion = value; }
   void              SetConvertHdr10PlusPeakBrightnessSource(enum PeakBrightnessSource value) { m_convert_Hdr10Plus_peak_brightness_source = value; };
   void              SetDualPriorityHdr10Plus(bool value) { m_dual_priority_Hdr10Plus = value; }
+  // HDR10+ has been converted to Dolby Vision metadata, on this packet or before.
+  bool              Hdr10PlusConverted() const { return m_hdr10PlusConverted; }
   void              SetRemoveDovi(bool value) { m_removeDovi = value; }
   void              SetRemoveHdr10Plus(bool value) { m_removeHdr10Plus = value; }
 
   static bool       mpeg2_sequence_header(const uint8_t *data, const uint32_t size, mpeg2_sequence *sequence);
   static bool       h264_sequence_header(const uint8_t *data, const uint32_t size, h264_sequence *sequence);
+  // chroma_sample_loc_type (0..5) of the first SPS in H.264 or HEVC extradata (avcC, hvcC)
+  // or Annex B data, *signalled then true. When that SPS does not signal it, the usual
+  // position for its colour description: 2 (top left) for BT.2020 with PQ or HLG, except the
+  // IPT-PQ-C2 matrix of Dolby Vision profile 5, else -1.
+  // -1 also when the SPS cannot be read or the codec has no such field; CHROMA_LOC_NO_SPS
+  // when the data holds no SPS.
+  static constexpr int CHROMA_LOC_NO_SPS = -2;
+  static int        GetChromaSampleLocType(AVCodecID codec, const uint8_t* data, size_t size,
+                                           bool* signalled = nullptr);
 
 protected:
   void InvalidateDoViCache() {
@@ -238,7 +250,8 @@ protected:
   void ProcessSeiPrefix(uint8_t *buf, int32_t nal_size, uint8_t **poutbuf, int *poutbuf_size, Hdr10PlusMetadata& meta, bool& convert_hdr10plus_meta);
   
   void ProcessDoViRpuWrap(uint8_t *buf, int32_t nal_size, uint8_t **poutbuf, uint32_t& poutbuf_size, double pts);
-  void ProcessDoViRpu(uint8_t *buf, int32_t nal_size, uint8_t **poutbuf, int *poutbuf_size, double pts);
+  void ProcessDoViRpu(uint8_t *buf, int32_t nal_size, uint8_t **poutbuf, int *poutbuf_size,
+                      double pts, bool missingEl = false);
   
   typedef struct omx_bitstream_ctx {
       uint8_t  length_size;
@@ -273,6 +286,7 @@ protected:
   bool              m_convert_Hdr10Plus;
   bool              m_prefer_Hdr10Plus_conversion;
   bool              m_dual_priority_Hdr10Plus;
+  bool              m_hdr10PlusConverted{false};
   Hdr10PlusMetadata m_lastHdr10PlusMeta{};
   bool              m_lastHdr10PlusMetaValid{false};
   enum PeakBrightnessSource m_convert_Hdr10Plus_peak_brightness_source;
@@ -293,10 +307,12 @@ protected:
   std::vector<uint8_t> m_cached_dovi_rpu_out_nal;
   DOVIFrameMetadata m_cached_dovi_frame_metadata{};
   bool              m_is_dt_dl = false;
+  bool              m_repairMissingEl{false};
+  bool              m_cachedMissingEl{false};
 };
 
 void aml_dv_send_md_levels();
 void aml_dv_send_hdr10_data();
 void aml_dv_send_el_type();
 void aml_dv_send_profile(int dvprofile);
-void aml_kodi_set_cd_cs(int cd_cs_type);
+void aml_kodi_set_cd_cs(int cd_cs_type, unsigned int output_mode);

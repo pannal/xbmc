@@ -11,8 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <fcntl.h>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 #include <stdexcept>
 #include <utility>
@@ -273,35 +275,64 @@ static void aml_dv_reset_osd_max()
   aml_dv_set_osd_max(max);
 }
 
-static void aml_dv_toggle_frame(unsigned int mode)
+static void aml_dv_toggle_frame(unsigned int mode, CSysfsPath* bypassStatus = nullptr)
 {
   CSysfsPath dolby_vision_flags{"/sys/module/amdolby_vision/parameters/dolby_vision_flags"};
   if (dolby_vision_flags.Exists())
   {
     dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_TOGGLE_FRAME);
     CLog::Log(LOGINFO, "AMLUtils::{} - Toggle Frame - start - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
-    std::chrono::time_point<std::chrono::system_clock> now(std::chrono::system_clock::now());
-    while(true) {
-      if ((dolby_vision_flags.Get<unsigned int>().value() & FLAG_TOGGLE_FRAME) == 0) {
+    const auto start = std::chrono::steady_clock::now();
+    bool reportedEarlyClear = false;
+    while (true)
+    {
+      const bool pending =
+          (dolby_vision_flags.Get<unsigned int>().value() & FLAG_TOGGLE_FRAME) != 0;
+      // The decoder and a vsync already processing the previous mode can
+      // both clear the shared toggle. Keep processing enabled until
+      // the kernel reports BYPASS_PROCESS (0) after its exit packet handling.
+      // dv_video_on only tracks core1 and can already be zero here.
+      const auto status = bypassStatus ? bypassStatus->Get<unsigned int>() : std::nullopt;
+      const bool disabled = bypassStatus && !aml_is_dv_enable();
+      const bool retired = !bypassStatus || (status ? *status == 0 : disabled);
+      if (retired && (!pending || disabled))
+      {
+        // The kernel can finish and disable itself between the mode and
+        // toggle writes. No further vsync will consume that late request.
+        if (pending)
+        {
+          // Retirement also clears FLAG_MUTE. Preserve the kernel's new flags.
+          const auto flags = dolby_vision_flags.Get<unsigned int>().value();
+          if (flags & FLAG_TOGGLE_FRAME)
+            dolby_vision_flags.Set(flags & ~FLAG_TOGGLE_FRAME);
+        }
         CLog::Log(LOGINFO, "AMLUtils::{} - Toggle Frame - done - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
         break;
       }
-      if ((std::chrono::system_clock::now() - now) >= std::chrono::milliseconds(3000)) {
+      if (!retired && !pending && !reportedEarlyClear)
+      {
+        CLog::Log(LOGDEBUG, "AMLUtils::{} - toggle cleared before bypass completed", __FUNCTION__);
+        reportedEarlyClear = true;
+      }
+      if (std::chrono::steady_clock::now() - start >= std::chrono::seconds(3))
+      {
         CLog::Log(LOGINFO, "AMLUtils::{} - Toggle Frame - wait time elapsed - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
-        // Timed out without the kernel consuming the toggle request. Happens
-        // when the consume path in amdolby_vision.c:7256/7325 can't run (no
-        // frames yet → new_dovi_setting.video_width/height stay 0). Leaving
-        // FLAG_TOGGLE_FRAME asserted lets the stuck request bleed into
-        // subsequent code paths, where the kernel keeps treating it as
-        // pending — manifests as FBIO_WAITFORVSYNC_64 returning stale
-        // timestamps and the testers' "audio works, picture frozen / HDMI
-        // requires power-cycle" symptom. Force-clear here so the
-        // user-space request doesn't dangle.
-        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() & ~FLAG_TOGGLE_FRAME);
-        CLog::Log(LOGWARNING, "AMLUtils::{} - Toggle Frame - force-cleared stuck FLAG_TOGGLE_FRAME after timeout", __FUNCTION__);
+        // A missing vsync must not leave the request pending for the next open.
+        const auto flags = dolby_vision_flags.Get<unsigned int>().value();
+        if (flags & FLAG_TOGGLE_FRAME)
+          dolby_vision_flags.Set(flags & ~FLAG_TOGGLE_FRAME);
+        CLog::Log(LOGWARNING, "AMLUtils::{} - toggle timeout, flags={:#x}, status={}",
+                  __FUNCTION__, flags, status ? std::to_string(*status) : "unavailable");
         break;
       }
       usleep(10000); // wait 10ms
+      // An in-flight metadata pass can also publish the previous mode
+      // over the forced bypass request. Only retry a displaced request.
+      if (bypassStatus && aml_dv_dolby_vision_mode() != mode)
+      {
+        CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_mode", mode);
+        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_TOGGLE_FRAME);
+      }
     }
   }
 }
@@ -396,7 +427,7 @@ void aml_dv_set_vs10_mode(unsigned int mode, StreamHdrType hdrType, bool hardwar
 
     if ((existing_mode != DOLBY_VISION_OUTPUT_MODE_HDR10) &&
         (mode == DOLBY_VISION_OUTPUT_MODE_SDR10) && (hdrType == StreamHdrType::HDR_TYPE_HDR10))
-      aml_dv_on(DOLBY_VISION_OUTPUT_MODE_HDR10);
+      aml_dv_on(DOLBY_VISION_OUTPUT_MODE_HDR10, /*force_hdmi=*/false, /*colour_mode=*/mode);
 
     aml_dv_on(mode);
   }
@@ -782,6 +813,7 @@ struct AMLDVBackendSnapshot
   std::shared_ptr<const void> session;
   int backend;
   int64_t sampled;
+  bool sourceFormat{false};
   bool paused{false};
 };
 static std::shared_ptr<const AMLDVBackendSnapshot> s_dvBackendSnapshot;
@@ -792,13 +824,25 @@ std::string aml_dv_backend_available_label()
   return available < 0 ? "" : available == 1 ? "1" : "0";
 }
 
-std::string aml_dv_backend_label()
+static std::shared_ptr<const AMLDVBackendSnapshot> aml_dv_backend_current()
 {
-  const auto snapshot = std::atomic_load(&s_dvBackendSnapshot);
+  auto snapshot = std::atomic_load(&s_dvBackendSnapshot);
   if (!snapshot || snapshot->session != std::atomic_load(&s_dvPlaybackSession) ||
       (!snapshot->paused && aml_steady_ms() - snapshot->sampled > 1000))
-    return "";
-  return snapshot->backend == 1 ? "dovi5" : "dovi";
+    return nullptr;
+  return snapshot;
+}
+
+std::string aml_dv_backend_label()
+{
+  const auto snapshot = aml_dv_backend_current();
+  return !snapshot ? "" : snapshot->backend == 1 ? "dovi5" : "dovi";
+}
+
+std::string aml_dv_source_format_label()
+{
+  const auto snapshot = aml_dv_backend_current();
+  return !snapshot ? "" : snapshot->sourceFormat ? "1" : "0";
 }
 
 void aml_dv_backend_invalidate(const std::shared_ptr<const void>& session)
@@ -822,7 +866,8 @@ void aml_dv_backend_pause(const std::shared_ptr<const void>& session, bool pause
     std::shared_ptr<const AMLDVBackendSnapshot> desired;
     if (paused && aml_steady_ms() - expected->sampled <= 1000)
       desired = std::make_shared<const AMLDVBackendSnapshot>(
-          AMLDVBackendSnapshot{session, expected->backend, expected->sampled, true});
+          AMLDVBackendSnapshot{session, expected->backend, expected->sampled,
+                               expected->sourceFormat, true});
     if (std::atomic_compare_exchange_weak(&s_dvBackendSnapshot, &expected, desired))
       return;
     // Invalidation/replacement wins over retention; never resurrect its snapshot.
@@ -869,11 +914,14 @@ void aml_dv_backend_sample(const std::shared_ptr<const void>& session,
     aml_dv_backend_invalidate(session);
     return;
   }
-  // A close/reopen can revoke the owner while the sysfs read is in flight.
+  CSysfsPath sourceFormat{"/sys/module/amdolby_vision/parameters/xbmc_dv_source_applied"};
+  const bool isSourceFormat =
+      sourceFormat.Exists() && sourceFormat.Get<std::string>().value_or("N") == "Y";
+  // A close/reopen can revoke the owner while the sysfs reads are in flight.
   // GUI readers independently compare the owner before exposing this snapshot.
   if (session == std::atomic_load(&s_dvPlaybackSession))
     std::atomic_store(&s_dvBackendSnapshot,
-        std::make_shared<const AMLDVBackendSnapshot>(AMLDVBackendSnapshot{session, state->backend, now}));
+        std::make_shared<const AMLDVBackendSnapshot>(AMLDVBackendSnapshot{session, state->backend, now, isSourceFormat}));
 }
 
 // Native Setup holds admission; eligible routes automatically use the new backend.
@@ -950,6 +998,23 @@ void aml_dv_apply_graphics_stability()
   s_dvGraphicsStableAvailable.store(supported, std::memory_order_release);
   if (supported)
     control.Set(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE));
+}
+
+static std::atomic<bool> s_dvSourceFormatAvailable{false};
+
+bool aml_dv_source_format_supported()
+{
+  return s_dvSourceFormatAvailable.load(std::memory_order_acquire);
+}
+
+// Same callers as the graphics stability; the driver picks it up on the next frame.
+void aml_dv_apply_source_format()
+{
+  CSysfsPath control{"/sys/module/amdolby_vision/parameters/xbmc_dv_source_transport"};
+  const bool supported = control.Exists();
+  s_dvSourceFormatAvailable.store(supported, std::memory_order_release);
+  if (supported)
+    control.Set(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_SOURCE_FORMAT) ? 'Y' : 'N');
 }
 
 bool aml_dolby_vision_enabled()
@@ -1076,11 +1141,29 @@ void aml_dv_refresh_vsvdb_live()
 // Static flag for kernel-side 422 forcing during DV/HDR10+ playback
 static bool aml_linux_force_422 = false;
 
+static constexpr char L5_CLAMP_PATH[] = "/sys/module/amdolby_vision/parameters/xbmc_clamp_l5";
+
+bool aml_dv_l5_clamp_supported()
+{
+  static const bool supported = access(L5_CLAMP_PATH, F_OK) == 0;
+  return supported;
+}
+
+static bool aml_dv_l5_clamp_requested()
+{
+  return settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5) &&
+         aml_dv_type() == DV_TYPE_DISPLAY_LED &&
+         settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR) == 0 &&
+         aml_dv_l5_clamp_supported();
+}
+
 void aml_dv_apply_l5_sysfs()
 {
   bool dv_level5_enabled(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5));
   bool dv_source_level_5(dv_level5_enabled && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5));
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5", dv_source_level_5);
+  if (aml_dv_l5_clamp_supported())
+    CSysfsPath(L5_CLAMP_PATH, dv_source_level_5 && aml_dv_l5_clamp_requested());
 
   bool dv_source_level_5_osdst(dv_source_level_5 && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST));
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_osdst", dv_source_level_5_osdst);
@@ -1105,10 +1188,11 @@ void aml_dv_apply_l5_sysfs()
             dv_l5_subs_signal_mode, dv_detect_active_area);
 }
 
-unsigned int aml_dv_on(unsigned int mode, bool force_hdmi)
+unsigned int aml_dv_on(unsigned int mode, bool force_hdmi, int colour_mode)
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   aml_dv_apply_graphics_stability();
+  aml_dv_apply_source_format();
   aml_dv_apply_l5_sysfs();
   aml_dv_apply_l5_override_sysfs();
   /* No-op unless the auto-letterbox path is actually driving the override. */
@@ -1212,7 +1296,7 @@ unsigned int aml_dv_on(unsigned int mode, bool force_hdmi)
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_type", static_cast<unsigned int>(dv_type));
 
   // Force CD/CS for all DV modes
-  aml_kodi_set_cd_cs(1);
+  aml_kodi_set_cd_cs(1, colour_mode < 0 ? mode : colour_mode);
 
   // For VS10 non-IPT output (HDR10, SDR), the DV module is active but the
   // kernel HDMI TX may still have a stale DV EOTF from a previous IPT mode.
@@ -1542,6 +1626,14 @@ void aml_dv_send_profile(int dvprofile)
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_profile", static_cast<unsigned int>(dvprofile));
 }
 
+// The hardware decoders do not report the stream's chroma_sample_loc_type,
+// which the video layer needs to place the chroma samples; -1 = unknown, the
+// video layer then keeps its default (between the lines, on the even pixels).
+void aml_set_chroma_loc_type(int type)
+{
+  CSysfsPath("/sys/module/amvideo/parameters/xbmc_chroma_loc_type", type);
+}
+
 // aml_linux_force_422 moved before aml_dv_on()
 
 static int s_lastSubtitles = -1;
@@ -1643,7 +1735,7 @@ void aml_dv_dump_state(const char* tag)
     "gmax={} blend={} xosd={} subs={} attr=[{}] hdmi_cfg=[{}] | "
     "tx: hpd={} rxsense={} rhpd={} used={} disp_mode={} sink_type={} | "
     "geom: fb_win=[{}] fb_fs=[{}] fb_fs_en={} vid_axis=[{}] vid_dis={} | "
-    "l5: meta5={} l5_osdst={} l5_subt={} detect={} ovr_t={} ovr_b={} ovr_l={} ovr_r={} ovr_force={} ovr_add={} | "
+    "l5: meta5={} l5_osdst={} l5_subt={} detect={} clamp={} ovr_t={} ovr_b={} ovr_l={} ovr_r={} ovr_force={} ovr_add={} | "
     "c: lastOsd={} lastSubs={} dvMode={} f422={} vs10conv={} dvActive={}",
     tag,
     rd("/sys/module/amdolby_vision/parameters/dolby_vision_mode"),
@@ -1689,6 +1781,7 @@ void aml_dv_dump_state(const char* tag)
     rd("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_osdst"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_subt"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_detect_active_area"),
+    rd(L5_CLAMP_PATH),
     rd("/sys/module/amdolby_vision/parameters/xbmc_override_l5_top"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_override_l5_bottom"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_override_l5_left"),
@@ -1756,16 +1849,49 @@ AMLHDMILinkSample aml_hdmi_link_probe(const char* ctx)
   return AMLHDMILinkSample::CHANGED;
 }
 
+// The FORCE_CS value that the playback override last wrote; its LIMIT_CD is always 3 (12bit).
+static int s_cd_cs_override = 0;
+
+// Save the user's colour settings and write the playback ones. While an override
+// is active, a setting it did not write is a change the user made during playback.
+static void aml_override_cd_cs(int force_cs)
+{
+  const auto advSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  const bool active = advSettings->GetLimitCD() || advSettings->GetForceCS();
+  const int user_cs = settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS);
+  const int user_cd = settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD);
+
+  if (!active || user_cs != s_cd_cs_override)
+    advSettings->SetForceCSPrevVal(user_cs);
+  if (!active || user_cd != 3)
+    advSettings->SetLimitCDPrevVal(user_cd);
+
+  s_cd_cs_override = force_cs;
+  settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, force_cs);
+  settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, 3); // 12bit
+}
+
 static void aml_restore_cd_cs(bool keep_hdr10plus_override)
 {
   const auto advSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
   if (keep_hdr10plus_override && advSettings->GetLimitCD())
+  {
+    // Only the player-led override ends; its colour gives way to the HDR10+ one.
+    if (advSettings->GetForceCS())
+    {
+      aml_override_cd_cs(3); // 422
+      advSettings->SetForceCS(false);
+    }
     return;
+  }
 
   if (advSettings->GetLimitCD() || advSettings->GetForceCS())
   {
-    settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, advSettings->GetLimitCDPrevVal());
-    settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, advSettings->GetForceCSPrevVal());
+    // Keep what the user changed during playback.
+    if (settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD) == 3)
+      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, advSettings->GetLimitCDPrevVal());
+    if (settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS) == s_cd_cs_override)
+      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, advSettings->GetForceCSPrevVal());
 
     advSettings->SetLimitCD(false);
     advSettings->SetForceCS(false);
@@ -1784,7 +1910,12 @@ void aml_dv_off(bool skip_hdmi_update, bool restore_vs10_colour)
   // change mode and disable.
   CSysfsPath dolby_vision_mode{"/sys/module/amdolby_vision/parameters/dolby_vision_mode"};
   unsigned int existing_mode = dolby_vision_mode.Get<unsigned int>().value();
-  bool modeChange(existing_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS);
+  CSysfsPath status{"/sys/module/amdolby_vision/parameters/dolby_vision_status"};
+  const bool hasStatus = status.Exists();
+  // Mode is the requested value. An already requested bypass can still be
+  // executing, and a failed status read cannot confirm its completion.
+  const bool modeChange = existing_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS ||
+                          (hasStatus && aml_is_dv_enable() && status.Get<unsigned int>() != 0);
 
   CLog::Log(LOGDEBUG, "AMLUtils::{} - mode change [{}], existing mode [{}], this mode [{}]",
     __FUNCTION__, modeChange,
@@ -1825,7 +1956,7 @@ void aml_dv_off(bool skip_hdmi_update, bool restore_vs10_colour)
   if (modeChange)
   {
     dolby_vision_mode.Set(DOLBY_VISION_OUTPUT_MODE_BYPASS);
-    aml_dv_toggle_frame(DOLBY_VISION_OUTPUT_MODE_BYPASS);
+    aml_dv_toggle_frame(DOLBY_VISION_OUTPUT_MODE_BYPASS, hasStatus ? &status : nullptr);
   }
   CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_enable", "N");
 
@@ -2014,6 +2145,20 @@ void aml_dv_open(StreamHdrType hdrType, unsigned int bitDepth, AVColorPrimaries 
   aml_dv_dump_state("dv_open/post");
 }
 
+void aml_dv_clear_source_native(const std::shared_ptr<const void>& session)
+{
+  if (!session)
+    return;
+
+  CDVCoreGuard dvlock(__FUNCTION__);
+  if (session != std::atomic_load(&s_dvPlaybackSession))
+    return;
+  CSysfsPath native_source{"/sys/module/amdolby_vision/parameters/xbmc_dv_source_native"};
+  if (native_source.Exists())
+    native_source.Set(0u);
+  CLog::Log(LOGINFO, "AMLUtils::{} - HDR10+ conversion replaces the title's Dolby Vision", __FUNCTION__);
+}
+
 void aml_dv_close()
 {
   // Stop the auto-letterbox watcher unconditionally, before the DV_MODE_ON
@@ -2150,6 +2295,23 @@ void aml_dv_complete_output_transition(const std::shared_ptr<const void>& sessio
   if (session && transition && transition->session == session && transition->programmed.load())
     std::atomic_compare_exchange_strong(&s_dvOutputTransition, &transition,
                                        std::shared_ptr<AMLDVOutputTransition>{});
+}
+
+void aml_dv_begin_startup_output_transition(const std::shared_ptr<const void>& session,
+                                          bool startupBlackout)
+{
+  CDVCoreGuard dvlock(__FUNCTION__);
+  if (!startupBlackout || !session || session != std::atomic_load(&s_dvPlaybackSession))
+    return;
+
+  // An applied first frame can precede the fullscreen refresh switch even in
+  // Bypass/SDR. Gate it on display completion without DV programming, retaining
+  // any native-DV transition already established by aml_dv_open().
+  auto transition = std::make_shared<AMLDVOutputTransition>(
+      session, DOLBY_VISION_OUTPUT_MODE_BYPASS);
+  transition->programmed = true;
+  std::shared_ptr<AMLDVOutputTransition> expected;
+  std::atomic_compare_exchange_strong(&s_dvOutputTransition, &expected, transition);
 }
 
 bool aml_dv_deferred_disc_pending(const std::shared_ptr<const void>& session, bool staleOnly)
@@ -2430,6 +2592,7 @@ void aml_dv_start()
   // aml_dv_off()/aml_dv_on() inside re-acquire s_dvCoreMutex recursively.
   CDVCoreGuard dvlock(__FUNCTION__);
   aml_dv_apply_graphics_stability();
+  aml_dv_apply_source_format();
   _dv_start_locked();
 }
 
@@ -2584,7 +2747,7 @@ bool aml_dv_detect_active_area_enabled()
          aml_dv_active_area_detection_requested();
 }
 
-bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session)
+static bool aml_dv_live_l5_output(const std::shared_ptr<const void>& session)
 {
   if (!session || session != std::atomic_load(&s_dvPlaybackSession))
     return false;
@@ -2599,8 +2762,21 @@ bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session)
       aml_dv_type() == DV_TYPE_DISPLAY_LED &&
       settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR) == 0;
   return (pendingTVLed || aml_gui_dv_output_mode() == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) &&
-         aml_dv_active_area_detection_requested() &&
          settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5);
+}
+
+bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session)
+{
+  return aml_dv_live_l5_output(session) && aml_dv_active_area_detection_requested();
+}
+
+// Only request per-picture measurements. File scans and missing L5 fill
+// remain controlled by the active-area detection setting.
+bool aml_dv_live_l5_clamp_eligible(const std::shared_ptr<const void>& session)
+{
+  return aml_dv_l5_clamp_requested() && aml_dv_live_l5_output(session) &&
+         settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5) &&
+         !aml_dv_l5_override_active();
 }
 
 /* Parse the override setting into (active, top, bottom, left, right).
@@ -7024,95 +7200,92 @@ bool aml_set_native_resolution(const RESOLUTION_INFO &res, std::string framebuff
   return true;
 }
 
+bool aml_is_vesa_resolution(int width, int height)
+{
+  // hdmitx 4.9's dispmode_vic_tab maps these sizes to HDMIV_* even when
+  // vesa_cap is empty. 2560x1080p50/60 use HDMI VICs, as do SMPTE modes.
+  static constexpr std::pair<int, int> sizes[] = {
+      {640, 480},   {800, 480},   {800, 600},   {852, 480},   {854, 480},
+      {1024, 600},  {1024, 768},  {1152, 864},  {1280, 600},  {1280, 768},
+      {1280, 800},  {1280, 960},  {1280, 1024}, {1360, 768},  {1366, 768},
+      {1400, 1050}, {1440, 900},  {1440, 2560}, {1600, 900},  {1600, 1200},
+      {1680, 1050}, {1920, 1200}, {2048, 1080}, {2160, 1200}, {2560, 1440},
+      {2560, 1600}, {3440, 1440}, {2400, 1200}, {3840, 1080}};
+  return std::find(std::begin(sizes), std::end(sizes), std::make_pair(width, height)) !=
+         std::end(sizes);
+}
+
 bool aml_probe_resolutions(std::vector<RESOLUTION_INFO> &resolutions)
 {
-  std::string valstr, addstr;
-
-  CSysfsPath user_dcapfile{CSpecialProtocol::TranslatePath("special://home/userdata/disp_cap")};
-
-  if (!user_dcapfile.Exists())
-  {
-    CSysfsPath dcapfile{"/sys/class/amhdmitx/amhdmitx0/disp_cap"};
-    if (dcapfile.Exists())
-      valstr = dcapfile.Get<std::string>().value();
-    else
-      return false;
-
-    CSysfsPath vesa{"/flash/vesa.enable"};
-    if (vesa.Exists())
+  resolutions.clear();
+  std::set<std::string> seen;
+  const bool fractional = aml_has_frac_rate_policy();
+  auto append = [&](RESOLUTION_INFO res) {
+    // The parser strips whitespace and the native-mode '*'. Keep distinct
+    // mode IDs (including 3D variants) even when their dimensions coincide.
+    if (!seen.insert(res.strId).second)
+      return;
+    resolutions.push_back(res);
+    if (fractional && (res.fRefreshRate == 24 || res.fRefreshRate == 30 || res.fRefreshRate == 60))
     {
-      CSysfsPath vesa_cap{"/sys/class/amhdmitx/amhdmitx0/vesa_cap"};
-      if (vesa_cap.Exists())
-      {
-        addstr = vesa_cap.Get<std::string>().value();
-        valstr += "\n" + addstr;
-      }
+      res.fRefreshRate /= 1.001f;
+      res.strMode = StringUtils::Format("{:d}x{:d} @ {:.2f}{} - Full Screen", res.iScreenWidth,
+                                        res.iScreenHeight, res.fRefreshRate,
+                                        res.dwFlags & D3DPRESENTFLAG_INTERLACED ? "i" : "");
+      resolutions.push_back(res);
     }
+  };
 
-    CSysfsPath custom_mode{"/sys/class/amhdmitx/amhdmitx0/custom_mode"};
-    if (custom_mode.Exists())
+  std::vector<RESOLUTION_INFO> fallback;
+  auto readModes = [&](CSysfsPath path, bool filterVesa = false) {
+    if (!path.Exists())
+      return;
+    for (const auto& mode : StringUtils::Split(path.Get<std::string>().value_or(""), "\n"))
     {
-      addstr = custom_mode.Get<std::string>().value();
-      valstr += "\n" + addstr;
+      if (StringUtils::StartsWith(mode.c_str(), "4k2k") && aml_support_h264_4k2k() <= AML_NO_H264_4K2K)
+        continue;
+      RESOLUTION_INFO res;
+      if (!aml_mode_to_resolution(mode.c_str(), &res))
+        continue;
+      if (filterVesa && aml_is_vesa_resolution(res.iScreenWidth, res.iScreenHeight))
+        fallback.push_back(res);
+      else
+        append(res);
     }
+  };
 
-    CSysfsPath user_daddfile{CSpecialProtocol::TranslatePath("special://home/userdata/disp_add")};
-    if (user_daddfile.Exists())
-    {
-      addstr = user_daddfile.Get<std::string>().value();
-      valstr += "\n" + addstr;
-    }
-  }
+  CSysfsPath userCap{CSpecialProtocol::TranslatePath("special://home/userdata/disp_cap")};
+  if (userCap.Exists())
+    readModes(userCap);
   else
-    valstr = user_dcapfile.Get<std::string>().value();
+  {
+    // disp_cap already includes VESA timings on some hdmitx kernels.
+    const bool vesa = CSysfsPath{"/flash/vesa.enable"}.Exists();
+    readModes(CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/disp_cap"}, !vesa);
+    if (vesa || resolutions.empty())
+      readModes(CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/vesa_cap"}, !vesa);
+    readModes(CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/custom_mode"});
+    readModes(CSysfsPath{CSpecialProtocol::TranslatePath("special://home/userdata/disp_add")});
+
+    // A monitor with no usable HDMI timings still needs a desktop.
+    if (resolutions.empty())
+      for (const auto& res : fallback)
+        append(res);
+  }
 
   if (aml_display_support_3d())
   {
-    CSysfsPath user_dcapfile_3d{CSpecialProtocol::TranslatePath("special://home/userdata/disp_cap_3d")};
-    if (!user_dcapfile_3d.Exists())
+    CSysfsPath user3d{CSpecialProtocol::TranslatePath("special://home/userdata/disp_cap_3d")};
+    if (user3d.Exists())
     {
-      CSysfsPath dcapfile3d{"/sys/class/amhdmitx/amhdmitx0/disp_cap_3d"};
-      if (dcapfile3d.Exists())
-      {
-        addstr = dcapfile3d.Get<std::string>().value();
-        valstr += "\n" + addstr;
-      }
+      resolutions.clear();
+      seen.clear();
+      readModes(user3d);
     }
     else
-      valstr = user_dcapfile_3d.Get<std::string>().value();
+      readModes(CSysfsPath{"/sys/class/amhdmitx/amhdmitx0/disp_cap_3d"});
   }
-
-
-  std::vector<std::string> probe_str = StringUtils::Split(valstr, "\n");
-
-  resolutions.clear();
-  RESOLUTION_INFO res;
-  for (std::vector<std::string>::const_iterator i = probe_str.begin(); i != probe_str.end(); ++i)
-  {
-    if (((StringUtils::StartsWith(i->c_str(), "4k2k")) && (aml_support_h264_4k2k() > AML_NO_H264_4K2K)) || !(StringUtils::StartsWith(i->c_str(), "4k2k")))
-    {
-      if (!aml_mode_to_resolution(i->c_str(), &res))
-        continue;
-      resolutions.push_back(res);
-
-      if (aml_has_frac_rate_policy())
-      {
-        // Add fractional frame rates: 23.976, 29.97 and 59.94 Hz
-        switch ((int)res.fRefreshRate)
-        {
-          case 24:
-          case 30:
-          case 60:
-            res.fRefreshRate /= 1.001f;
-            res.strMode       = StringUtils::Format("{:d}x{:d} @ {:.2f}{} - Full Screen", res.iScreenWidth, res.iScreenHeight, res.fRefreshRate,
-              res.dwFlags & D3DPRESENTFLAG_INTERLACED ? "i" : "");
-            resolutions.push_back(res);
-            break;
-        }
-      }
-    }
-  }
-  return resolutions.size() > 0;
+  return !resolutions.empty();
 }
 
 bool aml_display_mode_changing(const RESOLUTION_INFO &res)
@@ -7272,25 +7445,95 @@ static void aml_apply_native_gui_osd(const std::string& fb0, int width, int heig
   aml_native_gui_osd_unblank(fb0);
 }
 
+static const char* const s_nativeGuiOsdNodes[] = {"osd_background_size", "fix_target_size",
+                                                   "osd_display_fb", "osd_hwc_enable"};
+static constexpr size_t NATIVE_GUI_OSD_NODES = std::size(s_nativeGuiOsdNodes);
+
+// The OSD keeps the native GUI setup when Kodi exits or is restarted
+// (aml-hdmimonitor restarts it once a sink appears), so a later instance would
+// read that setup as the boot values. The first instance of a boot to set up
+// the native GUI records them here; /run is emptied at boot.
+static const char* const BOOT_OSD_FILE = "/run/kodi/aml-native-gui-boot-osd";
+
+static std::vector<std::string> aml_read_native_gui_osd(const std::string& fb0)
+{
+  std::vector<std::string> values;
+  for (const char* node : s_nativeGuiOsdNodes)
+  {
+    CSysfsPath path{fb0 + node};
+    std::string value = path.Exists() ? path.Get<std::string>().value_or("") : "";
+    values.push_back(StringUtils::Trim(value));
+  }
+  return values;
+}
+
+static bool aml_native_gui_osd_complete(const std::vector<std::string>& values)
+{
+  return values.size() == NATIVE_GUI_OSD_NODES &&
+         std::none_of(values.begin(), values.end(), [](const std::string& v) { return v.empty(); });
+}
+
+static std::vector<std::string> aml_load_boot_osd()
+{
+  std::vector<std::string> values;
+  std::ifstream file(BOOT_OSD_FILE);
+  for (std::string line; std::getline(file, line);)
+    values.push_back(StringUtils::Trim(line));
+  if (aml_native_gui_osd_complete(values))
+    return values;
+  if (file.is_open())
+    CLog::Log(LOGWARNING, "AMLUtils::{}: {} is malformed, ignored", __FUNCTION__, BOOT_OSD_FILE);
+  return {};
+}
+
+static void aml_save_boot_osd(const std::vector<std::string>& values)
+{
+  // written whole, then renamed: a reader never sees a partial file
+  const std::string tmp = std::string(BOOT_OSD_FILE) + ".tmp";
+  std::ofstream file(tmp, std::ios::trunc);
+  for (const std::string& value : values)
+    file << value << '\n';
+  file.close();
+  if (!file.fail() && std::rename(tmp.c_str(), BOOT_OSD_FILE) == 0)
+    return;
+  std::remove(tmp.c_str());
+  CLog::Log(LOGWARNING,
+            "AMLUtils::{}: could not write {}, a Kodi restart may take the native GUI "
+            "setup for the boot values",
+            __FUNCTION__, BOOT_OSD_FILE);
+}
+
+// A native GUI above 1080p gets the hwc OSD setup (aml_apply_native_gui_osd).
+static bool aml_native_gui_osd_wanted(const RESOLUTION_INFO& res)
+{
+  return ((LINUX_VERSION_CODE >> 16) & 0xFF) < 5 && res.iWidth == res.iScreenWidth &&
+         res.iWidth > 1920;
+}
+
 static void aml_handle_native_gui_osd(const RESOLUTION_INFO &res)
 {
   if (((LINUX_VERSION_CODE >> 16) & 0xFF) >= 5)
     return;
 
-  static const char* const nodes[] = {"osd_background_size", "fix_target_size",
-                                      "osd_display_fb", "osd_hwc_enable"};
   static std::vector<std::string> bootValues;
+  // An earlier Kodi may have left the native GUI set up, so check once.
+  static bool nativeSetUp = true;
   const std::string fb0 = "/sys/class/graphics/fb0/";
-  const bool native4k = res.iWidth == res.iScreenWidth && res.iWidth > 1920;
+  const bool native4k = aml_native_gui_osd_wanted(res);
 
   if (!native4k)
   {
-    if (bootValues.empty())
+    if (!nativeSetUp)
       return;
-    for (size_t i = 0; i < bootValues.size(); i++)
-      CSysfsPath(fb0 + nodes[i], bootValues[i]);
-    bootValues.clear();
+    nativeSetUp = false;
     s_nativeGuiWidth = s_nativeGuiHeight = 0;
+    // without a file no Kodi of this boot set the native GUI up
+    if (bootValues.empty())
+      bootValues = aml_load_boot_osd();
+    if (bootValues.empty() || aml_read_native_gui_osd(fb0) == bootValues)
+      return;
+    for (size_t i = 0; i < NATIVE_GUI_OSD_NODES; i++)
+      CSysfsPath(fb0 + s_nativeGuiOsdNodes[i], bootValues[i]);
     CSysfsPath(fb0 + "blank", 1);
     aml_native_gui_osd_unblank(fb0);
     CLog::Log(LOGDEBUG, "AMLUtils::{}: OSD back to its boot configuration", __FUNCTION__);
@@ -7298,23 +7541,23 @@ static void aml_handle_native_gui_osd(const RESOLUTION_INFO &res)
   }
 
   if (bootValues.empty())
+    bootValues = aml_load_boot_osd();
+  if (bootValues.empty())
   {
-    for (const char* node : nodes)
-    {
-      CSysfsPath path{fb0 + node};
-      std::string value = path.Exists() ? path.Get<std::string>().value_or("") : "";
-      bootValues.push_back(StringUtils::Trim(value));
-    }
+    // no Kodi of this boot set the native GUI up yet: these are the boot values
+    std::vector<std::string> values = aml_read_native_gui_osd(fb0);
     // reject a partial read rather than restore garbage later
-    if (std::any_of(bootValues.begin(), bootValues.end(), [](const std::string& v) { return v.empty(); }))
+    if (!aml_native_gui_osd_complete(values))
     {
       CLog::Log(LOGWARNING, "AMLUtils::{}: OSD sysfs nodes missing, native GUI left as is", __FUNCTION__);
-      bootValues.clear();
       return;
     }
+    aml_save_boot_osd(values);
+    bootValues = std::move(values);
   }
 
   aml_apply_native_gui_osd(fb0, res.iWidth, res.iHeight);
+  nativeSetUp = true;
   s_nativeGuiWidth = res.iWidth;
   s_nativeGuiHeight = res.iHeight;
 
@@ -7339,7 +7582,22 @@ void aml_handle_scale(const RESOLUTION_INFO &res)
   if (res.iScreenWidth > res.iWidth && res.iScreenHeight > res.iHeight)
     aml_enable_freeScale(res);
   else
+  {
     aml_disable_freeScale();
+    // Turning the scaler off leaves its axes as they were, e.g. a 1920x1080 GUI
+    // scaled to a 3840x2160 window, and the OSD driver turns the scaler back on
+    // with them (hwc mode). The kernel no longer resets osd0 on a mode change
+    // once fb0 took it over from the boot logo, so set the axes to the GUI size
+    // here: a 1:1 output then stays 1:1 whoever enables the scaler. The native
+    // GUI setup writes them itself; in hwc mode each write updates the blend.
+    if (res.iScreenWidth == res.iWidth && res.iScreenHeight == res.iHeight &&
+        !aml_native_gui_osd_wanted(res))
+    {
+      const std::string axis = StringUtils::Format("0 0 {} {}", res.iWidth - 1, res.iHeight - 1);
+      CSysfsPath("/sys/class/graphics/fb0/free_scale_axis", axis);
+      CSysfsPath("/sys/class/graphics/fb0/window_axis", axis);
+    }
+  }
 
   aml_handle_native_gui_osd(res);
 }
@@ -7382,7 +7640,7 @@ void aml_native_gui_set_video(bool above1080p, bool fel)
   s_nativeGuiVideo = video;
 }
 
-static bool aml_native_gui_suspend_wanted(RESOLUTION res)
+static bool aml_native_gui_suspend_wanted(RESOLUTION res, bool fromGraphicsPump = false)
 {
   if (((LINUX_VERSION_CODE >> 16) & 0xFF) >= 5 || res < RES_DESKTOP)
     return false;
@@ -7414,12 +7672,24 @@ static bool aml_native_gui_suspend_wanted(RESOLUTION res)
     return false;
 
   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  // Keep the current surface until fullscreen refresh matching selects the
+  // output. A replacement can also be open before it reports HasVideo.
+  if (fromGraphicsPump)
+  {
+    const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+    if (gfx.IsFullScreenRoot() && player->IsStartingFullscreenVideo(gfx.IsFullScreenVideo()) &&
+        player->IsPlayingOpenedVideo() &&
+        guiSettings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) !=
+            ADJUST_REFRESHRATE_OFF)
+      return s_nativeGuiSuspended;
+  }
+
   return player->IsPlayingLocalVideo() || (s_nativeGuiSuspended && player->HasPendingVideoOpen());
 }
 
-bool aml_native_gui_needs_update(RESOLUTION res)
+bool aml_native_gui_needs_update(RESOLUTION res, bool fromGraphicsPump)
 {
-  return aml_native_gui_suspend_wanted(res) != s_nativeGuiSuspended;
+  return aml_native_gui_suspend_wanted(res, fromGraphicsPump) != s_nativeGuiSuspended;
 }
 
 static bool s_nativeGuiSuspendedBefore = false;
@@ -8090,9 +8360,13 @@ void aml_reset_audio_from_play_from_resume()
 }
 
 // CD/CS (Color Depth/Color Space) management for DV/HDR10+ playback (avdvplus R6)
-// Type 1: DV processing setup - force YUV422 and adjust CS/CD limits
+// Type 1: DV processing setup - force the player-led output's CS/CD
 // Type 2: HDR10+ processing - limit color depth/space
-void aml_kodi_set_cd_cs(int cd_cs_type)
+// Both can be active in one playback. The first one saves the user's settings,
+// and the player-led colour applies while both are active.
+// output_mode: the DV output mode that type 1 chooses the colour for. BYPASS means
+// the GUI, for a start while playback still counts as active. Type 2 does not use it.
+void aml_kodi_set_cd_cs(int cd_cs_type, unsigned int output_mode)
 {
   auto advSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
 
@@ -8103,25 +8377,46 @@ void aml_kodi_set_cd_cs(int cd_cs_type)
       enum DV_TYPE dv_type = static_cast<DV_TYPE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE));
       unsigned int dv_vp(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR));
 
-      // For player-led modes or VP override, force YUV422 and set CS/CD limits
+      // Player-led outputs set their own colour format. DV-LL and HDR10 4:2:2
+      // send 4:2:2 12-bit. HDR10 4:4:4 sends 4:4:4 12-bit when the display
+      // lists it; the kernel sends 4:2:2 12-bit where 4:4:4 exceeds the HDMI
+      // bandwidth, such as 2160p50/60. That 4:4:4 is for the HDR signal, so a
+      // VS10 conversion to SDR keeps the user's settings there.
+      const bool sdr_output = output_mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ||
+                              output_mode == DOLBY_VISION_OUTPUT_MODE_SDR8;
+      const bool hdr10_444 = (dv_vp == 1) || ((dv_vp == 0) && (dv_type == DV_TYPE_PLAYER_LED_HDR));
+      int force_cs = 0; // keep the user's settings
       if ((dv_vp == 2) || (dv_vp == 3) ||
           ((dv_vp == 0) && (dv_type == DV_TYPE_PLAYER_LED_HDR2)) ||
           ((dv_vp == 0) && (dv_type == DV_TYPE_PLAYER_LED_LLDV)))
+        force_cs = 3; // 422
+      else if (hdr10_444 && !sdr_output && aml_display_support_12bit(4))
+        force_cs = 4; // 444
+
+      // Only for playback: nothing restores the user's settings after a DV start
+      // in the GUI, so Kodi would save the forced values as theirs. For the 4:2:2
+      // outputs, the kernel flag below still applies there.
+      const bool playback = output_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS && aml_dv_playback_active();
+      if (force_cs != 0 && playback)
       {
-        if (!advSettings->GetForceCS())
-        {
-          // Save current values before changing
-          advSettings->SetForceCS(true);
-          advSettings->SetForceCSPrevVal(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS));
-          advSettings->SetLimitCDPrevVal(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD));
-        }
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, 3); // 422
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, 3); // 16bit (no limit)
+        aml_override_cd_cs(force_cs);
+        advSettings->SetForceCS(true);
         const RESOLUTION_INFO res_info = CDisplaySettings::GetInstance().GetResolutionInfo(CDisplaySettings::GetInstance().GetCurrentResolution());
         write_resolution_ini(res_info);
+      }
+      else if (hdr10_444 && sdr_output && advSettings->GetForceCS())
+      {
+        // A live switch from HDR10 to SDR ends the player-led colour.
+        aml_restore_cd_cs(/*keep_hdr10plus_override=*/true);
+        const RESOLUTION_INFO res_info = CDisplaySettings::GetInstance().GetResolutionInfo(CDisplaySettings::GetInstance().GetCurrentResolution());
+        write_resolution_ini(res_info);
+      }
 
-        // Enable kernel-side 422 forcing for lower frame rates
-        if (CServiceBroker::GetDataCacheCore().GetVideoFps() < 41.0f)
+      if (force_cs == 3)
+      {
+        // Enable kernel-side 422 forcing for lower frame rates, and always for the
+        // GUI: the frame rate there is that of the last title.
+        if (!playback || CServiceBroker::GetDataCacheCore().GetVideoFps() < 41.0f)
           aml_linux_force_422 = true;
       }
       else
@@ -8140,14 +8435,16 @@ void aml_kodi_set_cd_cs(int cd_cs_type)
 
       if (hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS && !advSettings->GetLimitCD())
       {
-        // Save current values before changing
-        advSettings->SetLimitCD(true);
-        advSettings->SetLimitCDPrevVal(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD));
-        advSettings->SetForceCSPrevVal(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS));
+        if (advSettings->GetForceCS())
+        {
+          // The player-led override saved the values and owns the colour.
+          advSettings->SetLimitCD(true);
+          break;
+        }
 
         // Limit color depth and force color space for HDR10+ compatibility
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_LIMIT_CD, 3); // 16bit
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS, 3); // 422
+        aml_override_cd_cs(3); // 422
+        advSettings->SetLimitCD(true);
         const RESOLUTION_INFO res_info = CDisplaySettings::GetInstance().GetResolutionInfo(CDisplaySettings::GetInstance().GetCurrentResolution());
         write_resolution_ini(res_info);
       }
@@ -8180,7 +8477,9 @@ void aml_kodi_reset_cd_cs()
       vs10_conversion_reset_hdr10 &&
       aml_dv_mode() == DV_MODE_ON)
   {
-    aml_dv_on(DOLBY_VISION_OUTPUT_MODE_IPT);
+    // This is for the GUI, but playback still counts as active here.
+    aml_dv_on(DOLBY_VISION_OUTPUT_MODE_IPT, /*force_hdmi=*/false,
+              /*colour_mode=*/DOLBY_VISION_OUTPUT_MODE_BYPASS);
   }
   vs10_conversion_reset_hdr10 = false;
 }

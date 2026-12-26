@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DVDVideoCodec.h"
+#include "AMLReturnOrder.h"
 #include "AMLSession.h"
 #include "DVDStreamInfo.h"
 #include "settings/lib/ISettingCallback.h"
@@ -17,6 +18,7 @@
 #include "utils/BitstreamConverter.h"
 
 #include <atomic>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -29,8 +31,6 @@ class CBitstreamParser;
 class CBitstreamConverter;
 
 class CDVDVideoCodecAmlogic;
-
-typedef std::tuple<uint8_t*, uint32_t, bool, double> DLDemuxPacket; // data, size, isEL, pts
 
 class CAMLVideoBuffer : public CVideoBuffer
 {
@@ -47,6 +47,13 @@ public:
                      const CRect& destination);
   bool Poll(const CAMLSession::Permit& permit) const;
   bool Drop();
+  // Drop through the pool's ordered drain. False, leaving the obligation to
+  // Return(), while an older index of the same operation is pending or another
+  // drop of this pool is in progress.
+  bool DropInOrder();
+  bool IsInvalidated() const;
+  // False for reserved-but-unused or already consumed slots, whose Drop() is a no-op.
+  bool HoldsDriverIndex() const { return m_codec && m_consumption != Consumption::CONSUMED; }
   std::shared_ptr<CAMLCodec> Codec() const { return m_codec; }
   uint64_t OperationEpoch() const { return m_operationEpoch; }
 
@@ -71,6 +78,7 @@ public:
 
   virtual CVideoBuffer* Get() override;
   virtual void Return(int id) override;
+  bool DropInOrder(CAMLVideoBuffer* buffer);
   static void ProcessReturns();
   static constexpr size_t MAX_BUFFERS = 32; // Renderer slots plus decoder/output reservations.
   // Every acquired or deferred ID holds one token, including old pools. Never
@@ -79,6 +87,8 @@ public:
 
 private:
   void ProcessPendingReturns();
+  void DrainPendingLocked(const AML_RETURN_ORDER::Candidate* direct = nullptr);
+  std::vector<AML_RETURN_ORDER::Candidate> PendingCandidates();
   bool HasPendingReturns();
   static void QueueReturns(const std::shared_ptr<CAMLVideoBufferPool>& pool);
   static std::atomic<size_t> s_outstandingBuffers;
@@ -86,7 +96,11 @@ private:
   static bool s_processingReturns;
   static std::vector<std::shared_ptr<CAMLVideoBufferPool>> s_returnPools;
   std::set<int> m_pendingReturns;
-  CCriticalSection m_criticalSection;;
+  std::mutex m_drainMutex;
+  // Bumped by every Return(), so a drainer can tell whether an ID arrived
+  // while it held m_drainMutex and the returning thread skipped the drain.
+  std::atomic<uint64_t> m_returnSerial{0};
+  CCriticalSection m_criticalSection;
   std::vector<CAMLVideoBuffer*> m_videoBuffers;
   std::vector<int> m_freeBuffers;
 };
@@ -148,13 +162,15 @@ protected:
 private:
   void ResetDecoder(bool holdVideo);
   void FinishReset();
-  bool AddPreparedInput(const DemuxPacket& packet);
+  bool AddPreparedInput(const DemuxPacket* packet);
   struct PendingInput
   {
-    const DemuxPacket* packet;
+    const DemuxPacket* packet; // null for a queued BL submitted on its own
     uint8_t* data;
     uint32_t size;
-    bool dualLayer;
+    bool queuedLayer;
+    double dts;
+    double pts;
   };
   std::optional<PendingInput> m_pendingInput;
   bool m_inputPauseAllowed{false};
@@ -168,8 +184,24 @@ private:
   std::shared_ptr<CAMLVideoBufferPool> m_videoBufferPool;
   static std::atomic<bool> m_InstanceGuard;
 
-  std::list<DLDemuxPacket> m_packages;
-  int m_el_starvation_count = 0;
+  struct LayerPacket
+  {
+    uint8_t* data;
+    uint32_t size;
+    double pairDts;
+    double dts;
+    double pts;
+    double pairPts{DVD_NOPTS_VALUE};
+  };
+  std::list<LayerPacket> m_baseLayers;
+  std::list<LayerPacket> m_enhancements;
+  size_t m_packagesBytes{0};
+  double m_layerDtsOffset{0}; // EL minus BL, for matching only
+
+  void PopLayer(bool enhancement);
+  bool AddLayer(const DemuxPacket& packet);
+  bool SubmitBase(const DemuxPacket* packet = nullptr);
+  bool SubmitLayer(const DemuxPacket* packet, double dts, double pts, bool queued);
 
   std::atomic<StreamHdrType> m_originalSourceHdrType{StreamHdrType::HDR_TYPE_NONE};
   std::atomic<int> m_appendCMv40ModeSetting{static_cast<int>(DOVICMv40Mode::CMV40_NONE)};

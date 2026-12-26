@@ -37,6 +37,7 @@
 #include "PlatformDefs.h"
 
 class CRenderCapture;
+class CDVDOverlayGroup;
 struct VideoPicture;
 
 class CWinRenderer;
@@ -100,6 +101,10 @@ public:
   void GetVideoRect(CRect& source, CRect& dest, CRect& view) const;
   float GetAspectRatio() const;
   void FrameMove();
+  void SetPausedMenu(std::shared_ptr<const CDVDOverlayGroup> menu)
+  {
+    m_pausedMenu = std::move(menu);
+  }
   void FrameWait(std::chrono::milliseconds duration);
   void Render(bool clear, DWORD flags = 0, DWORD alpha = 255, bool gui = true);
   bool IsVideoLayer();
@@ -140,7 +145,11 @@ public:
 
   int GetSkippedFrames()  { return m_QueueSkip; }
 
-  bool Configure(const VideoPicture& picture, float fps, unsigned int orientation, StreamHdrType hdrType, int buffers = 0);
+  CRenderLifecycle::Status Configure(const VideoPicture& picture,
+                                     float fps,
+                                     unsigned int orientation,
+                                     StreamHdrType hdrType,
+                                     int buffers = 0);
   bool AddVideoPicture(BufferReservation& reservation,
                        const VideoPicture& picture,
                        OVERLAY::CRenderer::OverlayBatch overlays,
@@ -174,6 +183,7 @@ public:
   void DiscardBuffer();
 
   void SetDelay(int delay) { m_videoDelay = delay; }
+  void SetRealtimeStream(bool realtime) { m_realtimeStream = realtime; }
   int GetDelay() { return m_videoDelay; }
 
   void SetVideoSettings(const CVideoSettings& settings);
@@ -192,6 +202,7 @@ protected:
   bool m_deferredDVResolutionAttempted{false}; // reset before each FrameMove resolution attempt
   std::shared_ptr<const void> m_deferredDVSession;
   std::unique_ptr<CAMLNativeTransaction> m_deferredDVNative; // original main owner only
+  void AdvanceSessionOnMain();
   void PreInitOnMain();
   void UnInitOnMain();
   bool FlushOnMain(bool saveBuffers);
@@ -210,6 +221,7 @@ protected:
 
   CBaseRenderer *m_pRenderer = nullptr;
   OVERLAY::CRenderer m_overlays;
+  std::shared_ptr<const CDVDOverlayGroup> m_pausedMenu; // GUI thread only
   CDebugRenderer m_debugRenderer;
   mutable CCriticalSection m_statelock;
   CCriticalSection m_resolutionlock;
@@ -275,6 +287,7 @@ protected:
   /// Display latency updated in PrepareNextRender in DVD clock units, includes m_latencyTweak
   double m_displayLatency = 0.0;
   std::atomic_int m_videoDelay = {};
+  std::atomic_bool m_realtimeStream{false};
 
   int m_QueueSize = 2;
   int m_QueueSkip = 0;
@@ -287,6 +300,9 @@ protected:
     AML_FRAME_L5::Bounds liveL5;
 #if defined(HAS_LIBAMCODEC)
     bool timedText{false};
+    int64_t advanceCount{0};
+    // Consumed count before the paused step that selected this picture.
+    std::optional<int64_t> stepBase{};
 #endif
   } m_Queue[NUM_BUFFERS]{};
 

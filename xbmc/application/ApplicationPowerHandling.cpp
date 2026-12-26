@@ -390,54 +390,51 @@ void CApplicationPowerHandling::ActivateScreenSaver(bool forceType /*= false */)
 
   m_screensaverIdInUse = settings->GetString(CSettings::SETTING_SCREENSAVER_MODE);
 
-  if (!forceType)
-  {
-    if (m_screensaverIdInUse == "screensaver.xbmc.builtin.dim" ||
-        m_screensaverIdInUse == "screensaver.xbmc.builtin.black" || m_screensaverIdInUse.empty())
-    {
-      return;
-    }
-
-    // Enforce Dim for special cases.
-    bool bUseDim = false;
-    if (appPlayer && appPlayer->IsPlayingVideo() &&
-        settings->GetBool(CSettings::SETTING_SCREENSAVER_USEDIMONPAUSE))
-      bUseDim = true;
-    else if (CServiceBroker::GetPVRManager().Get<PVR::GUI::Channels>().IsRunningChannelScan())
-      bUseDim = true;
-    else if (CServiceBroker::GetGUI()->GetWindowManager().HasModalDialog(true))
-      bUseDim = true;
-
-    if (bUseDim)
-      m_screensaverIdInUse = "screensaver.xbmc.builtin.dim";
-  }
-
   if (m_screensaverIdInUse == "screensaver.xbmc.builtin.dim" ||
       m_screensaverIdInUse == "screensaver.xbmc.builtin.black" || m_screensaverIdInUse.empty())
   {
     return;
   }
-  else if (CServiceBroker::GetAddonMgr().GetAddon(m_screensaverIdInUse, m_pythonScreenSaver,
-                                                  ADDON::AddonType::SCREENSAVER,
-                                                  ADDON::OnlyEnabled::CHOICE_YES))
+
+  if (!forceType &&
+      ((appPlayer && appPlayer->IsPlayingVideo() &&
+        settings->GetBool(CSettings::SETTING_SCREENSAVER_USEDIMONPAUSE)) ||
+       CServiceBroker::GetPVRManager().Get<PVR::GUI::Channels>().IsRunningChannelScan()))
   {
-    std::string libPath = m_pythonScreenSaver->LibPath();
-    if (CScriptInvocationManager::GetInstance().HasLanguageInvoker(libPath))
-    {
-      CLog::Log(LOGDEBUG, "using python screensaver add-on {}", m_screensaverIdInUse);
-
-      // Don't allow a previously-scheduled alarm to kill our new screensaver
-      g_alarmClock.Stop(SCRIPT_ALARM, true);
-
-      if (!CScriptInvocationManager::GetInstance().Stop(libPath))
-        CScriptInvocationManager::GetInstance().ExecuteAsync(
-            libPath,
-            ADDON::AddonPtr(new ADDON::CAddon(dynamic_cast<ADDON::CAddon&>(*m_pythonScreenSaver))));
-      return;
-    }
-    m_pythonScreenSaver.reset();
+    m_screensaverIdInUse = "screensaver.xbmc.builtin.dim";
+    return;
   }
 
+  ADDON::AddonPtr addon;
+  const bool found = CServiceBroker::GetAddonMgr().GetAddon(
+      m_screensaverIdInUse, addon, ADDON::AddonType::SCREENSAVER, ADDON::OnlyEnabled::CHOICE_YES);
+  const std::string libPath = found ? addon->LibPath() : std::string{};
+  const bool isScript = found && CScriptInvocationManager::GetInstance().HasLanguageInvoker(libPath);
+
+  // The native screensaver is a modeless dialog. Scripts can wait indefinitely
+  // for a regular window that Kodi refuses to activate over a modal dialog.
+  if (!forceType && (!found || isScript) &&
+      CServiceBroker::GetGUI()->GetWindowManager().HasModalDialog(true))
+  {
+    m_screensaverIdInUse = "screensaver.xbmc.builtin.dim";
+    return;
+  }
+
+  if (isScript)
+  {
+    m_pythonScreenSaver = addon;
+    CLog::Log(LOGDEBUG, "using python screensaver add-on {}", m_screensaverIdInUse);
+
+    // Don't allow a previously-scheduled alarm to kill our new screensaver
+    g_alarmClock.Stop(SCRIPT_ALARM, true);
+
+    if (!CScriptInvocationManager::GetInstance().Stop(libPath))
+      CScriptInvocationManager::GetInstance().ExecuteAsync(
+          libPath, ADDON::AddonPtr(new ADDON::CAddon(dynamic_cast<ADDON::CAddon&>(*addon))));
+    return;
+  }
+
+  m_pythonScreenSaver.reset();
   CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_SCREENSAVER);
 }
 

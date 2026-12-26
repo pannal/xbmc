@@ -591,6 +591,7 @@ static constexpr unsigned int SYSTEM_LOCALE_TIMEZONECOUNTRY = 1009;
 static constexpr unsigned int SYSTEM_LOCALE_TIMEZONE = 1010;
 static constexpr unsigned int SYSTEM_LOCALE_REGION = 1011;
 static constexpr unsigned int SYSTEM_LOCALE = 1012;
+static constexpr unsigned int SYSTEM_SUPPORTS_IMAGE_BLUR = 1014;
 
 #define PVR_CONDITIONS_START        1100
 #define PVR_IS_RECORDING            (PVR_CONDITIONS_START)
@@ -860,6 +861,7 @@ static constexpr unsigned int SYSTEM_LOCALE = 1012;
 #define PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE (PLAYER_PROCESS + 139)
 
 #define PLAYER_PROCESS_AV_CHANGE (PLAYER_PROCESS + 140)
+#define PLAYER_PROCESS_AML_DV_SOURCE_FORMAT (PLAYER_PROCESS + 141)
 
 #define PLAYER_PROCESS_RENDER_PTS (PLAYER_PROCESS + 150)
 

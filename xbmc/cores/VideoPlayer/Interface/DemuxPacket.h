@@ -52,8 +52,14 @@ extern "C"
     bool isDualStream;
     //! @brief Indicate package is from a Dolby Vision enhancement layer.
     bool isELPackage;
+    // Layer identity after demux seam correction, before the player may
+    // blank or shift only the base layer during continuity checks.
+    double dvPairDts{DVD_NOPTS_VALUE};
+    double dvPairPts{DVD_NOPTS_VALUE};
     /// @brief The 3D MVC subtitle plane
     int subtitlePlane;
+    //! Byte position reported by the demuxer. Laced packets can share one position.
+    int64_t filePosition{-1};
   };
 
 #ifdef __cplusplus

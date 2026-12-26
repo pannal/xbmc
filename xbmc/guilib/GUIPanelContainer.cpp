@@ -96,8 +96,13 @@ void CGUIPanelContainer::Process(unsigned int currentTime, CDirtyRegionList &dir
   // its first step. Retargets keep the existing scroller update policy.
   // A configured zero duration is represented by one millisecond. Keep its
   // existing clock update rather than adding an otherwise visible frame delay.
-  const bool startNextFrame =
-      m_scroller.IsScrolling() && !m_wasScrolling && m_scroller.GetDuration() > 1;
+  UpdateHoldGlide(currentTime);
+  UpdateHoldTick(currentTime);
+  UpdateSkinTweens(currentTime);
+  // A tick's tween is timed to the ticks: it starts at once.
+  const bool startNextFrame = m_scroller.IsScrolling() && !m_wasScrolling &&
+                              m_scroller.GetDuration() > 1 && !m_scroller.IsTracking() &&
+                              !m_tick.active;
   if (startNextFrame)
     MarkDirtyRegion();
   else
@@ -253,6 +258,7 @@ void CGUIPanelContainer::Render()
 
 bool CGUIPanelContainer::OnAction(const CAction &action)
 {
+  EndHoldFor(action);
   switch (action.GetID())
   {
   case ACTION_PAGE_UP:
@@ -535,20 +541,15 @@ std::pair<int, int> CGUIPanelContainer::GetVisibleItemRange() const
   if (!m_layout)
     return {0, 0};
 
+  // The rows Process() lays out, preloaded ones included. All of them are rendered, clipped
+  // only to the container, and an item layout can draw outside its cell, so a preloaded row
+  // may be partly on screen.
   const float rowSize = m_layout->Size(m_orientation);
-  const float value = m_scroller.GetValue();
-  const float target = GetOffset() * rowSize;
-  const float renderOffset = m_orientation == VERTICAL ? m_renderOffset.y : m_renderOffset.x;
-  const float length = m_orientation == VERTICAL ? m_height : m_width;
   int firstRow, lastRow;
-  GetPanelRows(value, target, rowSize, length, renderOffset, GetCacheCount() / 2, firstRow, lastRow);
-
-  // A render offset can bring a preloaded row partly on screen. Drop only fully clipped rows.
-  const auto [minScroll, maxScroll] = std::minmax(value, target);
-  while (firstRow <= lastRow && (firstRow + 1) * rowSize - minScroll + renderOffset <= 0)
-    ++firstRow;
-  while (lastRow >= firstRow && lastRow * rowSize - maxScroll + renderOffset >= length)
-    --lastRow;
+  GetPanelRows(m_scroller.GetValue(), GetOffset() * rowSize, rowSize,
+               m_orientation == VERTICAL ? m_height : m_width,
+               m_orientation == VERTICAL ? m_renderOffset.y : m_renderOffset.x,
+               GetCacheCount() / 2, firstRow, lastRow);
   return {CorrectOffset(firstRow, 0), (lastRow - firstRow + 1) * m_itemsPerRow};
 }
 

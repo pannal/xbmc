@@ -8,6 +8,7 @@
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -68,11 +69,110 @@ bool CAMLAFBCPresenter::KernelQueuesFlips(const char* path)
   return yes;
 }
 
-bool CAMLAFBCPresenter::Create(const std::string& framebuffer, int width, int height, int depthBits,
-                             int stencilBits, bool allowThirdBuffer)
+// The scanout session owns the allocations independently of the exported
+// dma-bufs. The worker never touches the presenter, GL or the EGL context.
+struct CAMLAFBCPresenter::Scanout
 {
-  if (!CAMLAFBCImport::Supported())
-    return Reject("requires the verified ARM32 G52 r12p0 fbdev library", 0, true);
+  void CloseSession()
+  {
+    if (session >= 0)
+      close(std::exchange(session, -1));
+  }
+
+  ~Scanout()
+  {
+    CloseSession();
+    for (int fd : fds)
+      if (fd >= 0)
+        close(fd);
+    if (fb >= 0)
+      close(fb);
+  }
+
+  void Allocate(const std::string& framebuffer, int width, int height)
+  {
+    if (cancelled.load())
+      return;
+    fb = open(framebuffer.c_str(), O_RDWR | O_CLOEXEC);
+    int32_t handle = -1;
+    if (fb < 0 || ioctl(fb, GET_SESSION, &handle) < 0 || handle < 0)
+    {
+      error = errno;
+      return;
+    }
+    session = handle;
+    for (unsigned int i = 0; i < wanted && !cancelled.load(); ++i)
+    {
+      ScanoutBuffer request{i, static_cast<uint32_t>(width), static_cast<uint32_t>(height), -1, 0};
+      if (ioctl(session, SESSION_ALLOC, &request) < 0 || request.fd < 0)
+      {
+        error = errno;
+        return;
+      }
+      fds[i] = request.fd;
+    }
+  }
+
+  std::atomic<bool> cancelled{false};
+  int fb{-1};
+  int32_t session{-1};
+  std::array<int, MAX_BUFFERS> fds{-1, -1, -1};
+  unsigned int wanted{0};
+  bool queuedFlips{false};
+  int error{0};
+};
+
+CAMLAFBCPresenter::Setup CAMLAFBCPresenter::Create(const std::string& framebuffer,
+                                                  int width,
+                                                  int height,
+                                                  int depthBits,
+                                                  int stencilBits,
+                                                  bool allowThirdBuffer)
+{
+  if (m_allocation.valid())
+  {
+    if (m_allocation.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+      return Setup::PENDING;
+    m_allocation.get();
+  }
+  if (!m_scanout)
+  {
+    if (!CAMLAFBCImport::Supported())
+      return Reject("requires the verified ARM32 G52 r12p0 fbdev library", 0, true);
+    // Only kernels that queue consecutive flips benefit from a third buffer.
+    const bool queued = KernelQueuesFlips(m_queuedFlipsParameter.c_str());
+    const unsigned int wanted = queued && allowThirdBuffer ? MAX_BUFFERS : 2;
+    m_width = width;
+    m_height = height;
+    m_scanout = std::make_shared<Scanout>();
+    m_scanout->wanted = wanted;
+    m_scanout->queuedFlips = queued;
+    try
+    {
+      // Take ownership by value for the duration of the call only. A cancelled
+      // session can then close even if the GUI never draws another frame.
+      m_allocation = std::async(
+          std::launch::async,
+          [framebuffer, width, height](std::shared_ptr<Scanout> request) {
+            request->Allocate(framebuffer, width, height);
+          },
+          m_scanout);
+    }
+    catch (const std::system_error& error)
+    {
+      return Reject(error.what(), error.code().value(), false);
+    }
+    return Setup::PENDING;
+  }
+  if (m_scanout->session < 0)
+  {
+    // EBUSY can be a previous session in a child between fork and exec.
+    const int error = m_scanout->error;
+    return Reject("the kernel has no AFBC scanout session", error, error != EBUSY);
+  }
+  if (m_scanout->fds[1] < 0)
+    return Reject("display buffer allocation failed", m_scanout->error, false);
+
   // Errors other code left pending would read as this setup failing.
   for (unsigned int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i)
   {
@@ -91,17 +191,6 @@ bool CAMLAFBCPresenter::Create(const std::string& framebuffer, int width, int he
   if (stencilBits > 0 && !packed)
     return Reject("the GUI's stencil needs GL_OES_packed_depth_stencil", 0, true);
 
-  m_fb = open(framebuffer.c_str(), O_RDWR | O_CLOEXEC);
-  int32_t session = -1;
-  if (m_fb < 0 || ioctl(m_fb, GET_SESSION, &session) < 0 || session < 0)
-  {
-    // EBUSY: another session is still open, perhaps this process's last one
-    // in a child between fork and exec.
-    const int error = errno;
-    return Reject("the kernel has no AFBC scanout session", error, error != EBUSY);
-  }
-  m_session = session;
-
   if (depthBits > 0 || stencilBits > 0)
   {
     glGenRenderbuffers(1, &m_depthStencil);
@@ -110,28 +199,16 @@ bool CAMLAFBCPresenter::Create(const std::string& framebuffer, int width, int he
                           height);
     glBindRenderbuffer(GL_RENDERBUFFER, 0);
   }
-  // A third buffer only helps if a flip queued right after the previous one
-  // is shown with the next vsync; otherwise every second one waits a vsync.
-  const bool queued = KernelQueuesFlips(m_queuedFlipsParameter.c_str());
-  const unsigned int wanted = queued && allowThirdBuffer ? MAX_BUFFERS : 2;
   m_count = 0;
-  for (unsigned int i = 0; i < wanted; ++i)
+  for (unsigned int i = 0; i < m_scanout->wanted; ++i)
   {
     Buffer& buffer = m_buffers[i];
-    ScanoutBuffer request{i, static_cast<uint32_t>(width), static_cast<uint32_t>(height), -1, 0};
+    const int fd = m_scanout->fds[i];
     std::string failure;
-    int error = 0;
-    if (ioctl(m_session, SESSION_ALLOC, &request) < 0 || request.fd < 0)
-    {
-      error = errno;
+    if (fd < 0)
       failure = "display buffer allocation failed";
-    }
-    else
-    {
-      buffer.fd = request.fd;
-      if (!buffer.import.Import(buffer.fd, width, height, CAMLAFBCImport::Layout::WIDE_BLOCK))
-        failure = "display buffer import failed";
-    }
+    else if (!buffer.import.Import(fd, width, height, CAMLAFBCImport::Layout::WIDE_BLOCK))
+      failure = "display buffer import failed";
     if (failure.empty())
     {
       glGenTextures(1, &buffer.texture);
@@ -163,12 +240,13 @@ bool CAMLAFBCPresenter::Create(const std::string& framebuffer, int width, int he
       m_count = i + 1;
       continue;
     }
+    const int error = fd < 0 ? m_scanout->error : 0;
     if (i < 2)
       return Reject(failure, error, false);
     CLog::Log(LOGWARNING, "AFBC scanout: {} (errno {}); using two buffers", failure, error);
     // Closing the exported fd leaves the kernel session's allocation alive.
     // Recreate the session with two buffers if the third could not be used.
-    if (buffer.fd >= 0)
+    if (fd >= 0)
     {
       Destroy(true);
       return Create(framebuffer, width, height, depthBits, stencilBits, false);
@@ -176,8 +254,6 @@ bool CAMLAFBCPresenter::Create(const std::string& framebuffer, int width, int he
     break;
   }
 
-  m_width = width;
-  m_height = height;
   m_target = m_lastTarget = -1;
   m_jobs.clear();
   m_queued = {};
@@ -194,12 +270,16 @@ bool CAMLAFBCPresenter::Create(const std::string& framebuffer, int width, int he
     return Reject(std::string("presenter thread: ") + error.what(), error.code().value(), false);
   }
   m_ready = true;
+  // The linear surface may already have consumed the last dirty region.
+  // Request one full redraw so an idle GUI also switches back to AFBC.
+  m_outcome.redraw = true;
   if (!m_reported)
     CLog::Log(LOGINFO, "AFBC scanout: active; {}x{} GUI frames are rendered as AFBC display buffers ({}{})",
               width, height, m_count,
-              queued ? " buffers" : " buffers, the kernel does not show a queued flip with the next vsync");
+              m_scanout->queuedFlips ? " buffers"
+                                     : " buffers, the kernel does not show a queued flip with the next vsync");
   m_reported = true;
-  return true;
+  return Setup::READY;
 }
 
 int CAMLAFBCPresenter::FreeBuffer() const
@@ -262,7 +342,12 @@ bool CAMLAFBCPresenter::BeginFrame(const std::string& framebuffer,
     const auto now = std::chrono::steady_clock::now();
     if (now < m_retryAt)
       return false;
-    if (!Create(framebuffer, width, height, depthBits, stencilBits, allowThirdBuffer))
+    if (m_scanout && (width != m_width || height != m_height))
+      Destroy(true);
+    const auto setup = Create(framebuffer, width, height, depthBits, stencilBits, allowThirdBuffer);
+    if (setup == Setup::PENDING)
+      return false;
+    if (setup == Setup::FAILED)
     {
       Destroy(true);
       if (m_rejection.permanent || ++m_createFailures > MAX_RETRIES)
@@ -426,7 +511,7 @@ void CAMLAFBCPresenter::Run()
       // (the flip stays queued), or EAGAIN when the display was not scanning
       // out (nothing queued).
       ScanoutFlip flip{static_cast<uint32_t>(job.buffer), INTER_FORMAT, REVERSE_Y, FLIP_WAIT};
-      if (ioctl(m_session, SESSION_FLIP, &flip) < 0)
+      if (ioctl(m_scanout->session, SESSION_FLIP, &flip) < 0)
         error = errno ? errno : EIO;
     }
     {
@@ -455,7 +540,7 @@ void CAMLAFBCPresenter::ReturnToLinear()
   if (!m_shown)
     return;
   m_shown = false;
-  if (m_session < 0)
+  if (!m_scanout)
     return;
   {
     // No AFBC flip may land after the linear frame: it would show AFBC again
@@ -472,7 +557,7 @@ void CAMLAFBCPresenter::ReturnToLinear()
       m_condition.wait(lock, [this] { return m_phase == Phase::IDLE; });
   }
   uint32_t flags = DISABLE_ON_PAN;
-  ioctl(m_session, SESSION_DISABLE, &flags);
+  ioctl(m_scanout->session, SESSION_DISABLE, &flags);
 }
 
 void CAMLAFBCPresenter::TakeOutcome(Outcome& outcome)
@@ -503,9 +588,15 @@ void CAMLAFBCPresenter::Destroy(bool contextCurrent)
   m_onScreen = -1;
   // Closing the session returns the plane to the linear framebuffer before
   // the kernel releases the buffers; the imports below only drop references.
-  if (m_session >= 0)
-    close(m_session);
-  m_session = -1;
+  if (m_scanout)
+  {
+    // An in-flight ioctl cannot be interrupted. Leave its descriptors with
+    // the worker and stop before the next allocation. Never join it here.
+    if (m_allocation.valid())
+      m_scanout->cancelled = true;
+    else
+      m_scanout->CloseSession();
+  }
   if (contextCurrent)
   {
     GLint bound = 0;
@@ -525,16 +616,11 @@ void CAMLAFBCPresenter::Destroy(bool contextCurrent)
     }
     buffer.framebuffer = buffer.texture = 0;
     buffer.import.Release();
-    if (buffer.fd >= 0)
-      close(buffer.fd);
-    buffer.fd = -1;
   }
+  m_scanout.reset(); // Keep exported descriptors valid through the last import release.
   if (contextCurrent && m_depthStencil)
     glDeleteRenderbuffers(1, &m_depthStencil);
   m_depthStencil = 0;
-  if (m_fb >= 0)
-    close(m_fb);
-  m_fb = -1;
   CFrameBufferObject::SetDefaultFramebuffer(0);
   // A frame shown since the last TakeOutcome() is gone with its buffer,
   // perhaps a GUI size ago. Closing the session left the plane transparent,
@@ -551,12 +637,12 @@ void CAMLAFBCPresenter::Destroy(bool contextCurrent)
   m_error = 0;
 }
 
-bool CAMLAFBCPresenter::Reject(std::string reason, int error, bool permanent)
+CAMLAFBCPresenter::Setup CAMLAFBCPresenter::Reject(std::string reason, int error, bool permanent)
 {
   m_rejection.reason = std::move(reason);
   m_rejection.error = error;
   m_rejection.permanent = permanent;
-  return false;
+  return Setup::FAILED;
 }
 
 void CAMLAFBCPresenter::Fail(const char* reason, int error)

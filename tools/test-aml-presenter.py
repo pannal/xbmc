@@ -12,16 +12,39 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 extract = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
 
+NEGATIVE = [
+    # Fixed 10 ms threshold: +10.5 ms at 50 Hz steps to -9.5 and back, every 5 s.
+    ('    return std::max(LAG_UPDATE_THRESHOLD_MS, half + LAG_QUANTUM_MARGIN_MS);\n',
+     '    return LAG_UPDATE_THRESHOLD_MS + 0 * half;\n'),
+    # Clock steps ignored: the live lag would stay off until the next 30 s check.
+    ('    const bool clockStepped = std::abs(step) > CLOCK_STEP_THRESHOLD_US;\n',
+     '    const bool clockStepped = false && std::abs(step) > CLOCK_STEP_THRESHOLD_US;\n'),
+]
+
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--negative-control', action='store_true')
+    args = parser.parse_args()
+    adapter = (ROOT / 'xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/AMLPresenterSession.h').read_text()
+    build_and_run(adapter)
+    if args.negative_control:
+        for old, new in NEGATIVE:
+            assert adapter.count(old) == 1, old
+            build_and_run(adapter.replace(old, new), negative=True)
+        print(f'AML presenter: {len(NEGATIVE)}/{len(NEGATIVE)} negative controls rejected')
+
+def build_and_run(adapter, negative=False):
     base = ROOT / 'xbmc/cores/VideoPlayer'
     header = (base / 'DVDCodecs/Video/DVDVideoCodecAmlogic.h').read_text()
     source = (base / 'DVDCodecs/Video/DVDVideoCodecAmlogic.cpp').read_text()
-    adapter = (base / 'VideoRenderers/HwDecRender/AMLPresenterSession.h').read_text()
     methods = '\n'.join(extract(source, signature) for signature in [
         'void CAMLVideoBuffer::Set(', 'CAMLSession::Permit CAMLVideoBuffer::AcquirePresentation()',
         'void CAMLVideoBuffer::Commit(', 'bool CAMLVideoBuffer::Submit(', 'void CAMLVideoBuffer::ApplyGeometry(',
         'bool CAMLVideoBuffer::Poll(', 'bool CAMLVideoBuffer::Drop()'])
     code = PRELUDE + extract(header, 'class CAMLVideoBuffer :') + ';\n' + methods
+    if 'bool DropInOrder();' in header:
+        code += '\n// No pool here; the production poolless branch of DropInOrder() is a plain Drop().\nbool CAMLVideoBuffer::DropInOrder() {return Drop();}\n'
     code += PICTURE + extract(adapter, 'inline bool IsAMLTimedTextBatch(') + '\n'
     code += extract(adapter, 'class CAMLPresenterSession\n') + ';\n'
     rm = (base / 'VideoRenderers/RenderManager.cpp').read_text()
@@ -53,6 +76,11 @@ def main():
                         '-Werror', '-Wno-unused-parameter', '-DHAS_LIBAMCODEC=1', '-pthread', '-fsanitize=address,undefined',
                         '-fno-omit-frame-pointer', '-I', str(ROOT / 'xbmc'),
                         str(out / 'test.cpp'), '-o', str(out / 'test')], check=True)
+        if negative:
+            result = subprocess.run([str(out / 'test')], capture_output=True, text=True, timeout=90)
+            assert result.returncode != 0 and 'Assertion' in result.stderr, result
+            print('Rejected negative control')
+            return
         for mode in [[], ['debug']]:
             subprocess.run([str(out / 'test'), *mode], check=True, timeout=30)
     print('AML presenter: PASS (production executor/adapter/buffers; concurrent producer; '
@@ -63,14 +91,25 @@ PRELUDE = r'''
 #include "cores/VideoPlayer/DVDCodecs/Video/AMLSession.h"
 #include "utils/AMLFrameL5.h"
 #include <cassert>
+#include <cstring>
 #include <future>
 #include <string>
 #include <iostream>
+#include <mutex>
+#include <vector>
 constexpr int LOGDEBUG=0, LOGINFO=1;
+std::mutex g_logMutex;
+std::vector<std::string> g_logs;
 struct CLog{template<class... T> static void Log(int,const char* format,T&&...) {
-  size_t count=0;for(std::string f=format;f.find("{}")!=std::string::npos;f=f.substr(f.find("{}")+2))++count;
+  // Count fmt placeholders, "{}" or with a format spec such as "{:+.1f}".
+  size_t count=0;for(const char* c=format;*c;++c) if(*c=='{'&&c[1]!='{') ++count;
   assert(count==sizeof...(T));
+  std::lock_guard<std::mutex> lock(g_logMutex); g_logs.emplace_back(format);
 }};
+size_t LogCount(const char* needle) {
+  std::lock_guard<std::mutex> lock(g_logMutex);
+  return std::count_if(g_logs.begin(),g_logs.end(),[&](const std::string& s){return s.find(needle)!=std::string::npos;});
+}
 namespace PERFORMANCE_CORES {
   void ApplyCurrentThread(const char*,uint64_t) {}
   int CurrentCpu(){return -1;}
@@ -139,10 +178,19 @@ namespace OVERLAY {struct CRenderer {using OverlayBatch=std::vector<int>;};}
 bool IsAMLTimedText(int item) {return item>=0;}
 struct CDVDClock {
   std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
-  double GetClock() const {return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();}
+  std::atomic<double> pausedClock{-1};
+  std::atomic<int64_t> advances{0};
+  std::atomic<double> stepUs{0}; // simulated ErrorAdjust discontinuities
+  double GetClock() const {if(pausedClock>=0)return pausedClock;return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()+stepUs;}
   double GetClockSpeed() const {return 1;}
+  bool IsPaused() const {return false;}
+  PLAYBACK_DIAGNOSTICS::SyncTrace* GetSyncTrace() const {return nullptr;}
+  double GetClock(bool& paused,int64_t& advanceCount,bool=true,uint64_t* serial=nullptr) const {
+    paused=IsPaused();advanceCount=advances;if(serial)*serial=0;return GetClock();
+  }
   bool GetClockInfo(int& missed,double& speed,double& refresh) {missed=0;speed=1;refresh=1000;return false;}
   void SetVsyncAdjust(double) {}
+  double GetVsyncAdjust() const {return 0;}
   PLAYBACK_DIAGNOSTICS::ClockHistory::Report GetDiagnosticEvents(uint64_t) {return {};}
 };
 '''
@@ -409,10 +457,43 @@ void UnapprovedStartup() {
   auto frames=session.queue->TakeFrames();assert(frames.size()==1);frames.clear();
   assert(buffers==0 && codec->AcquirePresentation(codec->GetOperationEpoch()));
 }
+void LiveClockStepRemeasures() {
+  // ErrorAdjust-sized steps are seen; steady running, jitter and gaps are not.
+  using S=CAMLPresenterSession;
+  assert(std::abs(S::ClockStep(1000000,1020000,20000,1.0))<1);
+  assert(std::abs(S::ClockStep(1000000,1020400,20000,1.0))<500);
+  assert(std::abs(S::ClockStep(1000000,1000000,20000,1.0)+20000)<1);
+  assert(std::abs(S::ClockStep(1000000,1060000,20000,1.0)-40000)<1);
+  assert(std::abs(S::ClockStep(1000000,1020200,20000,1.01))<1);
+  assert(S::ClockStep(1000000,5000000,2000000,1.0)==0);
+  // Settled threshold: above half a refresh, so one step never overshoots into
+  // an error that is corrected back (no ping-pong); never below 10 ms.
+  assert(std::abs(S::UpdateThresholdMs(50)-11.5)<1e-9);
+  assert(std::abs(S::UpdateThresholdMs(24)-(500.0/24+1.5))<1e-9);
+  assert(S::UpdateThresholdMs(60)==10 && S::UpdateThresholdMs(0)==10);
+  for(double hz : {23.976,24.0,25.0,29.97,50.0,59.94,60.0}) {
+    const double q=1000/hz, t=S::UpdateThresholdMs(hz);
+    for(double e=t+0.01; e<q; e+=0.25) assert(std::abs(e-q)<e); // a step always improves
+  }
+  // Wired through the live path: a step on the running clock is noticed.
+  auto codec=std::make_shared<CAMLCodec>(); CDVDClock clock;
+  CAMLPresenterSession session(codec,clock,4,std::make_shared<int>(0));
+  session.Authorize(); session.SetTiming(50,25,0); session.queue->Show(true);
+  session.SetRealtime(true);
+  const char* stepped="p3i-lipsync: clock stepped";
+  std::this_thread::sleep_for(200ms);
+  const size_t s0=LogCount(stepped);
+  clock.stepUs=-20000.0;
+  Await([&] {return LogCount(stepped)==s0+1;});
+  std::this_thread::sleep_for(200ms);
+  assert(LogCount(stepped)==s0+1); // one step, one notice
+  assert(session.Stop());
+  assert(buffers==0);
+}
 void RouteProgress();
 int main(int argc,char**) {
   PLAYBACK_DIAGNOSTICS::SetEnabled(argc>1);
-  AdapterPacing(); UnapprovedStartup(); RouteProgress(); IndependentProgress(); OverlayDuringNativePoll(); ControlsAndEpochs(); HeldBobDrain(); PendingHandoffAndDrain(); CancelAfterSubmit(); LateFramesAndNativeFence();
+  AdapterPacing(); UnapprovedStartup(); RouteProgress(); IndependentProgress(); OverlayDuringNativePoll(); ControlsAndEpochs(); HeldBobDrain(); PendingHandoffAndDrain(); CancelAfterSubmit(); LateFramesAndNativeFence(); LiveClockStepRemeasures();
   std::cout<<"production presenter scenarios passed\n";
 }
 '''

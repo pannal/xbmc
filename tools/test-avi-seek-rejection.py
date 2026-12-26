@@ -33,7 +33,9 @@ PREFIX = r'''
 #include <inttypes.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 using namespace std::chrono_literals;
 using CCriticalSection=std::recursive_mutex;
@@ -138,6 +140,7 @@ struct CDVDDemux{
 struct CDVDDemuxFFmpeg:CDVDDemux{
  AVFormatContext* m_pFormatContext=nullptr;std::shared_ptr<CDVDInputStream> m_pInput;
  struct{AVPacket pkt;int result=0;}m_pkt;
+ std::vector<int> m_probePackets{1,2};
  bool m_seekRejectedWithoutChange=false,m_bAVI=true,m_bSup=false,m_checkTransportStream=false;
  bool m_brokenFileDetected=false,m_seekToKeyFrame=false,aborted=false;
  int m_seekStream=-1;double m_startTime=0,m_currentPts=94776000;
@@ -202,6 +205,9 @@ struct CVideoPlayer{
  CacheInfo GetCachingTimes(){return {cacheValid};}bool IsInMenuInternal(){return false;}
  bool WaitForActiveAreaDetection(){return false;}
  void SetCaching(ECacheState);void FinishSeek(bool);void Handle(Msg msg);
+ std::optional<bool> m_rewindResync;
+ std::vector<bool> resyncRequests;
+ void QueueRewindResync(bool backward){resyncRequests.push_back(backward);}
  void ClearRejectedLargeSkip(const Msg*) {}
  void RecallSubtitlesAfterSeek(double,double){++recalls;}
  void SetPlaySpeed(int s){++speedChanges;m_playSpeed=s;}
@@ -212,7 +218,8 @@ struct CVideoPlayer{
 };
 @SET_CACHING@
 @FINISH_SEEK@
-void CVideoPlayer::Handle(Msg msg){auto pMsg=std::make_shared<Msg>(msg);do{@PLAYER_SEEK@}while(false);}
+const void* g_startupRestartFlush=nullptr;
+void CVideoPlayer::Handle(Msg msg){auto pMsg=std::make_shared<Msg>(msg);@STARTUP_RESTART@do{@PLAYER_SEEK@}while(false);}
 '''
 
 TESTS = r'''
@@ -221,6 +228,7 @@ void unchangedDemux(){
  assert(!f.demux.SeekTime(50,true,&start));
  assert(f.demux.WasSeekRejectedWithoutChange() && "early indexed-key gap must be rejected unchanged");
  assert(ioSeeks==0&&frameReads==0&&ffFlushes==0&&unrefs==0);
+ assert(f.demux.m_probePackets.size()==2);
  assert(f.demux.m_pkt.result==0&&f.demux.m_pkt.pkt.owned==1&&f.demux.m_currentPts==94776000);
  assert(f.ast.packet_size==42&&f.ast.remaining==42&&f.ast.frame_offset==2375&&f.ast.seek_pos==123);
  assert(f.io.pos==95000&&!f.input->closed&&start==DVD_NOPTS_VALUE&&!f.demux.m_seekToKeyFrame);
@@ -245,6 +253,17 @@ void unchangedPlayer(){
    assert(p.m_chapterSeekTarget==3&&!p.complete&&!p.process.seeking&&p.process.finishes==2*(repeat+1));
   }
  }
+ // Returning from FF/RW can defer the clock resync to the user seek.
+ // An unchanged rejection must requeue it exactly once in the original direction.
+ for(bool backward:{false,true}){
+  Fixture f;CVideoPlayer p;p.m_pDemuxer=&f.demux;p.m_pInputStream=f.input;
+  p.m_rewindResync=backward;
+  p.Handle({});
+  assert(f.demux.WasSeekRejectedWithoutChange()&&!p.flushes&&!p.m_rewindResync);
+  assert(p.resyncRequests==std::vector<bool>{backward} && "restore deferred resync on rejection");
+  p.Handle({});
+  assert(p.resyncRequests.size()==1);
+ }
  // Trickplay does not enter/restore caching; completion only clears seeking.
  Fixture f;CVideoPlayer p;p.m_pDemuxer=&f.demux;p.m_pInputStream=f.input;
  Msg msg;msg.trick=true;p.Handle(msg);
@@ -258,11 +277,13 @@ void adjacent(){
  for(double target:{5000.0,50.0}){
   Fixture f;f.index[0].flags=AVINDEX_KEYFRAME;f.index[1].flags=AVINDEX_KEYFRAME;
   CVideoPlayer p;p.m_pDemuxer=&f.demux;p.m_pInputStream=f.input;
+  p.m_rewindResync=true;
   Msg msg;msg.target=target;p.Handle(msg);
   assert(!f.demux.WasSeekRejectedWithoutChange()&&p.flushes==1&&p.queued.empty());
   assert(p.flushAccurate&&p.flushSync&&p.m_State.dts==target*1000&&p.m_State.lastSeek==6000000);
   assert(p.process.seeking&&p.process.finishes==1&&p.recalls==0&&!p.m_subtitleSeekNewRun);
   p.Complete();assert(!p.process.seeking&&p.process.finishes==2&&p.recalls==1&&p.m_subtitleSeekNewRun);
+  assert(!p.m_rewindResync&&p.resyncRequests.empty());
  }
  // Do not claim unchanged after an actual FFmpeg I/O rejection mutates AVI offsets.
  {
@@ -319,6 +340,7 @@ void adjacent(){
  // A repeated rejected request followed by success/unsafe failure cannot inherit the disposition.
  {Fixture f;assert(!f.demux.SeekTime(50,true,nullptr)&&f.demux.WasSeekRejectedWithoutChange());
   f.index[0].flags=AVINDEX_KEYFRAME;assert(f.demux.SeekTime(50,true,nullptr));
+  assert(f.demux.m_probePackets.empty());
   assert(!f.demux.WasSeekRejectedWithoutChange());rejectIO=true;
   assert(!f.demux.SeekTime(50,true,nullptr)&&!f.demux.WasSeekRejectedWithoutChange());}
  // Explicitly document policy tradeoff: the excluded early gap *could* be repaired by generic search.
@@ -400,6 +422,10 @@ def harness(root, ffmpeg):
     branch = f.body(player, marker)
     branch = branch[branch.index('      if (!m_State.canseek)'):]
     source = source.replace('@PLAYER_SEEK@', branch)
+    # The startup-restart decision is made before the sliced region; this harness
+    # covers ordinary seeks only.
+    source = source.replace('@STARTUP_RESTART@', 'const bool startupRestartSeek=false;'
+                            if 'startupRestartSeek' in branch else '')
     source = source.replace('@RECOVERY_HEADER@', RECOVERY_HEADER)
     return source + TESTS
 
@@ -447,6 +473,10 @@ def main():
         assert execute in source
         run(source.replace(execute, '', 1), tmp, 'rejected-recovery-not-counted', 'recovery',
             'rejected recovery counts against the budget')
+        requeue = 'QueueRewindResync(*owedResync);'
+        assert requeue in source
+        run(source.replace(requeue, 'QueueRewindResync(!*owedResync);', 1),
+            tmp, 'reversed-resync', 'player', 'restore deferred resync on rejection')
         if args.original_root:
             old = harness(args.original_root, args.ffmpeg_source)
             run(old, tmp, 'original-demux', 'demux', 'early indexed-key gap must be rejected unchanged')

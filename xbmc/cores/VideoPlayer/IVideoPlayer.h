@@ -79,6 +79,7 @@ struct SStartMsg
   double cachetotal;
   // Video: the active-area selection of the stream whose picture started.
   std::shared_ptr<const void> subtitleProbeSource;
+  bool lateVideoPts{false};
 };
 
 struct SStateMsg
@@ -114,6 +115,7 @@ public:
   virtual double GetSubtitleDelay() = 0;
   virtual void SetSubtitleDelay(double delay) = 0;
   bool IsStalled() const override = 0;
+  virtual bool IsInputExhausted() const = 0;
   virtual bool IsRewindStalled() const { return false; }
   virtual double GetCurrentPts() = 0;
   virtual double GetCurrentFramePts() = 0;
@@ -134,7 +136,7 @@ public:
   bool OpenStream(CDVDStreamInfo hints) override = 0;
   void CloseStream(bool bWaitForBuffers) override = 0;
   virtual void SetSpeed(int speed) = 0;
-  virtual void Flush(bool sync) = 0;
+  virtual void Flush(bool sync, bool isSeek) = 0;
   bool AcceptsData() const override = 0;
   virtual bool HasData() const = 0;
   virtual void SetMaxTimeSize(double seconds, bool timeBound = false) {}

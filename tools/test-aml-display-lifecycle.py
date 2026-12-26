@@ -22,6 +22,7 @@ def harness():
     header = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h').read_text()
     source = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp').read_text()
     base = (ROOT / 'xbmc/cores/VideoPlayer/Buffers/VideoBuffer.cpp').read_text()
+    order = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLReturnOrder.h').read_text().replace('#pragma once', '')
     classes = '\n'.join(function(header, signature).replace('private:', 'public:') + ';'
                         for signature in ['class CAMLVideoBuffer :', 'class CAMLVideoBufferPool :'])
     methods = '\n'.join(function(source, signature) for signature in [
@@ -31,13 +32,17 @@ def harness():
         'void CAMLVideoBuffer::ApplyGeometry(', 'bool CAMLVideoBuffer::Poll(', 'bool CAMLVideoBuffer::Drop()',
         'void CAMLVideoBufferPool::Return(', 'void CAMLVideoBufferPool::QueueReturns(',
         'bool CAMLVideoBufferPool::HasPendingReturns()',
+        'bool CAMLVideoBuffer::DropInOrder()', 'bool CAMLVideoBuffer::IsInvalidated() const',
+        'bool CAMLVideoBufferPool::DropInOrder(',
+        'std::vector<AML_RETURN_ORDER::Candidate> CAMLVideoBufferPool::PendingCandidates()',
+        'void CAMLVideoBufferPool::DrainPendingLocked(',
         'void CAMLVideoBufferPool::ProcessPendingReturns()',
         'void CAMLVideoBufferPool::ProcessReturns()'])
     methods += '\n' + '\n'.join(function(base, signature) for signature in [
         'CVideoBuffer::CVideoBuffer(int', 'void CVideoBuffer::Acquire()',
         'void CVideoBuffer::Acquire(std::shared_ptr', 'void CVideoBuffer::Release()'])
     wrapper = function(source, 'CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(')
-    return PRELUDE + classes + STATICS + methods + WRAPPER + wrapper + TESTS
+    return PRELUDE + order + classes + STATICS + methods + WRAPPER + wrapper + TESTS
 
 
 def run(source, header, negative=None):
@@ -196,6 +201,11 @@ class CDVDVideoCodecAmlogic:public CDVDVideoCodec {
 public:
   std::shared_ptr<CAMLCodec> m_Codec;
   std::shared_ptr<CAMLVideoBufferPool> m_videoBufferPool;
+  static constexpr int DVD_CODEC_CTRL_DRAIN=1;
+  int m_codecControlFlags=0;
+  struct Pending {void* packet;};
+  Pending* m_pendingInput=nullptr;
+  std::vector<int> m_baseLayers;
   VideoPicture m_videobuffer;
   struct Sequence{float ratio{1.0f};};
   Sequence *m_mpeg2_sequence{nullptr},*m_h264_sequence{nullptr};
@@ -287,6 +297,11 @@ void DeferredPressure() {
   assert(codec->returned.size()==CAMLVideoBufferPool::MAX_BUFFERS+1);
   const auto freeCount=pool->m_freeBuffers.size();codec->output=CDVDVideoCodec::VC_BUFFER;
   assert(wrapper.GetPicture(&output)==CDVDVideoCodec::VC_BUFFER&&codec->dequeues==2);
+  wrapper.m_codecControlFlags=wrapper.DVD_CODEC_CTRL_DRAIN;
+  wrapper.m_baseLayers.push_back(1);
+  assert(wrapper.GetPicture(&output)==CDVDVideoCodec::VC_NONE&&codec->dequeues==3);
+  wrapper.m_baseLayers.clear();
+  assert(wrapper.GetPicture(&output)==CDVDVideoCodec::VC_BUFFER&&codec->dequeues==4);
   assert(pool->m_freeBuffers.size()==freeCount);
 }
 // CVideoPlayerVideo keeps m_picture after output (still-frame repeats) and

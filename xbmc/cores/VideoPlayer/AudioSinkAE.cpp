@@ -31,6 +31,8 @@ using namespace std::chrono_literals;
 
 CAudioSinkAE::CAudioSinkAE(CDVDClock *clock) : m_pClock(clock)
 {
+  if (clock)
+    m_syncTrace = clock->GetSyncTrace();
   m_bPassthrough = false;
   m_iBitsPerSample = 0;
   m_sampleRate = 0;
@@ -68,6 +70,7 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
   if (!m_pAudioStream)
     return false;
 
+  m_bPaused = true; // AESTREAM_PAUSED
   m_dataFormat = audioframe.format.m_dataFormat;
   m_sampleRate = audioframe.format.m_sampleRate;
   m_iBitsPerSample = audioframe.bits_per_sample;
@@ -99,8 +102,6 @@ void CAudioSinkAE::Destroy(bool finish)
 
 unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
 {
-  m_bAbort = false;
-
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
   if (!m_pAudioStream)
@@ -136,7 +137,8 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
   unsigned int total = audioframe.nb_frames - audioframe.framesOut;
   unsigned int frames = total;
   unsigned int offset = audioframe.framesOut;
-  do
+  // Consume each wake once, including one queued between frame submissions.
+  while (frames && !m_bAbort.exchange(false))
   {
     IAEStream::ExtData ext;
     if (offset == 0)
@@ -157,18 +159,24 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
 
     if (copied == 0 && std::chrono::steady_clock::now() >= deadline)
     {
-      CLog::Log(LOGERROR, "CDVDAudio::AddPacketsRenderer - timeout adding data to renderer");
+      if (!m_bAbort.exchange(false))
+        CLog::Log(LOGERROR, "CDVDAudio::AddPacketsRenderer - timeout adding data to renderer");
       break;
     }
 
     lock.unlock();
     usleep(m_addPacketUnlockTime);
     lock.lock();
-  } while (!m_bAbort);
+  }
 
-  m_playingPts = audioframe.pts + audioframe.duration - GetDelay();
-  m_playingFramePts = audioframe.pts + audioframe.duration;
-  m_timeOfPts = m_pClock->GetAbsoluteClock();
+  if (offset > audioframe.framesOut)
+  {
+    // A resumed write starts at framesOut. Only timestamp the accepted prefix.
+    const double fraction = static_cast<double>(offset) / audioframe.nb_frames;
+    m_playingFramePts = audioframe.pts + audioframe.duration * fraction;
+    m_playingPts = m_playingFramePts - GetDelay();
+    m_timeOfPts = m_pClock->GetAbsoluteClock();
+  }
 
   return total - frames;
 }
@@ -177,7 +185,10 @@ void CAudioSinkAE::Drain()
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
+  {
     m_pAudioStream->Drain(true);
+    m_bPaused = false; // a waiting drain resumes the stream
+  }
 }
 
 void CAudioSinkAE::SetVolume(float volume)
@@ -199,17 +210,27 @@ void CAudioSinkAE::Pause()
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
     m_pAudioStream->Pause();
+  m_bPaused = true;
   CLog::Log(LOGDEBUG,"CDVDAudio::Pause - pausing audio stream");
   m_playingPts = DVD_NOPTS_VALUE;
   m_playingFramePts = DVD_NOPTS_VALUE;
 }
 
-void CAudioSinkAE::Resume()
+void CAudioSinkAE::Resume(AEStreamResume reason)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
   if (m_pAudioStream)
-    m_pAudioStream->Resume();
+  {
+    m_pAudioStream->Resume(reason);
+    m_bPaused = false;
+  }
   CLog::Log(LOGDEBUG,"CDVDAudio::Resume - resume audio stream");
+}
+
+bool CAudioSinkAE::IsPaused()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  return m_pAudioStream && m_bPaused;
 }
 
 double CAudioSinkAE::GetDelay()
@@ -225,9 +246,11 @@ double CAudioSinkAE::GetDelay()
 
 void CAudioSinkAE::Flush()
 {
-  m_bAbort = true;
-
   std::unique_lock<CCriticalSection> lock(m_critSection);
+  // Flush runs on the audio thread, the only caller of AddPackets, so no write is
+  // waiting to be woken. A wake left set would be taken by the first write after the
+  // flush, which would then add nothing. Drop any pending one instead.
+  m_bAbort = false;
   if (m_pAudioStream)
   {
     m_pAudioStream->Flush();
@@ -348,6 +371,14 @@ double CAudioSinkAE::GetClock()
     return (m_pClock->GetClock() + m_pClock->GetVsyncAdjust()) / DVD_TIME_BASE * 1000;
   else
     return 0.0;
+}
+
+double CAudioSinkAE::GetPlaySpeed()
+{
+  if (m_pClock)
+    return m_pClock->GetPlaySpeed();
+  else
+    return 1.0;
 }
 
 double CAudioSinkAE::GetClockSpeed()

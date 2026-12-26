@@ -12,11 +12,13 @@
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/AudioEngine/Interfaces/AESink.h"
+#include "cores/AudioEngine/Utils/AEQueuedAudioTracker.h"
 #include "threads/Event.h"
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 #include "utils/ActorProtocol.h"
 
+#include <atomic>
 #include <memory>
 #include <utility>
 
@@ -61,6 +63,8 @@ public:
     TIMEOUT,
     SETSILENCETIMEOUT,
     SETNOISETYPE,
+    PAUSE,
+    PAUSED,
   };
   enum InSignal
   {
@@ -86,6 +90,7 @@ public:
   {
     RETURNSAMPLE,
     ACC,
+    PAUSEDSAMPLE,
   };
 };
 
@@ -105,6 +110,7 @@ public:
   bool SupportsFormat(const std::string &device, AEAudioFormat &format);
   bool DeviceExist(std::string driver, const std::string& device);
   bool NeedIecPack() const { return m_needIecPack; }
+  void SetKeepDtsXOnPause(bool keep) { m_keepDtsXOnPause = keep; }
   CSinkControlProtocol m_controlPort;
   CSinkDataProtocol m_dataPort;
 
@@ -114,11 +120,12 @@ protected:
   void PrintSinks(std::string& driver);
   void GetDeviceFriendlyName(const std::string& device);
   void OpenSink();
-  void ReturnBuffers();
+  void ReturnBuffers(bool preserve = false);
+  void SetPaused(bool paused);
   void SetSilenceTimer();
   bool NeedIECPacking();
 
-  unsigned int OutputSamples(CSampleBuffer* samples);
+  unsigned int OutputSamples(CSampleBuffer* samples, double* delaySeconds = nullptr);
   void SwapInit(CSampleBuffer* samples);
 
   void GenerateNoise();
@@ -133,6 +140,10 @@ protected:
   std::chrono::milliseconds m_extSilenceTimeout;
   bool m_extAppFocused;
   bool m_extStreaming;
+  bool m_extPaused{false};
+  bool m_pauseBridge{false};
+  std::atomic<bool> m_keepDtsXOnPause{false};
+  CAEQueuedAudioTracker m_queuedAudio;
   XbmcThreads::EndTime<> m_extSilenceTimer;
 
   CSampleBuffer m_sampleOfSilence;

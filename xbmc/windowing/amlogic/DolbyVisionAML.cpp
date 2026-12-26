@@ -683,6 +683,7 @@ static void set_dv_settings_visible(bool show)
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_MODE_ON_LUMINANCE, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_OSD_BRIGHTNESS, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE, show);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_SOURCE_FORMAT, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR_TM, show);
@@ -695,6 +696,7 @@ static void set_dv_settings_visible(bool show)
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA, show);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5, show && aml_dv_l5_clamp_supported());
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR10, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR_BOOST, show);
@@ -978,6 +980,7 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_MODE_ON_LUMINANCE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_OSD_BRIGHTNESS);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_SOURCE_FORMAT);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10_OSD_BRIGHTNESS);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR_BOOST);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR_SRC_MAX_NITS);
@@ -999,6 +1002,7 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_OVERRIDE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_THROTTLE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_FORCE_MODES);
@@ -1025,6 +1029,7 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   bool dv_supported = aml_support_dolby_vision();
   aml_dv_enable_new_backend();
   aml_dv_apply_graphics_stability();
+  aml_dv_apply_source_format();
 
   if (!dv_supported && !override_edid)
   {
@@ -1107,6 +1112,10 @@ void CDolbyVisionAML::apply_native_setting(const std::string& settingId)
   {
     aml_dv_apply_graphics_stability();
   }
+  else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_SOURCE_FORMAT)
+  {
+    aml_dv_apply_source_format();
+  }
   else if (settingId == CSettings::SETTING_COREELEC_AUDIO_DDR_PRIORITY)
   {
     aml_set_audio_ddr_urgent(settings()->GetBool(settingId));
@@ -1168,6 +1177,7 @@ void CDolbyVisionAML::apply_native_setting(const std::string& settingId)
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA ||
+           settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5 ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_L5_AUTO_LETTERBOX)
   {
     // Re-push the L5 sysfs flags so per-folder override.ini writes from
@@ -1203,6 +1213,7 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
 
   // Queue independent native switches without entering DV preset policy.
   if (setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_DV_GRAPHICS_STABLE ||
+      setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_DV_SOURCE_FORMAT ||
       setting->GetId() == CSettings::SETTING_COREELEC_AUDIO_DDR_PRIORITY ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_LIMITER ||
       setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE ||
@@ -1368,6 +1379,7 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA ||
+           settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5 ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_L5_AUTO_LETTERBOX)
   {
     schedule_native_setting_apply(settingId);

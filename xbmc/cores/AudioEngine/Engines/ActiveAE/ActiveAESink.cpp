@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <new> // for std::bad_alloc
 #include <sstream>
+#include <string_view>
 
 using namespace AE;
 using namespace ActiveAE;
@@ -263,6 +264,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           m_extError = false;
           m_extSilenceTimer.Set(0ms);
           m_extStreaming = false;
+          SetPaused(false);
           ReturnBuffers();
           OpenSink();
 
@@ -294,6 +296,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           return;
 
         case CSinkControlProtocol::UNCONFIGURE:
+          SetPaused(false);
           ReturnBuffers();
           if (m_sink)
           {
@@ -301,12 +304,20 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             m_sink->Deinitialize();
             m_sink.reset();
           }
+          m_queuedAudio.Reset();
           m_state = S_TOP_UNCONFIGURED;
           msg->Reply(CSinkControlProtocol::ACC);
           return;
 
         case CSinkControlProtocol::FLUSH:
           ReturnBuffers();
+          msg->Reply(CSinkControlProtocol::ACC);
+          return;
+
+        case CSinkControlProtocol::PAUSE:
+          ReturnBuffers(true);
+          // Arm before STREAMING(false) and PAUSED(true) follow, so no gap precedes the bridge.
+          m_pauseBridge = true;
           msg->Reply(CSinkControlProtocol::ACC);
           return;
 
@@ -318,10 +329,29 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
 
         case CSinkControlProtocol::STREAMING:
           m_extStreaming = *(bool*)msg->data;
+          if (m_extStreaming)
+            m_extPaused = false;
+          return;
+
+        case CSinkControlProtocol::PAUSED:
+          SetPaused(*(bool*)msg->data);
           return;
 
         case CSinkControlProtocol::SETSILENCETIMEOUT:
           m_silenceTimeOut = std::chrono::minutes(*reinterpret_cast<int*>(msg->data));
+          if (m_extPaused)
+          {
+            SetSilenceTimer();
+            // Re-evaluate the open transport now. An idle device keeps its normal close
+            // grace, unless the new keep-alive owns the paused transport again.
+            if (m_state == S_TOP_CONFIGURED_PLAY || m_state == S_TOP_CONFIGURED_SILENCE)
+              m_extTimeout = 0ms;
+            else if (m_state == S_TOP_CONFIGURED_IDLE && !m_extSilenceTimer.IsTimePast())
+            {
+              m_state = S_TOP_CONFIGURED_PLAY;
+              m_extTimeout = 0ms;
+            }
+          }
           return;
 
         case CSinkControlProtocol::SETNOISETYPE:
@@ -390,11 +420,20 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkControlProtocol::STREAMING:
           m_extStreaming = *(bool*)msg->data;
+          if (m_extStreaming)
+            m_extPaused = false;
           SetSilenceTimer();
           if (!m_extSilenceTimer.IsTimePast())
           {
             m_state = S_TOP_CONFIGURED_SILENCE;
           }
+          m_extTimeout = 0ms;
+          return;
+        case CSinkControlProtocol::PAUSED:
+          SetPaused(*(bool*)msg->data);
+          SetSilenceTimer();
+          if (!m_extSilenceTimer.IsTimePast())
+            m_state = S_TOP_CONFIGURED_SILENCE;
           m_extTimeout = 0ms;
           return;
         case CSinkControlProtocol::VOLUME:
@@ -422,6 +461,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkDataProtocol::DRAIN:
           m_sink->Drain();
+          m_queuedAudio.Reset();
           msg->Reply(CSinkDataProtocol::ACC);
           m_state = S_TOP_CONFIGURED_IDLE;
           m_extTimeout = 10s;
@@ -429,8 +469,11 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         case CSinkDataProtocol::SAMPLE:
           CSampleBuffer *samples;
           unsigned int delay;
+          double delaySeconds;
           samples = *((CSampleBuffer**)msg->data);
-          delay = OutputSamples(samples);
+          delay = OutputSamples(samples, &delaySeconds);
+          m_queuedAudio.OnRealWrite(CAEQueuedAudioTracker::Clock::now(),
+                                    std::chrono::duration<double>(delaySeconds));
           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
           if (m_extError)
           {
@@ -459,6 +502,13 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkControlProtocol::STREAMING:
           m_extStreaming = *(bool*)msg->data;
+          if (m_extStreaming)
+            m_extPaused = false;
+          SetSilenceTimer();
+          m_extTimeout = 0ms;
+          return;
+        case CSinkControlProtocol::PAUSED:
+          SetPaused(*(bool*)msg->data);
           SetSilenceTimer();
           m_extTimeout = 0ms;
           return;
@@ -553,6 +603,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           else
           {
             m_sink->Drain();
+            m_queuedAudio.Reset();
             m_state = S_TOP_CONFIGURED_IDLE;
             if (m_extAppFocused)
               m_extTimeout = 10s;
@@ -921,10 +972,20 @@ void CActiveAESink::OpenSink()
 
   if (m_sink)
   {
-    m_sink->Drain();
+    // Some reopen paths (new stream, gapless format change) don't drain first, so real audio
+    // may still be queued and must be played out. If only keep-alive silence remains (e.g. an
+    // idle GUI with streamsilence), playing it out just delays the new stream. Only ALSA keeps
+    // playing between writes; e.g. AudioTrack passthrough pauses on keep-alive, so its queued
+    // real audio would not have played out by the tracked deadline.
+    if (std::string_view(m_sink->GetName()) == "ALSA" &&
+        m_queuedAudio.CanDropQueue(CAEQueuedAudioTracker::Clock::now()))
+      CLog::Log(LOGDEBUG, "CActiveAESink::OpenSink - dropping queued keep-alive silence");
+    else
+      m_sink->Drain();
     m_sink->Deinitialize();
     m_sink.reset();
   }
+  m_queuedAudio.Reset();
 
   // get the display name of the device
   GetDeviceFriendlyName(dev.name);
@@ -1002,7 +1063,7 @@ void CActiveAESink::OpenSink()
   m_swapState = CHECK_SWAP;
 }
 
-void CActiveAESink::ReturnBuffers()
+void CActiveAESink::ReturnBuffers(bool preserve)
 {
   Message *msg = nullptr;
   CSampleBuffer *samples;
@@ -1011,14 +1072,20 @@ void CActiveAESink::ReturnBuffers()
     if (msg->signal == CSinkDataProtocol::SAMPLE)
     {
       samples = *((CSampleBuffer**)msg->data);
-      msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+      msg->Reply(preserve ? CSinkDataProtocol::PAUSEDSAMPLE : CSinkDataProtocol::RETURNSAMPLE,
+                 &samples, sizeof(CSampleBuffer*));
     }
     msg->Release();
   }
 }
 
-unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delaySeconds)
 {
+  // Keep-alive silence is always written from m_sampleOfSilence; stream buffers never alias it.
+  if (samples == &m_sampleOfSilence)
+    m_queuedAudio.OnSilenceWrite();
+  if (delaySeconds)
+    *delaySeconds = 0.0;
   uint8_t **buffer = samples->pkt->data;
   uint8_t *packBuffer;
   unsigned int frames = samples->pkt->nb_samples;
@@ -1037,13 +1104,26 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       {
         m_packer->Reset();
         m_packer->Pack(m_sinkFormat.m_streamInfo, buffer[0], frames);
+        // Resume padding is queued ahead of the first packet that plays after a pause.
+        if (!m_extPaused)
+          m_pauseBridge = false;
       }
       else if (samples->pkt->pause_burst_ms > 0)
       {
-        // construct a pause burst if we have already output valid audio
-        bool burst = m_extStreaming && (m_packer->GetBuffer()[0] != 0);
-        if (!m_packer->PackPause(m_sinkFormat.m_streamInfo, samples->pkt->pause_burst_ms, burst))
-          skipSwap = true;
+        // Across a pause, whole-packet gaps carry silent packets of the same format, because
+        // some receivers discard the audio they still hold when the bitstream stops.
+        const bool silence =
+            m_pauseBridge &&
+            samples->pkt->pause_burst_ms ==
+                static_cast<int>(m_sinkFormat.m_streamInfo.GetDuration()) &&
+            m_packer->PackSilence(m_sinkFormat.m_streamInfo, m_keepDtsXOnPause);
+        if (!silence)
+        {
+          // construct a pause burst if we have already output valid audio
+          bool burst = m_extStreaming && (m_packer->GetBuffer()[0] != 0);
+          if (!m_packer->PackPause(m_sinkFormat.m_streamInfo, samples->pkt->pause_burst_ms, burst))
+            skipSwap = true;
+        }
       }
       else
         m_packer->Reset();
@@ -1078,6 +1158,8 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
         m_sink->AddPause(samples->pkt->pause_burst_ms);
         m_sink->GetDelay(status);
         m_stats->UpdateSinkDelay(status, samples->pool ? 1 : 0);
+        if (delaySeconds)
+          *delaySeconds = status.delay;
         return status.delay * 1000;
       }
     }
@@ -1135,6 +1217,8 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
     m_stats->UpdateSinkDelay(status, samples->pool ? 1 : 0);
   }
 
+  if (delaySeconds)
+    *delaySeconds = status.delay;
   return status.delay * 1000;
 }
 
@@ -1206,18 +1290,36 @@ void CActiveAESink::GenerateNoise()
   KODI::MEMORY::AlignedFree(noise);
 }
 
+void CActiveAESink::SetPaused(bool paused)
+{
+  m_extPaused = paused;
+  m_pauseBridge = paused;
+  if (!paused && m_packer)
+    m_packer->ResetSilence();
+}
+
 void CActiveAESink::SetSilenceTimer()
 {
   if (m_extStreaming)
     m_extSilenceTimeout = XbmcThreads::EndTime<decltype(m_extSilenceTimeout)>::Max();
   else if (m_extAppFocused) // handles no playback/GUI and playback in pause and seek
   {
+    // A paused stream still owns the transport, unlike GUI idle. Keep it for the whole
+    // pause so resuming does not reopen the device and make the receiver lock on again.
+    // AudioTrack RAW passthrough (no IEC packing) keeps its own pause policy.
+    const bool keepPausedTransport =
+        m_extPaused && m_silenceTimeOut > std::chrono::minutes::zero() &&
+        (m_requestedFormat.m_dataFormat != AE_FMT_RAW || m_needIecPack);
+
     // only true with AudioTrack RAW + passthrough + TrueHD
     const bool noSilenceOnPause =
         !m_needIecPack && m_requestedFormat.m_dataFormat == AE_FMT_RAW &&
         m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
 
-    m_extSilenceTimeout = (noSilenceOnPause) ? 0ms : m_silenceTimeOut;
+    if (keepPausedTransport)
+      m_extSilenceTimeout = XbmcThreads::EndTime<decltype(m_extSilenceTimeout)>::Max();
+    else
+      m_extSilenceTimeout = (noSilenceOnPause) ? 0ms : m_silenceTimeOut;
   }
   else
   {

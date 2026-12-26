@@ -118,6 +118,7 @@ void CVideoDatabase::AddMissingColumns()
   AddMissingColumn("settings", "SubtitleExternal", "char(1)");
   AddMissingColumn("settings", "SubtitleLanguage", "text");
   AddMissingColumn("settings", "SubtitleFilename", "text");
+  AddMissingColumn("settings", "SubtitleForced", "char(1)");
 
   // HdrTypeToString() used to return "hdr10+", which a skin expression can never match
   // because '+' is the AND operator. No build could store that by scanning - detecting
@@ -172,13 +173,23 @@ bool CVideoDatabase::HasColumn(const std::string& table, const std::string& colu
     if (nullptr == m_pDB || nullptr == m_pDS)
       return false;
 
-    m_pDS->query(PrepareSQL("SELECT %s FROM %s LIMIT 1", column.c_str(), table.c_str()));
+    // Selecting a missing column logs an SQL error even if we catch the exception.
+    // SqliteDataset::query() requires a SELECT, so use the table-valued form of PRAGMA table_info.
+    const std::string sql =
+        m_sqlite ? PrepareSQL("SELECT 1 FROM pragma_table_info('%s') "
+                              "WHERE lower(name) = lower('%s')",
+                              table.c_str(), column.c_str())
+                 : PrepareSQL("SELECT 1 FROM information_schema.columns "
+                              "WHERE table_schema = DATABASE() AND table_name = '%s' "
+                              "AND lower(column_name) = lower('%s')",
+                              table.c_str(), column.c_str());
+    m_pDS->query(sql);
+    const bool found = m_pDS->num_rows() > 0;
     m_pDS->close();
-    return true;
+    return found;
   }
   catch (...)
   {
-    // asking for a column that is not there is how the absence is detected
     return false;
   }
 }
@@ -218,7 +229,8 @@ void CVideoDatabase::CreateTables()
               "Sharpness float, NoiseReduction float, NonLinStretch bool, PostProcess bool,"
               "ScalingMethod integer, DeinterlaceMode integer, StereoMode integer, StereoInvert bool, VideoStream integer,"
               "TonemapMethod integer, TonemapParam float, Orientation integer, CenterMixLevel integer,"
-              "SubtitleExternal char(1), SubtitleLanguage text, SubtitleFilename text)\n");
+              "SubtitleExternal char(1), SubtitleLanguage text, SubtitleFilename text,"
+              "SubtitleForced char(1))\n");
 
   CLog::Log(LOGINFO, "create stacktimes table");
   m_pDS->exec("CREATE TABLE stacktimes (idFile integer, times text)\n");
@@ -5083,6 +5095,10 @@ bool CVideoDatabase::GetVideoSettings(int idFile, CVideoSettings &settings)
             SubtitleIdentity{m_pDS->fv("SubtitleExternal").get_asBool(),
                              m_pDS->fv("SubtitleLanguage").get_asString(),
                              m_pDS->fv("SubtitleFilename").get_asString()};
+        // Older rows leave the flag NULL because either track could have been selected.
+        if (!settings.m_subtitleIdentity->external && m_pDS->fieldIndex("SubtitleForced") >= 0 &&
+            !m_pDS->fv("SubtitleForced").get_asString().empty())
+          settings.m_subtitleIdentity->forced = m_pDS->fv("SubtitleForced").get_asBool();
       }
       settings.m_ViewMode = m_pDS->fv("ViewMode").get_asInt();
       settings.m_ResumeTime = m_pDS->fv("ResumeTime").get_asInt();
@@ -5130,11 +5146,13 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
     m_pDS->query( strSQL );
     const bool update = m_pDS->num_rows() > 0;
     const bool hasIdentityColumns = HasSubtitleIdentityColumns(*m_pDS);
+    const bool hasForcedColumn = hasIdentityColumns && m_pDS->fieldIndex("SubtitleForced") >= 0;
     int subtitleStream = setting.m_SubtitleStream;
     std::string identitySQL;
     if (hasIdentityColumns)
     {
-      if (const auto& identity = setting.m_subtitleIdentity)
+      const auto& identity = setting.m_subtitleIdentity;
+      if (identity)
       {
         // The live index may refer to a different track on the next open.
         subtitleStream = -1;
@@ -5147,6 +5165,14 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
       {
         identitySQL = update ? ",SubtitleExternal=NULL,SubtitleLanguage=NULL,SubtitleFilename=NULL"
                              : ",NULL,NULL,NULL";
+      }
+      if (hasForcedColumn)
+      {
+        identitySQL += update ? ",SubtitleForced=" : ",";
+        if (identity && identity->forced.has_value())
+          identitySQL += *identity->forced ? "'1'" : "'0'";
+        else
+          identitySQL += "NULL";
       }
     }
     if (update)
@@ -5194,6 +5220,8 @@ void CVideoDatabase::SetVideoSettings(int idFile, const CVideoSettings &setting)
                 "Sharpness,NoiseReduction,NonLinStretch,PostProcess,ScalingMethod,StereoMode,StereoInvert,VideoStream,TonemapMethod,TonemapParam,Orientation,CenterMixLevel";
       if (hasIdentityColumns)
         strSQL += ",SubtitleExternal,SubtitleLanguage,SubtitleFilename";
+      if (hasForcedColumn)
+        strSQL += ",SubtitleForced";
       strSQL += ") VALUES ";
       strSQL += PrepareSQL(
           "(%i,%i,%i,%f,%f,%f,%i,%i,%f,%i,%f,%f,%f,%f,%f,%i,%f,%f,%i,%i,%i,%i,%i,%i,%i,%f,%i,%i",

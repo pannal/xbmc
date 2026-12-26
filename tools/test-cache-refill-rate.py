@@ -133,7 +133,9 @@ constexpr int WAIT_SIGNALED=1;
 @PROCESS@
 @IOCONTROL@
 struct CacheInfo {bool valid=false;double level=0,offset=0,time=0;};
+constexpr int DVDSTREAM_TYPE_BLURAY=1;
 struct Input {
+ bool IsStreamType(int) const{return false;}
  CFileCache* cache;
  bool GetCacheStatus(SCacheStatus* status){return cache->IoControl(IOCTRL_CACHE_STATUS,status)==0;}
  int64_t GetLength(){return cache->m_fileSize;}
@@ -144,12 +146,13 @@ struct Demux {int GetStreamLength(){return 45000;}};
 constexpr double DVD_NOPTS_VALUE=-1, DVD_TIME_BASE=1000000;
 constexpr int DVD_PLAYSPEED_NORMAL=1000, DVD_PLAYSPEED_PAUSE=0, TMSG_SWITCHTOFULLSCREEN=1;
 #define DVD_SEC_TO_TIME(x) (1000000.0*(x))
-struct CDVDMsg {enum {GENERAL_RESYNC};};
+struct CDVDMsg {enum {GENERAL_RESYNC,VIDEO_RESYNC_NO_PTS};};
 struct CDVDMsgDouble {int type;double value;CDVDMsgDouble(int t,double v):type(t),value(v){}};
 struct Stream {
  int speed=0,resyncs=0;double pts=0;
  bool AcceptsData(){return true;}int GetLevel(){return 5;}
  bool IsStalled(){return false;}
+ bool IsInputExhausted() const {return false;}
  void SetSpeed(int value){speed=value;}
  void SendMessage(std::shared_ptr<CDVDMsgDouble> msg,int){++resyncs;pts=msg->value;}
 };

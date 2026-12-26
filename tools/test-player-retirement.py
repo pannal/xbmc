@@ -40,7 +40,7 @@ struct CCriticalSection {
   void unlock(){assert(held);held=false;}
 };
 struct CFileItem {int id=0;bool disc=false,video=true;bool IsDiscImage()const{return disc;}bool IsDVDFile()const{return false;}bool IsVideo()const{return video;}};
-struct CPlayerOptions {};
+struct CPlayerOptions {bool fullscreen=false;};
 struct IPlayerCallback {};
 // The volume of the application (CApplicationVolumeHandling)
 struct CApplicationVolumeHandling {float ratio=1;bool muted=false;
@@ -68,12 +68,14 @@ struct CPlayerCoreFactory {
 };
 struct Timer {int expires=0;void SetExpired(){++expires;}};
 struct CApplicationPlayer {
+  struct {void Reset() {}} m_seekHandler;
   mutable CCriticalSection m_playerLock;
   std::shared_ptr<IPlayer> m_pPlayer,m_closingPlayer;
   std::vector<std::shared_ptr<CEvent>> m_closeCompletionEvents,m_retiredCloseCompletionEvents;
   bool m_closeAcknowledged=false,m_waitForPlaybackStop=false,m_shutdown=false;std::map<std::thread::id,int> m_controls;
   enum class Supersession {NONE,OPEN,STOP} m_supersededBy=Supersession::NONE;
   uint64_t m_supersededAt=0,m_intentSequence=0,m_opensCancelledAt=0,m_lastAcceptedIntent=0;std::vector<uint64_t> m_openIntents;bool m_openedVideo=false;
+  bool m_waitingForFullscreen=false,m_waitingForRenderer=false;
   uint64_t BeginOpen();void EndOpen(uint64_t);bool IsOpening()const{return !m_openIntents.empty();}
 @INLINE_INTENTS@
   bool IsPlayingOpenedVideo()const;uint64_t GetOpenGeneration()const{return m_openGeneration;}
@@ -389,7 +391,7 @@ def main():
     code = '#include <cmath>\n' + code
     # The playback controls of the router and the players; other harnesses share the prelude.
     for anchor, stubs in (('struct IPlayer {', 'struct CAction {int GetID()const{return 0;}};\nstruct IPlayer {' + CONTROLS_PLAYER),
-                          ('struct CPlayerOptions {};', 'struct CPlayerOptions {double startpercent=0,starttime=0;std::string state;};'),
+                          ('struct CPlayerOptions {bool fullscreen=false;};', 'struct CPlayerOptions {bool fullscreen=false;double startpercent=0,starttime=0;std::string state;};'),
                           ('struct CFileItem {int id=0;', 'struct CFileItem {int id=0;int64_t startOffset=0;bool cue=false;'
                            'void SetStartOffset(int64_t o){startOffset=o;}int64_t GetStartOffset()const{return startOffset;}'
                            'bool HasProperty(const std::string& p)const{return cue&&p=="item_start";}'),
@@ -409,12 +411,15 @@ def main():
     assert stop.index('if (!appPlayer->ClosePlayer(true))') < stop.index('aml_dv_auto_letterbox_watch_stop()')
     assert 'm_pendingStop = exitCode;' in stop and 'return false;' in stop
     assert 'm_pendingStop && !appPlayer->HasPlayer()' in frame
-    assert 'Powerdown()' in frame and 'Reboot()' in frame
+    power_action = function(application, 'bool CApplication::StopWithPowerAction(')
+    assert 'StopWithPowerAction(exitCode)' in frame
+    assert power_action.index('Stop(exitCode)') < power_action.index('Powerdown()')
+    assert power_action.index('Stop(exitCode)') < power_action.index('Reboot()')
     assert 'if (appPlayer->HasPlayer() || appPlayer->HasPendingOpen() || appPlayer->IsOpening())' in function(application, 'void CApplication::StopPlaying(')
     playlist = (ROOT / 'xbmc/PlayListPlayer.cpp').read_text()
     media_stop = playlist[playlist.index('  case TMSG_MEDIA_STOP:'):playlist.index('  case TMSG_MEDIA_PAUSE:')]
     assert 'if (appPlayer->HasPlayer() || appPlayer->HasPendingOpen() ||\n        (!m_bIsDeferredPlayPending && appPlayer->IsOpening()))' in media_stop
-    assert 'if (!m_shutdownWatchdogStarted)' in stop
+    assert 'if (!m_shutdownWatchdogExitCode)' in stop
     gate_start = stop.index('  const auto appPlayer = GetComponent<CApplicationPlayer>();')
     gate_end = stop.index('  // Safety net', gate_start)
     gate = stop[gate_start:gate_end]
@@ -422,11 +427,19 @@ def main():
     retry = function(frame, 'if (m_pendingStop && !appPlayer->HasPlayer())')
     shutdown = r'''
 constexpr int EXITCODE_POWERDOWN=1,EXITCODE_REBOOT=2,EXITCODE_QUIT=3,EXITCODE_RESTARTAPP=4;
-struct Power {int downs=0,reboots=0;void Powerdown(){++downs;}void Reboot(){++reboots;}};
-constexpr int LOGDEBUG=0, GUI_MSG_PLAYBACK_STARTED=1,GUI_MSG_PLAYBACK_ENDED=2,GUI_MSG_PLAYBACK_STOPPED=3,
+#include <atomic>
+struct Power {
+  int downs=0,reboots=0;
+  bool Powerdown(){++downs;return true;}
+  bool Reboot(){++reboots;return true;}
+};
+constexpr int LOGDEBUG=0, LOGERROR=1, GUI_MSG_PLAYBACK_STARTED=1,GUI_MSG_PLAYBACK_ENDED=2,GUI_MSG_PLAYBACK_STOPPED=3,
  GUI_MSG_PLAYLIST_CHANGED=4,GUI_MSG_PLAYLISTPLAYER_STOPPED=5,GUI_MSG_PLAYLISTPLAYER_STARTED=6,
  GUI_MSG_PLAYLISTPLAYER_CHANGED=7,GUI_MSG_QUEUE_NEXT_ITEM=8;
-struct CLog {template<class...T> static void LogF(T&&...) {}};
+struct CLog {
+  template<class...T> static void LogF(T&&...) {}
+  template<class...T> static void Log(T&&...) {}
+};
 struct Gui {
   std::vector<int> messages;
   Gui& GetWindowManager(){return *this;}
@@ -470,6 +483,9 @@ struct Shutdown {
 @GATE@
     ++teardowns;lastExit=exitCode;return true;
   }
+  int m_ExitCode=0;
+  std::shared_ptr<std::atomic<int>> m_shutdownWatchdogExitCode=std::make_shared<std::atomic<int>>(0);
+  @POWER_ACTION@
   void Frame() {auto* appPlayer=&app; @RETRY@}
 };
 static void shutdown_cases() {
@@ -496,6 +512,7 @@ static void shutdown_cases() {
 '''
     discard = function(application, '  {\n    // for playing a new item,')
     shutdown = shutdown.replace('@DISCARD@', discard)
+    shutdown = shutdown.replace('@POWER_ACTION@', power_action.replace('CApplication::', ''))
     shutdown = shutdown.replace('@LATCH@', latch).replace('@GATE@', gate).replace('@RETRY@', retry)
     code = code.replace(TESTS, shutdown + TESTS)
     parser = argparse.ArgumentParser()

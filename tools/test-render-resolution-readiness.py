@@ -139,7 +139,7 @@ using GUI=CGUIComponent;
 // Native GUI hardware is outside this fixture; no resize is requested here.
 void aml_native_gui_prepare(RESOLUTION){}
 void aml_native_gui_prepare_failed(){}
-bool aml_native_gui_needs_update(RESOLUTION){return false;}
+bool aml_native_gui_needs_update(RESOLUTION,bool=false){return false;}
 bool aml_native_gui_size_changing(){return false;}
 struct Win;
 struct CGraphicContext:CCriticalSection {

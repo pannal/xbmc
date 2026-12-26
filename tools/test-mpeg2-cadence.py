@@ -33,6 +33,7 @@ def source_mode():
     return r'''
 struct Picture {MPEG2OutputMode mpeg2OutputMode=MPEG2OutputMode::UNKNOWN;};
 constexpr int AV_CODEC_ID_MPEG1VIDEO=1,AV_CODEC_ID_MPEG2VIDEO=2,AV_CODEC_ID_H264=3;
+constexpr int AV_CODEC_ID_VC1 = 99, AV_CODEC_ID_WMV3 = 100;
 struct Codec {
  bool m_pHardware=false,m_interlaced=false,m_pFilterGraph=true;std::string m_filters;
  struct Hints {int codec=AV_CODEC_ID_MPEG2VIDEO;} m_hints;
@@ -84,6 +85,10 @@ def player_source():
     guard_start = source.index('bool skipHalving =')
     guard = source[guard_start:source.index(';', guard_start) + 1]
     recovery_header = (ROOT / 'xbmc/cores/VideoPlayer/DecoderFlushRecovery.h').read_text()
+    # The production speed classes, so the fixture cannot drift from them.
+    timing = (ROOT / 'xbmc/cores/VideoPlayer/Interface/TimingConstants.h').read_text()
+    speed_helpers = '\n'.join(function(timing, 'constexpr bool ' + name + '(')
+                              for name in ('DVD_IsTempoSpeed', 'DVD_IsNormalSpeed', 'DVD_IsFastForward'))
     return r'''
 #include <atomic>
 #include <memory>
@@ -96,6 +101,7 @@ constexpr double DVD_TIME_BASE=1000000;
 struct CDVDMsg{};struct CDVDMsgDemuxerPacket:CDVDMsg{};
 struct CDVDVideoCodec {enum State{VC_FLUSHED,VC_REOPEN,VC_FLUSHED_TIMEOUT};};
 constexpr int DVD_PLAYSPEED_NORMAL=1000,DVD_PLAYSPEED_PAUSE=0;
+''' + speed_helpers + r'''
 struct IDVDStreamPlayer {enum ESyncState {SYNC_STARTING,SYNC_WAITSYNC,SYNC_INSYNC};};
 constexpr int LOGDEBUG=0;
 struct CLog {template<class... Args> static void Log(Args...){}};
@@ -226,6 +232,27 @@ void demuxTests(){
  stream.avg_frame_rate={24000,1001};stream.r_frame_rate={60000,1001};stream.par.framerate={0,0};
  policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
  stream.par.framerate={30000,1001};stream.r_frame_rate={60000,0};policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
+ // Progressive VC-1 Blu-ray with PULLDOWN=1 reports r_frame_rate=48000/1001.
+ stream.par.codec_id=AV_CODEC_ID_VC1;stream.par.field_order=AV_FIELD_PROGRESSIVE;
+ stream.avg_frame_rate={24000,1001};stream.r_frame_rate={48000,1001};stream.par.framerate={0,0};
+ policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
+ // Non-VC-1 controls: preserve dev doubled-rate heuristic outside VC-1/WMV3.
+ stream.par.codec_id=AV_CODEC_ID_H264;stream.par.field_order=AV_FIELD_UNKNOWN;
+ stream.avg_frame_rate={30000,1001};stream.r_frame_rate={60000,1001};stream.par.framerate={0,0};
+ policy(&stream,&out);near(fps(out),60000.0/1001);assert(out.bInterlaced&&!out.bFpsRateDoubled);
+ stream.par.codec_id=AV_CODEC_ID_H264;stream.par.field_order=AV_FIELD_PROGRESSIVE;
+ stream.avg_frame_rate={25,1};stream.r_frame_rate={50,1};
+ policy(&stream,&out);near(fps(out),50);assert(out.bInterlaced&&!out.bFpsRateDoubled);
+ stream.par.codec_id=AV_CODEC_ID_MPEG2VIDEO;stream.par.field_order=AV_FIELD_UNKNOWN;
+ stream.avg_frame_rate={25,1};stream.r_frame_rate={50,1};
+ policy(&stream,&out);near(fps(out),50);assert(out.bInterlaced&&!out.bFpsRateDoubled);
+ stream.par.codec_id=AV_CODEC_ID_VC1;stream.par.field_order=AV_FIELD_PROGRESSIVE;
+ // Same progressive VC-1 stream before avg_frame_rate is populated.
+ stream.avg_frame_rate={0,0};stream.r_frame_rate={48000,1001};
+ policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
+ // Same VC-1 stream with AV_FIELD_UNKNOWN and avg_frame_rate=0/0.
+ stream.par.field_order=AV_FIELD_UNKNOWN;
+ policy(&stream,&out);near(fps(out),24000.0/1001);assert(!out.bInterlaced&&!out.bFpsRateDoubled);
 }
 '''
 

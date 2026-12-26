@@ -305,7 +305,11 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
         if (iItem < 0) break;
         if (iAction == ACTION_SELECT_ITEM || iAction == ACTION_MOUSE_LEFT_CLICK)
         {
+          // OnSelect can run a modal info dialog and start fullscreen playback.
+          // Consume the original click even if the dialog reports no changes,
+          // or the newly opened player can receive it as a menu activation.
           OnSelect(iItem);
+          return true;
         }
         else if (iAction == ACTION_CONTEXT_MENU || iAction == ACTION_MOUSE_RIGHT_CLICK)
         {

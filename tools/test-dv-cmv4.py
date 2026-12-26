@@ -194,16 +194,21 @@ def main():
 constexpr int LOGINFO=1, LOGDEBUG=2, HEVC_NAL_UNSPEC62=62;
 #define __MODULE_NAME__ "host"
 struct CLog { template<class... T> static void Log(T...) {} };
-enum DOVIMode {MODE_NONE=0};
+enum DOVIMode {MODE_NONE=0,MODE_TOMEL=1};
 enum DOVIELType {TYPE_NONE=0,TYPE_FEL=1};
 ''' + enums + constants + function(pq, 'int max_pq_to_nits(') + r'''
-struct DoviRpuDataHeader {};
+struct DoviRpuDataHeader {int guessed_profile=7; const char* el_type="FEL";};
+namespace StringUtils {bool EqualsNoCase(const char* a,const char* b) {return std::string(a)==b;}}
 struct Level1 { uint16_t max_pq=3079; };
 struct DoviVdrDmData {
   uint16_t source_max_pq=3079;
   struct {void* level254=nullptr; struct {size_t len=1;} level2; Level1* level1=nullptr;} dm_data;
 };
 struct DoviRpuOpaque {DoviRpuDataHeader header; DoviVdrDmData dm; Level1 level1; std::vector<uint8_t> bytes;};
+bool melFailure=false,writeFailure=false;
+int dovi_convert_rpu_with_mode(DoviRpuOpaque* p,DOVIMode mode) {
+ assert(mode==MODE_TOMEL);if(melFailure)return -1;p->bytes[6]=2;return 0;
+}
 struct DoviData {const uint8_t* data; size_t len;};
 int parses=0, additions=0, removals=0;
 bool parseFailure=false, headerFailure=false, dataFailure=false, appendFailure=false;
@@ -219,6 +224,7 @@ const DoviVdrDmData* dovi_rpu_get_vdr_dm_data(DoviRpuOpaque* p) {return dataFail
 int dovi_rpu_add_cmv40_safe_default_metadata(DoviRpuOpaque* p) {++additions;if(appendFailure)return -1;p->bytes[5]=1;return 1;}
 int dovi_rpu_remove_cmv40_metadata(DoviRpuOpaque* p) {++removals;p->bytes[5]=0;return 0;}
 const DoviData* dovi_write_unspec62_nalu(DoviRpuOpaque* p) {
+  if(writeFailure)return nullptr;
   auto* b=new uint8_t[p->bytes.size()];std::copy(p->bytes.begin(),p->bytes.end(),b);return new DoviData{b,p->bytes.size()};
 }
 void dovi_data_free(const DoviData* p) {delete[] p->data;delete p;}
@@ -236,8 +242,7 @@ struct Cache {
 struct Hints {DOVIELType dovi_el_type=TYPE_NONE;int dovi=0;bool is_dual_track=false;};
 void ConvertDoVi(DOVIMode,bool,DoviRpuOpaque*,const DoviRpuDataHeader*,const DoviVdrDmData*,Hints&,Cache&,uint8_t*&,int32_t&,const DoviData*&) {assert(false);}
 template<class... T> void PopulateDoviRpuInfo(T...) {}
-bool IsValidPtsForInjection(double) {return false;}
-bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>&,uint64_t) {assert(false);return false;}
+bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>&,double) {assert(false);return false;}
 ''' + production + r'''
 struct CBitstreamConverter {
  DOVIMode m_convert_dovi=MODE_NONE;DOVICMv40Mode m_append_cmv40=CMV40_NONE,m_smart_last_effective=CMV40_SMART;
@@ -246,7 +251,8 @@ struct CBitstreamConverter {
  uint16_t m_l5_override_top=0,m_l5_override_bottom=0,m_l5_override_left=0,m_l5_override_right=0;
  Hints m_hints;Cache m_dataCacheCore;DOVIFrameMetadata m_cached_dovi_frame_metadata;
  std::vector<uint8_t> m_cached_dovi_rpu_in_nal,m_cached_dovi_rpu_out_nal;
- void ProcessDoViRpu(uint8_t*,int32_t,uint8_t**,int*,double);
+ bool m_cachedMissingEl=false;
+ void ProcessDoViRpu(uint8_t*,int32_t,uint8_t**,int*,double,bool=false);
  void SetLevel5Override(bool,uint16_t,uint16_t,uint16_t,uint16_t) {}
  static void BitstreamAllocAndCopy(uint8_t** out,int* size,const uint8_t*,uint32_t,const uint8_t* input,uint32_t len,uint8_t) {
   *out=static_cast<uint8_t*>(std::malloc(len));assert(*out);*size=len;std::copy(input,input+len,*out);
@@ -293,8 +299,8 @@ struct CDVDVideoCodecAmlogic {
 std::vector<uint8_t> rpu(int source,int frame=3079,bool l2=true,bool native=false,bool l1=true) {
  return {static_cast<uint8_t>(source>>8),static_cast<uint8_t>(source),static_cast<uint8_t>(frame>>8),static_cast<uint8_t>(frame),static_cast<uint8_t>(l2),static_cast<uint8_t>(native),static_cast<uint8_t>(l1)};
 }
-std::vector<uint8_t> convert(CBitstreamConverter& c,std::vector<uint8_t> in) {
- uint8_t* out=nullptr;int size=0;c.ProcessDoViRpu(in.data(),in.size(),&out,&size,1.0);
+std::vector<uint8_t> convert(CBitstreamConverter& c,std::vector<uint8_t> in,bool missingEl=false) {
+ uint8_t* out=nullptr;int size=0;c.ProcessDoViRpu(in.data(),in.size(),&out,&size,1.0,missingEl);
  std::vector<uint8_t> result(out,out+size);std::free(out);assert(result.size()==in.size());return result;
 }
 void expect(CBitstreamConverter& c,const std::vector<uint8_t>& in,bool metadata) {assert(convert(c,in)[5]==metadata);}
@@ -302,6 +308,21 @@ void changed(CDVDVideoCodecAmlogic& codec,const char* id,int value) {
  component.settings->values[id]=value;codec.OnSettingChanged(std::make_shared<CSetting>(CSetting{id}));codec.ApplyDynamicDoViSettings();
 }
 int main() {
+ // Identical RPU bytes can require opposite outputs. Never poison the native
+ // cache after a missing EL, or cache a failed conversion as a success.
+ {
+  CBitstreamConverter c;
+  auto in=rpu(3079);
+  melFailure=true;assert(convert(c,in,true)==in);melFailure=false;
+  writeFailure=true;assert(convert(c,in,true)==in);writeFailure=false;
+  assert(convert(c,in,true)[6]==2);
+  int parsed=parses;
+  assert(convert(c,in,true)[6]==2 && parses==parsed);
+  assert(convert(c,in)==in && parses==parsed+1 && c.m_convert_dovi==MODE_NONE);
+  c.SetAppendCMv40(CMV40_ALWAYS);
+  auto repaired=convert(c,in,true);
+  assert(repaired[5] && repaired[6]==2);
+ }
  static_assert(CMV40_NONE==0 && CMV40_NO_L2==1 && CMV40_ALWAYS==2 && CMV40_SMART==3 && CMV40_SOURCE_AUTO==4);
  CBitstreamConverter c;c.SetAppendCMv40(CMV40_SOURCE_AUTO);c.SetSmartBypassDisplayNits(1000);
  for(int trigger=0;trigger<=4;++trigger) {
@@ -486,6 +507,102 @@ int main() {
 }
 '''
         run(capability_source, 'capability-provenance')
+        # Compile the real SEI decision, the codec's reaction and the driver flag: a
+        # title's own DV is native until its HDR10+ is converted instead, on any packet.
+        sei = function(converter, 'void CBitstreamConverter::ProcessSeiPrefix(')
+        decide = sei[sei.index('    bool isDual ='):sei.index('    if (convert || m_removeHdr10Plus) {')]
+        tell = '''if (m_bitstream->Hdr10PlusConverted())
+        m_Codec->SetSourceConverted();
+'''
+        add = function(codec, 'bool CDVDVideoCodecAmlogic::AddData(')
+        assert add.rindex('m_bitstream->Convert(') < add.index(tell) < add.index('AddPreparedInput(&packet);\n}')
+        submit = function(codec, 'bool CDVDVideoCodecAmlogic::SubmitLayer(')
+        assert submit.index('SetSourceConverted();') < submit.index('AddPreparedInput(packet);')
+        provenance_source = r'''
+#include <cassert>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+enum class StreamHdrType {HDR_TYPE_NONE,HDR_TYPE_HDR10,HDR_TYPE_DOLBYVISION,HDR_TYPE_HDR10PLUS};
+#define LOGINFO 0
+struct CLog {template<class...T>static void Log(T...) {}};
+struct CDVCoreGuard {explicit CDVCoreGuard(const char*) {}};
+std::map<std::string,unsigned> nodes;int flagWrites=0;
+struct CSysfsPath {std::string p;bool Exists() {return nodes.count(p);}void Set(unsigned v) {nodes[p]=v;++flagWrites;}};
+std::shared_ptr<const void> s_dvPlaybackSession;
+''' + function(read('xbmc/utils/AMLUtils.cpp'), 'void aml_dv_clear_source_native(') + r'''
+struct CAMLCodec {
+ StreamHdrType m_originalSourceHdrType;std::shared_ptr<const void> m_dvSession;
+ void SetSourceConverted();
+};
+''' + function(native_codec, 'void CAMLCodec::SetSourceConverted(') + r'''
+struct Cache {
+ StreamHdrType source{},additional{};
+ void SetVideoSourceHdrType(StreamHdrType type) {source=type;}
+ void SetVideoSourceAdditionalHdrType(StreamHdrType type) {additional=type;}
+};
+struct Hints {StreamHdrType hdrType{};};
+struct Result {int value() {return 1;}};
+struct Converter {
+ StreamHdrType m_intial_hdrType;bool m_convert_Hdr10Plus,m_prefer_Hdr10Plus_conversion,m_dual_priority_Hdr10Plus;
+ bool m_first_frame=true,m_hdr10PlusConverted=false;Cache m_dataCacheCore{};Hints m_hints{m_intial_hdrType};
+ bool Hdr10PlusConverted() const {return m_hdr10PlusConverted;}
+ bool Packet(bool hdr10plus) {
+  bool convert_hdr10plus_meta=false;Result res;int meta=0;
+  if(hdr10plus) {
+''' + decide + r'''
+  }
+  if(convert_hdr10plus_meta&&m_first_frame)m_hints.hdrType=StreamHdrType::HDR_TYPE_DOLBYVISION; // AddDoViRpuNalu
+  (void)meta;m_first_frame=false;return convert_hdr10plus_meta;
+ }
+};
+const char* flag="/sys/module/amdolby_vision/parameters/xbmc_dv_source_native";
+const auto dv=StreamHdrType::HDR_TYPE_DOLBYVISION,hdr10=StreamHdrType::HDR_TYPE_HDR10;
+// HDR10+ from packet `from` on (and gone again after two), the decoder opens on packet `opens`.
+void play(StreamHdrType type,int from,int opens,bool convert,bool prefer,bool priority,bool windowed) {
+ auto converter=std::make_unique<Converter>(Converter{type,convert,prefer,priority});auto* m_bitstream=converter.get();
+ CAMLCodec codec{type,{}};auto* m_Codec=&codec;bool converted=false;
+ for(int packet=1;packet<=6;++packet) {
+  converted|=m_bitstream->Packet(from&&packet>=from&&packet<from+2);
+  ''' + tell + r'''
+  if(packet==opens&&!windowed) { // aml_dv_open()
+   codec.m_dvSession=std::make_shared<const unsigned char>(0);s_dvPlaybackSession=codec.m_dvSession;
+   nodes[flag]=codec.m_originalSourceHdrType==dv;flagWrites=0;
+  }
+  // No packet reaches the decoder with a claim that does not hold for it, now or after a seek.
+  assert(codec.m_originalSourceHdrType==(type==dv&&!converted?dv:hdr10));
+  if(packet>=opens&&!windowed)assert(nodes[flag]==(type==dv&&!converted));
+ }
+ assert(converted==(from&&convert&&(type!=dv||prefer)&&!priority));
+ assert(flagWrites==(type==dv&&converted&&from>opens&&!windowed)); // once, only when already open
+}
+int main() {
+ for(int from=0;from<=4;++from)for(int opens=1;opens<=3;++opens)for(int i=0;i<8;++i)for(int windowed=0;windowed<2;++windowed) {
+  const bool convert=i&1,priority=i&4,prefer=(i&2)&&convert&&!priority; // as the codec sets them
+  nodes[flag]=0;flagWrites=0;s_dvPlaybackSession.reset();
+  play(dv,from,opens,convert,prefer,priority,windowed);
+  play(hdr10,from,opens,convert,false,priority,windowed);
+  play(dv,0,opens,convert,prefer,priority,false);assert(nodes[flag]==1); // straight back to native DV
+ }
+ // A codec that is closing must not touch the next title's flag.
+ CAMLCodec old{dv,std::make_shared<const unsigned char>(0)};s_dvPlaybackSession=std::make_shared<const unsigned char>(0);
+ nodes[flag]=1;old.SetSourceConverted();assert(nodes[flag]==1);
+ nodes.erase(flag);CAMLCodec open{dv,s_dvPlaybackSession};open.SetSourceConverted();assert(!nodes.count(flag)); // older kernel
+ std::cout<<"Converted HDR10+ in place of native DV provenance passed\n";
+}
+'''
+        run(provenance_source, 'dual-provenance')
+        if args.mutations:
+            for name, old, new in [
+                    ('first-packet-only', '      m_hdr10PlusConverted = true;', '      m_hdr10PlusConverted |= m_first_frame;'),
+                    ('codec-not-told', '  m_originalSourceHdrType = StreamHdrType::HDR_TYPE_HDR10;', ''),
+                    ('open-driver-not-told', '  aml_dv_clear_source_native(m_dvSession);', ''),
+                    ('other-session', '  if (session != std::atomic_load(&s_dvPlaybackSession))\n    return;\n', ''),
+                    ('missing-node', '  if (native_source.Exists())\n', ''),
+                    ('told-every-packet', '  if (m_originalSourceHdrType != StreamHdrType::HDR_TYPE_DOLBYVISION)\n    return;\n', '')]:
+                assert provenance_source.count(old) == 1, (name, provenance_source.count(old))
+                run(provenance_source.replace(old, new), 'dual-provenance-' + name, False)
         # Separate programs retain the production one-time initialization guard.
         for name, setup in [('missing-new-node', 'nodes.erase("/sys/module/amdolby_vision/parameters/dv_new_backend_available");'),
                             ('legacy-only', 'nodes["/sys/module/amdolby_vision/parameters/dv_new_backend_available"]=0;'),

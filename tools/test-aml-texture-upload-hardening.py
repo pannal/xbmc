@@ -101,6 +101,7 @@ struct CGUILargeTextureManager
  {
   std::string path="art";
   std::shared_ptr<CTexture> texture,m_pendingTexture;
+  uint64_t m_memoryUsage=0;
   bool m_asyncUpload=false,m_gpuDemand=false,m_background=false,m_held=false,m_backgroundTexture=false;
   unsigned m_uploadJobID=0;
   // Downloads execute separately in test-image-download-lane.
@@ -183,6 +184,13 @@ static void Publication()
   Check(destroyed && !underLock,"publication: destruction occurs outside callback lock");
   Check(manager.m_queued.empty() && manager.m_queuedLookup.empty(),"publication: queue bookkeeping retained");
  }
+ // A decode for an async upload keeps its texture private, with the size it reports then.
+ CGUILargeTextureManager manager;CGUILargeTextureManager::CLargeTexture image;image.m_asyncUpload=true;
+ manager.m_queued.push_back({2,&image});manager.m_queuedLookup[image.path]=&image;
+ CImageLoader job;job.m_texture=std::make_unique<CTexture>();job.m_texture->bytes=1470464;
+ manager.OnJobComplete(2,true,&job);
+ Check(!image.texture && image.m_pendingTexture && image.m_memoryUsage==1470464,"publication: private texture records its size");
+ image.m_pendingTexture.reset();
 }
 static void ThrowingReleaseLog()
 {
@@ -359,7 +367,7 @@ static void GenerationAfterCompletionDrain()
 
 def build_source(files):
     prelude=donor.PRELUDE
-    prelude=replace(prelude,'#include <vector>','#include <vector>\n#include <memory>\n#include <new>\n#include <unordered_map>')
+    prelude=replace(prelude,'#include <vector>','#include <vector>\n#include <cstdint>\n#include <memory>\n#include <new>\n#include <unordered_map>')
     prelude=replace(prelude,'#define EGL_NONE 0x3038','#define EGL_NONE 0x3038\n#define EGL_SURFACE_TYPE 0x3033\n#define EGL_WINDOW_BIT 4\n#define EGL_PBUFFER_BIT 1')
     prelude=replace(prelude,'bool pbuffer = true;',r'''bool pbuffer = true;
 bool failConfigQuery=false,failBind=false,failSurfaceless=false,failUnbind=false,failRelease=false;
@@ -395,6 +403,8 @@ std::thread::id releaseThread;''')
   void DestroySurface();''')
     classes=replace(classes,'  EGLContext uploadContext{EGL_NO_CONTEXT};',r'''  EGLContext uploadContext{EGL_NO_CONTEXT};
   bool throwLoad=false,throwSync=false;
+  uint64_t bytes=64*32*4;
+  uint64_t GetMemoryUsage() const { return bytes; }
   CCriticalSection* destructionLock=nullptr;
   bool* destroyedUnderLock=nullptr;
   bool* destroyed=nullptr;

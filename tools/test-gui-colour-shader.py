@@ -228,11 +228,8 @@ def main():
     helper = (SHADERS / 'gui_colour.frag').read_text()
     fragments = {name: (SHADERS / f'gles_shader_{name}.frag').read_text() for name in NAMES}
     baseline = {name: subprocess.check_output(['git', 'show', f'{args.baseline_ref}:system/shaders/GLES/2.0/gles_shader_{name}.frag'], cwd=ROOT, text=True) for name in NAMES}
-    # Dedicated subtitle fonts, video and the final PGS/GUI compositor remain byte-identical.
-    for path in ('system/shaders/GLES/2.0/gles_shader_fonts_subtitle.frag',
-                 'system/shaders/GLES/2.0/gles_shader_rgba.frag',
-                 'xbmc/rendering/gles/GuiCompositeShaderGLES.cpp'):
-        assert (ROOT / path).read_text() == subprocess.check_output(['git', 'show', f'{args.baseline_ref}:{path}'], cwd=ROOT, text=True), path
+    # verify() compares the current dedicated shaders with and without
+    # GUI colour controls. Only use the historical shaders for neutral output.
     os.environ.setdefault('EGL_PLATFORM', 'surfaceless')
     os.environ.setdefault('LIBGL_ALWAYS_SOFTWARE', '1')
     os.environ.setdefault('MESA_SHADER_CACHE_DISABLE', 'true')

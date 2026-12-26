@@ -37,12 +37,14 @@ def harness():
         'int CAMLCodec::PollFrame(', 'void CAMLCodec::SetPollDevice(',
         'void CAMLCodec::SetSpeed(', 'void CAMLCodec::SetSpeedInternal('])
     methods += '\n' + '\n'.join(function(wrapper, signature) for signature in [
-        'void CDVDVideoCodecAmlogic::Close(', 'void CDVDVideoCodecAmlogic::Reset(',
+        'void CDVDVideoCodecAmlogic::PopLayer(', 'void CDVDVideoCodecAmlogic::Close(', 'void CDVDVideoCodecAmlogic::Reset(',
         'bool CDVDVideoCodecAmlogic::LifecyclePending()',
         'bool CDVDVideoCodecAmlogic::LifecycleFailed()',
         'bool CDVDVideoCodecAmlogic::ContinueLifecycle()', 'void CDVDVideoCodecAmlogic::FinishReset()',
         'void CDVDVideoCodecAmlogic::ResetDecoder('])
     prelude = PRELUDE.replace('@FAILED_METHOD@', function(header, 'bool          LifecycleFailed()'))
+    converter = (ROOT / 'xbmc/utils/BitstreamConverter.cpp').read_text()
+    trailer = function(converter, 'bool AppendPtsToDoviRpuNalu(')
     opened = function(codec, 'bool CAMLCodec::OpenDecoderInternal()')
     setup = opened[opened.index('  aml_video_fps_reset();'):opened.index('  m_drain = false;')]
     prelude = prelude.replace('@OPEN_SPEED_SETUP@', setup.replace('  aml_video_fps_reset();', ''))
@@ -53,7 +55,9 @@ def harness():
     transition = function(aml, 'struct AMLDVOutputTransition') + ';\n'
     transition += 'static std::shared_ptr<AMLDVOutputTransition> s_dvOutputTransition;\n'
     prelude = prelude.replace('@DV_CANCEL@', transition + function(aml, 'void aml_dv_cancel_deferred_session('))
-    return prelude + methods + TESTS
+    owner = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h').read_text()
+    prelude = prelude.replace('@LAYER@', function(owner, 'struct LayerPacket') + ';')
+    return prelude + trailer + '\n' + methods + TESTS
 
 
 def compile_run(source, negative=False):
@@ -79,6 +83,10 @@ def main():
     source = harness()
     if args.negative_controls:
         controls = [
+            ('FEL trailer uses unshifted time', 'const double decoderPts = AML::PTS::ToDecoder(pts);',
+             'const double decoderPts = pts;'),
+            ('FEL trailer shifts twice', 'const double decoderPts = AML::PTS::ToDecoder(pts);',
+             'const double decoderPts = AML::PTS::ToDecoder(pts) + AML::PTS::BASE;'),
             ('stop applies restart blackout', '    if (operation == Lifecycle::CLOSE)\n      HoldVideo(false);',
              '    if (operation == Lifecycle::CLOSE)\n      HoldVideo(VideoRestartHoldWanted());'),
             ('stop inherits restart blackout', '    if (operation == Lifecycle::CLOSE)\n      HoldVideo(false);',
@@ -137,6 +145,10 @@ def main():
 
 PRELUDE = r'''
 #include "cores/VideoPlayer/DVDCodecs/Video/AMLSession.h"
+#include "utils/AMLDecoderPts.h"
+#include <cinttypes>
+#include <cstdio>
+#include <limits>
 #include <atomic>
 #include <cassert>
 #include <climits>
@@ -170,23 +182,20 @@ int poll(pollfd* descriptors,nfds_t count,int timeout) {
   return pollResult;
 }
 struct SyncEvent {std::atomic<int> signals{0};void Set(){++signals;}} g_aml_sync_event;
-constexpr double DVD_TIME_BASE=1000000,DVD_NOPTS_VALUE=-1000000;
-constexpr double DVD_MSEC_TO_TIME(double ms) { return ms * DVD_TIME_BASE / 1000; }
 constexpr int VIDEO_BUFFER_DELAY_MS=1000;
 constexpr int PLAYER_SUCCESS=0,STREAM_TYPE_STREAM=1,STATE_HASPTS=1,KEYFRAME_PTS_ONLY=2;
-constexpr uint64_t UINT64_0=0;
+constexpr uint64_t UINT64_0=0x8000000000000000ULL;
 constexpr unsigned int RW_WAIT_TIME=1;
-constexpr int DVD_PLAYSPEED_NORMAL=1000,DVD_PLAYSPEED_PAUSE=0;
 constexpr int TRICKMODE_NONE=0,TRICKMODE_FFFB=1,TRICKMODE_I=2;
 constexpr int VFORMAT_H264=4,VFORMAT_H264_4K2K=5;
-constexpr int AV_CODEC_ID_H264=27,AV_CODEC_ID_HEVC=173;
+constexpr int AV_CODEC_ID_H264=27,AV_CODEC_ID_VC1=70,AV_CODEC_ID_HEVC=173;
 enum class DOVIELType {NONE,TYPE_FEL};
 void usleep(unsigned int) {} // Error-policy waits do not sleep in this fixture.
 int calc_chunk_size(size_t size) {return static_cast<int>(size);}
 struct Packet {uint8_t* data{}; size_t size{}; void* buf{};};
 struct am_packet_t {
   uint8_t* data{}; size_t data_size{}; Packet avpkt;
-  int newflag{},isvalid{},avduration{}; double avpts{},avdts{};
+  int newflag{},isvalid{},avduration{}; uint64_t avpts{},avdts{};
 };
 struct Private {
   int video_format=VFORMAT_H264;
@@ -220,6 +229,17 @@ void aml_subtitle_active_area_invalidate(bool = false,bool = false){++subtitleIn
 // Cache semantics are exercised with production bodies in test-dv-backend-info.py.
 void aml_dv_backend_invalidate(const std::shared_ptr<const void>&) {}
 void aml_dv_backend_pause(const std::shared_ptr<const void>&,bool) {}
+// The in-band SPS probe of AddData: no SPS in these packets, nothing written.
+struct CBitstreamConverter {
+  static constexpr int CHROMA_LOC_NO_SPS=-2;
+  static int GetChromaSampleLocType(int,const uint8_t*,size_t,bool* signalled) {*signalled=false; return CHROMA_LOC_NO_SPS;}
+};
+void aml_set_chroma_loc_type(int) {}
+enum class Vc1Picture { UNKNOWN, I, P, B, BI, SKIPPED, FIELD };
+[[maybe_unused]] static int vc1_sequence_interlace(const uint8_t*, size_t, size_t) { return -1; }
+[[maybe_unused]] static Vc1Picture vc1_picture_type(const uint8_t*, size_t, int) { return Vc1Picture::UNKNOWN; }
+struct AMLVc1Headers {};
+[[maybe_unused]] static void vc1_track_headers(const uint8_t*, size_t, AMLVc1Headers&) {}
 @DV_CANCEL@
 class CAMLCodec {
 public:
@@ -302,6 +322,15 @@ public:
   float m_decoder_stream_buffer{0.0f},m_decoder_buffer{0.0f};
   float m_minimum_buffer_level{},m_decoder_minimum_stream_buffer{},m_decoder_minimum_buffer{};
   bool m_no_data_since_reset{true},m_abort{false},m_resetHoldsVideo{true};
+  bool m_repairTimestamps{false};
+  bool m_vc1HasPts{false}, m_vc1DtsOnly{false};
+  int m_vc1Interlace{-1};
+  void NoteVc1Input(int, double, double) {}
+  AMLVc1Headers m_vc1Headers;
+  bool m_vc1HaveReference{false};
+  std::vector<uint8_t> m_vc1CopyPicture;
+  bool ReplaceVc1Skip(const uint8_t*, size_t) {return false;}
+  std::atomic<int> m_chromaLocPackets{0};
   struct {
     bool ptsinvalid{false};
     int codec{AV_CODEC_ID_H264};
@@ -320,7 +349,7 @@ int freed=0;
 namespace KODI {namespace MEMORY {
 void AlignedFree(uint8_t* data) {++freed; delete[] data;}
 }}
-using DLDemuxPacket=std::tuple<uint8_t*,uint32_t,bool,double>;
+
 class CDVDVideoCodecAmlogic {
 public:
   std::shared_ptr<CAMLCodec> m_Codec{std::make_shared<CAMLCodec>()};
@@ -332,8 +361,10 @@ public:
   struct {int iFlags{1};} m_videobuffer;
   int *m_mpeg2_sequence{nullptr},*m_h264_sequence{nullptr},*m_bitparser{nullptr};
   bool m_opened{true};
-  std::list<DLDemuxPacket> m_packages;
-  int m_el_starvation_count{3},m_mpeg2_sequence_pts{100};
+  @LAYER@
+  double m_layerDtsOffset=0;
+  std::list<LayerPacket> m_baseLayers,m_enhancements; size_t m_packagesBytes=0; void PopLayer(bool);
+  int m_mpeg2_sequence_pts{100};
   bool m_has_keyframe{true};
   std::unique_ptr<Bitstream> m_bitstream{std::make_unique<Bitstream>()};
   void Close(); void Reset(); void ResetDecoder(bool holdVideo); bool LifecyclePending() const; bool LifecycleFailed() const;
@@ -401,16 +432,16 @@ void DecoderDisplayAdmission() {
 
   CDVDVideoCodecAmlogic wrapper;
   assert(wrapper.m_Codec->OpenDecoder());
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,false,1.0);
+  wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   const int initialFreed=freed;
   display=CAMLSession::FenceDisplay();
   wrapper.Reset(); // Reset may overtake a fenced but unstarted display request.
-  assert(wrapper.m_resetCleanupPending && wrapper.m_packages.size()==1);
+  assert(wrapper.m_resetCleanupPending && wrapper.m_baseLayers.size()==1);
   assert(!wrapper.ContinueLifecycle() && freed==initialFreed);
   assert(CAMLSession::TryBeginDisplay(display));
   assert(CAMLSession::EndDisplay(display,CAMLSession::DisplayPhase::READY));
   assert(wrapper.ContinueLifecycle() && !wrapper.m_resetCleanupPending);
-  assert(wrapper.m_packages.empty() && freed==initialFreed+1);
+  assert(wrapper.m_baseLayers.empty() && freed==initialFreed+1);
 }
 void PollSessionAndDescriptor() {
   CAMLCodec original,replacement;
@@ -576,7 +607,7 @@ void WrapperFailure(bool delayed) {
   wrapper.m_Codec->openSucceeds=false;
   cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
   const int initialFreed=freed;
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,false,1.0);
+  wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   if(delayed) {
     {
       auto permit=wrapper.m_Codec->m_session.Acquire(wrapper.m_Codec->m_session.Epoch());
@@ -588,7 +619,7 @@ void WrapperFailure(bool delayed) {
   } else wrapper.Reset();
   assert(wrapper.LifecycleFailed());
   for(int i=0;i<3;++i) assert(!wrapper.ContinueLifecycle());
-  assert(wrapper.m_packages.size()==1 && freed==initialFreed);
+  assert(wrapper.m_baseLayers.size()==1 && freed==initialFreed);
   assert(wrapper.m_resetCleanupPending && wrapper.m_bitstream->resets==0);
   assert(!wrapper.m_Codec->m_decoderNeedsClose && !wrapper.m_Codec->deviceAcquired);
   assert(!wrapper.m_Codec->holdActive && !wrapper.m_Codec->m_dvOpened);
@@ -599,7 +630,7 @@ void WrapperFailure(bool delayed) {
   wrapper.m_Codec->openSucceeds=true;
   wrapper.Reset();
   assert(!wrapper.LifecycleFailed() && !wrapper.LifecyclePending());
-  assert(wrapper.m_packages.empty() && freed==initialFreed+1);
+  assert(wrapper.m_baseLayers.empty() && freed==initialFreed+1);
   assert(wrapper.m_bitstream->resets==1 && wrapper.m_Codec->generation==2);
   assert((wrapper.m_Codec->trace==std::vector<std::string>{"close","open","close","open"}));
   cpu=AML_G12B;
@@ -612,7 +643,7 @@ void CloseDeferredCleanup(bool failed) {
   wrapper.m_h264_sequence=new int(2);
   wrapper.m_bitparser=new int(3);
   cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,false,1.0);
+  wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   const int initialFreed=freed;
   if(failed) {
     wrapper.m_Codec->openSucceeds=false;
@@ -622,13 +653,13 @@ void CloseDeferredCleanup(bool failed) {
     wrapper.Reset(); assert(wrapper.LifecyclePending());
     assert(wrapper.m_Codec->trace.empty());
   }
-  assert(wrapper.m_resetCleanupPending && wrapper.m_packages.size()==1);
+  assert(wrapper.m_resetCleanupPending && wrapper.m_baseLayers.size()==1);
   assert(wrapper.m_bitstream->resets==0 && freed==initialFreed);
   auto original=wrapper.m_Codec;
   wrapper.Close();
   assert(!wrapper.m_Codec && !wrapper.m_videoBufferPool);
   assert(!wrapper.m_resetCleanupPending && !wrapper.LifecyclePending());
-  assert(wrapper.m_packages.empty() && freed==initialFreed+1);
+  assert(wrapper.m_baseLayers.empty() && freed==initialFreed+1);
   assert(wrapper.m_bitstream->resets==1 && !wrapper.m_has_keyframe);
   assert(!wrapper.m_opened && wrapper.m_videobuffer.iFlags==0);
   assert(!wrapper.m_mpeg2_sequence && !wrapper.m_h264_sequence && !wrapper.m_bitparser);
@@ -669,20 +700,21 @@ void WrapperCleanup(bool reopen) {
   cpu=reopen ? AML_G12B+1 : AML_G12B;
   wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
   const int initialFreed=freed;
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,false,1.0);
-  wrapper.m_packages.emplace_back(new uint8_t[1],1,true,1.0);
+  wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
+  wrapper.m_layerDtsOffset=41708;
+  wrapper.m_enhancements.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   {
     auto permit=wrapper.m_Codec->m_session.Acquire(wrapper.m_Codec->m_session.Epoch());
     wrapper.Reset();
     assert(wrapper.LifecyclePending() && !wrapper.ContinueLifecycle());
     assert(wrapper.m_Codec->trace.empty());
-    assert(wrapper.m_packages.size()==2 && freed==initialFreed);
+    assert(wrapper.m_baseLayers.size()==1 && wrapper.m_enhancements.size()==1 && freed==initialFreed);
     assert(wrapper.m_has_keyframe && wrapper.m_bitstream->resets==0);
   }
   assert(wrapper.ContinueLifecycle() && !wrapper.LifecyclePending());
-  assert(wrapper.m_packages.empty() && freed==initialFreed+2);
+  assert(wrapper.m_baseLayers.empty() && wrapper.m_enhancements.empty() && freed==initialFreed+2);
   assert(!wrapper.m_has_keyframe && wrapper.m_bitstream->resets==1);
-  assert(wrapper.m_el_starvation_count==0 && wrapper.m_mpeg2_sequence_pts==0);
+  assert(wrapper.m_layerDtsOffset==0 && wrapper.m_packagesBytes==0 && wrapper.m_mpeg2_sequence_pts==0);
   assert(wrapper.ContinueLifecycle() && wrapper.m_bitstream->resets==1);
   assert(wrapper.m_Codec->trace==(reopen ? std::vector<std::string>{"close","open"}
                                        : std::vector<std::string>{"reset"}));
@@ -724,6 +756,16 @@ void InternalRecovery() {
   assert(codec.AddData(packet,1,1,1));
   assert(!codec.LifecyclePending() && codec.trace.size()==before);
 }
+// Decode the same 16 hex digits that vh265 recovers from the RPU.
+uint64_t TrailerPts(double pts) {
+  std::vector<uint8_t> nalu{0x7c, 1, 0x80};
+  assert(AppendPtsToDoviRpuNalu(nalu, pts));
+  const std::string trailer(nalu.begin()+2, nalu.end()-1);
+  assert(nalu.back()==0x80 && trailer.size()==26 && trailer.substr(0,9)=="PTS_US64=");
+  assert(trailer.back()==';');
+  return std::stoull(trailer.substr(9,16), nullptr, 16);
+}
+
 void FELInputBackpressure() {
   CAMLCodec codec;
   assert(codec.OpenDecoder());
@@ -737,17 +779,17 @@ void FELInputBackpressure() {
   };
   assert(feed(0.0));
   assert(feed(1'000'000.0)); // Startup can feed until the first decoded picture.
-  codec.m_cur_pts = 42'000.0;
+  codec.m_cur_pts = TrailerPts(42'000.0);
   assert(!feed(1'042'000.0));
   assert(codec.storage.writes == 2);
-  codec.m_cur_pts = 83'000.0;
+  codec.m_cur_pts = TrailerPts(83'000.0);
   assert(feed(1'042'000.0));
   codec.freeBytes = 7;
   assert(!feed(1'082'000.0)); // This stays below the time and percentage limits.
   codec.freeBytes = 100;
   assert(feed(15'000'000.0)); // A DTS discontinuity does not wait for the old output timeline.
   assert(feed(15'042'000.0));
-  codec.m_cur_pts = 15'000'000.0;
+  codec.m_cur_pts = TrailerPts(15'000'000.0);
   assert(feed(15'950'000.0));
   assert(!feed(16'000'000.0));
   codec.m_hints.ptsinvalid = true;
@@ -760,6 +802,39 @@ void FELInputBackpressure() {
   codec.storage.gcodec.dec_mode = 0;
   codec.freeBytes = 7;
   assert(feed(16'125'000.0)); // Frame mode retains the existing admission rules.
+}
+void NegativeStartCheckIn() {
+  // Kodi's transport stream demuxer can start a stream below zero. The check-in and the
+  // FEL timeline must see the pts on the decoder base, never a negative value.
+  CAMLCodec codec;
+  assert(codec.OpenDecoder());
+  uint8_t packet[8]{};
+  const double base = static_cast<double>(AML::PTS::BASE);
+  for (double pts : {-499'000.0, -349'000.25, -1.0, -0.5, 0.0, 0.1, 41'708.75, 12'000'000.0}) {
+    uint64_t checkedPts = 0, checkedDts = 0;
+    writeHook = [&] {
+      checkedPts = codec.storage.am_pkt.avpts;
+      checkedDts = codec.storage.am_pkt.avdts;
+    };
+    assert(codec.AddData(packet, sizeof(packet), pts - 41'708.0, pts));
+    writeHook = {};
+    assert(checkedPts == static_cast<uint64_t>(base + pts));
+    assert(checkedDts == static_cast<uint64_t>(base + pts - 41'708.0));
+    assert(TrailerPts(pts) == checkedPts);
+    assert(AML::PTS::FromDecoder(checkedPts) == std::floor(pts));
+  }
+  std::vector<uint8_t> nalu{0x7c, 1, 0x80};
+  for (double invalid : {static_cast<double>(DVD_NOPTS_VALUE), std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()}) {
+    assert(!AppendPtsToDoviRpuNalu(nalu, invalid) && nalu.size()==3);
+  }
+  // No timestamp stays no timestamp.
+  uint64_t checkedPts = 1;
+  writeHook = [&] { checkedPts = codec.storage.am_pkt.avpts; };
+  codec.m_hints.ptsinvalid = false;
+  assert(codec.AddData(packet, sizeof(packet), DVD_NOPTS_VALUE, DVD_NOPTS_VALUE));
+  writeHook = {};
+  assert(checkedPts == UINT64_0);
 }
 void CloseMaskOrder() {
   for (bool enabled : {false, true}) {
@@ -800,6 +875,7 @@ int main() {
   FreshReset(); PendingAndReopen(); CloseSupersedes(); FailedOpen();
   WaitPinsOriginalSession(); WrapperCleanup(false); WrapperCleanup(true); InternalRecovery();
   FELInputBackpressure();
+  NegativeStartCheckIn();
   WrapperFailure(false); WrapperFailure(true);
   CloseDeferredCleanup(false); CloseDeferredCleanup(true);
 }

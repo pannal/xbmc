@@ -9,6 +9,7 @@
 #pragma once
 
 #include "guilib/guiinfo/GUIInfoProvider.h"
+#include "utils/JobManager.h"
 
 #include <memory>
 
@@ -46,6 +47,7 @@ private:
   bool GetPlaylistInfo(std::string& value, const CGUIInfo& info) const;
 
   const std::shared_ptr<CApplicationPlayer> m_appPlayer;
+  mutable CJobQueue m_streamDetailsJobs{false, 1, CJob::PRIORITY_LOW_PAUSABLE};
 };
 
 } // namespace GUIINFO

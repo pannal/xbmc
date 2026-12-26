@@ -45,7 +45,7 @@ def harness():
     frame = function(manager, 'void CRenderManager::FrameMove(')
     assert 'UpdateActivePicture();' in frame
     for signature in ['void CRenderManager::PreInitOnMain(', 'void CRenderManager::UnInitOnMain(',
-                      'bool CRenderManager::FlushOnMain(', 'bool CRenderManager::Configure(const VideoPicture&']:
+                      'bool CRenderManager::FlushOnMain(', 'CRenderLifecycle::Status CRenderManager::Configure(const VideoPicture&']:
         assert 'SetVideoActivePicture({});' in function(manager, signature)
     source = PRELUDE.replace('SNAPSHOT_STRUCT', function(header, 'struct VideoActivePicture') + ';')
     resolution = read('xbmc/windowing/Resolution.cpp')
@@ -196,6 +196,7 @@ struct CRenderManager {
   CRect CalcPictureActiveArea(const CRect&,const CRect&,const CRect&,double,bool,bool=false,const AML_FRAME_L5::Bounds& = {});
   void UpdateActivePicture();
   std::shared_ptr<CRenderLifecycle::Request> RequestUnInit();
+  void AdvanceSessionOnMain(){m_lifecycle->AdvanceSession();m_closing=false;}
   std::shared_ptr<CRenderLifecycle::Request> RequestFlush(bool,bool);
   void CancelDeferredDV(){}
   void UnInitOnMain(){m_dataCacheCore.SetVideoActivePicture({});m_presentstarted=false;}

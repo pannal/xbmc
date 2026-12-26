@@ -19,9 +19,11 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <vector>
 
 typedef struct am_private_t am_private_t;
 
@@ -60,6 +62,26 @@ struct pq_ctrl_s {
 #define _VE_CM  'C'
 #define AMVECM_IOC_S_PQ_CTRL  _IOW(_VE_CM, 0x69, struct vpp_pq_ctrl_s)
 #define AMVECM_IOC_G_PQ_CTRL  _IOR(_VE_CM, 0x6a, struct vpp_pq_ctrl_s)
+
+// The fields of the progressive Advanced Profile headers that decide which
+// syntax elements a P picture carries. Follows the packets as they are fed.
+struct AMLVc1Headers
+{
+  bool sequence = false; // usable: Advanced Profile, 4:2:0, not INTERLACE
+  bool entry = false; // an entry point after that sequence header
+  bool postproc = false;
+  bool pulldown = false;
+  bool tfcntr = false;
+  bool finterp = false;
+  bool panscan = false;
+  bool extendedMv = false;
+  bool vstransform = false;
+  uint8_t hrdBuckets = 0;
+  uint8_t dquant = 0;
+  uint8_t quantizer = 0;
+  unsigned int sequenceRows = 0; // macroblock rows
+  unsigned int rows = 0;
+};
 
 class CAMLCodec
 {
@@ -124,6 +146,9 @@ public:
   { m_processInfoLifetime = std::move(lifetime); }
   void          Abort();
 
+  // The title's own DV metadata was replaced with its converted HDR10+. Decode
+  // thread only, before the first packet this applies to; holds until close.
+  void          SetSourceConverted();
   bool          AddData(uint8_t *pData, size_t size, double dts, double pts,
                         bool allowInputPause = false);
   bool          HasPendingInput() const { return m_inputPending; }
@@ -135,7 +160,10 @@ public:
   void          SetDrain(bool drain){if (drain && !m_drain) m_tp_drain_start = std::chrono::system_clock::now(); m_drain = drain;};
   void          SetStreamEOF(bool eof){m_stream_eof = eof;};
   void          SetInputEnded();
-  bool          InputEnded() const { return m_inputEnded; }
+  bool InputEnded() const
+  {
+    return m_inputEnded || m_stillFrameDrain.state == StillFrameDrain::State::FEL_WRITING;
+  }
   void          SetVideoRect(const CRect &SrcRect, const CRect &DestRect, uint64_t generation, const CAMLSession::Permit& permit);
   void          SetVideoRate(int videoRate);
   void RefreshDecoderRate(const CAMLSession::Permit& permit);
@@ -208,10 +236,12 @@ private:
   void          CloseAmlVideo();
   std::string   GetVfmMap(const std::string &name);
   void          SetVfmMap(const std::string &name, const std::string &map);
-  float         GetBufferLevel();
   float         GetBufferLevel(int new_chunk, int &data_len, int &free_len);
   int           DequeueBuffer();
   bool DrainHevcStill(float bufferLevel);
+  bool WriteHevcEnd(bool fel);
+  void ClearVc1SkipSlots();
+  void NoteVc1Input(int picture, double dts, double pts);
   unsigned int  GetDecoderVideoRate();
   std::string   GetHDRStaticMetadata();
 
@@ -239,10 +269,14 @@ private:
   bool             m_no_data_since_reset = false;
   struct StillFrameDrain
   {
+    static constexpr unsigned int FEL_EOS_SIZE = 16 * 1024;
+    static constexpr unsigned int FEL_EOS_NAL_SIZE = 7;
+
     enum class State
     {
       IDLE,
       WRITING,
+      FEL_WRITING,
       WAITING,
       DONE
     };
@@ -251,6 +285,12 @@ private:
     unsigned int bytesWritten = 0;
     unsigned int attempts = 0;
     std::chrono::steady_clock::time_point deadline;
+
+    bool OnlyFelPadding(int bytes) const
+    {
+      return state == State::DONE && bytesWritten == FEL_EOS_SIZE && bytes > 0 &&
+             static_cast<unsigned int>(bytes) <= FEL_EOS_SIZE - FEL_EOS_NAL_SIZE;
+    }
   };
   StillFrameDrain m_stillFrameDrain;
   // Green-flash mask state (coreelec.amlogic.video.restart.mute): the whole video
@@ -286,10 +326,77 @@ private:
   // Consecutive timeline-rebuild steps outside the true-reorder band; a run
   // long enough means the timeline really moved and the chain re-anchors.
   size_t m_repairExcursionRun = 0;
+  // Pictures since the repaired VC-1 chain started or was reset (capped), see
+  // GetPicture.
+  uint32_t m_repairStartPictures = 0;
+  // Progressive VC-1 skip lag check, see GetPicture: confirmations left,
+  // whether a correction can still be reverted, and the pending half frame
+  // (-1 back, +1 forward).
+  uint32_t m_vc1SkipConfirm = 0;
+  bool m_vc1SkipRevert = false;
+  int8_t m_vc1SkipHalf = 0;
+  // Consecutive startup pictures confirming a sustained forward shift before
+  // re-basing the repaired chain, and the previous candidate's raw decoder PTS.
+  uint32_t m_repairStartAnchorRun = 0;
+  uint64_t m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+  // True after a startup re-anchor until EXCURSION_RUN_LIMIT in-band pictures
+  // confirm it is permanent; if the decoder returns behind the chain sooner,
+  // recovery advances monotonically in catch-up mode instead of snapping back.
+  bool m_repairStartAnchored = false;
+  bool m_repairCatchup = false;
+  bool m_repairStartBehind = false;
+  uint32_t m_repairStartVerifyRun = 0;
   // Replace the decoder's timestamps with a clean chain at the nominal rate
   // (coreelec.amlogic.vc1_repair_timestamps) - they are not trustworthy, see
   // OpenDecoder.
   bool m_repairTimestamps = false;
+  bool m_vc1RestoreForceFrameint = false;
+  int m_vc1PrevForceFrameint = 0;
+  void RestoreVc1ForceFrameint() noexcept;
+  bool m_vc1HasPts = false;
+  bool m_vc1DtsOnly = false;
+  uint64_t m_vc1DtsShifted = 0;
+  uint32_t m_vc1DtsAlignFrames = 0;
+  struct Vc1DtsLead
+  {
+    uint64_t lead = 0;
+    uint32_t frame = 0;
+  };
+  std::array<Vc1DtsLead, 16> m_vc1DtsLeads{};
+  uint32_t m_vc1DtsLeadCount = 0;
+  uint32_t m_vc1DtsVerifyRemaining = 0;
+  uint32_t m_vc1DtsVerifyFrames = 0;
+  uint8_t m_vc1DtsRecoveryRemaining = 0;
+  // VC-1 skipped frames (PTYPE 1111) fed to the decoder and not yet passed by
+  // the output. amvdec_vc1 emits no picture for a skipped frame, so its slot
+  // must be left empty in the rebuilt chain, and the chain steps over it
+  // exactly. On interlaced streams (or once a field picture is seen) slots are
+  // flagged `reordered` and only honoured where the decoder's own step
+  // confirms them. Fed by AddData, consumed by GetPicture, hence the lock.
+  // See NoteVc1Input and GetPicture.
+  struct Vc1SkipSlot
+  {
+    uint64_t pts;
+    uint64_t index; // input packet ordinal
+    bool reordered;
+    uint64_t inputTime;
+  };
+  std::mutex m_vc1SkipMutex;
+  std::deque<Vc1SkipSlot> m_vc1SkipSlots;
+  unsigned m_vc1DtsOutputs = 0;
+  double m_repairFrameDuration = 0.0;
+  double m_vc1DtsRemainder = 0.0;
+  uint64_t m_vc1PendingAnchor = UINT64_MAX;
+  uint64_t m_vc1InputIndex = 0;
+  uint64_t m_vc1LastReorderIndex = UINT64_MAX;
+  // INTERLACE from the Advanced Profile sequence header: -1 unknown (no skip
+  // detection), 0 progressive, 1 interlaced (picture headers lead with FCM).
+  int m_vc1Interlace = -1;
+  void RestartVc1Headers(const CDVDStreamInfo& hints);
+  bool ReplaceVc1Skip(const uint8_t* data, size_t size);
+  AMLVc1Headers m_vc1Headers;
+  bool m_vc1HaveReference = false; // an I picture was fed since the last reset
+  std::vector<uint8_t> m_vc1CopyPicture; // stays valid while a write is pending
   bool m_keepMPEG2Progressive = false;
   // Recently output (display-order) pts, for corrupt-splice detection: a pts
   // that steps backwards onto a value already output is a broken splice
@@ -318,10 +425,14 @@ private:
 
   static std::atomic_flag  m_pollSync;
   int m_pollDevice{-1};
+  // Packets AddData still searches for an in-band SPS when the extradata held
+  // none, so the chroma location is known before the decoder gets the stream.
+  static constexpr int CHROMA_LOC_MAX_PACKETS = 32;
+  std::atomic<int> m_chromaLocPackets{0};
   static double m_ttd;
 
   CDVDStreamInfo  &m_hints;         // Reference as values can change.
-  const StreamHdrType m_originalSourceHdrType; // Captured before bitstream conversion.
+  StreamHdrType m_originalSourceHdrType; // From before bitstream conversion; HDR10 if that replaced the title's DV.
   CProcessInfo    &m_processInfo;
   CDataCacheCore  &m_dataCacheCore;
 

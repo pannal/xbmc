@@ -15,7 +15,6 @@ function = retirement['function']
 PRELUDE = retirement['PRELUDE'].replace(
     'bool IsDVDFile()const{return false;}',
     'bool IsDVDFile()const{return false;} bool IsCDDA()const{return false;} bool IsOnDVD()const{return false;}')
-PRELUDE = PRELUDE.replace('struct CPlayerOptions {};', 'struct CPlayerOptions {bool fullscreen=false;};')
 PRELUDE = PRELUDE.replace('#include <cassert>', '#include <cassert>\n#include <functional>')
 PRELUDE = PRELUDE.replace('CCriticalSection* applicationLock=nullptr;', 'std::function<void()> onClose;CCriticalSection* applicationLock=nullptr;')
 PRELUDE = PRELUDE.replace('++closes;return canClose;', 'auto work=std::move(onClose);onClose={};if(work)work();++closes;return canClose;')
@@ -207,6 +206,63 @@ int main(){
 """
 
 
+def startup_cases(code, source, application):
+    header = (ROOT / 'xbmc/application/ApplicationPlayer.h').read_text()
+    methods = function(header, 'bool IsStartingFullscreenVideo(') + '\n'
+    methods += function(header, 'void FullscreenRequestHandled()')
+    code = code.replace('struct CApplicationPlayer {',
+                        'struct CApplicationPlayer {void FrameMove();' + methods)
+    code = code.replace('struct IPlayer {', '''struct IPlayer {
+      bool configured=false;
+      bool IsRenderingVideo()const{return configured;}''')
+    code = code.replace('struct Manager {', '''struct Manager {
+      bool decline=false;
+      void SwitchToFullScreen(bool){if(!decline)gfx.fullscreen=true;}
+      void SendMessage(int,int,int,int){}''')
+    message = function(application, '  case TMSG_SWITCHTOFULLSCREEN:')
+    frame = function(application, 'void CApplication::FrameMove(')
+    assert frame.index('ProcessPendingVideoResolution()') < frame.index('appPlayer->FrameMove()') < frame.index('DriveRenderLoop()')
+    handlers = '''
+constexpr int TMSG_SWITCHTOFULLSCREEN=1,GUI_MSG_NOTIFY_ALL=2,GUI_MSG_STATE_CHANGED=3;
+struct CDataCacheCore {
+  static auto& GetInstance(){static CDataCacheCore core;return core;}
+  bool IsPlayerStateChanged(){return false;}
+};
+''' + function(source, 'void CApplicationPlayer::FrameMove()') + '''
+void HandleFullscreen(CApplicationPlayer* appPlayer) {
+  switch(TMSG_SWITCHTOFULLSCREEN) {''' + message + '''}
+}
+'''
+    return code.replace('int main(){', handlers + '''int main(){
+ for(bool request:{false,true})for(bool decline:{false,true}){
+  CApplication app;
+  begin(app,!request);
+  auto& player=app.player;
+  player.m_pPlayer->playing=true;
+  CPlayerOptions options;
+  options.fullscreen=request;
+  assert(player.OpenFile({},options,app.services.factory,"old",app.callback));
+  assert(player.IsStartingFullscreenVideo(gfx.fullscreen));
+  assert(player.IsStartingFullscreenVideo(false)==request);
+  player.FrameMove();
+  assert(player.IsStartingFullscreenVideo(gfx.fullscreen));
+  player.m_pPlayer->configured=true;
+  if(request){
+    // Configuration can precede the fullscreen message.
+    player.FrameMove();
+    assert(player.IsStartingFullscreenVideo(false));
+    CServiceBroker::gui.wm.decline=decline;
+    HandleFullscreen(&player);
+    assert(player.IsStartingFullscreenVideo(gfx.fullscreen)==!decline);
+    // Back immediately after switching must release the windowed fallback.
+    assert(!player.IsStartingFullscreenVideo(false));
+  }
+  player.FrameMove();
+  assert(!player.IsStartingFullscreenVideo(true));
+ }
+''')
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--negative-control',action='store_true')
@@ -240,6 +296,7 @@ def main():
     stop=application[application.index('  case GUI_MSG_PLAYLISTPLAYER_STOPPED:'):application.index('  case GUI_MSG_PLAYBACK_AVSTARTED:')]
     code=code.replace('@PLAYLISTSTOP@',stop[stop.index(':')+1:])
     code=code.replace('@PLAYNEXT@',function(playlist,'bool CPlayListPlayer::PlayNext('))
+    code=startup_cases(code,source,application)
     with tempfile.TemporaryDirectory(prefix='autoplay-fullscreen-') as tmp:
         out=Path(tmp)
         def run(text,failure=None):

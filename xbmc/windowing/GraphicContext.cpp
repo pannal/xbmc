@@ -27,6 +27,7 @@
 #include "utils/log.h"
 #if defined(HAS_LIBAMCODEC)
 #include "utils/AMLUtils.h"
+#include "windowing/amlogic/AMLHDMIRecovery.h"
 #endif
 
 #include <cassert>
@@ -361,6 +362,11 @@ void CGraphicContext::SetFullScreenVideo(bool bOnOff)
 
     if (allowResolutionChangeOnStop && !bTriggerUpdateRes)
     {
+#if defined(HAS_LIBAMCODEC)
+      const auto temporary = AML::HDMI::TemporaryGuiMode();
+      if (temporary != RES_INVALID)
+        targetResolutionOnStop = temporary;
+#endif
       SetVideoResolution(targetResolutionOnStop, false);
     }
 #if defined(HAS_LIBAMCODEC)
@@ -446,8 +452,17 @@ void CGraphicContext::ProcessPendingVideoResolution()
   if (!IsFullScreenVideo() || !IsFullScreenRoot())
     ReleaseFullscreenResolutionRetry();
 #if defined(HAS_LIBAMCODEC)
+  // A fullscreen retry owns this transition. Applying a GUI refresh at the
+  // old mode here would consume its generation before the renderer retries.
+  if (!m_pendingVideoResolution && m_fullscreenResolutionGeneration)
+  {
+    const auto* window = CServiceBroker::GetWinSystem();
+    if (window->IsDisplayChangePending() &&
+        window->GetDisplayGeneration() == *m_fullscreenResolutionGeneration)
+      return;
+  }
   // Playback can start or end at the current HDMI mode, including windowed video.
-  if (!m_pendingVideoResolution && aml_native_gui_needs_update(m_Resolution))
+  if (!m_pendingVideoResolution && aml_native_gui_needs_update(m_Resolution, true))
     RequestVideoResolutionRefresh();
 #endif
   if (!m_pendingVideoResolution && !m_videoResolutionRefreshPending)

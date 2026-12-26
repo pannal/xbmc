@@ -74,7 +74,7 @@ bool CVideoGUIInfo::InitCurrentItem(CFileItem *item)
     if (!item->HasArt("thumb"))
     {
       CVideoThumbLoader loader;
-      loader.LoadItem(item);
+      loader.LoadItemForPlayback(*item, m_streamDetailsJobs);
     }
 
     // find a thumb for this stream
@@ -526,7 +526,8 @@ bool CVideoGUIInfo::GetLabel(std::string& value, const CFileItem *item, int cont
         value = CURL(value).GetWithoutUserDetails();
         return true;
       case LISTITEM_VIDEO_HDR_TYPE:
-        value = tag->m_streamDetails.GetVideoHdrType();
+        value = tag->m_streamDetails.GetVideoHdrTypeForFile(
+            tag->m_strFileNameAndPath.empty() ? item->GetDynPath() : tag->m_strFileNameAndPath);
         return true;
       case LISTITEM_VIDEO_HDR_TYPE_ALT:
         value = tag->m_streamDetails.GetVideoHdrTypeAlt();
@@ -760,7 +761,7 @@ bool CVideoGUIInfo::GetPlaylistInfo(std::string& value, const CGUIInfo& info) co
   if (!playlistItem->HasArt("thumb"))
   {
     CVideoThumbLoader loader;
-    loader.LoadItem(playlistItem.get());
+    loader.LoadItemForPlayback(*playlistItem, m_streamDetailsJobs);
     // still no thumb? then just the set the default cover
     if (!playlistItem->HasArt("thumb"))
       playlistItem->SetArt("thumb", "DefaultVideoCover.png");

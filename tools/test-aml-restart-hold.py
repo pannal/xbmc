@@ -24,6 +24,7 @@ def function(s, sig):
 PRELUDE = r'''
 #include "cores/VideoPlayer/DVDCodecs/Video/AMLSession.h"
 #include "utils/AMLVideoMute.h"
+#include "utils/AMLFrameL5.h"
 #include <cassert>
 #include <cmath>
 #include <cerrno>
@@ -37,7 +38,7 @@ PRELUDE = r'''
 #include <string>
 #include <thread>
 #include <sstream>
-#include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "utils/AMLDecoderPts.h"
 constexpr int DVP_FLAG_DROPPED=4,DVP_FLAG_INTERLACED=8;
 enum class MPEG2OutputMode {UNKNOWN,INTERLACED_FIELD,PROGRESSIVE};
 constexpr int LOGDEBUG=0, LOGVIDEO=0, LOGERROR=0, LOGAVTIMING=0;
@@ -63,6 +64,7 @@ int fixture_poll(pollfd* fds,nfds_t n,int timeout){assert(n==1&&timeout==50);fds
 #define poll fixture_poll
 std::mutex pollSyncMutex;
 struct {void Set(){}} g_aml_sync_event;
+@PTS_BASE@
 class CAMLCodec {
 public:
  CAMLSession m_session;
@@ -77,7 +79,7 @@ public:
  int m_videoHoldTimeoutMs=3000,m_pollDevice=7;
  std::chrono::steady_clock::time_point m_videoHoldStart;
  std::unique_ptr<Device> m_amlVideoFile=std::make_unique<Device>();
- struct Frame {uint64_t pts,index;bool interlaced=false;}; std::deque<Frame> m_reorderQueue;
+ struct Frame {uint64_t pts,index;bool interlaced=false;AML_FRAME_L5::Bounds liveL5;}; std::deque<Frame> m_reorderQueue;
  uint64_t m_prev_last_pts=0,m_last_pts=0,m_cur_pts=0,m_bufferIndex=0;
  double m_prerollTarget=DVD_NOPTS_VALUE;
  bool m_keepMPEG2Progressive=false;
@@ -94,7 +96,7 @@ public:
  static bool ReadVideoPresentation(VideoPresentation&);
  int PollFrame(const CAMLSession::Permit&);
  int ReleaseFrame(uint32_t,uint64_t,const CAMLSession::Permit&,bool=false);
- void DQBuf(){m_reorderQueue.push_back({5,3});struct {int iFlags=0;double dts=0,pts=0;MPEG2OutputMode mpeg2OutputMode=MPEG2OutputMode::UNKNOWN;} videoPicture; @DQBUF@ (void)videoPicture;}
+ void DQBuf(){m_reorderQueue.push_back({5,3,false,{}});struct {int iFlags=0;double dts=0,pts=0;MPEG2OutputMode mpeg2OutputMode=MPEG2OutputMode::UNKNOWN;AML_FRAME_L5::Bounds amlFrameL5;} videoPicture; @DQBUF@ (void)videoPicture;}
  void Open(){auto r=m_session.Fence();assert(m_session.BeginMutation(r));assert(m_session.Complete(r,true));}
  void Reset(){auto r=m_session.Fence();assert(m_session.BeginMutation(r));HoldVideo(VideoRestartHoldWanted());assert(m_session.Complete(r,true));}
  void Submit(bool drop=false){auto p=m_session.Acquire(m_session.Epoch(),drop);assert(p);ReleaseFrame(3,1,p,drop);}
@@ -266,6 +268,16 @@ int main(int argc,char** argv){
 }
 '''
 
+def decoder_pts_base(source):
+    """The production decoder pts base block, if the source has one."""
+    start = source.find('namespace\n{\n// The decoder takes 0 as no pts')
+    if start < 0:
+        return ''
+    end = source.index('} // namespace\n', start) + len('} // namespace\n')
+    # A fixture may not call every helper.
+    return source[start:end].replace('\ndouble ', '\n[[maybe_unused]] double ') + '\n'
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--negative-controls',action='store_true')
@@ -277,6 +289,7 @@ def main():
     dq=s
     if args.baseline_dqbuf:
         dq=subprocess.check_output(['git','show',f'{args.baseline_dqbuf}:{CODEC}'],cwd=ROOT,text=True)
+    pts_base=decoder_pts_base(dq)
     body=function(dq,'CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(')
     dq=body[body.index('    m_prev_last_pts ='):body.index('    // Frame mode:')]
     # The eligibility call now follows finalized PTS and preroll classification.
@@ -304,7 +317,7 @@ def main():
     idle=function(s,'bool CAMLCodec::ContinueLifecycle(')
     idle=function(idle,'if (m_lifecycle == Lifecycle::NONE)')
     idle=idle[idle.index('{')+1:-1]
-    prelude=PRELUDE.replace('@IDLE_SERVICE@',idle).replace('@STARTUP_HOLD@',startup).replace('@DQBUF@',dq).replace('@PRESENTATION_TYPES@',types).replace('@DV_TRANSITION@',dv)
+    prelude=PRELUDE.replace('@IDLE_SERVICE@',idle).replace('@STARTUP_HOLD@',startup).replace('@DQBUF@',dq).replace('@PRESENTATION_TYPES@',types).replace('@DV_TRANSITION@',dv).replace('@PTS_BASE@',pts_base)
     tests=TESTS
     if args.baseline_unsupported:
         prelude=prelude.replace('static bool ReadVideoPresentation(VideoPresentation&);','static bool ReadVideoPresentation(uint64_t&,uint64_t&);').replace('void ReleaseVideoHoldLocked(const char* reason="cancel");','void ReleaseVideoHoldLocked();')

@@ -47,7 +47,7 @@ public:
   void CloseStream(bool bWaitForBuffers) override;
 
   void SetSpeed(int speed) override;
-  void Flush(bool sync) override;
+  void Flush(bool sync, bool isSeek) override;
 
   // waits until all available data has been rendered
   bool AcceptsData() const override;
@@ -68,7 +68,11 @@ public:
     // Before it is queued, so that HasData cannot read false in between.
     if (pMsg->IsType(CDVDMsg::GENERAL_EOF))
       m_eofPending = true;
-    m_messageQueue.Put(pMsg, priority);
+    // Queue first so a writer interrupted by display loss can immediately
+    // consume the pause, even if it was just about to enter AddPackets.
+    if (m_messageQueue.Put(pMsg, priority) == MSGQ_OK && pMsg->IsType(CDVDMsg::GENERAL_PAUSE) &&
+        std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value)
+      m_audioSink.AbortAddPackets();
   }
   void FlushMessages() override
   {
@@ -116,6 +120,7 @@ protected:
   bool SwitchCodecIfNeeded();
   void ArmAnchorTrim(bool fromDisplayReset = false);
   void CloseAnchorTrimEpoch(const char* reason, double lastErrorMs);
+  bool IsTrueHDStartupLead(double pts, double delay) const;
   void SetSyncType(bool passthrough);
 
   CDVDMessageQueue m_messageQueue;
@@ -132,6 +137,9 @@ protected:
   CDVDStreamInfo m_streaminfoOrig;
 
   double m_audioClock;
+  bool m_hasAudioTimestamp{false};
+  bool m_seekResyncPending{false};
+  bool m_trueHDStartPending{false};
 
   CAudioSinkAE m_audioSink; // audio output device
   CDVDClock* m_pClock; // dvd master clock

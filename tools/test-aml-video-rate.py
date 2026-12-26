@@ -31,6 +31,7 @@ HARNESS=r'''
 #include "cores/VideoPlayer/DVDCodecs/Video/AMLSession.h"
 using namespace std::chrono_literals;
 constexpr int UNIT_FREQ=96000,PTS_FREQ=90000,DVD_TIME_BASE=1000000,DVD_PLAYSPEED_NORMAL=1000,LOGDEBUG=0;
+@SPEED_HELPERS@
 @BOUNDS@
 @HINTS@
 std::mutex pollSyncMutex;
@@ -146,6 +147,9 @@ def main():
       'SET':function(source,'void CAMLCodec::SetVideoRate('),'DURATION':function(source,'int CAMLCodec::GetAmlDuration() const'),
       'PICTURE':re.search(r'const double rate_duration\s*=\s*[^;]+;',source).group(),
       'DRAIN':re.search(r'const int64_t poll_ms\s*=\s*[^;]+;',source).group()}
+    # The production speed classes, so the fixture cannot drift from them.
+    timing=(ROOT/'xbmc/cores/VideoPlayer/Interface/TimingConstants.h').read_text()
+    parts['SPEED_HELPERS']='\n'.join(function(timing,'constexpr bool '+name+'(') for name in ('DVD_IsTempoSpeed','DVD_IsNormalSpeed','DVD_IsFastForward'))
     code=HARNESS
     for name,part in parts.items():code=code.replace('@'+name+'@',part)
     with tempfile.TemporaryDirectory(prefix='aml-video-rate-') as temp:

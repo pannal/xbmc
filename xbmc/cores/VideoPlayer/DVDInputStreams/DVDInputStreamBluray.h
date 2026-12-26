@@ -118,6 +118,11 @@ public:
   MenuType GetSupportedMenuType() override;
 
   bool IsInMenu() override;
+  bool HasBdjStillMenu() const;
+  bool IsBdjFeaturePopup() const;
+  bool PollPausedPopup();
+  void ResumePopupPlayback();
+  bool ConsumeTerminalMenuStill();
   bool IsMenuDomainSegment() const;
   bool IsReadInDataPhase() const
   {
@@ -132,9 +137,16 @@ public:
   {
     return !(m_navmode && (m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK));
   }
-  bool GetSeamTimeOffsets(int& generation, double& current, double& previous) override
+  bool GetSeamTimeOffsets(int& generation,
+                          double& current,
+                          double& previous,
+                          bool& lowClipClock) override
   {
-    std::lock_guard<std::mutex> lock(m_seamOffsetMutex);
+    std::scoped_lock lock(m_clipTableMutex, m_seamOffsetMutex);
+    // Only the lower half of the 33-bit clock rules out a natural rollover
+    // even for packets immediately outside the authored play interval.
+    lowClipClock = !m_bMVCPlayback && m_titleInfo && m_clip && m_clip->in_time < m_clip->out_time &&
+                   m_clip->out_time < (uint64_t{1} << 32);
     generation = m_seamGeneration;
     current = m_seamTimeOffset;
     previous = m_seamTimeOffsetPrev;
@@ -207,6 +219,9 @@ protected:
   void DeliverParkedOverlayIfDue();
   void DeliverMenuComposition(std::shared_ptr<CDVDOverlay> composition, int64_t pts);
   void OverlayClose(bool deferrable = false, int closingPlane = -1);
+  bool TogglePopup(bool closing);
+  void ResetBdjPopup();
+  void EndBdjMenuStill();
   static void OverlayClear(SPlane& plane, int x, int y, int w, int h);
   static void OverlayInit (SPlane& plane, int w, int h);
   bool ProcessItem(int playitem);
@@ -270,6 +285,7 @@ protected:
   double m_seamTimeOffsetPrev = 0.0;
   std::atomic<uint32_t> m_uoMask{0};
   bool m_bdStillActive = false;
+  bool m_stillDrainPending = false;
   // aml_dv_set_disc_hold() taken at Open, released at Close.
   bool m_dvDiscHold = false;
   bool m_topMenuIsBdj = false;
@@ -301,9 +317,19 @@ protected:
     SOverlays o;
     int w = 0;
     int h = 0;
+    bool argb = false;
+    // Images preceding the first popup draw, including any surviving cutouts.
+    size_t prePopupImages = 0;
   };
 
   mutable CCriticalSection m_overlayLock;
+  bool m_bdjMenuOpening{false};
+  std::chrono::steady_clock::time_point m_bdjPopupUntil{};
+  // One page replacement after Select. A blank plane never owns input.
+  std::chrono::steady_clock::time_point m_bdjRedrawUntil{};
+  std::atomic_bool m_bdjPopupVisible{false};
+  std::atomic_bool m_bdjPlaylistStopped{false};
+  std::atomic_bool m_bdjMenuStill{false};
   SPlane m_planes[2];
   std::shared_ptr<CDVDOverlay> m_pendingOverlayGroup;
   int64_t m_pendingOverlayPts = -1; // libbluray pts of m_pendingOverlayGroup
@@ -320,7 +346,8 @@ protected:
   };
   std::atomic<EHoldState> m_hold{HOLD_NONE};
   BD_EVENT m_event;
-  uint32_t m_lastReadEvent = BD_EVENT_NONE;
+  BD_EVENT m_pausedBoundary{};
+  BD_EVENT m_lastReadEvent{};
 #ifdef HAVE_LIBBLURAY_BDJ
   struct bd_argb_buffer_s m_argb;
 #endif

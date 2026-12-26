@@ -19,6 +19,7 @@
 #include "addons/AddonVersion.h"
 #include "addons/Skin.h"
 #include "addons/addoninfo/AddonType.h"
+#include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "dialogs/GUIDialogButtonMenu.h"
@@ -188,6 +189,23 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
   lock.unlock();
 
   // restore active window
+  // The previous window may be missing or its ID may now identify a dialog.
+  // Neither can restore an initialized main window, even if Home remains in history.
+  if (!m_bInitializing && currentWindowID != WINDOW_INVALID)
+  {
+    const auto* previousWindow =
+        CServiceBroker::GetGUI()->GetWindowManager().GetWindow(currentWindowID);
+    if (!previousWindow || previousWindow->IsDialog())
+    {
+      CLog::Log(
+          LOGWARNING,
+          "Previous window {} is unavailable or is now a dialog after skin load; activating Home",
+          currentWindowID);
+      currentWindowID = WINDOW_HOME;
+      currentFocusedControlID = -1;
+    }
+  }
+
   if (currentWindowID != WINDOW_INVALID &&
       (!reloadPlayback || appPlayer->IsSkinReloadCurrent(reload)))
   {
@@ -200,6 +218,21 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
         CGUIMessage msg(GUI_MSG_SETFOCUS, currentWindowID, currentFocusedControlID, 0);
         pWindow->OnMessage(msg);
       }
+    }
+  }
+
+  // Runtime skin loads can follow a separate UnloadSkin() during an in-use skin update.
+  // If unloading removed the last custom window from history, make sure the new skin does
+  // not come up with WINDOW_INVALID as its active window. Initial startup handles its own
+  // splash/start window and is intentionally left unchanged.
+  if (!m_bInitializing)
+  {
+    auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+    const int activeWindow = windowManager.GetActiveWindow();
+    if (activeWindow == WINDOW_INVALID || !windowManager.GetWindow(activeWindow))
+    {
+      CLog::Log(LOGWARNING, "Skin load left no valid active window; activating Home");
+      windowManager.ActivateWindow(WINDOW_HOME);
     }
   }
 
@@ -228,7 +261,15 @@ bool CApplicationSkinHandling::LoadSkin(const std::string& skinID)
 void CApplicationSkinHandling::UnloadSkin()
 {
   if (g_SkinInfo)
+  {
+    // Updates unload the skin before LoadSkin() runs. Wait for delayed saves here
+    // so they cannot race the final save after the windows close.
+    // At shutdown Cleanup() still needs to flush changes made by exiting scripts.
+    if (!g_application.IsStopping())
+      g_SkinInfo->StopSettingsTimer();
+
     g_SkinInfo->Unload();
+  }
 
   CGUIComponent* gui = CServiceBroker::GetGUI();
   if (gui)
@@ -408,8 +449,8 @@ void CApplicationSkinHandling::ReloadSkin(bool confirm)
     // We ask the running OnAction loops to stop after this call
     RequestStopActionPropagation();
 
-    // Skin has been fully reloaded and the active window restored. Listeners that own
-    // custom windows can now safely rebuild/restart themselves.
+    // The new skin is up with a valid active window, so listeners can safely rebuild
+    // any windows they had open.
     CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::GUI, "OnSkinLoaded");
 
     /* The Reset() or SetString() below will cause recursion, so the m_confirmSkinChange boolean is set so as to not prompt the

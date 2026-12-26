@@ -27,10 +27,10 @@ def main():
     # Preserve late geometry and main composition order. Full platform Render
     # is not emulated by this fixture; the menu block below executes verbatim.
     points = ['m_pRenderer->Update();', 'm_pRenderer->GetVideoRect(',
-              'CalcOverlayActiveArea(', 'm_overlays.SetVideoRect(',
+              'm_overlays.SetVideoRect(', 'CalcOverlayActiveArea(',
               'winSystem->RequestMenuComposite(', 'winSystem->BeginMenuOverlayRender()',
               'm_overlays.RenderPqMenu(frame->overlays)', 'winSystem->EndMenuOverlayRender()',
-              'm_overlays.Render(frame->overlays)']
+              'm_overlays.PrepareRenderItems(frame->overlays)', 'm_overlays.RenderPrepared(prepared, frame->overlays)']
     positions = [render.index(p) for p in points]
     assert positions == sorted(positions)
     for signature in ['bool CRenderManager::Configure()', 'void CRenderManager::PreInitOnMain()',
@@ -51,11 +51,12 @@ def main():
               .replace('@DRAW@', function(rh, 'struct PreparedVideoDraw') + ';'))
     source += function(ov, 'bool IsPqMenuImage(')
     for name in ['SetOverlays', 'Release(int', 'Release(std::vector', 'ReleaseUnused',
-                 'Render(const OverlayBatch&', 'RenderPqMenu', 'HasPqMenuOverlay',
+                 'Render(const OverlayBatch&', 'RenderPrepared(', 'RenderPqMenu', 'HasPqMenuOverlay',
                  'HasOverlay', 'HasDiscMenuOverlay', 'HasImageOverlay']:
         prefix = 'bool' if name.startswith('Has') else 'void'
         source += '\n' + function(ov, prefix + ' CRenderer::' + name)
     source += '\n' + function(ov, 'CRenderer::OverlayBatch CRenderer::GetOverlays(')
+    source += '\n' + function(rm, 'static OVERLAY::CRenderer::OverlayBatch SelectMenuStill(') + '\n'
     for name in ['SelectFrame', 'ClearFrameSelection', 'FrameMove', 'ProcessPresentationQueue',
                  'RetireBuffer', 'PrepareNextRender', 'DiscardBuffer', 'UpdateGuiPresentationState',
                  'RenderCapture']:
@@ -64,8 +65,14 @@ def main():
     for name in ['IsGuiLayer', 'IsPresenting', 'SubmitVideoDraw']:
         source += '\n' + function(rm, 'bool CRenderManager::' + name + '(')
     start = render.index('    CWinSystemBase* winSystem =')
-    end = render.index('    m_overlays.Render(frame->overlays);', start)
-    menu_block = render[start:end + len('    m_overlays.Render(frame->overlays);')]
+    # Keep production menu filtering and conversion. Geometry and subtitle
+    # overlap are exercised independently by the placement fixtures.
+    prepare = function(ov, 'CRenderer::PreparedOverlays CRenderer::PrepareRenderItems(')
+    conversion = prepare[prepare.index('  const auto* winSystem ='):prepare.index('    auto geometry =')]
+    source += '\nCRenderer::PreparedOverlays CRenderer::PrepareRenderItems(const OverlayBatch& overlays) { PreparedOverlays items;\n'
+    source += conversion + '    items.push_back({overlay,{}}); } return items; }\n'
+    end = render.index('    const int subsSignalMode =', start)
+    menu_block = render[start:end] + '    m_overlays.RenderPrepared(prepared, frame->overlays);'
     source += '\nvoid CRenderManager::DrawMenus() {const auto frame=m_frameSelection;\n' + menu_block + '\n}\n'
     source += TESTS
     with tempfile.TemporaryDirectory(prefix='frame-selection-test-') as temporary:
@@ -94,13 +101,13 @@ PRELUDE = r'''
 #include <mutex>
 #include <vector>
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
+#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayMenuStill.h"
+#include "cores/VideoPlayer/Interface/TimingConstants.h"
 using namespace std::chrono_literals;
 using CCriticalSection=std::recursive_mutex;
 using DWORD=unsigned int;
 constexpr int NUM_BUFFERS=5,LOGERROR=1,LOGDEBUG=2,LOGAVTIMING=3,CAPTURESTATE_FAILED=1;
 constexpr DWORD RENDER_FLAG_BOT=1,RENDER_FLAG_TOP=2,RENDER_FLAG_FIELD0=4,RENDER_FLAG_FIELD1=8,RENDER_FLAG_NOOSD=16;
-constexpr double DVD_TIME_BASE=1000000;
-double DVD_MSEC_TO_TIME(double v){return v*1000;}
 // Optional merged disc-hold callback; policy is covered by test-dv-disc-hold.py.
 int staleEngages=0;
 void aml_dv_engage_stale_deferred_disc(){++staleEngages;}
@@ -113,8 +120,8 @@ struct CWinSystemBase {
   bool IsDisplayReadyForVideo() const {return displayReady;}
   Gfx gfx;bool active=false,pending=false;int begin=0,end=0;std::vector<bool> requests;
   Gfx& GetGfxContext(){return gfx;}
-  bool IsMenuCompositeActive(){return active;}
-  bool IsMenuCompositePending(){return pending;}
+  bool IsMenuCompositeActive()const{return active;}
+  bool IsMenuCompositePending()const{return pending;}
   void RequestMenuComposite(bool b){requests.push_back(b);}
   bool BeginMenuOverlayRender(){++begin;return active;}
   void EndMenuOverlayRender(){++end;}
@@ -139,7 +146,13 @@ struct Renderer {
   bool RenderUpdateVideo(int i,int p,bool c,DWORD f,DWORD a){calls.push_back({i,p,c,f,a});return true;}
 };
 namespace OVERLAY {
-struct COverlay {const CDVDOverlay* value=nullptr;};
+struct SRenderState {};
+struct COverlay {
+  const CDVDOverlay* value=nullptr;
+  std::vector<const CDVDOverlay*>* output=nullptr;
+  bool m_rawPqMenu=false;
+  void Render(SRenderState&) { output->push_back(value); }
+};
 class CRenderer {
 public:
   @ELEMENT@
@@ -152,9 +165,13 @@ public:
   void Release(int);void Release(std::vector<SElement>&);void ReleaseUnused(const OverlayBatch& selected={});
   bool HasOverlay(const OverlayBatch&);bool HasPqMenuOverlay(const OverlayBatch&);
   bool HasDiscMenuOverlay(const OverlayBatch&);bool HasImageOverlay(const OverlayBatch&);
+  struct Item {std::shared_ptr<COverlay> overlay; SRenderState state;};
+  using PreparedOverlays=std::vector<Item>;
+  PreparedOverlays PrepareRenderItems(const OverlayBatch&);
+  void RenderPrepared(const PreparedOverlays&,const OverlayBatch&);
   void Render(const OverlayBatch&);void RenderPqMenu(const OverlayBatch&);
   std::shared_ptr<COverlay> Convert(const CDVDOverlay& o,double pts) {
-    evaluated.push_back(pts);auto r=std::make_shared<COverlay>();r->value=&o;return r;
+    evaluated.push_back(pts);auto r=std::make_shared<COverlay>();r->value=&o;r->output=&drawn;return r;
   }
   void Render(std::shared_ptr<COverlay> o){drawn.push_back(o->value);}
 };
@@ -171,6 +188,7 @@ struct CRenderManager {
   @PASS@
   @DRAW@
   std::shared_ptr<const FrameSelection> m_frameSelection;
+  std::shared_ptr<const CDVDOverlayGroup> m_pausedMenu;
   CCriticalSection m_statelock,m_presentlock;
   Renderer renderer;Renderer* m_pRenderer=&renderer;OVERLAY::CRenderer m_overlays;
   Port port;Port* m_playerPort=&port;Player player;Player* m_appPlayer=&player;
@@ -181,6 +199,7 @@ struct CRenderManager {
   // Deferred display policy has its own lifecycle fixture. This selection
   // fixture observes only whether FrameMove services/cancels it when ready.
   bool m_deferredDVResolutionAttempted=false,m_deferredDVNative=false;
+  void UpdateActivePicture(){}
   void CancelDeferredDV(){}
   bool ContinueDeferredDV(bool){aml_dv_engage_stale_deferred_disc();return true;}
   bool m_presentstarted=false,m_showVideo=true,m_forceNext=false,m_bRenderGUI=true,m_renderedOverlay=false,m_renderDebug=false;

@@ -122,7 +122,7 @@ def main():
     app=(ROOT/'xbmc/application/Application.cpp').read_text()
     run=function(app,'int CApplication::Run()')
     render=function(app,'void CApplication::Render()')
-    assert render.index('m_lastRenderDisplay = PLAYBACK_DIAGNOSTICS::endDisplay.Display()') < render.index('AfterRender();')
+    assert render.index('m_lastRenderDisplay = PLAYBACK_DIAGNOSTICS::endDisplay.Display()') < render.index('windowManager.AfterRender(')
     assert 'diagnosticRenderAttempted ? m_lastRenderDisplay : 0' in run
     assert run.index('Render();') < run.index('aml_end_display_diagnostics_pump();')
     assert run.index('aml_end_display_diagnostics_pump();') < run.index('// A clean GUI')

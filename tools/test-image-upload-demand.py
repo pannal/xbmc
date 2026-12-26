@@ -67,13 +67,24 @@ struct State {
  // caller's read interrupt; false means the fetch failed or was interrupted.
  std::function<bool(const std::string&,const std::function<bool()>&)> fetch;
  std::atomic<int>fills{0},interruptibleFills{0};
+ // Bytes each texture decoded from now on reports.
+ std::uint64_t textureBytes=64*32*4;
 };
 static thread_local State*currentState=nullptr;
+// Reported MemTotal; 0 models a failed read. The manager reads it once per process.
+inline std::uint64_t memTotal=std::uint64_t{3890512}*1024;
+inline unsigned memoryReads=0;
+namespace KODI{namespace MEMORY{
+struct MemoryStatus{unsigned int memoryLoad;std::uint64_t totalPhys;std::uint64_t availPhys;};
+inline void GetMemoryStatus(MemoryStatus*status){++memoryReads;status->totalPhys=memTotal;}
+}}
 struct CTexture {
  State*state;bool uploaded=false;
  bool m_uploadingInWorker=false,backgroundTexture=false;
+ std::uint64_t bytes;
  void SetBackgroundTexture(bool background){backgroundTexture=background;}
- explicit CTexture(State*s):state(s){}
+ std::uint64_t GetMemoryUsage()const{return bytes;}
+ explicit CTexture(State*s):state(s),bytes(s->textureBytes){}
  ~CTexture(){++state->destroyed;if(uploaded&&heldLocks)++state->gpuDestroyedWithLock;}
  unsigned GetWidth()const{Check(state->leases==0,"metadata read after upload lease release");return 64;}
  unsigned GetHeight()const{Check(state->leases==0,"metadata read after upload lease release");return 32;}
@@ -226,13 +237,43 @@ static void PublicationBlocked(){State s;s.blockUpload=true;Harness h(s);h.Init(
 static void GraceAndReacquire(){State s;Harness h(s);h.Init();h.Next();h.images.ReleaseImage("A",false);frameTime=1999;h.images.CleanupUnusedImages();
  Check(h.images.m_allocated.size()==1,"private pending entry keeps original two-second grace");CTextureArray array;Check(h.Get(array,true)&&!array.size(),"pending grace reacquisition preserves entry");h.Request();h.Next();Check(h.Get(array)&&array.size()==1&&s.decodes==1&&s.uploads==1,"reacquired pending texture promotes without re-decode");array.Free();++cases;
 }
-static void QueuedUploadGraceExpiry(){State s;Harness h(s);h.Init();h.Next();h.Request();h.images.ReleaseImage("A",false);frameTime=1999;h.images.CleanupUnusedImages();
+// Unused images stay 10 s, or 2 s while the player plays (shortDelay), both counted from the
+// last release. With playing, playback starts when the image has been unused for 2 s already.
+static void QueuedUploadGraceExpiry(bool playing){State s;Harness h(s);h.Init();h.Next();h.Request();h.images.ReleaseImage("A",false);frameTime=1999;h.images.CleanupUnusedImages(false,playing);
  Check(h.images.m_allocated.size()==1&&h.jobs.Queued()==1,"last-ref queued upload survives original cache grace");
  CTextureArray array;Check(h.Get(array,true)&&!array.size(),"queued upload grace reacquisition keeps entry");h.Request();Check(h.jobs.Queued()==1,"reacquired queued upload remains coalesced");
- h.images.ReleaseImage("A",false);frameTime=4000;h.images.CleanupUnusedImages();
+ h.images.ReleaseImage("A",false);
+ frameTime=1999+2000;h.images.CleanupUnusedImages(false,playing);Check(h.images.m_allocated.size()==1,"unused image stays until its deadline from the last release");
+ frameTime=1999+2001;h.images.CleanupUnusedImages();Check(h.images.m_allocated.size()==1,"unused image stays 10 s without playback");
+ if(!playing){frameTime=1999+10000;h.images.CleanupUnusedImages();Check(h.images.m_allocated.size()==1,"unused image stays until its deadline from the last release");frameTime=1999+10001;}
+ h.images.CleanupUnusedImages(false,playing);
  // An admitted upload keeps its callback so the single upload reservation is always retired.
  Check(h.images.m_allocated.empty()&&h.jobs.Queued()==1&&s.uploads==0&&s.destroyed==0,"expired cache entry keeps its admitted upload callback");
  Check(!h.Next()&&h.images.m_activeUploadJobID==0&&s.uploads==0&&s.destroyed==1,"expired cache entry cancels admitted promotion and retires private texture");++cases;
+}
+// Unused images over the budget go oldest-released first; referenced ones never do. Each texture
+// is 3/8 of the budget, so two unused fit and a third does not. All within the 2 s keep.
+static void Budget(std::uint64_t expected){State s;s.textureBytes=expected/8*3;Harness h(s);
+ Check(h.images.UnusedImagesBudget()==expected&&memoryReads==1,"budget follows the reported memory");
+ CTextureArray array;
+ for(const char*p:{"A","B","C","D","E"}){Check(h.Get(array,true,p)&&!array.size(),"budget: new request");h.Next();}
+ Check(h.images.m_allocated.size()==5,"budget: five images loaded");
+ h.images.CleanupUnusedImages();Check(h.images.m_allocated.size()==5,"budget never unloads a referenced image");
+ frameTime=100;h.images.ReleaseImage("A",false);frameTime=200;h.images.ReleaseImage("B",false);
+ frameTime=300;h.Request("C");Check(h.jobs.Queued()==1,"budget: upload admitted");h.images.ReleaseImage("C",false);
+ frameTime=400;h.images.CleanupUnusedImages();
+ Check(h.images.m_allocatedLookup.count("D")&&h.images.m_allocatedLookup.count("E"),"budget never unloads a referenced image");
+ std::uint64_t unused=0;for(const auto*image:h.images.m_allocated)if(!image->m_refCount)unused+=image->GetMemoryUsage();
+ Check(unused<=expected,"budget pass ends within the budget");
+ Check(!h.images.m_allocatedLookup.count("A")&&h.images.m_allocated.size()==4,"budget unloads the image released longest ago");
+ frameTime=500;Check(h.Get(array,true,"B"),"budget: reacquire before eviction");h.images.CleanupUnusedImages();
+ frameTime=600;h.images.ReleaseImage("D",false);frameTime=700;h.images.ReleaseImage("E",false);h.images.CleanupUnusedImages();
+ Check(h.images.m_allocatedLookup.count("B")&&!h.images.m_allocatedLookup.count("C")&&h.images.m_allocated.size()==3,"budget skips a reacquired image");
+ Check(h.jobs.Queued()==1&&s.destroyed==1,"budget-evicted entry keeps its admitted upload callback");
+ Check(!h.Next()&&h.images.m_activeUploadJobID==0&&s.uploads==0&&s.destroyed==2,"budget-evicted entry cancels admitted promotion and retires private texture");
+ frameTime=800;h.images.ReleaseImage("B",false);h.images.CleanupUnusedImages();
+ Check(h.images.m_allocatedLookup.count("B")&&!h.images.m_allocatedLookup.count("D")&&h.images.m_allocatedLookup.count("E"),"a reacquired image counts from its last release");
+ Check(h.images.UnusedImagesBudget()==expected&&memoryReads==1,"budget is read once");++cases;
 }
 static void CancelQueuedUpload(){State s;Harness h(s);h.Init();h.Next();h.Request();Check(h.jobs.Queued()==1,"upload queued before cancellation");h.images.ReleaseImage("A",true);
  Check(h.jobs.Queued()==1&&h.images.m_allocated.empty(),"final immediate release keeps the admitted upload callback");
@@ -291,7 +332,9 @@ int main(int argc,char**argv){try{
  if(scenario=="entry")CancelBeforeWork();
  else if(scenario=="witness-direct")CancelDecode(false,true);
  else if(scenario=="witness-cache")CancelDecode(true,false);
- else {UndemandedAndCoalesced();DemandBeforeDecode();OffAndMissing();DecodeRoutes();DemandDuringDecode();PublicationBlocked();GraceAndReacquire();QueuedUploadGraceExpiry();CancelQueuedUpload();CancelRunningUpload();CancelMutatingUpload();StaleUploadCallback();OldAndNewDecode();CopiedDecodeCallback();Fallbacks();CancelDecode(false,true);CancelDecode(true,false);CancelBeforeWork();CancelQueuedDecode();DecodeFailureAndEmpty();ShutdownCancelledStartedUpload();AddJobZeroDecode();}
+ // budget MEMTOTAL EXPECTED: the budget is read once per process.
+ else if(scenario=="budget"&&argc==4){memTotal=std::stoull(argv[2]);Budget(std::stoull(argv[3]));}
+ else {UndemandedAndCoalesced();DemandBeforeDecode();OffAndMissing();DecodeRoutes();DemandDuringDecode();PublicationBlocked();GraceAndReacquire();QueuedUploadGraceExpiry(false);QueuedUploadGraceExpiry(true);CancelQueuedUpload();CancelRunningUpload();CancelMutatingUpload();StaleUploadCallback();OldAndNewDecode();CopiedDecodeCallback();Fallbacks();CancelDecode(false,true);CancelDecode(true,false);CancelBeforeWork();CancelQueuedDecode();DecodeFailureAndEmpty();ShutdownCancelledStartedUpload();AddJobZeroDecode();Budget(std::uint64_t{1}<<30);}
  std::printf("PASS %u cases %u checks; actual demand manager/jobs; decoder/GL/admission fixtures\n",cases,checks);return 0;
 }catch(const std::exception&e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
 
@@ -334,6 +377,17 @@ def mutations(files):
     yield ('upload-final-cancellation-omitted',edit('  bool DoWork() override',
         '    return !m_cancelled->load(std::memory_order_acquire);', '    return true;'),
         'cancelled active upload reports failure after GPU mutation')
+    yield ('short-delay-ignored',edit('void CGUILargeTextureManager::CleanupUnusedImages(',
+        'shortDelay ? CLargeTexture', '(shortDelay && false) ? CLargeTexture'),
+        'expired cache entry keeps its admitted upload callback')
+    yield ('budget-ignored',edit('void CGUILargeTextureManager::CleanupUnusedImages(',
+        '  LimitUnusedImages();\n', ''), 'budget pass ends within the budget')
+    yield ('newest-first-eviction',edit('void CGUILargeTextureManager::LimitUnusedImages(',
+        'now - (*it)->m_releasedAt > now', 'now - (*it)->m_releasedAt < now'),
+        'budget unloads the image released longest ago')
+    yield ('referenced-eviction',edit('void CGUILargeTextureManager::LimitUnusedImages(',
+        '      if ((*it)->m_refCount != 0)\n        continue;\n', ''),
+        'budget never unloads a referenced image')
 
 
 def main():
@@ -362,5 +416,12 @@ def main():
         assert accepted,(name,r.stdout,r.stderr)
         if witness is None:print(r.stdout,end='',flush=True)
         else:print('PASS semantic control '+name+': '+witness,flush=True)
+        if name!='current':continue
+        # The budget per reported MemTotal; 0 is a failed read. 2 GB boxes report less than 2 GiB.
+        for total,budget in ((3890512*1024,1<<30),(1900000*1024,512<<20),(2<<30,512<<20),((2<<30)+4096,1<<30),(0,512<<20)):
+            b=subprocess.run([str(exe),'budget',str(total),str(budget)],capture_output=True,text=True,timeout=30,env=env)
+            records.append({'name':f'budget-{total}','exit':b.returncode,'accepted':b.returncode==0 and not b.stderr})
+            assert b.returncode==0 and not b.stderr,('budget',total,b.stdout,b.stderr)
+            print(f'PASS budget MemTotal {total}: {budget>>20} MiB',flush=True)
 
 if __name__=='__main__':main()

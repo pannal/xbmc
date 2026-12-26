@@ -45,6 +45,7 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/WindowIDs.h"
+#include "input/InputManager.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
 #include "input/joysticks/interfaces/IButtonMapper.h"
@@ -852,9 +853,13 @@ bool CPeripherals::GetNextKeypress(float frameTime, CKey& key)
     {
       std::shared_ptr<CPeripheralCecAdapter> cecDevice =
           std::static_pointer_cast<CPeripheralCecAdapter>(peripheral);
-      if (cecDevice->GetButton())
+      const int button = cecDevice->GetButton();
+      // A held key was let go: a list scrolling on it stops now.
+      if (cecDevice->TakeHoldRelease())
+        CServiceBroker::GetInputManager().OnKeyReleaseReported();
+      if (button)
       {
-        CKey newKey(cecDevice->GetButton(), cecDevice->GetHoldTime());
+        CKey newKey(button, cecDevice->GetHoldTime());
         cecDevice->ResetButton();
         key = newKey;
         return true;

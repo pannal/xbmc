@@ -4913,7 +4913,17 @@ msgctxt "#2204"
 msgid "Select this option if you want to passthrough DTS-HD formats as DTS, otherwise, DTS-HD formats will be played via PCM"
 msgstr ""
 
-#empty strings from id 2205 to 9999
+#: system/settings/settings.xml
+msgctxt "#2205"
+msgid "Keep DTS:X during pause"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#2206"
+msgid "By default, Kodi sends only the silent DTS core when you pause DTS:X passthrough. Enable this to keep DTS:X metadata during pauses. Some receivers may buzz with this enabled. Normal playback is unchanged."
+msgstr ""
+
+#empty strings from id 2207 to 9999
 
 #: xbmc/guilib/WindowIDs.h
 msgctxt "#10000"
@@ -8741,7 +8751,7 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#14287"
-msgid "Force display colour depth to set value if display mode does support it. Requires resolution change to get active."
+msgid "Last resort for displays that need it; ideally leave on Auto. Meant for playback resolutions. Where the display or HDMI bandwidth does not allow it, as for 4:4:4 or RGB above 8-bit at 2160p50/60, another format may be sent, usually a lower depth or 4:2:2. Applies from the next resolution change."
 msgstr ""
 
 #: system/settings/settings.xml
@@ -8751,7 +8761,7 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#14289"
-msgid "Force colour subsampling to set value. Requires resolution change to get active."
+msgid "Last resort for displays that need it; ideally leave on Auto. Meant for playback resolutions. Where the display or HDMI bandwidth does not allow it, as for 4:4:4 or RGB above 8-bit at 2160p50/60, another format may be sent, usually 4:2:2 or a lower colour depth. Applies from the next resolution change."
 msgstr ""
 
 #: system/settings/settings.xml
@@ -8782,6 +8792,16 @@ msgstr ""
 #: system/settings/settings.xml
 msgctxt "#60670"
 msgid "Try this if posters load slowly. Busy menus may stutter more. Restart Kodi to apply."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60671"
+msgid "Dolby Vision source colour format"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60672"
+msgid "Send Dolby Vision video to a display-led TV with the title's own colour format and metadata, without converting it first. Turn it off if colours look wrong on your TV. Applies to Dolby Vision titles only."
 msgstr ""
 
 #. Force colour subsampling
@@ -17900,7 +17920,7 @@ msgstr ""
 #. Description of setting with label #421 "Keep audio device alive"
 #: system/settings/settings.xml
 msgctxt "#34111"
-msgid "Select the behaviour when no sound is required for either playback or GUI sounds.[CR][Always] Continuous inaudible signal is output, this keeps the receiving audio device alive for any new sounds, however this might also block sound from other applications.[CR][1-10 Minutes] Same as [Always] except that after the selected period of time audio enters a suspended state.[CR][Off] Audio output enters a suspended state. Note: Sounds can be missed if audio enters suspended state."
+msgid "Select the behaviour when no sound is required for either playback or GUI sounds.[CR][Always] Continuous inaudible signal is output, this keeps the receiving audio device alive for any new sounds, however this might also block sound from other applications.[CR][1-10 Minutes] Same as [Always] except that after the selected period of time audio enters a suspended state. While playback is paused, the audio device is kept alive until playback resumes or stops, except for passthrough via AudioTrack (RAW).[CR][Off] Audio output enters a suspended state. Note: Sounds can be missed if audio enters suspended state."
 msgstr ""
 
 #. Indicates if Audio Engine should transmit noise or real silence
@@ -24522,6 +24542,18 @@ msgctxt "#39336"
 msgid "[B]Not usable.[/B] This is not a SOFA file this system can read: {0}"
 msgstr ""
 
+#. label for setting audiooutput.omniphonyroomlevel
+#: system/settings/settings.xml
+msgctxt "#39337"
+msgid "- Room echo level"
+msgstr ""
+
+#. help text for setting audiooutput.omniphonyroomlevel
+#: system/settings/settings.xml
+msgctxt "#39338"
+msgid "How loud the room's echo plays against the sound coming straight from its speakers. 0 dB is the room as it was measured. Lower it if dialogue sounds distant: -6 dB brings most measured rooms close to the clarity of the built-in room. The room's bass stays as measured at every level."
+msgstr ""
+
 #. HRIR file check: neither an HRTF set nor a room the engine reads, or the wrong SOFA convention
 #: xbmc/cores/AudioEngine/Omniphony/OmniphonyHrtf.cpp
 msgctxt "#39339"
@@ -24537,13 +24569,13 @@ msgstr ""
 #. label for setting audiooutput.omniphonylfe
 #: system/settings/settings.xml
 msgctxt "#39341"
-msgid "- LFE boost"
+msgid "- LFE level"
 msgstr ""
 
 #. help text for setting audiooutput.omniphonylfe
 #: system/settings/settings.xml
 msgctxt "#39342"
-msgid "Boost low-frequency effects such as explosions in the headphone mix. Too much boost can lower the overall volume in loud scenes."
+msgid "How loud the bass effects channel (explosions, rumble) plays against the bass of the other channels. +10 dB is how films are mixed, also with a Custom Room. Too much can lower the overall volume in loud scenes."
 msgstr ""
 
 #. label for setting audiooutput.omniphony
@@ -24745,6 +24777,119 @@ msgstr ""
 #: xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecOmniphony.cpp
 msgctxt "#39379"
 msgid "{0} can no longer be used as an HRTF set. Choose one again in the settings."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39390"
+msgid "Custom scrolling when holding a key"
+msgstr ""
+
+#. Description of setting with label #39390 "Custom scrolling when holding a key"
+#: system/settings/settings.xml
+msgctxt "#39391"
+msgid "When you hold an arrow key, lists scroll equally fast and smoothly with every remote. Off: Kodi's normal scrolling, where the speed depends on the remote. Single presses are not affected."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39392"
+msgid "Scrolling speed"
+msgstr ""
+
+#. Description of setting with label #39392 "Scrolling speed"
+#: system/settings/settings.xml
+msgctxt "#39393"
+msgid "Speeds up: the longer you hold the key, the faster the list scrolls. Constant: the list scrolls at the top speed the whole time."
+msgstr ""
+
+#. Option of setting #39392 "Scrolling speed"
+#: system/settings/settings.xml
+msgctxt "#39394"
+msgid "Speeds up"
+msgstr ""
+
+#. Option of setting #39392 "Scrolling speed"
+#: system/settings/settings.xml
+msgctxt "#39395"
+msgid "Constant"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39396"
+msgid "Top speed"
+msgstr ""
+
+#. Description of setting with label #39396 "Top speed"
+#: system/settings/settings.xml
+msgctxt "#39397"
+msgid "The fastest a list scrolls while you hold a key; long lists can go faster. Default and Skin use the nearest speed the screen can show evenly: 10, 12, 15, 20 or 30 at 60 Hz."
+msgstr ""
+
+#. Value format of setting #39396 "Top speed", {0:d} is the number of items
+#: system/settings/settings.xml
+msgctxt "#39398"
+msgid "{0:d} items/s"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39399"
+msgid "Scrolling animation"
+msgstr ""
+
+#. Description of setting with label #39399 "Scrolling animation"
+#: system/settings/settings.xml
+msgctxt "#39400"
+msgid "Default: one item after another, like Kodi's normal fast scrolling. Glide: one even movement that slows down gently at the end. Skin: one item after another, with the skin's own scroll animation."
+msgstr ""
+
+#. Option of setting #39399 "Scrolling animation"
+#: system/settings/settings.xml
+msgctxt "#39401"
+msgid "Default"
+msgstr ""
+
+#. Option of setting #39399 "Scrolling animation"
+#: system/settings/settings.xml
+msgctxt "#39402"
+msgid "Glide"
+msgstr ""
+
+#. Option of setting #39399 "Scrolling animation"
+#: system/settings/settings.xml
+msgctxt "#39403"
+msgid "Skin"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39404"
+msgid "Time to top speed"
+msgstr ""
+
+#. Description of setting with label #39404 "Time to top speed"
+#: system/settings/settings.xml
+msgctxt "#39405"
+msgid "How long you have to hold the key until the list scrolls at its top speed."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39406"
+msgid "Starting speed"
+msgstr ""
+
+#. Description of setting with label #39406 "Starting speed"
+#: system/settings/settings.xml
+msgctxt "#39407"
+msgid "How fast the list scrolls when you start holding a key. A lower speed starts more gently."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#39408"
+msgid "Faster in long lists (200+ items)"
+msgstr ""
+
+#. Description of setting with label #39408 "Faster in long lists (200+ items)"
+#: system/settings/settings.xml
+msgctxt "#39409"
+msgid "Lists with 200 or more items, including a single row of posters, scroll faster: at full speed, the whole list passes in about 7 seconds. Posters may stay empty meanwhile. In a wall view, each line counts as one item."
 msgstr ""
 
 #. Dolby Vision RPU Conversion
@@ -25898,6 +26043,16 @@ msgctxt "#55012"
 msgid "Disable dialogue normalisation during DTS and DTS-HD passthrough, including DTS:X. Only tracks that use it become louder."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#55013"
+msgid "Prefer the native refresh rate"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#55014"
+msgid "When two resolutions match the video equally well, prefer the original frame rate over double the rate. For example, use 25 Hz instead of 50 Hz for 25 fps video."
+msgstr ""
+
 #. "Dolby Vision"
 #: system/settings/settings.xml
 msgctxt "#60001"
@@ -26556,6 +26711,16 @@ msgstr ""
 #: system/settings/settings.xml
 msgctxt "#60195"
 msgid "Detect black bars for Dolby Vision Level 5. Profile 8.1 fills missing or zero borders live when supported, otherwise from a file scan. Other profiles can replace existing borders after a reliable scan. Manual overrides take priority."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60353"
+msgid "Reduce oversized Dolby Vision borders"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#60354"
+msgid "Use the measured border when the Level 5 value on that side is more than 16 source pixels too large. Missing borders stay unchanged. Enable before playing native Profile 8.1 video at 1080p or 2160p in TV-led mode."
 msgstr ""
 
 #. "Dolby Vision Detect Active Area Throttle Label"
@@ -27424,7 +27589,7 @@ msgid "12-bit Deep Color pipeline"
 msgstr ""
 
 msgctxt "#60615"
-msgid "When enabled and the TV advertises 12-bit support on 4:4:4, 4:2:2, or RGB chroma in its EDID, Kodi forces 4:2:2 12-bit HDMI output and preserves full 12-bit precision through the DV VPP during VS10 playback. Because the HDMI output is already 12-bit, no 12→10 truncation happens at the HDMI TX — no dither noise reaches the wire, so there is no oversharpening side effect on TVs with aggressive detail/edge enhancement.[CR][CR]Improves 8-bit and 10-bit content too, not just 12-bit sources: VPP scaling, tone mapping, and colour/gain math generate sub-source-bit precision that Auto would otherwise crush to 10-bit. At 4K50/60 on TVs preferring 4:4:4, Auto additionally drops HDMI output to 8-bit due to a kernel bandwidth rule — this setting works around that.[CR][CR]Interaction with the colour-space and bit-depth settings: bit depth is forced to 12-bit while this is on (overrides the bit-depth setting — disable this toggle to use 8/10/16-bit). Colour space is set to 4:2:2 only when on Auto; an explicit RGB / 4:2:0 / 4:4:4 choice wins. 4:2:2 is preferred over 4:4:4 because it sidesteps the 4K50/60 bandwidth clamp; chroma-detail loss vs 4:4:4 is invisible on video content.[CR][CR]Falls back silently to Auto if the sink does not support 12-bit on a non-4:2:0 chroma. Enabled by default."
+msgid "When enabled and the TV advertises 12-bit support on 4:4:4, 4:2:2, or RGB chroma in its EDID, Kodi forces 4:2:2 12-bit HDMI output and preserves full 12-bit precision through the DV VPP during VS10 playback. Because the HDMI output is already 12-bit, no 12→10 truncation happens at the HDMI TX — no dither noise reaches the wire, so there is no oversharpening side effect on TVs with aggressive detail/edge enhancement.[CR][CR]Improves 8-bit and 10-bit content too, not just 12-bit sources: VPP scaling, tone mapping, and colour/gain math generate sub-source-bit precision that Auto would otherwise crush to 10-bit. At 4K50/60 on TVs preferring 4:4:4, Auto additionally drops HDMI output to 8-bit due to a kernel bandwidth rule — this setting works around that.[CR][CR]Interaction with the colour-space and bit-depth settings: bit depth is forced to 12-bit while this is on (overrides the bit-depth setting — disable this toggle to use 8/10/16-bit). Colour space is set to 4:2:2 only when on Auto; an explicit RGB / 4:2:0 / 4:4:4 choice wins where the display and HDMI bandwidth allow it (at 4K50/60, 4:4:4 is usually sent as 4:2:2 12-bit and RGB as 8-bit). 4:2:2 is preferred over 4:4:4 because it sidesteps the 4K50/60 bandwidth clamp; chroma-detail loss vs 4:4:4 is invisible on video content.[CR][CR]Falls back silently to Auto if the sink does not support 12-bit on a non-4:2:0 chroma. Enabled by default."
 msgstr ""
 
 #. TV preset label
@@ -27723,7 +27888,12 @@ msgstr ""
 
 #: system/peripherals.xml
 msgctxt "#36063"
-msgid "Send volume and mute keys to the TV over HDMI-CEC. Leave off for an AVR or soundbar. Kodi unmutes and sets its volume to maximum when CEC control starts. If CEC fails, the keys control Kodi."
+msgid "Send volume and mute keys to the TV over HDMI-CEC. Leave off for an AVR or soundbar. Kodi unmutes and sets its volume to maximum when CEC control starts. If no CEC target is found, the keys control Kodi. If the target stops responding, the keys stay with the target and Kodi shows a notice."
+msgstr ""
+
+#: xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+msgctxt "#36064"
+msgid "Volume device does not respond over CEC. Kodi volume is not changed."
 msgstr ""
 
 msgctxt "#69240"
@@ -27739,7 +27909,7 @@ msgid "Allow BD-J menus during playback"
 msgstr ""
 
 msgctxt "#69243"
-msgid "Allow BD-J main and pop-up menus during playback. Some discs may stop responding. Startup menus work with this off."
+msgid "Lets you open the main menu or pop-up menu during playback on Blu-ray discs that use Java (BD-J). Turn this off if a disc stops responding when you open a menu. This setting does not affect the disc's startup menu."
 msgstr ""
 
 msgctxt "#69244"
@@ -28236,4 +28406,14 @@ msgstr ""
 #: system/settings/settings.xml
 msgctxt "#69394"
 msgid "Use only IPv4 when Kodi’s curl file layer connects to a hostname. If disableipv6 is set to true in the network section of advancedsettings.xml, Kodi uses IPv4 for these requests even when this setting is off."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#69395"
+msgid "Prefer forced subtitles"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#69396"
+msgid "When subtitles are on, prefer forced tracks in the selected language. If several match, prefer the one marked as default. If none match, Kodi uses the usual selection rules. A saved choice for the video takes priority."
 msgstr ""

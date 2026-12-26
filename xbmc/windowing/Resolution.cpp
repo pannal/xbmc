@@ -17,6 +17,9 @@
 #include "utils/MathUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
+#if defined(HAS_LIBAMCODEC)
+#include "amlogic/AMLHDMIRecovery.h"
+#endif
 
 #include <cstdlib>
 #include <limits>
@@ -27,6 +30,8 @@ namespace
 const char* SETTING_VIDEOSCREEN_WHITELIST_PULLDOWN{"videoscreen.whitelistpulldown"};
 const char* SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE{
     "videoscreen.whitelistdoublerefreshrate"};
+const char* SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE{
+    "videoscreen.whitelistprefernative"};
 
 } // namespace
 
@@ -81,6 +86,9 @@ RESOLUTION CResolutionUtils::ChooseBestResolution(float fps, int width, int heig
     }
   }
 
+#if defined(HAS_LIBAMCODEC)
+  res = AML::HDMI::PlaybackMode(res);
+#endif
   CLog::Log(LOGDEBUG, "Display resolution ADJUST : {} ({}) (weight: {:.3f})",
             CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res).strMode, res, weight);
   return res;
@@ -92,7 +100,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
   const auto stereo_mode = CServiceBroker::GetWinSystem()->GetGfxContext().GetRequestedStereoMode();
   uint32_t dwFlags = D3DPRESENTFLAG_PROGRESSIVE;
   const RESOLUTION_INFO desktop_info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(CDisplaySettings::GetInstance().GetCurrentResolution());
-  std::vector<CVariant> indexList = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST);
+  auto indexList = CDisplaySettings::GetInstance().GetWhitelist();
 
   bool noWhiteList = indexList.empty();
 
@@ -147,8 +155,15 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
     }
   }
 
+#if defined(HAS_LIBAMCODEC)
+  AML::HDMI::FilterPlaybackModes(indexList);
+#endif
   CLog::Log(LOGDEBUG, "[WHITELIST] Searching for an exact resolution with an exact refresh rate");
 
+  // Prefer the native rate only on ties. A better resolution may still need doubling.
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const bool preferNative = settings->GetBool(SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE) &&
+                            settings->GetBool(SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE);
   unsigned int penalty = std::numeric_limits<unsigned int>::max();
   bool found = false;
 
@@ -190,6 +205,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
     CLog::Log(LOGDEBUG,
               "[WHITELIST] Searching for an exact resolution with double the refresh rate");
 
+    const auto nativePenalty = penalty;
     for (const auto& mode : indexList)
     {
       auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
@@ -206,7 +222,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
                   "[WHITELIST] Matched an exact resolution with double the refresh rate {} ({})",
                   info.strMode, i);
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen <= penalty)
+        if (pen <= penalty && (!preferNative || pen < nativePenalty))
         {
           resolution = i;
           found = true;
@@ -286,11 +302,19 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
   if (!found)
     CLog::Log(LOGDEBUG, "[WHITELIST] No match for a closest resolution with an exact refresh rate");
 
+  // As for an exact resolution above, and as with a user whitelist: only the
+  // double refresh rate setting lets double the rate replace an exact one. An
+  // empty whitelist falls back to double the rate when the exact one is missing.
+  if (found && !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+                   SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE))
+    return;
+
   if (noWhiteList || CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
           SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE))
   {
     CLog::Log(LOGDEBUG, "[WHITELIST] Searching for a closest resolution with double refresh rate");
 
+    const auto nativePenalty = penalty;
     for (const auto& mode : indexList)
     {
       auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
@@ -301,7 +325,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
           MathUtils::FloatEquals(info.fRefreshRate, fps * 2, 0.01f))
       {
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen <= penalty)
+        if (pen <= penalty && (!preferNative || pen < nativePenalty))
         {
           CLog::Log(LOGDEBUG,
                     "[WHITELIST] Matched a closest resolution with double refresh rate {} ({}), penalty {}",
@@ -317,8 +341,6 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
 
     CLog::Log(LOGDEBUG, "[WHITELIST] No match for a closest resolution with double refresh rate");
   }
-  else if (found)
-    return;
 
   CLog::Log(LOGDEBUG, "[WHITELIST] Searching for a desktop resolution with an exact refresh rate");
 
@@ -529,15 +551,13 @@ float CResolutionUtils::RefreshWeight(float refresh, float fps)
 
 bool CResolutionUtils::HasWhitelist()
 {
-  std::vector<CVariant> indexList = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST);
-  return !indexList.empty();
+  return !CDisplaySettings::GetInstance().GetWhitelist().empty();
 }
 
 void CResolutionUtils::PrintWhitelist()
 {
   std::string modeStr;
-  auto indexList = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(
-      CSettings::SETTING_VIDEOSCREEN_WHITELIST);
+  const auto indexList = CDisplaySettings::GetInstance().GetWhitelist();
   if (!indexList.empty())
   {
     for (const auto& mode : indexList)
@@ -558,8 +578,7 @@ void CResolutionUtils::GetMaxAllowedScreenResolution(unsigned int& width, unsign
 
   std::vector<RESOLUTION_INFO> resList;
 
-  auto indexList = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(
-      CSettings::SETTING_VIDEOSCREEN_WHITELIST);
+  const auto indexList = CDisplaySettings::GetInstance().GetWhitelist();
 
   unsigned int maxWidth{0};
   unsigned int maxHeight{0};

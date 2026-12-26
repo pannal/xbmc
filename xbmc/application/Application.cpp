@@ -1669,9 +1669,13 @@ void CApplication::OnApplicationMessage(ThreadMessage* pMsg)
 
   case TMSG_SWITCHTOFULLSCREEN:
   {
+    const auto generation = appPlayer->GetOpenGeneration();
     CGUIComponent* gui = CServiceBroker::GetGUI();
     if (gui)
       gui->GetWindowManager().SwitchToFullScreen(true);
+    // Also release the request if the active window declined the switch.
+    if (generation == appPlayer->GetOpenGeneration())
+      appPlayer->FullscreenRequestHandled();
     break;
   }
   case TMSG_VIDEORESIZE:
@@ -3411,6 +3415,12 @@ bool CApplication::OnMessage(CGUIMessage& message)
         CServiceBroker::GetPlaylistPlayer().SetCurrentItemIdx(m_nextPlaylistItem);
         m_itemCurrentFile = std::make_shared<CFileItem>(*item);
       }
+
+      // ProcessSlow can resume jobs while this message is pending and the
+      // current item is still empty. Pause again before loading video flags.
+      if (m_itemCurrentFile->IsVideo())
+        CServiceBroker::GetJobManager()->PauseJobs();
+
       CServiceBroker::GetGUI()->GetInfoManager().SetCurrentItem(*m_itemCurrentFile);
       g_partyModeManager.OnSongChange(true);
 
@@ -3947,7 +3957,11 @@ void CApplication::ProcessSlow()
   // check for any idle curl connections
   g_curlInterface.CheckIdle();
 
-  CServiceBroker::GetGUI()->GetLargeTextureManager().CleanupUnusedImages();
+  // While anything but audio alone plays, also while it opens, keep unused images no longer than
+  // before: starting a video or a TV channel closes a window, and the player reports the video
+  // stream only once it has opened it.
+  CServiceBroker::GetGUI()->GetLargeTextureManager().CleanupUnusedImages(
+      false, appPlayer->IsPlaying() && !appPlayer->IsPlayingAudio());
 
   CServiceBroker::GetGUI()->GetTextureManager().FreeUnusedTextures(5000);
 

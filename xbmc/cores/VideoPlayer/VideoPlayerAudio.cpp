@@ -47,6 +47,46 @@ using namespace std::chrono_literals;
 namespace
 {
 /*
+ * Whether the rest of a frame has to wait for GENERAL_RESYNC instead of being
+ * written now.
+ *
+ * Startup and a seek fill a paused sink, and in SYNC_WAITSYNC only the
+ * GENERAL_RESYNC handler starts it again. Until then nothing leaves the stream,
+ * so a write that does not fit cannot finish by itself: CAudioSinkAE::AddPackets
+ * waits for room until its deadline - the sink delay, the frame and two seconds -
+ * with the resync that would make the room queued behind it. Only a speed
+ * change, a flush or a display loss cuts the wait short. On the device the
+ * resync, and with it the start, came about 2.5 s late.
+ *
+ * Most decoders never get there. No packet is read in SYNC_WAITSYNC, and a
+ * decoder that answers each packet with a frame has nothing more to give. One
+ * that serves output it already holds does: Omniphony hands over its rendered
+ * reserve block by block and fills the stream.
+ *
+ * GetCacheTotal() - GetCacheTime() never claims room that is not there: ActiveAE
+ * gives the stream whole buffers that hold at least GetCacheTotal() between
+ * them, and every buffer in use is full but the one being filled. A frame that
+ * would just have fit into a pool rounded up past GetCacheTotal() waits too,
+ * and goes out once the resync has started the sink.
+ *
+ * Only a sink that is really paused: a packet drop and a seamless-branch reset
+ * restart the sync with the stream still playing, and room comes by itself.
+ * Passthrough packets are left as they are.
+ */
+bool WaitsForResync(IDVDStreamPlayer::ESyncState syncState,
+                    CAudioSinkAE& sink,
+                    const DVDAudioFrame& frame)
+{
+  if (syncState != IDVDStreamPlayer::SYNC_WAITSYNC || frame.passthrough ||
+      frame.nb_frames <= frame.framesOut || !sink.IsPaused())
+    return false;
+
+  const double rest = frame.duration / DVD_TIME_BASE * (frame.nb_frames - frame.framesOut) /
+                      frame.nb_frames;
+  return sink.GetCacheTime() + rest > sink.GetCacheTotal();
+}
+
+/*
  * What a channel count is called. The count alone does not say where the
  * channels are, so this is the convention rather than a reading of the stream -
  * the same one every skin already applies to VideoPlayer.AudioChannels, which
@@ -389,6 +429,9 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
     SwitchCodecIfNeeded();
 
   m_audioClock = 0;
+  m_hasAudioTimestamp = false;
+  m_seekResyncPending = false;
+  m_trueHDStartPending = m_streaminfo.codec == AV_CODEC_ID_TRUEHD && m_lavFullSyncEnabled;
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
   m_avrStartResyncDone = false;
   m_anchorTrimFromReset = false;
@@ -564,9 +607,30 @@ void CVideoPlayerAudio::Process()
       priority = 1;
 
     if (m_paused)
+    {
       priority = 1;
+      // An empty sink has zero cache time. Wait for the reset message
+      // instead of polling while the display is unavailable.
+      timeout = std::max(timeout, 10ms);
+    }
 
-    if (onlyPrioMsgs)
+    // Startup can prebuffer at a paused speed. Display loss suspends the
+    // sink in every sync state, including startup and resync.
+    const bool sinkPaused =
+        m_paused || (m_syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+                     !m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL));
+
+    // A frame the paused sink has no room for waits on the queue, which hands over
+    // the resync the moment it arrives - see WaitsForResync. Its codec storage
+    // stays as it is meanwhile: SYNC_WAITSYNC reads no packet, and
+    // ProcessDecoderOutput is not called for it.
+    const bool waitForResync = WaitsForResync(m_syncState, m_audioSink, audioframe);
+
+    // Control messages clear onlyPrioMsgs, but a partially submitted frame still
+    // borrows codec storage. Submit it before another AddData can overwrite it.
+    const bool pendingOutput =
+        audioframe.nb_frames > audioframe.framesOut && !sinkPaused && !waitForResync;
+    if (!m_paused && (onlyPrioMsgs || pendingOutput))
     {
       priority = 1;
       timeout = 0ms;
@@ -585,18 +649,7 @@ void CVideoPlayerAudio::Process()
     }
     else if (ret == MSGQ_TIMEOUT)
     {
-      // Not into a sink paused for a speed it cannot play at - the same test
-      // the packet path uses to drop packets - or while the display is being
-      // reconfigured, see GENERAL_PAUSE. A decoder that holds a reserve
-      // would otherwise go on handing blocks over until the sink is full, and
-      // then park this thread in AddPackets until it times out. CloseStream
-      // does not abort that wait, so stopping from pause would hang for the
-      // length of it. What stays in the decoder is served on resume.
-      const bool sinkPaused =
-          (m_paused ||
-           !m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL)) &&
-          m_syncState == IDVDStreamPlayer::SYNC_INSYNC;
-      if (!sinkPaused && ProcessDecoderOutput(audioframe))
+      if (!sinkPaused && !waitForResync && ProcessDecoderOutput(audioframe))
       {
         onlyPrioMsgs = true;
         continue;
@@ -606,8 +659,9 @@ void CVideoPlayerAudio::Process()
       // cannot, at a speed the sink does not play, where the packet path drops
       // audio too - so as far as CVideoPlayer's HasData is concerned this
       // stream has ended. Not while the display is lost: the rest is served
-      // when GENERAL_PAUSE resumes the sink.
-      if (m_eofDraining && !m_paused)
+      // when GENERAL_PAUSE resumes the sink. Nor while a frame waits for the
+      // resync, which is still to reach the sink.
+      if (m_eofDraining && !m_paused && !waitForResync)
       {
         m_eofDraining = false;
         m_eofPending = false;
@@ -648,14 +702,38 @@ void CVideoPlayerAudio::Process()
                 pts / DVD_TIME_BASE, m_messageQueue.GetLevel(), m_audioSink.GetDelay() / DVD_TIME_BASE);
 
       double delay = m_audioSink.GetDelay();
-      if (pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE)
+      const bool flushSink = pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE;
+      const bool passthrough = m_pAudioCodec && m_pAudioCodec->NeedPassthrough();
+      auto* passthroughCodec = passthrough
+                                   ? dynamic_cast<CDVDAudioCodecPassthrough*>(m_pAudioCodec.get())
+                                   : nullptr;
+      const bool bufferedMAT = (m_seekResyncPending || m_trueHDStartPending) && !flushSink &&
+                               m_hasAudioTimestamp && m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
+                               m_streaminfo.codec == AV_CODEC_ID_TRUEHD && passthroughCodec &&
+                               passthroughCodec->IsLavStyleSyncEnabled() &&
+                               passthroughCodec->HasTrueHDMatClock() && m_audioSink.GetCacheTime() > 0;
+      const bool trueHDSeek = bufferedMAT && m_seekResyncPending;
+      AEStreamResume reason = AEStreamResume::NORMAL;
+      if (trueHDSeek && m_speed == DVD_PLAYSPEED_NORMAL)
+        reason = AEStreamResume::TRUEHD_SEEK;
+      else if (bufferedMAT && m_trueHDStartPending && IsTrueHDStartupLead(pts, delay))
+        reason = AEStreamResume::TRUEHD_START;
+
+      m_trueHDStartPending = false;
+      m_seekResyncPending = false;
+      if (flushSink)
       {
         m_audioSink.Flush();
+        // the rest of a partly written frame belongs to the flushed audio: resubmitted
+        // through pendingOutput it would put old audio after the resync and advance the
+        // clock reset below by its length
+        audioframe.nb_frames = 0;
+        audioframe.framesOut = 0;
       }
       m_audioClock = pts + delay;
       // Not while the display is lost: GENERAL_PAUSE resumes it when it returns.
       if (m_speed != DVD_PLAYSPEED_PAUSE && !m_paused)
-        m_audioSink.Resume();
+        m_audioSink.Resume(reason);
       m_syncState = IDVDStreamPlayer::SYNC_INSYNC;
       m_syncTimer.Set(3000ms);
 
@@ -663,13 +741,13 @@ void CVideoPlayerAudio::Process()
       // replacing the buffered audio. Relabelling its next frame with pts+delay
       // can leave a permanent offset below the 100ms jitter threshold. A codec
       // reset clears the clock for the next source PTS.
-      // Other LAV formats retain their coordinated reset, clearing jitter first.
-      if (m_pAudioCodec && m_pAudioCodec->NeedPassthrough())
+      // On the first resync after a seek, timestamped TrueHD MAT bursts are
+      // already queued. Keep the next burst on that timeline too. The player
+      // clock and sink still follow the coordinated resync above.
+      if (passthrough)
       {
-        CDVDAudioCodecPassthrough* passthroughCodec =
-            dynamic_cast<CDVDAudioCodecPassthrough*>(m_pAudioCodec.get());
         if (passthroughCodec && m_streaminfo.codec != AV_CODEC_ID_DTS &&
-            passthroughCodec->IsLavStyleSyncEnabled())
+            passthroughCodec->IsLavStyleSyncEnabled() && !trueHDSeek)
         {
           passthroughCodec->ResetLavSyncState();  // Clear jitter tracker FIRST
           passthroughCodec->SyncToResyncPts(pts + delay);
@@ -697,6 +775,9 @@ void CVideoPlayerAudio::Process()
       m_audioSink.Flush();
       m_stalled = true;
       m_audioClock = 0;
+      m_hasAudioTimestamp = false;
+      m_seekResyncPending = false;
+      m_trueHDStartPending = false;
       audioframe.nb_frames = 0;
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
 
@@ -711,11 +792,15 @@ void CVideoPlayerAudio::Process()
     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))
     {
       m_dataCacheCore.SetAudioDialNorm();
-      m_syncEpoch = std::static_pointer_cast<CDVDMsgStreamFlush>(pMsg)->epoch;
-      bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
+      const auto flush = std::static_pointer_cast<CDVDMsgStreamFlush>(pMsg);
+      m_syncEpoch = flush->epoch;
+      const bool sync = flush->m_value;
+      m_seekResyncPending = sync && flush->isSeek;
+      m_trueHDStartPending = false;
       m_audioSink.Flush();
       m_stalled = true;
       m_audioClock = 0;
+      m_hasAudioTimestamp = false;
       audioframe.nb_frames = 0;
 
       if (sync)
@@ -827,6 +912,8 @@ void CVideoPlayerAudio::Process()
           m_audioSink.Flush();
           audioframe.nb_frames = 0;
         }
+        m_hasAudioTimestamp = false;
+        m_trueHDStartPending = false;
         m_syncState = IDVDStreamPlayer::SYNC_STARTING;
         continue;
       }
@@ -898,6 +985,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
         {
           m_audioSink.AbortAddPackets();
           m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_RESYNC));
+          m_trueHDStartPending = false;
           m_syncState = IDVDStreamPlayer::SYNC_STARTING;
           advancedSettings->SetResetSync(false);
         }
@@ -1000,6 +1088,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       }
 
       m_audioClock = audioframe.pts;
+      m_hasAudioTimestamp = true;
     }
 
     //==========================================================================
@@ -1323,6 +1412,13 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       }
     }
   }
+
+  // The frame, or what is left of it, is kept rather than left waiting in
+  // AddPackets - see WaitsForResync. Process offers it again once the resync has
+  // started the sink.
+  if (WaitsForResync(m_syncState, m_audioSink, audioframe))
+    return true;
+
   CLog::Log(LOGDEBUG, LOGAUDIO, "CVideoPlayerAudio::OutputPacket: pts:{:.3f} curr_pts:{:.3f} clock:{:.3f} level:{:d}",
     audioframe.pts / DVD_TIME_BASE, m_info.pts / DVD_TIME_BASE, m_pClock->GetClock() / DVD_TIME_BASE, GetLevel());
 
@@ -1477,7 +1573,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       msg.player = VideoPlayer_AUDIO;
       msg.cachetotal = m_audioSink.GetMaxDelay() * DVD_TIME_BASE;
       msg.cachetime = m_audioSink.GetDelay();
-      msg.timestamp = audioframe.hasTimestamp ? audioframe.pts : DVD_NOPTS_VALUE;
+      msg.timestamp =
+          (audioframe.hasTimestamp || m_hasAudioTimestamp) ? audioframe.pts : DVD_NOPTS_VALUE;
       m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
 
       m_streaminfo.channels = audioframe.format.m_channelLayout.Count();
@@ -1500,6 +1597,27 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
   }
 
   return true;
+}
+
+bool CVideoPlayerAudio::IsTrueHDStartupLead(double pts, double delay) const
+{
+  if (m_paused || m_speed != DVD_PLAYSPEED_NORMAL || m_synctype != SYNC_DISCON ||
+      m_processInfo.IsRealtimeStream())
+    return false;
+
+  // Only the initial preroll near zero. A sink reopen can leave the coordinated
+  // clock far behind the buffered MAT timeline. Require more than twice the
+  // TrueHD jitter tolerance before asking AE to check the residual.
+  const double lead = m_audioClock - (pts + delay);
+  if (!(pts >= -DVD_MSEC_TO_TIME(100) && pts <= 0 && delay > 0 && m_audioClock > 0 &&
+        m_audioClock <= DVD_MSEC_TO_TIME(500) && lead > DVD_MSEC_TO_TIME(200)))
+    return false;
+
+  // Two 20 ms MAT periods approximate a single clock step only at film rate.
+  int missed;
+  double speed, refresh;
+  return m_pClock->GetClockInfo(missed, speed, refresh) && std::abs(refresh - 24.0) < 0.1 &&
+         std::abs(m_processInfo.GetVideoFps() - 24.0f) < 0.1f;
 }
 
 void CVideoPlayerAudio::SetSyncType(bool passthrough)
@@ -1563,11 +1681,6 @@ void CVideoPlayerAudio::SetSpeed(int speed)
   // splicing, which is what was heard as distortion. Seeking never had the
   // problem because Flush already wakes the thread.
   //
-  // This narrows the window rather than closing it. AddPackets clears the abort
-  // flag on entry, so an abort landing between two calls is lost and that call
-  // waits its full deadline; closing it would mean the flag surviving into the
-  // next call, which is sink code shared with every other player.
-  //
   // Aborting mid-frame costs nothing: AddPackets returns the frames it copied,
   // ProcessDecoderOutput keeps the rest in framesOut and offers it again on the
   // next pass. Every speed change gets this, not only resume, because pause and
@@ -1575,7 +1688,7 @@ void CVideoPlayerAudio::SetSpeed(int speed)
   m_audioSink.AbortAddPackets();
 }
 
-void CVideoPlayerAudio::Flush(bool sync)
+void CVideoPlayerAudio::Flush(bool sync, bool isSeek)
 {
   // A queued GENERAL_EOF goes with the rest, and what one already asked the
   // codec for goes in the reset GENERAL_FLUSH makes - see HasData. Flush()
@@ -1586,7 +1699,7 @@ void CVideoPlayerAudio::Flush(bool sync)
   m_eofPending = false;
   m_messageQueue.Flush();
   m_messageQueue.Flush(CDVDMsg::GENERAL_EOF);
-  m_messageQueue.Put(std::make_shared<CDVDMsgStreamFlush>(sync, ++m_syncRequest), 1);
+  m_messageQueue.Put(std::make_shared<CDVDMsgStreamFlush>(sync, ++m_syncRequest, isSeek), 1);
 
   m_audioSink.AbortAddPackets();
 }
@@ -1740,6 +1853,9 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
 
   // Use the new codec (passthrough state changed)
   m_pAudioCodec = std::move(codec);
+  m_hasAudioTimestamp = false;
+  m_seekResyncPending = false;
+  m_trueHDStartPending = false;
   m_dataCacheCore.SetAudioDialNorm();
 
   // LAV: Set up sync on the new codec if it's passthrough
