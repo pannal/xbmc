@@ -171,6 +171,7 @@ struct CActiveAE {
   std::deque<CSampleBuffer*> m_pausedSinkSamples;
   bool m_pausePreserved = false, m_resumeEpoch = false, m_trueHDPauseHeld = false,
        m_sinkFlushPending = false, m_extError = false;
+  struct { void Reset() {} } m_equalizer;
   float m_volume = 1.0f, m_volumeScaled = 1.0f;
   bool m_muted = false, m_sinkHasVolume = false;
   XbmcThreads::EndTime<> m_resumeEpochTimer;

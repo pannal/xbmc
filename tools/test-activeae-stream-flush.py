@@ -79,8 +79,11 @@ int main(){
     assert(stream.m_errorInterval==1000ms&&stream.m_resampleIntegral==0);
     assert(stream.buffers.ratio==1&&stream.buffers.ratioResets==1);
     assert(engine.m_stats.updates==1);
+    // the equalizer filters the mix, which goes on for the other stream
+    assert(engine.m_equalizer.resets==(shared?0:1));
     if(shared){assert(engine.m_stats.resets==0);assert(engine.FlushEngine());}
     else assert(engine.m_stats.resets==1);
+    assert(engine.m_equalizer.resets==1);
     assert(samples[7].returns==1);
   }
   std::cout<<"PASS whole SFlushStream: paused RAW/PCM, six processing/tempo queues, owned samples, single/shared streams, timestamp/error/ratio/limiter reset\n";

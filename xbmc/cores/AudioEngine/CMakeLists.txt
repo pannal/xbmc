@@ -2,6 +2,7 @@ set(SOURCES AEResampleFactory.cpp
             AESinkFactory.cpp
             DSP/AEEqualizer.cpp
             DSP/AEEqualizerFile.cpp
+            DSP/AEEqualizerPresets.cpp
             DSP/AELookAheadLimiter.cpp
             Encoders/AEEncoderFFmpeg.cpp
             Engines/ActiveAE/ActiveAE.cpp
@@ -31,6 +32,7 @@ set(HEADERS AEResampleFactory.h
             DSP/AEEqualizer.h
             DSP/AEEqualizerConfig.h
             DSP/AEEqualizerFile.h
+            DSP/AEEqualizerPresets.h
             DSP/AELookAheadLimiter.h
             Encoders/AEEncoderFFmpeg.h
             Engines/ActiveAE/ActiveAE.h

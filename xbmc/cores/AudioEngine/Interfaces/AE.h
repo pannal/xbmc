@@ -157,6 +157,13 @@ public:
   virtual bool IsMuted() = 0;
 
   /*!
+   * \brief Apply the equalizer settings, and the preset they name, once more
+   *
+   * For changes the settings do not announce: another profile, or an edited preset file.
+   */
+  virtual void LoadEqualizer() {}
+
+  /*!
    * \brief Creates and returns a new IAEStream in the format specified, this function should never fail
    *
    * The cleanup behaviour can be modified with the IAEStreamDeleter::setFinish method.

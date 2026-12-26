@@ -394,6 +394,16 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         case CActiveAEControlProtocol::KEEPCONFIG:
           m_extKeepConfig = std::chrono::milliseconds(*reinterpret_cast<unsigned int*>(msg->data));
           return;
+        case CActiveAEControlProtocol::EQUALIZER:
+        {
+          auto* presets = dynamic_cast<CPayloadWrap<EqualizerPresets>*>(msg->payloadObj.get());
+          if (presets)
+          {
+            m_equalizerPresets = *presets->GetPlayload();
+            SelectEqualizer();
+          }
+          return;
+        }
         case CActiveAEControlProtocol::DISPLAYRESET:
           return;
         case CActiveAEControlProtocol::APPFOCUSED:
@@ -1086,6 +1096,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
             m_extTimeout = 100ms;
             return;
           }
+          // The equalizer still has the end of what played. It does not belong to what plays next.
+          if (m_streams.empty() && m_sounds_playing.empty())
+            m_equalizer.Reset();
           m_extTimeout = 0ms;
           m_state = AE_TOP_CONFIGURED_IDLE;
           return;
@@ -1497,6 +1510,9 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
   }
 
   ConfigureLowLatency();
+
+  if (m_internalFormat.m_dataFormat != AE_FMT_RAW)
+    m_equalizer.SetFormat(m_internalFormat.m_sampleRate, m_internalFormat.m_channelLayout);
 
   // reset gui sounds
   if (!CompareFormat(oldInternalFormat, m_internalFormat))
@@ -1985,6 +2001,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
 bool CActiveAE::FlushEngine()
 {
   ReleasePausedSinkSamples();
+  m_equalizer.Reset();
   m_sinkFlushPending = true;
   if (m_sinkBuffers)
     m_sinkBuffers->Flush();
@@ -2799,8 +2816,15 @@ bool CActiveAE::RunStages()
 
         // mix gui sounds
         MixSounds(*(out->pkt));
+
+        // The limiter comes after the volume, so that turning it down makes room for a boost.
+        float** samples = reinterpret_cast<float**>(out->pkt->data);
+        m_equalizer.Process(samples, out->pkt->planes, out->pkt->config.channels,
+                            out->pkt->nb_samples);
         if (!m_sinkHasVolume || m_muted)
           Deamplify(*(out->pkt));
+        m_equalizer.Limit(samples, out->pkt->planes, out->pkt->config.channels,
+                          out->pkt->nb_samples);
 
         if (m_mode == MODE_TRANSCODE && m_encoder)
         {
@@ -3295,9 +3319,24 @@ void CActiveAE::LoadSettings()
   m_settings.mixSubLevel = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_MIXSUBLEVEL) / 100.0;
   m_settings.lowLatencyMode = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_LOWLATENCY);
   m_settings.btVolumeBoost = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_BTVOLUMEBOOST);
+  m_settings.binaural = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_OMNIPHONY);
+  SelectEqualizer();
 
   // Apply A2DP boost if needed
   ApplyA2DPBoost();
+}
+
+/*!
+ * \brief Use the preset for the listener's equipment. What plays does not matter: stereo music on
+ * surround speakers is still heard from those.
+ */
+void CActiveAE::SelectEqualizer()
+{
+  const bool transcode =
+      m_settings.passthrough && m_settings.ac3passthrough && m_settings.ac3transcode;
+  const bool surround =
+      !m_settings.binaural && (m_settings.channels > AE_CH_LAYOUT_2_0 || transcode);
+  m_equalizer.SetConfig(surround ? m_equalizerPresets.surround : m_equalizerPresets.stereo);
 }
 
 void CActiveAE::ValidateOutputDevices(bool saveChanges)
@@ -3413,6 +3452,7 @@ void CActiveAE::ApplyA2DPBoost()
 void CActiveAE::Start()
 {
   Create();
+  LoadEqualizer();
   Message *reply;
   if (m_controlPort.SendOutMessageSync(CActiveAEControlProtocol::INIT, &reply, 10s))
   {
@@ -3439,6 +3479,17 @@ void CActiveAE::EnumerateOutputDevices(AEDeviceList &devices, bool passthrough)
 void CActiveAE::OnSettingsChange()
 {
   m_controlPort.SendOutMessage(CActiveAEControlProtocol::RECONFIGURE);
+}
+
+void CActiveAE::LoadEqualizer()
+{
+  m_settingsHandler->LoadEqualizer();
+}
+
+void CActiveAE::SetEqualizer(EqualizerPresets presets)
+{
+  m_controlPort.SendOutMessage(CActiveAEControlProtocol::EQUALIZER,
+                               new CPayloadWrap<EqualizerPresets>(presets));
 }
 
 bool CActiveAE::SupportsRaw(AEAudioFormat &format)

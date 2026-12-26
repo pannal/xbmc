@@ -23,6 +23,7 @@
 #include "application/Application.h" //! @todo Remove me
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPowerHandling.h"
+#include "cores/AudioEngine/Interfaces/AE.h"
 #include "dialogs/GUIDialogKaiToast.h"
 #include "dialogs/GUIDialogYesNo.h"
 #include "events/EventLog.h"
@@ -409,6 +410,10 @@ void CProfileManager::FinalizeLoadProfile()
   }
 
   weatherManager.Refresh();
+
+  // the presets belong to the profile
+  if (IAE* audioEngine = CServiceBroker::GetActiveAE())
+    audioEngine->LoadEqualizer();
 
   JSONRPC::CJSONRPC::Initialize();
 

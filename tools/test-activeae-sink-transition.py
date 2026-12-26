@@ -136,6 +136,7 @@ struct CActiveAE {
   } m_sink;
   struct { void Reset() {} } m_inMsgEvent;
   bool m_sinkHasVolume = false, m_extError = false, m_sinkFlushPending = false;
+  struct { void Reset() {} } m_equalizer;
   void ReleasePausedSinkSamples() {}
   AEAudioFormat m_sinkRequestFormat, m_sinkFormat;
   CEngineStats m_stats;

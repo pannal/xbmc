@@ -163,6 +163,7 @@ struct CActiveAE {
   enum {MODE_RAW,MODE_PCM,MODE_TRANSCODE};int m_mode=MODE_RAW;
   bool m_sinkFlushPending=false,m_extError=false,m_extDrain=false,m_vizInitialized=false;
   bool m_aeGUISoundForce=false;
+  struct {void Reset(){}template<class L>void SetFormat(int,const L&){}}m_equalizer;
   int initCalls=0,lowLatencyCalls=0,failedInits=0,negotiatedRate=0;
   int m_state=AE_TOP_ERROR;
   std::chrono::milliseconds m_extTimeout{0};

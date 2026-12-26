@@ -209,6 +209,7 @@ struct CActiveAE {
   bool m_pausePreserved = false, m_resumeEpoch = false, m_trueHDPauseHeld = false;
   void ReleasePausedSinkSamples();
   bool m_extError = false, m_sinkFlushPending=false;
+  struct {int resets=0;void Reset(){++resets;}}m_equalizer;
   int m_state=0,configured=0,submitted=0;
   static constexpr int AE_TOP_CONFIGURED_PLAY=2;
   std::chrono::milliseconds m_extTimeout{0};

@@ -4276,6 +4276,35 @@
           <control type="toggle" />
         </setting>
       </group>
+      <group id="5" label="38210">
+        <setting id="audiooutput.equalizer" type="boolean" label="38211" help="38212">
+          <level>1</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="audiooutput.equalizerstereo" type="path" label="38213" help="38222">
+          <level>1</level>
+          <default></default>
+          <constraints>
+            <allowempty>true</allowempty>
+          </constraints>
+          <dependencies>
+            <dependency type="visible" setting="audiooutput.equalizer" operator="is">true</dependency>
+          </dependencies>
+          <control type="button" format="action" />
+        </setting>
+        <setting id="audiooutput.equalizersurround" type="path" label="38215" help="38223">
+          <level>1</level>
+          <default></default>
+          <constraints>
+            <allowempty>true</allowempty>
+          </constraints>
+          <dependencies>
+            <dependency type="visible" setting="audiooutput.equalizer" operator="is">true</dependency>
+          </dependencies>
+          <control type="button" format="action" />
+        </setting>
+      </group>
     </category>
     <category id="input" label="14125" help="36374">
       <group id="1" label="35000">

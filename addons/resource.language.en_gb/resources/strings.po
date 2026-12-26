@@ -23311,7 +23311,105 @@ msgctxt "#38209"
 msgid "Reset resume position"
 msgstr ""
 
-#empty strings from id 38210 to 38299
+#. Settings > System > Audio: name of the group of equalizer settings
+#: system/settings/settings.xml
+msgctxt "#38210"
+msgid "Equalizer"
+msgstr ""
+
+#. Setting
+#: system/settings/settings.xml
+msgctxt "#38211"
+msgid "Parametric equalizer"
+msgstr ""
+
+#. Help text of setting #38211
+#: system/settings/settings.xml
+msgctxt "#38212"
+msgid "Apply the filters of an equalizer preset to all sound Kodi decodes, including binaural sound and GUI sounds. Where a preset boosts, the level stays the same and everything else gets quieter instead, to avoid distortion. Passthrough audio is not changed."
+msgstr ""
+
+#. Setting: the equalizer preset for two channels
+#: system/settings/settings.xml
+msgctxt "#38213"
+msgid "- Stereo and headphones"
+msgstr ""
+
+#. Heading of the dialogs about an equalizer preset
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38214"
+msgid "Equalizer preset"
+msgstr ""
+
+#. Setting: the equalizer preset for more than two channels
+#: system/settings/settings.xml
+msgctxt "#38215"
+msgid "- Surround speakers"
+msgstr ""
+
+#. Answer to a file that was chosen as an equalizer preset
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38216"
+msgid "The file contains no equalizer filters."
+msgstr ""
+
+#. Answer to a file that was chosen as an equalizer preset
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38217"
+msgid "The file has more than {0:d} filters."
+msgstr ""
+
+#. Answer to a file that was chosen as an equalizer preset. GraphicEQ and ParametricEQ are parts of file names
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38218"
+msgid "GraphicEQ files are not supported. Choose the ParametricEQ file instead."
+msgstr ""
+
+#. Answer to a file that was chosen as an equalizer preset. {0:d} is a line number, {1:s} the line
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38219"
+msgid "Line {0:d} is not supported:[CR]{1:s}"
+msgstr ""
+
+#. Answer to a file that was chosen as an equalizer preset
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38220"
+msgid "The file could not be read."
+msgstr ""
+
+#. Answer to a file that was chosen as an equalizer preset
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38221"
+msgid "The preset could not be saved."
+msgstr ""
+
+#. Help text of setting #38213
+#: system/settings/settings.xml
+msgctxt "#38222"
+msgid "The preset for headphones and stereo speakers. Kodi uses it when binaural rendering is on, or when the number of channels is 2.0 and Dolby Digital transcoding is off. Choose a file in Equalizer APO format, for example a ParametricEQ file from AutoEq. Kodi keeps a copy of it."
+msgstr ""
+
+#. Help text of setting #38215
+#: system/settings/settings.xml
+msgctxt "#38223"
+msgid "The preset for more than two speakers. Kodi uses it when the number of channels is higher than 2.0 or Dolby Digital transcoding is on, for stereo sound too, but not when binaural rendering is on. Choose a file in Equalizer APO format, for example filter settings exported as text from Room EQ Wizard (equaliser: Generic). Kodi keeps a copy of it."
+msgstr ""
+
+#empty strings from id 38224 to 38250
+
+#. Question before the equalizer presets selected in the list are deleted
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38251"
+msgid "Delete the selected presets?"
+msgstr ""
+
+#. Message after deleting the equalizer presets selected in the list
+#: xbmc/cores/AudioEngine/DSP/AEEqualizerPresets.cpp
+msgctxt "#38252"
+msgid "At least one preset could not be deleted."
+msgstr ""
+
+#empty strings from id 38253 to 38299
 
 #. Dialog header for settings for how to export specific music library data
 #: xbmc/settings/dialogs/GUIDialogLibExportSettings.cpp

@@ -11,6 +11,7 @@
 
 #include "FileItem.h"
 #include "ServiceBroker.h"
+#include "cores/AudioEngine/DSP/AEEqualizerPresets.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/AudioEngine/Omniphony/OmniphonyCache.h"
@@ -30,6 +31,7 @@
 #include "settings/SettingsComponent.h"
 #include "settings/lib/SettingDefinitions.h"
 #include "settings/lib/SettingsManager.h"
+#include "utils/JobManager.h"
 #include "utils/log.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
@@ -131,6 +133,9 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_OMNIPHONYBRIR);
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_OMNIPHONYHRTFMODE);
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_OMNIPHONY);
+  settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_EQUALIZER);
+  settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSTEREO);
+  settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSURROUND);
   settings->GetSettingsManager()->RegisterCallback(this, settingSet);
 
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("aequalitylevels", SettingOptionsAudioQualityLevelsFiller);
@@ -162,6 +167,23 @@ void CActiveAESettings::OnSettingAction(const std::shared_ptr<const CSetting>& s
     ChooseFile(false);
   else if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_OMNIPHONYBRIR)
     ChooseFile(true);
+  else if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSTEREO ||
+           setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSURROUND)
+    CAEEqualizerPresets::Choose(setting->GetId());
+}
+
+void CActiveAESettings::LoadEqualizer()
+{
+  std::unique_lock<CCriticalSection> lock(m_equalizerSection);
+
+  EqualizerPresets presets;
+  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+          CSettings::SETTING_AUDIOOUTPUT_EQUALIZER))
+  {
+    presets.stereo = CAEEqualizerPresets::Load(CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSTEREO);
+    presets.surround = CAEEqualizerPresets::Load(CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSURROUND);
+  }
+  m_audioEngine.SetEqualizer(presets);
 }
 
 bool CActiveAESettings::ChooseFile(bool room)
@@ -299,6 +321,17 @@ void CActiveAESettings::EnforceExclusiveOutput(const std::string& changedId)
 
 void CActiveAESettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
 {
+  if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_EQUALIZER ||
+      setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSTEREO ||
+      setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_EQUALIZERSURROUND)
+  {
+    // Nothing to configure again: the engine changes the filters while it plays. A setting is
+    // locked while it tells about its change. Reading the others here could wait for one that
+    // changes at the same moment and waits for this one.
+    CServiceBroker::GetJobManager()->Submit([this] { LoadEqualizer(); }, CJob::PRIORITY_HIGH);
+    return;
+  }
+
   if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_OMNIPHONYHRTFMODE)
   {
     // Deliberately outside the lock below: this opens a dialog and writes

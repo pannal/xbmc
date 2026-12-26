@@ -17349,6 +17349,70 @@ msgctxt "#38209"
 msgid "Reset resume position"
 msgstr "Position zurücksetzen"
 
+msgctxt "#38210"
+msgid "Equalizer"
+msgstr "Equalizer"
+
+msgctxt "#38211"
+msgid "Parametric equalizer"
+msgstr "Parametrischer Equalizer"
+
+msgctxt "#38212"
+msgid "Apply the filters of an equalizer preset to all sound Kodi decodes, including binaural sound and GUI sounds. Where a preset boosts, the level stays the same and everything else gets quieter instead, to avoid distortion. Passthrough audio is not changed."
+msgstr "Wendet die Filter einer Equalizer-Voreinstellung auf den gesamten von Kodi decodierten Ton an, auch auf binauralen Kopfhörerton und die Töne der Benutzeroberfläche. Was eine Voreinstellung anhebt, wird nicht lauter; stattdessen wird alles andere leiser, um Verzerrungen zu vermeiden. Passthrough bleibt unverändert."
+
+msgctxt "#38213"
+msgid "- Stereo and headphones"
+msgstr "- Stereo und Kopfhörer"
+
+msgctxt "#38214"
+msgid "Equalizer preset"
+msgstr "Equalizer-Voreinstellung"
+
+msgctxt "#38215"
+msgid "- Surround speakers"
+msgstr "- Surround-Lautsprecher"
+
+msgctxt "#38216"
+msgid "The file contains no equalizer filters."
+msgstr "Die Datei enthält keine Equalizer-Filter."
+
+msgctxt "#38217"
+msgid "The file has more than {0:d} filters."
+msgstr "Die Datei enthält mehr als {0:d} Filter."
+
+msgctxt "#38218"
+msgid "GraphicEQ files are not supported. Choose the ParametricEQ file instead."
+msgstr "GraphicEQ-Dateien werden nicht unterstützt. Bitte stattdessen die ParametricEQ-Datei wählen."
+
+msgctxt "#38219"
+msgid "Line {0:d} is not supported:[CR]{1:s}"
+msgstr "Zeile {0:d} wird nicht unterstützt:[CR]{1:s}"
+
+msgctxt "#38220"
+msgid "The file could not be read."
+msgstr "Die Datei konnte nicht gelesen werden."
+
+msgctxt "#38221"
+msgid "The preset could not be saved."
+msgstr "Die Voreinstellung konnte nicht gespeichert werden."
+
+msgctxt "#38222"
+msgid "The preset for headphones and stereo speakers. Kodi uses it when binaural rendering is on, or when the number of channels is 2.0 and Dolby Digital transcoding is off. Choose a file in Equalizer APO format, for example a ParametricEQ file from AutoEq. Kodi keeps a copy of it."
+msgstr "Die Voreinstellung für Kopfhörer und Stereo-Lautsprecher. Kodi verwendet sie bei binauralem Rendering oder wenn die Anzahl der Audiokanäle auf 2.0 steht und die Dolby-Digital-Umwandlung ausgeschaltet ist. Eine Datei im Format von Equalizer APO wählen, zum Beispiel eine ParametricEQ-Datei von AutoEq. Kodi legt eine Kopie davon an."
+
+msgctxt "#38223"
+msgid "The preset for more than two speakers. Kodi uses it when the number of channels is higher than 2.0 or Dolby Digital transcoding is on, for stereo sound too, but not when binaural rendering is on. Choose a file in Equalizer APO format, for example filter settings exported as text from Room EQ Wizard (equaliser: Generic). Kodi keeps a copy of it."
+msgstr "Die Voreinstellung für mehr als zwei Lautsprecher. Kodi verwendet sie, wenn die Anzahl der Audiokanäle auf mehr als 2.0 steht oder die Dolby-Digital-Umwandlung eingeschaltet ist, auch bei Stereoton, aber nicht bei binauralem Rendering. Eine Datei im Format von Equalizer APO wählen, zum Beispiel die als Text exportierten Filter aus Room EQ Wizard (Equalizer: Generic). Kodi legt eine Kopie davon an."
+
+msgctxt "#38251"
+msgid "Delete the selected presets?"
+msgstr "Die ausgewählten Voreinstellungen löschen?"
+
+msgctxt "#38252"
+msgid "At least one preset could not be deleted."
+msgstr "Mindestens eine Voreinstellung konnte nicht gelöscht werden."
+
 msgctxt "#38300"
 msgid "Export Music Library"
 msgstr "Musikbibliothek exportieren"

@@ -1116,6 +1116,8 @@ void CGUIControlButtonSetting::Update(bool fromControl, bool updateDisplayOnly)
               strText = strValue;
               if (strText.size() > 30)
                 strText = URIUtils::GetFileName(strValue);
+              else if (strText.empty() && controlFormat == "action")
+                strText = g_localizeStrings.Get(231); // None
             }
             else if (controlFormat == "path" || controlFormat == "image")
             {
