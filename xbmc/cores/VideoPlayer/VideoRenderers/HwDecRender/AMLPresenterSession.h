@@ -153,6 +153,14 @@ public:
         if (ratio < 1)
           ratio = 1 / ratio;
         timing.sync = std::abs(std::round(ratio) - ratio) < 0.0005;
+        // Pictures held for 2 and 3 refreshes alternately (or 1 and 2): the
+        // clock-domain refresh is fps * round(2 * ratio) / 2.
+        // timing.speed also carries the reference-clock speed lock; normal
+        // play is when it matches that lock (not FF/RW or tempo).
+        const bool normal = speed > 0 && std::abs(timing.speed / speed - 1) < 0.005;
+        if (!timing.sync && normal && timing.refresh > fps * speed &&
+            std::abs(std::round(2 * ratio) - 2 * ratio) < 0.001)
+          timing.halfSyncUnit = DVD_TIME_BASE / (fps * std::round(2 * ratio));
       }
       if (reportClock)
         reportClock(timing.sync);
