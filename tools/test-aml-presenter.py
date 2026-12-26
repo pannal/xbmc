@@ -45,7 +45,8 @@ def build_and_run(adapter, negative=False):
     code = PRELUDE + extract(header, 'class CAMLVideoBuffer :') + ';\n' + methods
     if 'bool DropInOrder();' in header:
         code += '\n// No pool here; the production poolless branch of DropInOrder() is a plain Drop().\nbool CAMLVideoBuffer::DropInOrder() {return Drop();}\n'
-    code += PICTURE + extract(adapter, 'inline bool IsAMLTimedTextBatch(') + '\n'
+    code += PICTURE + extract(adapter, 'inline bool IsAMLTimedText(') + '\n'
+    code += extract(adapter, 'inline bool IsAMLTimedTextBatch(') + '\n'
     code += extract(adapter, 'class CAMLPresenterSession\n') + ';\n'
     rm = (base / 'VideoRenderers/RenderManager.cpp').read_text()
     rh = (base / 'VideoRenderers/RenderManager.h').read_text()
@@ -89,6 +90,7 @@ def build_and_run(adapter, negative=False):
 PRELUDE = r'''
 #include "cores/VideoPlayer/VideoRenderers/AMLPresenter.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/AMLSession.h"
+#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
 #include "utils/AMLFrameL5.h"
 #include <cassert>
 #include <cstring>
@@ -174,8 +176,17 @@ struct VideoPicture {
   void CopyRef(const VideoPicture& other) {videoBuffer=other.videoBuffer; pts=other.pts; amlFrameL5=other.amlFrameL5; if(videoBuffer) videoBuffer->Acquire();}
 };
 enum EFIELDSYNC {FS_NONE,FS_TOP,FS_BOT};
-namespace OVERLAY {struct CRenderer {using OverlayBatch=std::vector<int>;};}
-bool IsAMLTimedText(int item) {return item>=0;}
+namespace OVERLAY {
+struct CRenderer {
+  struct SElement {
+    SElement(int id, DVDOverlayType type=DVDOVERLAY_TYPE_TEXT)
+      : id(id), overlay_dvd(std::make_shared<CDVDOverlay>(type)) {}
+    int id;
+    std::shared_ptr<CDVDOverlay> overlay_dvd;
+  };
+  using OverlayBatch=std::vector<SElement>;
+};
+}
 struct CDVDClock {
   std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
   std::atomic<double> pausedClock{-1};
@@ -279,7 +290,7 @@ void IndependentProgress() {
   assert(session.queue->Outstanding()<=4 && peak<=5);
   auto observation=session.queue->Observe();
   auto menu=std::static_pointer_cast<const CAMLPresenterSession::OverlayObservation>(observation.payload);
-  assert(menu && menu->overlays.front()==129);
+  assert(menu && menu->overlays.front().id==129);
   {
     auto capture=codec->AcquireMainControl(codec->GetOperationEpoch(),true);
     assert(capture && capture.IsControl());
@@ -292,6 +303,23 @@ void IndependentProgress() {
   assert(session.Stop());
   assert(codec->AcquirePresentation(codec->GetOperationEpoch()));
   auto frames=session.queue->TakeFrames(); frames.clear(); assert(buffers==0);
+}
+void TimedOverlayBatches() {
+  using Element=OVERLAY::CRenderer::SElement;
+  Element text(1,DVDOVERLAY_TYPE_TEXT), ass(2,DVDOVERLAY_TYPE_SSA);
+  Element image(3,DVDOVERLAY_TYPE_IMAGE), clear(4,DVDOVERLAY_TYPE_NONE);
+  clear.overlay_dvd->replace=true; // FFmpeg clears a bitmap with an empty replacement.
+  assert(IsAMLTimedTextBatch({text,ass}));
+  assert(IsAMLTimedTextBatch({image}));
+  assert(IsAMLTimedTextBatch({clear}));
+  assert(IsAMLTimedTextBatch({text,image,ass}));
+  assert(!IsAMLTimedTextBatch({}));
+  assert(!IsAMLTimedTextBatch({image,Element(5,DVDOVERLAY_TYPE_SPU)}));
+  image.overlay_dvd->SetDiscMenuOverlay(true);
+  assert(!IsAMLTimedTextBatch({image}));
+  assert(!IsAMLTimedTextBatch({text,image}));
+  image.overlay_dvd.reset();
+  assert(!IsAMLTimedTextBatch({image}));
 }
 void OverlayDuringNativePoll() {
   auto codec=std::make_shared<CAMLCodec>(); CDVDClock clock;
@@ -308,14 +336,14 @@ void OverlayDuringNativePoll() {
   Await([&] {return codec->polls>0;});
   const auto observed=session.queue->ObserveForGui(true,submittedPts);
   auto content=std::static_pointer_cast<const CAMLPresenterSession::OverlayObservation>(observed.payload);
-  assert(content && content->overlays.front()==17);
+  assert(content && content->overlays.front().id==17);
   assert(session.queue->Stats().queued==1);
   const double firstPts=submittedPts;
   auto guiMenu=[&](bool playing) {
     const auto gui=session.queue->ObserveForGui(playing,submittedPts);
     assert(submittedPts==firstPts);
     return std::static_pointer_cast<const CAMLPresenterSession::OverlayObservation>(
-        gui.payload)->overlays.front();
+        gui.payload)->overlays.front().id;
   };
   Put(session,codec,clock,3,19,CAMLPresenter::Method::SINGLE,-250000);
   assert(guiMenu(true)==17); // The next refresh repeats the current picture.
@@ -493,6 +521,7 @@ void LiveClockStepRemeasures() {
 void RouteProgress();
 int main(int argc,char**) {
   PLAYBACK_DIAGNOSTICS::SetEnabled(argc>1);
+  TimedOverlayBatches();
   AdapterPacing(); UnapprovedStartup(); RouteProgress(); IndependentProgress(); OverlayDuringNativePoll(); ControlsAndEpochs(); HeldBobDrain(); PendingHandoffAndDrain(); CancelAfterSubmit(); LateFramesAndNativeFence(); LiveClockStepRemeasures();
   std::cout<<"production presenter scenarios passed\n";
 }
