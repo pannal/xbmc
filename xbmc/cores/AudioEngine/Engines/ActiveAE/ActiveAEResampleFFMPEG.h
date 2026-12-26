@@ -13,6 +13,7 @@
 #include "cores/AudioEngine/Interfaces/AEResample.h"
 
 extern "C" {
+#include <libavutil/channel_layout.h>
 #include <libavutil/samplefmt.h>
 }
 
@@ -27,6 +28,9 @@ public:
   const char *GetName() override { return "ActiveAEResampleFFMPEG"; }
   CActiveAEResampleFFMPEG();
   ~CActiveAEResampleFFMPEG() override;
+  static void BuildStereoUpmixMatrix(const AVChannel* outChannels,
+                                     int dstChannels,
+                                     double (&matrix)[AE_CH_MAX][AE_CH_MAX]);
   bool Init(SampleConfig dstConfig,
             SampleConfig srcConfig,
             bool upmix,

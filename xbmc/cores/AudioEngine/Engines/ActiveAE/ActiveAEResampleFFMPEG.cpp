@@ -13,6 +13,10 @@
 #include "settings/SettingsComponent.h"
 #include "utils/log.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
 extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/opt.h>
@@ -30,6 +34,125 @@ CActiveAEResampleFFMPEG::CActiveAEResampleFFMPEG()
 CActiveAEResampleFFMPEG::~CActiveAEResampleFFMPEG()
 {
   swr_free(&m_pContext);
+}
+
+void CActiveAEResampleFFMPEG::BuildStereoUpmixMatrix(const AVChannel* outChannels,
+                                                     int dstChannels,
+                                                     double (&matrix)[AE_CH_MAX][AE_CH_MAX])
+{
+  std::memset(matrix, 0, sizeof(matrix));
+  if (!outChannels || dstChannels <= 0)
+    return;
+
+  const int count = std::min(dstChannels, static_cast<int>(AE_CH_MAX));
+  bool hasFrontLeft = false;
+  bool hasFrontRight = false;
+  bool hasCenter = false;
+  int leftSurrounds = 0;
+  int rightSurrounds = 0;
+
+  for (int out = 0; out < count; ++out)
+  {
+    switch (outChannels[out])
+    {
+      case AV_CHAN_FRONT_LEFT:
+        hasFrontLeft = true;
+        break;
+      case AV_CHAN_FRONT_RIGHT:
+        hasFrontRight = true;
+        break;
+      case AV_CHAN_FRONT_CENTER:
+        hasCenter = true;
+        break;
+      case AV_CHAN_SIDE_LEFT:
+      case AV_CHAN_BACK_LEFT:
+        ++leftSurrounds;
+        break;
+      case AV_CHAN_SIDE_RIGHT:
+      case AV_CHAN_BACK_RIGHT:
+        ++rightSurrounds;
+        break;
+      default:
+        break;
+    }
+  }
+
+  // Conserve acoustic power per stereo side (sum of squared gains == 1.0) and
+  // leave LFE at 0.0 so receiver/soundbar bass management drives the subwoofer
+  // without +10 dB LFE gain or unfiltered full-band injection. When surrounds
+  // exist (4.x-7.x), split power 60% front / 40% surrounds and leave Center at
+  // 0.0 to preserve stereo imaging and avoid soundbar comb-filtering. On 3.0/3.1
+  // (no surrounds), use a passive constant-power LCR split instead.
+  constexpr double kFrontPowerShare = 0.60;
+  constexpr double kSurroundPowerShare = 0.40;
+
+  double frontLeftGain = 0.0;
+  double surrLeftGain = 0.0;
+  if (hasFrontLeft && leftSurrounds > 0)
+  {
+    frontLeftGain = std::sqrt(kFrontPowerShare);
+    surrLeftGain = std::sqrt(kSurroundPowerShare / leftSurrounds);
+  }
+  else if (hasFrontLeft)
+  {
+    frontLeftGain = 1.0;
+  }
+  else if (leftSurrounds > 0)
+  {
+    surrLeftGain = std::sqrt(1.0 / leftSurrounds);
+  }
+
+  double frontRightGain = 0.0;
+  double surrRightGain = 0.0;
+  if (hasFrontRight && rightSurrounds > 0)
+  {
+    frontRightGain = std::sqrt(kFrontPowerShare);
+    surrRightGain = std::sqrt(kSurroundPowerShare / rightSurrounds);
+  }
+  else if (hasFrontRight)
+  {
+    frontRightGain = 1.0;
+  }
+  else if (rightSurrounds > 0)
+  {
+    surrRightGain = std::sqrt(1.0 / rightSurrounds);
+  }
+
+  double centerGain = 0.0;
+  if (leftSurrounds == 0 && rightSurrounds == 0 && hasCenter && hasFrontLeft && hasFrontRight)
+  {
+    centerGain = 0.5 * std::sqrt(0.5);
+    const double frontLcrGain = std::sqrt(1.0 - centerGain * centerGain);
+    frontLeftGain = frontLcrGain;
+    frontRightGain = frontLcrGain;
+  }
+
+  for (int out = 0; out < count; ++out)
+  {
+    switch (outChannels[out])
+    {
+      case AV_CHAN_FRONT_LEFT:
+        matrix[out][0] = frontLeftGain;
+        break;
+      case AV_CHAN_FRONT_RIGHT:
+        matrix[out][1] = frontRightGain;
+        break;
+      case AV_CHAN_SIDE_LEFT:
+      case AV_CHAN_BACK_LEFT:
+        matrix[out][0] = surrLeftGain;
+        break;
+      case AV_CHAN_SIDE_RIGHT:
+      case AV_CHAN_BACK_RIGHT:
+        matrix[out][1] = surrRightGain;
+        break;
+      case AV_CHAN_FRONT_CENTER:
+        matrix[out][0] = centerGain;
+        matrix[out][1] = centerGain;
+        break;
+      default:
+        break;
+    }
+  }
 }
 
 bool CActiveAEResampleFFMPEG::Init(SampleConfig dstConfig,
@@ -107,35 +230,12 @@ bool CActiveAEResampleFFMPEG::Init(SampleConfig dstConfig,
   // stereo upmix
   else if (upmix && m_src_channels == 2 && m_dst_channels > 2)
   {
-    memset(m_rematrix, 0, sizeof(m_rematrix));
     av_channel_layout_from_mask(&dstChLayout, m_dst_chan_layout);
-    for (int out=0; out<m_dst_channels; out++)
-    {
-      AVChannel outChan = av_channel_layout_channel_from_index(&dstChLayout, out);
-      switch (outChan)
-      {
-        case AV_CHAN_FRONT_LEFT:
-        case AV_CHAN_BACK_LEFT:
-        case AV_CHAN_SIDE_LEFT:
-          m_rematrix[out][0] = 1.0;
-          break;
-        case AV_CHAN_FRONT_RIGHT:
-        case AV_CHAN_BACK_RIGHT:
-        case AV_CHAN_SIDE_RIGHT:
-          m_rematrix[out][1] = 1.0;
-          break;
-        case AV_CHAN_FRONT_CENTER:
-          m_rematrix[out][0] = 0.5;
-          m_rematrix[out][1] = 0.5;
-          break;
-        case AV_CHAN_LOW_FREQUENCY:
-          m_rematrix[out][0] = 0.5;
-          m_rematrix[out][1] = 0.5;
-          break;
-        default:
-          break;
-      }
-    }
+    const int dstChannels = std::min(m_dst_channels, static_cast<int>(AE_CH_MAX));
+    AVChannel outChannels[AE_CH_MAX];
+    for (int out = 0; out < dstChannels; ++out)
+      outChannels[out] = av_channel_layout_channel_from_index(&dstChLayout, out);
+    BuildStereoUpmixMatrix(outChannels, dstChannels, m_rematrix);
 
     hasMatrix = true;
     av_channel_layout_uninit(&dstChLayout);
