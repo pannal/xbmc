@@ -1338,15 +1338,22 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
         navigationProgress = m_titleInfo && m_event.param < m_titleInfo->clip_count &&
                              m_clip != &m_titleInfo->clips[m_event.param];
       }
-      if (EndOfTitleReadStalled(m_event.event, result, m_bdStillActive || m_hold == HOLD_STILL,
-                                navigationProgress, std::chrono::steady_clock::now(),
-                                m_endOfTitleSpinStart))
+      const bool waitingForInput = m_bdStillActive || m_hold == HOLD_STILL;
+      const bool retryingEnd = m_endOfTitleSpinStart != std::chrono::steady_clock::time_point{};
+      if (EndOfTitleReadStalled(m_event.event, result, waitingForInput, navigationProgress,
+                                std::chrono::steady_clock::now(), m_endOfTitleSpinStart))
       {
         CLog::Log(LOGWARNING, "Blu-ray navigation made no progress after end of title for {}ms",
                   END_OF_TITLE_SPIN_TIMEOUT_MS);
         m_hold = HOLD_ERROR;
         return -1;
       }
+
+      // libbluray notifies Java on the first read after END_OF_TITLE. Only
+      // pace subsequent empty polls, outside its lock, while Java switches playlists.
+      if (retryingEnd && result == 0 && !waitingForInput && m_currentTitleIsBdj &&
+          (m_event.event == BD_EVENT_END_OF_TITLE || m_event.event == BD_EVENT_NONE))
+        KODI::TIME::Sleep(5ms);
 
       /* Check for holding events */
       switch(m_event.event) {

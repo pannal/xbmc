@@ -50,8 +50,10 @@ preamble=r'''
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <list>
 #include <limits>
 #include <memory>
@@ -71,7 +73,7 @@ preamble=r'''
 #define HAVE_LIBBLURAY_BDJ 1
 constexpr int LOGDEBUG=0, LOGWARNING=1, BD_EVENT_MENU_OVERLAY=1000, BD_EVENT_MENU_OVERLAY_REPOST=1001;
 struct CLog {template<class...T>static void Log(T&&...) {}};
-constexpr int64_t END_OF_TITLE_SPIN_TIMEOUT_MS=5000;
+@@END_TIMEOUT@@
 constexpr uint32_t MAX_PLAYLIST_ID=99999;
 #define EMPTY_QUEUE(x) { while(!x.empty()) x.pop(); }
 // Title tables are heap objects here, so ASan reports a double free or a leak.
@@ -85,6 +87,18 @@ static BLURAY_TITLE_INFO* NewTitle(uint32_t playlist,uint32_t clips) {
 void bd_free_title_info(BLURAY_TITLE_INFO* t) {delete[] t->clips[0].video_streams;delete[] t->clips[0].audio_streams;delete[] t->clips;delete t;--liveTitles;}
 static std::queue<BD_EVENT> queuedEvents;
 int bd_get_event(BLURAY*,BD_EVENT* e) {if(queuedEvents.empty())return 0;*e=queuedEvents.front();queuedEvents.pop();return 1;}
+using namespace std::chrono_literals;
+static auto readNow=std::chrono::steady_clock::time_point{}+1s;
+static std::function<int(BD_EVENT&)> readEvent;
+static std::function<void()> onSleep;
+namespace KODI::TIME {
+void Sleep(std::chrono::milliseconds delay) {
+ assert(delay==5ms);readNow+=delay;if(onSleep)onSleep();
+}
+}
+uint64_t bd_tell_time(BLURAY*) {return 0;}
+int bd_read(BLURAY*,unsigned char*,int) {std::abort();}
+int bd_read_ext(BLURAY*,unsigned char*,int,BD_EVENT* e) {return readEvent(*e);}
 struct CDVDInputStream {enum ENextStream {NEXTSTREAM_NONE,NEXTSTREAM_OPEN,NEXTSTREAM_RETRY};};
 static uint32_t build_rgba(const BD_PG_PALETTE_ENTRY& e,bool bt2020) { return uint32_t(e.T)<<24|(e.Y+(bt2020?1000u:0u)); }
 bool g_pgsHdrToSdr=true;
@@ -157,6 +171,10 @@ public:
  std::atomic_bool m_bFlipEyes=false,m_discontinuityFlush=false;BD_EVENT m_event{};
  void ReplaceTitleInfo(BLURAY_TITLE_INFO*);void FreePrevTitleInfo();void StashBoundaryClip(bool titleOnly=false);bool RestoreTitleOnlyStash();void RestoreTitleOnlyStashForEvent();int lastAudioPid=0;
  ENextStream NextStream();int HoldGate(int result);void DataRead();
+ int Read(uint8_t*,int);
+ int m_dispTimeBeforeRead=0;
+ std::atomic_bool m_repostMenuOverlay=false;
+ std::chrono::steady_clock::time_point m_endOfTitleSpinStart{};
  // Stand-in for ProcessEvent(): each case repeats what the production case does to the
  // clip table (the script checks those cases in the source).
  void ProcessEvent() {
@@ -242,6 +260,10 @@ functions += [get(session,'CBlurayDiscSession::'+name) for name in ['ReadAt','Re
 a=s.index('if (m_atTitleEnd.exchange(false))');b=balance(s,s.index('{',a))
 functions.append('void CDVDInputStreamBluray::Reenter(uint64_t previousOut,uint64_t nextIn) {'+s[a:b]+'}')
 functions+=[get(s,'CDVDInputStreamBluray::'+name) for name in ['ReplaceTitleInfo','UpdateGraphicsRegime','FreePrevTitleInfo','StashBoundaryClip','RestoreTitleOnlyStash','RestoreTitleOnlyStashForEvent','NextStream']]
+# Run the full navigation loop with a deterministic clock and scripted libbluray events.
+preamble=preamble.replace('@@END_TIMEOUT@@',next(line for line in s.splitlines()
+    if line.startswith('constexpr int64_t END_OF_TITLE_SPIN_TIMEOUT_MS')))
+functions.append(read.replace('std::chrono::steady_clock::now()', 'readNow'))
 # The hold gate and the data-received step of Read(), verbatim.
 a=s.index('      /* Check for holding events */');g=s.index('switch(m_event.event)',a);g=s[g:balance(s,s.index('{',g))]
 functions.append('int CDVDInputStreamBluray::HoldGate(int result) {'+g+'\n return -1000;}')
@@ -617,6 +639,46 @@ int main(){
  // A repeated announcement without actual navigation progress cannot reset it.
  assert(!EndOfTitleReadStalled(BD_EVENT_END_OF_TITLE,0,false,false,origin+1001s,since));
  assert(EndOfTitleReadStalled(BD_EVENT_PLAYLIST,0,false,false,origin+1006s,since));
+ // #184: the first end must let libbluray notify Java immediately on the next read.
+ // Pace only empty retries. Title progress starts a new wait, and an authored
+ // playlist change must still reach the normal cross-playlist compatibility gate.
+ uint8_t input[192]{};
+ for(bool bdj:{false,true}) {
+  CDVDInputStreamBluray m;m.m_bd=reinterpret_cast<BLURAY*>(&m);m.m_currentTitleIsBdj=bdj;
+  m.m_titleNumber=10;m.m_playlist=12;m.ReplaceTitleInfo(NewTitle(12,4));m.m_clip=&m.m_titleInfo->clips[0];
+  readNow=origin;
+  const BD_EVENT script[]={{BD_EVENT_END_OF_TITLE,0},{BD_EVENT_END_OF_TITLE,0},
+    {BD_EVENT_NONE,0},{BD_EVENT_TITLE,8},{BD_EVENT_END_OF_TITLE,0},{BD_EVENT_END_OF_TITLE,0},
+    {BD_EVENT_PLAYLIST,400},{BD_EVENT_PLAYITEM,0}};
+  const int waits[]={0,0,1,2,2,2,3,3};
+  size_t i=0;
+  readEvent=[&](BD_EVENT& e){
+   assert(i<std::size(script));
+   assert(readNow==origin+(bdj?waits[i]:0)*5ms);
+   e=script[i++];return 0;
+  };
+  assert(m.Read(input,sizeof(input))==0&&i==std::size(script));
+  assert(m.m_titleNumber==8&&m.m_playlist==400&&m.m_naturalChainBoundary);
+  assert(m.m_hold==m.HOLD_HELD&&readNow==origin+(bdj?15ms:0ms));
+  m.ReplaceTitleInfo(nullptr);m.FreePrevTitleInfo();
+ }
+ for(int mode=0;mode<4;++mode) {
+  CDVDInputStreamBluray m;m.m_bd=reinterpret_cast<BLURAY*>(&m);m.m_currentTitleIsBdj=true;
+  readNow=origin;int calls=0;
+  readEvent=[&](BD_EVENT& e){
+   ++calls;assert(calls<=1002);
+   e={calls%2?BD_EVENT_END_OF_TITLE:BD_EVENT_NONE,0};
+   if(mode==3&&calls==2)m.m_bdStillActive=true;
+   return (mode==0&&calls==2)||(mode==3&&calls==3)?192:0;
+  };
+  if(mode==1)onSleep=[&]{m.m_aborted=true;};
+  const int result=m.Read(input,sizeof(input));onSleep={};
+  if(mode==0)assert(result==192&&calls==2&&readNow==origin&&!m.m_atTitleEnd);
+  if(mode==1)assert(result==-1&&calls==2&&readNow==origin+5ms&&m.m_hold!=m.HOLD_ERROR);
+  if(mode==2)assert(result==-1&&readNow==origin+5s&&m.m_hold==m.HOLD_ERROR);
+  if(mode==3)assert(result==192&&calls==3&&readNow==origin);
+ }
+ readEvent={};
  Player player;CDVDInputStreamBluray b;b.m_player=&player;
  BD_OVERLAY ov{};ov.plane=BD_OVERLAY_IG;ov.cmd=BD_OVERLAY_INIT;ov.w=4;ov.h=2;b.OverlayCallback(&ov);
  BD_PG_PALETTE_ENTRY pal[256]{};pal[1].Y=21;pal[2].Y=22;
