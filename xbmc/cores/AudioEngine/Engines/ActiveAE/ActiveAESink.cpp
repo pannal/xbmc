@@ -1260,23 +1260,23 @@ void CActiveAESink::DropEarlyFile()
 
 namespace
 {
-const char* PrimeFamilySetting(AEStartupPrime::PrimeFamily family)
+const char* PrimeCustomSetting(AEStartupPrime::PrimeFamily family)
 {
   using F = AEStartupPrime::PrimeFamily;
   switch (family)
   {
     case F::AC3:
-      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_AC3;
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_AC3;
     case F::EAC3:
-      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_EAC3;
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_EAC3;
     case F::DTS:
-      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTS;
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTS;
     case F::DTSHD:
-      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSHD;
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTSHD;
     case F::DTSX:
-      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSX;
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTSX;
     case F::TRUEHD:
-      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_TRUEHD;
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_TRUEHD;
     default:
       return nullptr;
   }
@@ -2748,13 +2748,16 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
       const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
       const AEStartupPrime::PrimeFamily family =
           AEStartupPrime::FamilyOf(m_sinkFormat.m_streamInfo);
-      const char* familySetting = PrimeFamilySetting(family);
-      codecMs = AEStartupPrime::EffectivePrimeMs(
-          settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS)
-                   : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS),
-          settings && familySetting ? settings->GetInt(familySetting) : 0);
-      CLog::Log(LOGINFO, "ActiveAESink - startup prime length {} ms for {}", codecMs,
-                AEStartupPrime::FamilyName(family));
+      const char* customSetting = PrimeCustomSetting(family);
+      const int profile =
+          settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE)
+                   : AEStartupPrime::PRIME_PROFILE_GENERIC;
+      codecMs = AEStartupPrime::ProfilePrimeMs(
+          profile, family,
+          settings && customSetting ? settings->GetInt(customSetting)
+                                    : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS));
+      CLog::Log(LOGINFO, "ActiveAESink - startup prime length {} ms for {} (profile {})", codecMs,
+                AEStartupPrime::FamilyName(family), profile);
       // A display switch that closes the sink later in this start can bridge from it.
       m_bridgeFrame.assign(buffer[0], buffer[0] + frames);
       m_bridgeFrameInfo = m_sinkFormat.m_streamInfo;

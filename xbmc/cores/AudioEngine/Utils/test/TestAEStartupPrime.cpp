@@ -57,24 +57,29 @@ TEST(TestAEStartupPrime, SettingIsVisibleAndDefaultsOff)
   EXPECT_NE(nullptr, setting->FirstChildElement("control"));
 }
 
-TEST(TestAEStartupPrime, LengthSettingMatchesTheSinkBounds)
+TEST(TestAEStartupPrime, ReceiverProfileOffersEveryProfileAndDefaultsToGeneric)
 {
   CXBMCTinyXML2 doc;
   ASSERT_TRUE(doc.LoadFile(XBMC_REF_FILE_PATH("system/settings/settings.xml")));
   const auto* setting =
-      FindSetting(doc.RootElement(), CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS);
+      FindSetting(doc.RootElement(), CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE);
   ASSERT_NE(nullptr, setting);
   EXPECT_STREQ("integer", setting->Attribute("type"));
   EXPECT_STREQ(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME, setting->Attribute("parent"));
   const auto* def = setting->FirstChildElement("default");
   ASSERT_NE(nullptr, def);
-  EXPECT_EQ(std::to_string(AEStartupPrime::DEFAULT_PRIME_MS), def->GetText());
-  const auto* constraints = setting->FirstChildElement("constraints");
-  ASSERT_NE(nullptr, constraints);
-  EXPECT_EQ(std::to_string(AEStartupPrime::MIN_PRIME_MS),
-            constraints->FirstChildElement("minimum")->GetText());
-  EXPECT_EQ(std::to_string(AEStartupPrime::MAX_PRIME_MS),
-            constraints->FirstChildElement("maximum")->GetText());
+  EXPECT_EQ(std::to_string(AEStartupPrime::PRIME_PROFILE_GENERIC), def->GetText());
+  const auto* options = setting->FirstChildElement("constraints")->FirstChildElement("options");
+  ASSERT_NE(nullptr, options);
+  std::vector<std::string> values;
+  for (const auto* option = options->FirstChildElement("option"); option;
+       option = option->NextSiblingElement("option"))
+    values.emplace_back(option->GetText());
+  EXPECT_EQ((std::vector<std::string>{std::to_string(AEStartupPrime::PRIME_PROFILE_GENERIC),
+                                      std::to_string(AEStartupPrime::PRIME_PROFILE_DENON_MARANTZ),
+                                      std::to_string(AEStartupPrime::PRIME_PROFILE_PIONEER_ONKYO),
+                                      std::to_string(AEStartupPrime::PRIME_PROFILE_CUSTOM)}),
+            values);
 }
 
 TEST(TestAEStartupPrime, OnlyAc3Eac3DtsAndTrueHDCodecsArePrimed)
@@ -1198,27 +1203,88 @@ TEST(TestAEStartupPrime, EarlyCacheDropsOldestItemsThenDefaultsForTheByteBudget)
                                                      10, 30)));
 }
 
-TEST(TestAEStartupPrime, PerFormatLengthsDefaultToTheReceiverPrimeLength)
+TEST(TestAEStartupPrime, CustomLengthsMatchTheSinkBoundsAndShowOnlyForCustom)
 {
   CXBMCTinyXML2 doc;
   ASSERT_TRUE(doc.LoadFile(XBMC_REF_FILE_PATH("system/settings/settings.xml")));
-  for (const char* id : {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_AC3,
-                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_EAC3,
-                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTS,
-                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSHD,
-                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSX,
-                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_TRUEHD})
+  for (const char* id : {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_AC3,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_EAC3,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTS,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTSHD,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTSX,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_TRUEHD})
   {
     const auto* setting = FindSetting(doc.RootElement(), id);
     ASSERT_NE(nullptr, setting) << id;
     EXPECT_STREQ("integer", setting->Attribute("type")) << id;
-    EXPECT_STREQ(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME, setting->Attribute("parent"))
+    EXPECT_STREQ(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE,
+                 setting->Attribute("parent"))
         << id;
-    EXPECT_STREQ("0", setting->FirstChildElement("default")->GetText()) << id;
-    EXPECT_STREQ("startupprimelengths",
-                 setting->FirstChildElement("constraints")->FirstChildElement("options")->GetText())
+    EXPECT_EQ(std::to_string(AEStartupPrime::DEFAULT_PRIME_MS),
+              setting->FirstChildElement("default")->GetText())
         << id;
+    const auto* constraints = setting->FirstChildElement("constraints");
+    ASSERT_NE(nullptr, constraints) << id;
+    EXPECT_EQ(std::to_string(AEStartupPrime::MIN_PRIME_MS),
+              constraints->FirstChildElement("minimum")->GetText())
+        << id;
+    EXPECT_EQ(std::to_string(AEStartupPrime::PRIME_STEP_MS),
+              constraints->FirstChildElement("step")->GetText())
+        << id;
+    EXPECT_EQ(std::to_string(AEStartupPrime::MAX_PRIME_MS),
+              constraints->FirstChildElement("maximum")->GetText())
+        << id;
+    bool customOnly = false;
+    for (const auto* condition = setting->FirstChildElement("dependencies")
+                                     ->FirstChildElement("dependency")
+                                     ->FirstChildElement("and")
+                                     ->FirstChildElement("condition");
+         condition; condition = condition->NextSiblingElement("condition"))
+      customOnly |= std::string(condition->Attribute("setting")) ==
+                        CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE &&
+                    std::string(condition->GetText()) ==
+                        std::to_string(AEStartupPrime::PRIME_PROFILE_CUSTOM);
+    EXPECT_TRUE(customOnly) << id;
   }
+  // The pre-profile lengths are kept hidden so old values can be carried over to Custom.
+  for (const char* id : {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS,
+                         CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_TRUEHD})
+  {
+    const auto* setting = FindSetting(doc.RootElement(), id);
+    ASSERT_NE(nullptr, setting) << id;
+    EXPECT_STREQ("4", setting->FirstChildElement("level")->GetText()) << id;
+  }
+}
+
+TEST(TestAEStartupPrime, ReceiverProfilesPickEachFormatsLength)
+{
+  using F = AEStartupPrime::PrimeFamily;
+  const F families[] = {F::AC3, F::EAC3, F::DTS, F::DTSHD, F::DTSX, F::TRUEHD};
+  for (const F family : families)
+  {
+    EXPECT_EQ(AEStartupPrime::DEFAULT_PRIME_MS,
+              AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_GENERIC, family, 3000));
+    EXPECT_EQ(family == F::TRUEHD ? 2500u : 1500u,
+              AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_DENON_MARANTZ, family,
+                                             3000));
+    EXPECT_EQ(1000u, AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_PIONEER_ONKYO,
+                                                    family, 3000));
+    EXPECT_EQ(1750u,
+              AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_CUSTOM, family, 1750));
+  }
+  EXPECT_EQ(AEStartupPrime::MAX_PRIME_MS,
+            AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_CUSTOM, F::AC3, 9000));
+  EXPECT_EQ(AEStartupPrime::DEFAULT_PRIME_MS, AEStartupPrime::ProfilePrimeMs(42, F::AC3, 3000));
+  for (const int profile : {AEStartupPrime::PRIME_PROFILE_GENERIC,
+                            AEStartupPrime::PRIME_PROFILE_DENON_MARANTZ,
+                            AEStartupPrime::PRIME_PROFILE_PIONEER_ONKYO})
+    for (const F family : families)
+    {
+      const unsigned int ms = AEStartupPrime::ProfilePrimeMs(profile, family, 0);
+      EXPECT_EQ(ms, AEStartupPrime::ClampPrimeMs(static_cast<int>(ms))) << profile;
+      EXPECT_EQ(0u, (ms - AEStartupPrime::MIN_PRIME_MS) % AEStartupPrime::PRIME_STEP_MS)
+          << profile;
+    }
 }
 
 TEST(TestAEStartupPrime, FormatOverridesTheReceiverPrimeLength)

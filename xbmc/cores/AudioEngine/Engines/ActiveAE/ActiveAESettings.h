@@ -17,6 +17,7 @@
 #include <vector>
 
 class CSetting;
+class CSettings;
 class CAEStreamInfo;
 struct IntegerSettingOption;
 struct StringSettingOption;
@@ -51,10 +52,6 @@ public:
                                                      std::vector<IntegerSettingOption>& list,
                                                      int& current,
                                                      void* data);
-  static void SettingOptionsStartupPrimeLengthsFiller(const std::shared_ptr<const CSetting>& setting,
-                                                     std::vector<IntegerSettingOption>& list,
-                                                     int& current,
-                                                     void* data);
   static void SettingOptionsBluetoothCodecsFiller(const std::shared_ptr<const CSetting>& setting,
                                                    std::vector<StringSettingOption>& list,
                                                    std::string& current,
@@ -65,6 +62,7 @@ public:
                                void* data);
 
 protected:
+  static void MigrateStartupPrimeLengths(CSettings& settings);
   static void SettingOptionsAudioDevicesFillerGeneral(
       const std::shared_ptr<const CSetting>& setting,
       std::vector<StringSettingOption>& list,

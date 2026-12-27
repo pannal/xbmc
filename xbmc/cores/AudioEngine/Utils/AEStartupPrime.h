@@ -144,11 +144,49 @@ constexpr std::string_view FamilyName(PrimeFamily family)
   }
 }
 
-//! A family's length (0 means "use the receiver prime length") or else the receiver prime length.
+//! The length the old per-format settings gave: a family's length (0 means "use the receiver
+//! prime length") or else the receiver prime length. Only the settings upgrade still uses it.
 constexpr unsigned int EffectivePrimeMs(int defaultMs, int familyMs)
 {
   return ClampPrimeMs(familyMs > 0 ? familyMs : defaultMs);
 }
+
+//! Values of coreelec.audio.startupprime.profile. They are stored in guisettings.xml, so
+//! existing values must never change; append new profiles (e.g. per receiver generation).
+enum PrimeProfile : int
+{
+  PRIME_PROFILE_GENERIC = 0,
+  PRIME_PROFILE_DENON_MARANTZ = 1,
+  PRIME_PROFILE_PIONEER_ONKYO = 2,
+  PRIME_PROFILE_CUSTOM = 99,
+};
+
+//! Prime length for a family under a receiver profile. customMs is the family's Custom
+//! setting and is used only by the Custom profile. The brand profiles are provisional: they
+//! come from one Marantz AV8805A and one Pioneer SC-71 and still need a per-format sweep.
+constexpr unsigned int ProfilePrimeMs(int profile, PrimeFamily family, int customMs)
+{
+  switch (profile)
+  {
+    case PRIME_PROFILE_CUSTOM:
+      return ClampPrimeMs(customMs);
+    case PRIME_PROFILE_DENON_MARANTZ:
+      return family == PrimeFamily::TRUEHD ? 2500u : 1500u;
+    case PRIME_PROFILE_PIONEER_ONKYO:
+      return 1000u;
+    default:
+      return DEFAULT_PRIME_MS;
+  }
+}
+
+static_assert(ProfilePrimeMs(PRIME_PROFILE_GENERIC, PrimeFamily::TRUEHD, 3000) == DEFAULT_PRIME_MS);
+static_assert(ProfilePrimeMs(PRIME_PROFILE_DENON_MARANTZ, PrimeFamily::TRUEHD, 0) == 2500);
+static_assert(ProfilePrimeMs(PRIME_PROFILE_DENON_MARANTZ, PrimeFamily::EAC3, 0) == 1500);
+static_assert(ProfilePrimeMs(PRIME_PROFILE_PIONEER_ONKYO, PrimeFamily::DTSX, 0) == 1000);
+static_assert(ProfilePrimeMs(PRIME_PROFILE_CUSTOM, PrimeFamily::AC3, 2250) == 2250);
+static_assert(ProfilePrimeMs(PRIME_PROFILE_CUSTOM, PrimeFamily::AC3, 0) == MIN_PRIME_MS);
+static_assert(ProfilePrimeMs(7, PrimeFamily::AC3, 0) == DEFAULT_PRIME_MS,
+              "an unknown stored profile falls back to Generic");
 
 //! Silent DTS frames that cover primeMs, assuming the shortest core frame of 256 samples.
 //! The burst cap trims the surplus.

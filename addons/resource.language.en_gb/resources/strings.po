@@ -25917,19 +25917,19 @@ msgstr ""
 #. Setting help for the passthrough startup prime
 #: system/settings/settings.xml
 msgctxt "#55014"
-msgid "Some receivers mute the first second of a new bitstream while they lock on. When starting AC3, EAC3, DTS or TrueHD passthrough, send encoded silence in the same format first (1.5 seconds by default, see Receiver prime length), so the start of the soundtrack is heard. DTS-HD MA, DTS-HD HRA and DTS:X are primed with silent frames of the same type, other DTS-HD streams with silent DTS core frames. 48 kHz TrueHD and Dolby Atmos are primed with silent TrueHD frames in the layout of the content. Playback may start slightly later. PCM is not affected. Tested with only a few receivers; turn off if audio starts late or drops out."
+msgid "Some receivers mute the first second of a new bitstream while they lock on. When starting AC3, EAC3, DTS or TrueHD passthrough, send encoded silence in the same format first (1.5 seconds by default, see Receiver profile), so the start of the soundtrack is heard. DTS-HD MA, DTS-HD HRA and DTS:X are primed with silent frames of the same type, other DTS-HD streams with silent DTS core frames. 48 kHz TrueHD and Dolby Atmos are primed with silent TrueHD frames in the layout of the content. Playback may start slightly later. PCM is not affected. Tested with only a few receivers; turn off if audio starts late or drops out."
 msgstr ""
 
-#. Setting label for the passthrough startup prime length
+#. Setting label for the passthrough startup prime receiver profile
 #: system/settings/settings.xml
 msgctxt "#55015"
-msgid "Receiver prime length"
+msgid "Receiver profile"
 msgstr ""
 
-#. Setting help for the passthrough startup prime length
+#. Setting help for the passthrough startup prime receiver profile
 #: system/settings/settings.xml
 msgctxt "#55016"
-msgid "How much encoded silence to send before AC3, EAC3, DTS or TrueHD passthrough starts. Receivers that take longer to lock on need more; some need over 2.5 seconds for TrueHD. Playback starts later by the same amount."
+msgid "How much encoded silence to send before each format starts. Generic sends 1.5 seconds for every format. The receiver profiles are starting points based on one receiver of each brand and may need adjusting: Denon / Marantz sends 2.5 seconds for TrueHD and 1.5 seconds for the rest, Pioneer / Onkyo sends 1 second. Custom lets you set each format yourself. Receivers that take longer to lock on need more; playback starts later by the same amount."
 msgstr ""
 
 #. Label of a per-format startup prime length
@@ -25971,13 +25971,31 @@ msgstr ""
 #. Help text of the per-format startup prime lengths
 #: system/settings/settings.xml
 msgctxt "#55023"
-msgid "Overrides the receiver prime length for this format. Receivers can take longer to lock onto some formats than others: give those more silence and the rest less. The silence sent before playback starts matches the chosen length."
+msgid "How much encoded silence to send before this format starts, for the Custom receiver profile. Receivers can take longer to lock onto some formats than others: give those more silence and the rest less. Playback starts later by the same amount."
 msgstr ""
 
-#. Option of a per-format startup prime length: use the receiver prime length
+#. Startup prime receiver profile: 1.5 seconds for every format
 #: system/settings/settings.xml
 msgctxt "#55024"
-msgid "Use receiver prime length"
+msgid "Generic"
+msgstr ""
+
+#. Startup prime receiver profile for Denon and Marantz receivers
+#: system/settings/settings.xml
+msgctxt "#55025"
+msgid "Denon / Marantz"
+msgstr ""
+
+#. Startup prime receiver profile for Pioneer and Onkyo receivers
+#: system/settings/settings.xml
+msgctxt "#55026"
+msgid "Pioneer / Onkyo"
+msgstr ""
+
+#. Startup prime receiver profile: set each format's length yourself
+#: system/settings/settings.xml
+msgctxt "#55027"
+msgid "Custom"
 msgstr ""
 
 #. "Dolby Vision"
