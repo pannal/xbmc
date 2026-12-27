@@ -919,6 +919,20 @@ int main() {
   for (int64_t us = -2000000; us <= 2000000; us += 100)
     assert(static_cast<uint32_t>((static_cast<uint64_t>(us + static_cast<int64_t>(AML::PTS::BASE)) * 9) / 100) ==
            static_cast<uint32_t>(us * 9 / 100));
+  // Fractional timestamps just below an integer (as ConvertTimestamp() produces for
+  // 1/1000 MKV, 1/24000 MP4 and 1/90000 M2TS) must round-trip through ToDecoder() and
+  // GetPicture() to the same uint64_t cache key used by SetVideoDoViFrameMetadata().
+  for (double source : {(1001.0 / 1000.0) * 1e6, (512012.0 / 1000.0) * 1e6,
+                        (1024023.0 / 1000.0) * 1e6, (3003.0 / 24000.0) * 1e6,
+                        ((54045045.0 / 90000.0) - 600.0) * 1e6}) {
+    CAMLCodec decoder;
+    decoder.m_hints.codec = AV_CODEC_ID_HEVC;
+    const double checkedIn = AML::PTS::ToDecoder(source);
+    decoder.incoming.push_back({static_cast<uint64_t>(checkedIn), 1, false});
+    VideoPicture picture;
+    assert(decoder.GetPicture(picture) == CDVDVideoCodec::VC_PICTURE);
+    assert(static_cast<uint64_t>(picture.pts) == static_cast<uint64_t>(source));
+  }
   // A pts the decoder counted up from 0 for a missed lookup, and the no-pts value, are not
   // moved by the base.
   for (uint64_t raw : {uint64_t{0}, uint64_t{41708}, uint64_t{3600000000},
