@@ -2548,12 +2548,17 @@ bool CActiveAE::RunStages()
 
         if (!(*it)->m_processingBuffers->m_outputSamples.empty())
         {
-          CSampleBuffer *tmp = SyncStream(*it);
+          bool waitForSilence;
+          CSampleBuffer* tmp = SyncStream(*it, waitForSilence);
           m_stats.UpdateStream(*it);
+          if (waitForSilence)
+            continue;
           if (tmp)
           {
             if (!out)
               out = tmp;
+            else
+              tmp->Return(); // The current mix already covers this interval.
             continue;
           }
 
@@ -2841,8 +2846,11 @@ bool CActiveAE::RunStages()
         {
           (*it)->m_started = true;
           std::array<CSampleBuffer*, 2> extraPauses{};
-          buffer = SyncStream(*it, &extraPauses);
+          bool waitForSilence;
+          buffer = SyncStream(*it, waitForSilence, &extraPauses);
           m_stats.UpdateStream(*it);
+          if (waitForSilence)
+            continue;
           if (!buffer)
           {
             buffer = (*it)->m_processingBuffers->m_outputSamples.front();
@@ -2904,8 +2912,10 @@ bool CActiveAE::HasWork()
 }
 
 CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
+                                     bool& waitForSilence,
                                      std::array<CSampleBuffer*, 2>* extraPauses)
 {
+  waitForSilence = false;
   CSampleBuffer *ret = NULL;
 
   if (!stream->m_pClock)
@@ -3054,6 +3064,13 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
           ret->Return();
           ret = nullptr;
         }
+      }
+      else
+      {
+        // Keep the real packet queued until the sink returns a silence buffer.
+        // No delay was applied, so don't finish acquisition on this pass.
+        waitForSilence = true;
+        return nullptr;
       }
     }
     else
