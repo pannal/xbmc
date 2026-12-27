@@ -4120,9 +4120,10 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
   // available (EAGAIN), decoupling frame output from the input buffer level.
   // This prevents burst-gap stutter near EOF where the input buffer oscillates
   // around the minimum threshold while the decoder still has output frames ready.
-  const bool drainHevcStill =
-      m_drain && m_hints.stills && m_hints.codec == AV_CODEC_ID_HEVC && !m_no_data_since_reset;
-  if ((m_buffer_level_ready || drainHevcStill) && ((ret = DequeueBuffer()) == 0))
+  // A short disc still can finish below the startup threshold. Check for
+  // decoded pictures during drain even when no more input can fill the buffer.
+  const bool drainStill = m_drain && m_hints.stills && !m_no_data_since_reset && !m_abort;
+  if ((m_buffer_level_ready || drainStill) && ((ret = DequeueBuffer()) == 0))
   {
     // Hand frames over in the order the decoder delivers them. Re-sorting by
     // timestamp was tried and reverted: the timestamps are the unreliable part

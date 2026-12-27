@@ -68,7 +68,7 @@ PREFIX = r'''
 #include "utils/AMLDecoderPts.h"
 constexpr int UNIT_FREQ = 96000;
 constexpr int STREAM_TYPE_STREAM = 1;
-constexpr int AV_CODEC_ID_HEVC = 1, AV_CODEC_ID_VC1 = 2, AV_CODEC_ID_WMV3 = 3;
+constexpr int AV_CODEC_ID_HEVC = 1, AV_CODEC_ID_VC1 = 2, AV_CODEC_ID_WMV3 = 3, AV_CODEC_ID_H264 = 4;
 constexpr int DVP_FLAG_DROPPED = 1, DVP_FLAG_INTERLACED = 2, DVP_FLAG_STREAM_CORRUPTION = 4;
 constexpr int MIN_DECODER_VIDEO_RATE = 1, MAX_DECODER_VIDEO_RATE = 96000;
 constexpr int LOGERROR = 1, LOGWARNING = 2, LOGDEBUG = 3, LOGVIDEO = 4;
@@ -350,6 +350,26 @@ int main(int argc, char**)
   require(codec.m_prerollTarget == static_cast<double>(target), "target_survives_first_eligible_output");
   if (!observeOriginal)
   {
+    // A small disc still can drain below the startup fill threshold on SC2.
+    // The decoder may already have the picture even without an EOF signal.
+    for (bool drain : {false,true}) for (bool still : {false,true})
+      for (bool empty : {false,true}) for (bool abort : {false,true})
+      {
+        CAMLCodec c;
+        c.m_buffer_level_ready = false;
+        c.m_hints.codec = AV_CODEC_ID_H264;
+        c.m_hints.stills = still;
+        c.m_drain = drain;
+        c.m_no_data_since_reset = empty;
+        c.m_abort = abort;
+        c.incoming = {{target, 510, false}};
+        const bool take = drain && still && !empty && !abort;
+        VideoPicture output;
+        require((c.GetPicture(output) == CDVDVideoCodec::VC_PICTURE) == take,
+                "below_threshold_still_drain");
+        require(c.dequeues == int(take) && c.incoming.empty() == take,
+                "only_dequeue_fed_stills_during_drain");
+      }
     // Repeated/paused chapter seeks, exact target, and a later reordered preroll.
     for (const auto floor : {uint64_t{4181510000}, uint64_t{1000000000}, uint64_t{8000000000}})
     {
