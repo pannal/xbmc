@@ -362,7 +362,8 @@ struct Parent {
     void ClearSubtitleSeekCache() {}
     enum { STREAM_NONE, STREAM_SOURCE_NONE };
     struct { void Clear(int,int) {} } m_SelectionStreams;
-    void Prepare() {parent.Prepare();}
+    struct { bool cleared=false; void Clear() {cleared=true;} } m_overlayContainer;
+    void Prepare() {assert(m_overlayContainer.cleared);parent.Prepare();}
     void CompleteFileReplacement() { @REPLACE_FILE@ }
   };
   void CompleteFileReplacement() {Replacement(*this).CompleteFileReplacement();}

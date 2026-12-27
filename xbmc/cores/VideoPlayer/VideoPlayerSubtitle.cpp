@@ -168,7 +168,7 @@ void CVideoPlayerSubtitle::CloseStream(bool bWaitForBuffers)
   m_dvdspus.FlushCurrentPacket();
 
   if (!bWaitForBuffers)
-    m_pOverlayContainer->Clear();
+    m_pOverlayContainer->ClearSubtitles();
 }
 
 void CVideoPlayerSubtitle::Process(double pts, double offset)
@@ -182,7 +182,7 @@ void CVideoPlayerSubtitle::Process(double pts, double offset)
 
     if (pts + DVD_SEC_TO_TIME(1) < m_lastPts)
     {
-      m_pOverlayContainer->Clear();
+      m_pOverlayContainer->ClearSubtitles();
       m_pSubtitleFileParser->Reset();
     }
 

@@ -40,6 +40,8 @@ public:
   bool ContainsOverlayType(DVDOverlayType type);
 
   void Clear(); // clear the fifo and delete all overlays
+  //! Retire the subtitle track without disturbing disc navigation or its held picture.
+  void ClearSubtitles();
 
   /*
    * \brief Flush the overlays.

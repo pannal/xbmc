@@ -227,6 +227,15 @@ void CDVDOverlayContainer::Flush()
                    m_overlays.end());
 }
 
+void CDVDOverlayContainer::ClearSubtitles()
+{
+  std::unique_lock<CCriticalSection> lock(*this);
+  // Some subtitles survive a seek flush, but none belong to the next track.
+  m_overlays.erase(std::remove_if(m_overlays.begin(), m_overlays.end(),
+                                  [](const auto& overlay) { return !overlay->IsDiscMenuOverlay(); }),
+                   m_overlays.end());
+}
+
 void CDVDOverlayContainer::Clear()
 {
   std::unique_lock<CCriticalSection> lock(*this);
