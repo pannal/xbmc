@@ -7,6 +7,7 @@
 
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 
+#include <cmath>
 #include <cstdint>
 
 namespace AML::PTS
@@ -18,12 +19,15 @@ inline constexpr uint64_t BASE = 100ULL << 32;
 
 // The HEVC driver can use either the check-in or the native FEL RPU trailer
 // for the same picture. Apply this conversion once at each decoder boundary.
-constexpr double ToDecoder(double pts)
+// Floor before adding BASE so fractional timestamps just below an integer do
+// not round up by 1 us at BASE's double ULP (2^-14) and miss exact uint64_t
+// lookups such as CDataCacheCore::GetVideoDoViFrameMetadata(double).
+inline double ToDecoder(double pts)
 {
   if (!(pts >= -static_cast<double>(BASE) / 2 &&
         pts < static_cast<double>(DVD_NOPTS_VALUE) - BASE))
     return DVD_NOPTS_VALUE;
-  return pts + BASE;
+  return std::floor(pts) + BASE;
 }
 
 constexpr double FromDecoder(uint64_t pts)

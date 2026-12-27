@@ -57,6 +57,9 @@ def harness():
     prelude = prelude.replace('@DV_CANCEL@', transition + function(aml, 'void aml_dv_cancel_deferred_session('))
     owner = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h').read_text()
     prelude = prelude.replace('@LAYER@', function(owner, 'struct LayerPacket') + ';')
+    pts_header = (ROOT / 'xbmc/utils/AMLDecoderPts.h').read_text()
+    pts_body = pts_header.replace('#pragma once', '')
+    prelude = prelude.replace('#include "utils/AMLDecoderPts.h"', pts_body)
     return prelude + trailer + '\n' + methods + TESTS
 
 
@@ -83,6 +86,8 @@ def main():
     source = harness()
     if args.negative_controls:
         controls = [
+            ('ToDecoder adds BASE before flooring', 'return std::floor(pts) + BASE;',
+             'return pts + BASE;'),
             ('FEL trailer uses unshifted time', 'const double decoderPts = AML::PTS::ToDecoder(pts);',
              'const double decoderPts = pts;'),
             ('FEL trailer shifts twice', 'const double decoderPts = AML::PTS::ToDecoder(pts);',
@@ -810,7 +815,14 @@ void NegativeStartCheckIn() {
   assert(codec.OpenDecoder());
   uint8_t packet[8]{};
   const double base = static_cast<double>(AML::PTS::BASE);
-  for (double pts : {-499'000.0, -349'000.25, -1.0, -0.5, 0.0, 0.1, 41'708.75, 12'000'000.0}) {
+  // Include fractional timestamps just below an integer, as ConvertTimestamp()
+  // produces for 1/1000 MKV, 1/24000 MP4 and 1/90000 M2TS at 23.976 fps.
+  const double mkv1001 = (1001.0 / 1000.0) * 1'000'000.0;
+  const double mkv512012 = (512012.0 / 1000.0) * 1'000'000.0;
+  const double mp4_3003 = (3003.0 / 24000.0) * 1'000'000.0;
+  const double m2ts_45045 = ((54045045.0 / 90000.0) - 600.0) * 1'000'000.0;
+  for (double pts : {-499'000.0, -349'000.25, -1.0, -0.5, -1e-6, 0.0, 0.1, 41'708.75,
+                     mkv1001, mkv512012, mp4_3003, m2ts_45045, 12'000'000.0}) {
     uint64_t checkedPts = 0, checkedDts = 0;
     writeHook = [&] {
       checkedPts = codec.storage.am_pkt.avpts;
@@ -818,10 +830,22 @@ void NegativeStartCheckIn() {
     };
     assert(codec.AddData(packet, sizeof(packet), pts - 41'708.0, pts));
     writeHook = {};
-    assert(checkedPts == static_cast<uint64_t>(base + pts));
-    assert(checkedDts == static_cast<uint64_t>(base + pts - 41'708.0));
+    assert(checkedPts == static_cast<uint64_t>(base + std::floor(pts)));
+    assert(checkedDts == static_cast<uint64_t>(base + std::floor(pts - 41'708.0)));
     assert(TrailerPts(pts) == checkedPts);
-    assert(AML::PTS::FromDecoder(checkedPts) == std::floor(pts));
+    const double restored = AML::PTS::FromDecoder(checkedPts);
+    assert(restored == std::floor(pts));
+    if (pts >= 0.0)
+      assert(static_cast<uint64_t>(restored) == static_cast<uint64_t>(pts));
+  }
+  // Sweep 2.5 hours of 23.976 fps MKV (1/1000) timestamps through ToDecoder/FromDecoder
+  // and verify exact uint64_t key agreement with DataCacheCore's DV metadata map.
+  for (int i = 0; i < 216000; ++i) {
+    const double rawMs = std::llround(static_cast<double>(i) * 1001.0 / 24.0);
+    const double pts = (rawMs / 1000.0) * 1'000'000.0;
+    const uint64_t dec = static_cast<uint64_t>(AML::PTS::ToDecoder(pts));
+    const double restored = AML::PTS::FromDecoder(dec);
+    assert(static_cast<uint64_t>(restored) == static_cast<uint64_t>(pts));
   }
   std::vector<uint8_t> nalu{0x7c, 1, 0x80};
   for (double invalid : {static_cast<double>(DVD_NOPTS_VALUE), std::numeric_limits<double>::infinity(),
