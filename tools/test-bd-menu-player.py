@@ -110,6 +110,8 @@ PRELUDE = r'''
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <sstream>
+#include <string>
 #include <vector>
 using namespace std::chrono_literals;
 #define HAVE_LIBBLURAY 1
@@ -132,17 +134,31 @@ std::function<void()> onSleep;
 struct CThread { static void Sleep(std::chrono::milliseconds elapsed) { advance(elapsed); if(onSleep) onSleep(); } };
 namespace XbmcThreads {
 template<class T=void> struct EndTime {
-  TestClock::time_point end;
+  TestClock::time_point start,end;
   EndTime() = default;
   explicit EndTime(std::chrono::milliseconds duration) { Set(duration); }
-  void Set(std::chrono::milliseconds duration) { end=TestClock::now()+duration; }
+  void Set(std::chrono::milliseconds duration) { start=TestClock::now();end=start+duration; }
+  TestClock::time_point GetStartTime() const { return start; }
   bool IsTimePast() const { return TestClock::now()>=end; }
 };
 }
-struct CLog { template<class... T> static void Log(T&&...) {} };
+struct CLog {
+  bool debug=true;
+  bool IsLogLevelLogged(int) const {return debug;}
+  static inline std::string drainExit;
+  template<class... T> static void Log(int,const char* format,const T&... args) {
+    if(std::string(format).find("DrainStreamsAtBoundary - ended:")==std::string::npos)return;
+    std::ostringstream fields;
+    ((fields<<args<<' '),...);
+    drainExit=fields.str();
+  }
+} logging;
 struct Advanced { float m_videoMenuDomainQueueTimeSize=1.0f; bool m_videoBdBoundaryDrain=true; } advanced;
 struct SettingsComponent { Advanced* GetAdvancedSettings() {return &advanced;} } settings;
-struct CServiceBroker { static SettingsComponent* GetSettingsComponent() {return &settings;} };
+struct CServiceBroker {
+  static SettingsComponent* GetSettingsComponent() {return &settings;}
+  static CLog& GetLogging(){return logging;}
+};
 struct CDVDInputStream {
   bool bd=false;
   bool menu=false;
@@ -437,6 +453,26 @@ int main() {
     q.dataLevel=100;assert(q.IsFull());q.m_timeBound=true;assert(q.IsFull());
     q.dataLevel=40;q.timeLevel=100;q.m_timeBound=false;assert(!q.IsFull());
     q.m_timeBound=true;assert(q.IsFull());q.timeLevel=99;assert(!q.IsFull());
+  }
+  // #184: the exit log must describe the queues at abort, including progress
+  // since the last poll. Losing a timestamp must not print the no-PTS sentinel.
+  { CVideoPlayer p;p.video.data=p.audio.data=true;
+    p.video.queue=11.4;p.audio.queue=12.159;
+    p.video.pts=DVD_SEC_TO_TIME(10);p.audio.pts=DVD_NOPTS_VALUE;
+    auto start=TestClock::now();
+    onSleep=[&] {
+      if(TestClock::now()-start==25ms){p.video.pts=DVD_MSEC_TO_TIME(10025);return;}
+      p.video.queue=11.35;p.audio.queue=12.109;
+      p.video.pts=DVD_NOPTS_VALUE;p.audio.pts=DVD_MSEC_TO_TIME(10100);
+      p.m_bAbortRequest=true;
+    };
+    p.DrainStreamsAtBoundary();onSleep={};
+    assert(CLog::drainExit.find("abort 50 11.35 12.109 10000 10025 n/a 10100 ")==0);
+  }
+  { CVideoPlayer p;p.m_CurrentAudio.id=-1;p.audio.queue=11;p.audio.pts=DVD_SEC_TO_TIME(40);
+    p.video.data=true;p.video.queue=1;p.video.pts=DVD_SEC_TO_TIME(5);
+    p.DrainStreamsAtBoundary();
+    assert(CLog::drainExit.find("stalled 1500 1 0 5000 5000 n/a n/a ")==0);
   }
   // Draining must include decoder, renderer and sink output despite empty input queues.
   { CVideoPlayer p;p.video.eos=false;p.video.stalled=false;p.audio.sink=DVD_MSEC_TO_TIME(200);p.m_renderManager.queued=1;

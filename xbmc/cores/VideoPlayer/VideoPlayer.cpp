@@ -6909,8 +6909,10 @@ void CVideoPlayer::DrainStreamsAtBoundary()
 
   XbmcThreads::EndTime<> totalTimer(ceiling);
   XbmcThreads::EndTime<> stallTimer(1500ms);
-  double lastVideoPts = videoActive ? m_VideoPlayerVideo->GetCurrentPts() : DVD_NOPTS_VALUE;
-  double lastAudioPts = audioActive ? m_VideoPlayerAudio->GetCurrentPts() : DVD_NOPTS_VALUE;
+  const double startVideoPts = videoActive ? m_VideoPlayerVideo->GetCurrentPts() : DVD_NOPTS_VALUE;
+  const double startAudioPts = audioActive ? m_VideoPlayerAudio->GetCurrentPts() : DVD_NOPTS_VALUE;
+  double lastVideoPts = startVideoPts;
+  double lastAudioPts = startAudioPts;
 
   XbmcThreads::EndTime<> quietTimer(100ms);
   const char* exitReason = "abort";
@@ -7023,13 +7025,31 @@ void CVideoPlayer::DrainStreamsAtBoundary()
     CThread::Sleep(25ms);
   }
 
-  CLog::Log(LOGDEBUG,
-            "CVideoPlayer::DrainStreamsAtBoundary - ended: {} (queued video {:.1f}s audio {:.1f}s, "
-            "ceiling {}ms{}; last check: video data {} eos {} still {} render queued {}, "
-            "audio data {} sink {:.0f}ms)",
-            exitReason, videoSecs, audioSecs, ceiling.count(),
-            heldForDisplay ? ", held through a display reset" : "", videoHasData, videoEos,
-            videoStill, renderQueued, audioHasData, audioSinkDelay / 1000.0);
+  if (CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
+  {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - totalTimer.GetStartTime());
+    // A stalled stream can stop reporting PTS as its queue empties.
+    const auto ptsMs = [](double pts, double fallback = DVD_NOPTS_VALUE)
+    {
+      if (pts == DVD_NOPTS_VALUE)
+        pts = fallback;
+      return pts == DVD_NOPTS_VALUE ? "n/a" : std::to_string(DVD_TIME_TO_MSEC(pts));
+    };
+    CLog::Log(
+        LOGDEBUG,
+        "CVideoPlayer::DrainStreamsAtBoundary - ended: {} after {}ms "
+        "(queued video {:.3f}s audio {:.3f}s, PTS ms start to last valid video {}->{} "
+        "audio {}->{}, ceiling {}ms{}; last check: video data {} eos {} still {} "
+        "render queued {}, audio data {} sink {:.0f}ms)",
+        exitReason, elapsed.count(), videoActive ? m_VideoPlayerVideo->GetQueueTimeSize() : 0.0,
+        audioActive ? m_VideoPlayerAudio->GetQueueTimeSize() : 0.0, ptsMs(startVideoPts),
+        ptsMs(videoActive ? m_VideoPlayerVideo->GetCurrentPts() : DVD_NOPTS_VALUE, lastVideoPts),
+        ptsMs(startAudioPts),
+        ptsMs(audioActive ? m_VideoPlayerAudio->GetCurrentPts() : DVD_NOPTS_VALUE, lastAudioPts),
+        ceiling.count(), heldForDisplay ? ", held through a display reset" : "", videoHasData,
+        videoEos, videoStill, renderQueued, audioHasData, audioSinkDelay / 1000.0);
+  }
 }
 
 // Player thread only. Repeated rate requests must not toggle playback.
