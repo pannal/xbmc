@@ -36,6 +36,8 @@
 #include <cmath>
 #include <cstdio>
 #include <fmt/format.h>
+#include <utility>
+#include <vector>
 
 extern "C"
 {
@@ -1031,8 +1033,8 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
 
   if (pData_bl && pData_el)
   {
-    uint32_t offset = 0, size_eos;
-    uint8_t *buf=NULL, *end, *start, *buf_eos=NULL;
+    uint32_t offset = 0;
+    uint8_t *buf=NULL, *end, *start;
 
     uint32_t bl_frame_nal_buf_size = iSize_bl;
     uint32_t el_frame_nal_buf_size = iSize_el;
@@ -1054,6 +1056,16 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
     bool convert_hdr10plus_meta = false;
     bool au_has_rpu = false;
 
+    // Trailing HEVC end markers belong after the enhancement data and RPU.
+    // A marker before another base-layer NAL still ends the previous sequence.
+    std::vector<std::pair<const uint8_t*, uint32_t>> endMarkers;
+    const auto emitEndMarkers = [&]()
+    {
+      for (const auto& [data, size] : endMarkers)
+        BitstreamAllocAndCopy(&m_convertBuffer, &offset, data, size, (data[0] >> 1) & 0x3f);
+      endMarkers.clear();
+    };
+
     // process bl frame data
     start = buf;
     end = buf + bl_frame_nal_buf_size;
@@ -1065,20 +1077,16 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
       buf += 4;
       nal_type = (buf[0] >> 1) & 0x3f;
 
-      switch (nal_type) {
-
-        case HEVC_NAL_SEI_PREFIX:
-          ProcessSeiPrefixWrap(buf, size, &m_convertBuffer, offset, hdr10plus_meta, convert_hdr10plus_meta); 
-          break;
-
-        case AVC_NAL_END_SEQUENCE: 
-          buf_eos = buf;
-          size_eos = size;
-          break;
-
-        default:
+      if (nal_type == HEVC_NAL_EOS_NUT || nal_type == HEVC_NAL_EOB_NUT)
+        endMarkers.emplace_back(buf, size);
+      else
+      {
+        emitEndMarkers();
+        if (nal_type == HEVC_NAL_SEI_PREFIX)
+          ProcessSeiPrefixWrap(buf, size, &m_convertBuffer, offset, hdr10plus_meta,
+                               convert_hdr10plus_meta);
+        else
           BitstreamAllocAndCopy(&m_convertBuffer, &offset, buf, size, nal_type);
-          break;        
       }
       
       // Make sure bl_present_flag is set.
@@ -1139,9 +1147,7 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
     else if (m_lastHdr10PlusMetaValid && !au_has_rpu)
       AddDoViRpuNaluWrap(m_lastHdr10PlusMeta, &m_convertBuffer, offset, pts);
 
-    // append end of sequence if exist
-    if (buf_eos)
-      BitstreamAllocAndCopy(&m_convertBuffer, &offset, buf_eos, size_eos, AVC_NAL_END_SEQUENCE);
+    emitEndMarkers();
 
     if (!m_convert_bitstream)
       av_free(start);
