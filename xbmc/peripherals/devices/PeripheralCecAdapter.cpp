@@ -679,12 +679,18 @@ void CPeripheralCecAdapter::OnVolumeSendFailure(cec_logical_address target)
   m_bIsMuted = false;
   if (m_volumeTargetUnresponsive)
     return;
+
+  // A press can take effect despite a failed send. Give its release and the
+  // existing retries a chance to succeed before warning about the current route.
+  if (m_volumeReleaseFailures < MAX_VOLUME_RELEASE_FAILURES)
+    return;
+  if (!HasAudioControlLocked() || m_pressedVolumeGeneration != m_volumeGeneration)
+    return;
+
   m_volumeTargetUnresponsive = true;
   CLog::Log(LOGWARNING,
             "CEC volume: target {} did not acknowledge; keeping CEC routing, Kodi volume unchanged",
             static_cast<int>(target));
-  if (m_bStop || !m_volumeEnabled)
-    return;
   // The toast queue only takes its own leaf lock.
   CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, g_localizeStrings.Get(36000),
                                         g_localizeStrings.Get(36064));
@@ -776,7 +782,7 @@ void CPeripheralCecAdapter::ProcessVolumeChange(bool stopping)
     // Bound failed releases to three attempts at the refresh interval. After
     // that, only a new key or a frame from the target retries. Shutdown makes
     // one final attempt; a failed bus cannot guarantee a physical key-up.
-    if (!stopping && m_volumeReleaseFailures >= 3)
+    if (!stopping && m_volumeReleaseFailures >= MAX_VOLUME_RELEASE_FAILURES)
       return;
     if (!stopping && (!ready || m_volumeReleaseFailures > 0) &&
         sincePress.count() < VOLUME_REFRESH_TIMEOUT)

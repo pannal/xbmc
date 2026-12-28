@@ -327,6 +327,29 @@ int main(){
  f.expect({{'P',5,0x41},{'R',5,0}},"direction queued before target change cannot press new target after release");
  f.mute();f.step();f.expect({{'P',5,0x41},{'R',5,0},{'P',0,0x43}},"fresh-generation command uses new target");}
 
+ // CoreELEC discussion #183: a working soundbar could generate a notice per key.
+ {Fixture f;f.avr();f.a->native.pressOK=false;
+ for(int i=0;i<4;i++){check(f.up(),"failed press retains AVR route");f.step(500);}
+ check(f.a->native.traffic.size()==8,"each failed press still gets a release");
+ check(CGUIDialogKaiToast::notices==0,"successful cleanup releases prevent false notices");}
+ {Fixture f;f.avr();
+ for(int i=0;i<4;i++){
+   f.up();f.step();f.a->native.releaseOK=false;f.step(251);f.step(100);
+   check(CGUIDialogKaiToast::notices==0,"no warning while release retries remain");
+   f.a->native.releaseOK=true;f.step(100);
+ }
+ check(f.a->native.traffic.size()==16&&CGUIDialogKaiToast::notices==0,
+       "release recovery on the last attempt stays silent across keys");}
+ {Fixture f;f.tv();f.down();f.step();f.a->native.releaseOK=false;f.step(251);f.step(100);
+ check(CGUIDialogKaiToast::notices==0,"TV release still has one attempt");
+ f.step(100);check(CGUIDialogKaiToast::notices==1,"exhausted TV release warns even after a successful press");
+ f.seen(1000);for(int i=0;i<3;i++)f.step(100);
+ check(CGUIDialogKaiToast::notices==1,"traffic without a successful release does not rearm the warning");}
+ {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;f.step(251);f.step(100);
+ f.tv();f.step(100);
+ check(f.a->m_volumeReleaseFailures==3&&CGUIDialogKaiToast::notices==0,
+       "a stale AVR release cannot warn on the new TV route");}
+
  // 2026-11-28 13:17: the soundbar stopped acknowledging after CEC volume worked.
  {Fixture f;f.avr();auto app=CServiceBroker::GetAppComponents().app;const int changes=app->changes;
  f.up();f.step();f.step(251);f.a->native.pressOK=f.a->native.releaseOK=false;
@@ -344,7 +367,9 @@ int main(){
  f.expect({{'P',5,0x41},{'R',5,0},{'P',5,0x41},{'R',5,0},{'R',5,0},{'R',5,0},{'R',5,0},{'R',5,0},{'P',5,0x41},{'R',5,0}},
  "first key after return releases the stale press, then presses and releases");
  check(f.a->HasAudioControl()&&f.a->m_volumeReleaseFailures==0,"route restored and failure count reset");
- f.a->native.pressOK=false;f.up();f.step();check(CGUIDialogKaiToast::notices==2,"a new outage gives a new notice");}
+ f.a->native.pressOK=f.a->native.releaseOK=false;f.up();f.step();f.step(251);
+ check(CGUIDialogKaiToast::notices==1,"a new outage must exhaust retries again");
+ f.step(100);check(CGUIDialogKaiToast::notices==2,"a new outage gives a new notice");}
  {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;for(int i=0;i<5;i++)f.step(300);
  check(f.a->m_volumeReleaseFailures==3,"release exhausted");f.a->native.releaseOK=true;
  f.step(300);f.expect({{'P',5,0x41},{'R',5,0},{'R',5,0},{'R',5,0}},"no timer retry after exhaustion");
@@ -375,8 +400,12 @@ int main(){
  f.expect({{'P',5,0x41},{'R',5,0}},"failed press drops queued keys without replay");}
  {Fixture f;f.tv();f.a->native.pressOK=false;f.up();f.step();auto app=CServiceBroker::GetAppComponents().app;
  check(f.up()&&app->gain==1.0f,"TV speaker failure keeps the TV route");}
- {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;f.a->ProcessVolumeChange(true);
+ {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;f.step(251);f.step(100);f.a->ProcessVolumeChange(true);
  check(CGUIDialogKaiToast::notices==0,"shutdown release failure shows no notice");}
+ {Fixture f;f.avr();f.up();f.step();f.a->native.releaseOK=false;f.step(251);f.step(100);
+ f.a->native.onRelease=[&]{f.a->m_bStop=true;};f.step(100);
+ check(f.a->m_volumeReleaseFailures==3&&CGUIDialogKaiToast::notices==0,
+       "stop during the final native release suppresses the warning");}
  {Fixture f;f.avr();f.a->m_volumeConnectionLost=true;f.seen();check(!f.a->HasAudioControl(),"frame cannot reopen a lost connection");}
  // A held direction key, with a TV's repeat timing: its repeats carry the time held, its
  // release is a stop signal, and a press after a hold without a release is a new press.
@@ -481,7 +510,7 @@ CONTROLS = {
     'stale-direction-after-release': (' || generation != m_volumeGeneration)', ')'),
     'stale-mute-result': (' && generation == m_volumeGeneration)', ')'),
     'block-GUI-on-native-send': [('lock.unlock();\n  const bool sent', '/* unsafe: hold lock */\n  const bool sent'), ('lock.lock();\n  CLog::Log(sent', '/* unsafe: already locked */\n  CLog::Log(sent')],
-    'unbounded-release-retry': ('if (!stopping && m_volumeReleaseFailures >= 3)', 'if (false)'),
+    'unbounded-release-retry': ('if (!stopping && m_volumeReleaseFailures >= MAX_VOLUME_RELEASE_FAILURES)', 'if (false)'),
     'retain-exhausted-release-on-enable': ('  m_volumeReleaseFailures = 0;\n  m_lastChange', '  /* unsafe: retain release exhaustion */\n  m_lastChange'),
     'skip-TV-local-normalization': ('  if (present)\n', '  if (present && !tv)\n'),
     'stale-main-normalization': ('if (!current())', 'if (false)'),
@@ -499,7 +528,9 @@ CONTROLS = {
     'rediscover-during-normalization': ('discover = !m_adapter->m_audioNormalizationPending;', 'discover = true;'),
     'notice-every-failure': ('if (m_volumeTargetUnresponsive)\n    return;', '/* unsafe: notice every failure */'),
     'keep-mute-estimate-on-failure': ('  m_bIsMuted = false;\n  if (m_volumeTargetUnresponsive)', '  if (m_volumeTargetUnresponsive)'),
-    'notice-at-shutdown': ('if (m_bStop || !m_volumeEnabled)\n    return;', '/* unsafe: notice at shutdown */'),
+    'notice-before-retries': ('if (m_volumeReleaseFailures < MAX_VOLUME_RELEASE_FAILURES)', 'if (false)'),
+    'notice-on-stale-route': ('if (!HasAudioControlLocked() || m_pressedVolumeGeneration != m_volumeGeneration)', 'if (!HasAudioControlLocked())'),
+    'notice-at-shutdown': ('if (!HasAudioControlLocked() || m_pressedVolumeGeneration != m_volumeGeneration)', 'if (m_pressedVolumeGeneration != m_volumeGeneration)'),
     'held-key-as-presses': ('key.bHoldRepeat = true;', '/* unsafe: repeats stay presses */'),
     'late-press-continues-hold': ('m_heldInterval > 0 && gap > 2 * m_heldInterval', 'false'),
     'queued-tap-as-hold': ('    key.iDuration = 1;\n', ''),

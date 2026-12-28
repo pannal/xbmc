@@ -238,9 +238,10 @@ private:
   CEC::cec_logical_address m_pressedVolumeTarget{CEC::CECDEVICE_UNKNOWN};
   uint64_t m_volumeGeneration{0};
   uint64_t m_pressedVolumeGeneration{0};
+  static constexpr unsigned int MAX_VOLUME_RELEASE_FAILURES = 3;
   unsigned int m_volumeReleaseFailures{0};
   bool m_audioNormalizationPending{false};
-  // A detected target that stopped acknowledging keeps the route; see OnVolumeSendFailure.
+  // Warn once per outage, even if incoming frames allow another round of retries.
   bool m_volumeTargetUnresponsive{false};
   // Set by the command callback when the volume target sends a frame.
   std::atomic<bool> m_volumeTargetSeen{false};
