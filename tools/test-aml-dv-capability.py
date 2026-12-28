@@ -86,6 +86,19 @@ int main(){
  defaults();CalculateVSVDBPayload_2(second);
  assert(storage.payload=="4903521A1C5A63");
  assert(storage.GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM)==447);
+ // Decode both packed bytes as hdmi_tx_edid.c does. The expanded blue
+ // coordinates include nonzero bases which must not leak into red.
+ auto display=second;
+ display.dv_gx_i=69;display.dv_gy_i=173;
+ defaults(true,false,3);
+ for(int x=0;x<256;++x)
+   for(int y=0;y<256;++y){
+     display.dv_rx_i=0xa0|(x>>3);display.dv_bx_i=0x20|(x&7);
+     display.dv_ry_i=0x40|(y>>3);display.dv_by_i=0x08|(y&7);
+     CalculateVSVDBPayload_2(display);
+     assert(storage.payload.size()==14);
+     assert(std::stoi(storage.payload.substr(10),nullptr,16)==((x<<8)|y));
+   }
  // Missing and invalid reads do not inherit the old sink, even after a late field failure.
  files.erase(dvPath);files.erase(edidPath);auto missing=aml_read_dv_cap();
  Empty(missing,AMLDVCapability::Status::UNAVAILABLE);assert(missing.edid_pnpid.empty());

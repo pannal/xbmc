@@ -375,11 +375,10 @@ void CalculateVSVDBPayload_2(const AMLDVCapability& cap)
       byte[4] = (cap.dv_gy_i << 1) |
                 (0 << 0);
 
-      byte[5] = (cap.dv_rx_i << 3) |
-                (cap.dv_bx_i << 0);
-
-      byte[6] = (cap.dv_ry_i << 3) |
-                (cap.dv_by_i << 0);
+      // The EDID parser expands Bx and By with bases 0x20 and 0x08.
+      // Only their three low bits share each byte with red.
+      byte[5] = (cap.dv_rx_i << 3) | (cap.dv_bx_i & 0x07);
+      byte[6] = (cap.dv_ry_i << 3) | (cap.dv_by_i & 0x07);
   }
   else // Manual mode (0, 1, 2 or 10)
   {
