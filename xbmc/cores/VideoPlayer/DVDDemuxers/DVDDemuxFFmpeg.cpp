@@ -2246,21 +2246,22 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
       {
         CDemuxStreamAudioFFmpeg* st = new CDemuxStreamAudioFFmpeg(pStream);
         stream = st;
-        int codecparChannels = pStream->codecpar->ch_layout.nb_channels;
-        int codecparChannelLayout = pStream->codecpar->ch_layout.u.mask;
-        st->iChannels = codecparChannels;
-        st->iChannelLayout = codecparChannelLayout;
+        const AVChannelLayout& layout = pStream->codecpar->ch_layout;
+        st->iChannels = layout.nb_channels;
+        // Only native order carries a speaker mask. A count alone cannot distinguish
+        // e.g. DTS-HD 6.0 with a back centre from 5.1 with an LFE channel.
+        if (layout.order == AV_CHANNEL_ORDER_NATIVE && av_channel_layout_check(&layout))
+        {
+          st->iChannelLayout = layout.u.mask;
+          char buf[128];
+          const int length = av_channel_layout_describe(&layout, buf, sizeof(buf));
+          if (length > 0 && length <= static_cast<int>(sizeof(buf)))
+            st->m_channelLayoutName = buf;
+        }
         st->iSampleRate = pStream->codecpar->sample_rate;
         st->iBlockAlign = pStream->codecpar->block_align;
         st->iBitRate = static_cast<int>(pStream->codecpar->bit_rate);
         st->iBitsPerSample = pStream->codecpar->bits_per_raw_sample;
-        char buf[32] = {};
-        // https://github.com/FFmpeg/FFmpeg/blob/6ccc3989d15/doc/APIchanges#L50-L53
-        AVChannelLayout layout = {};
-        av_channel_layout_from_mask(&layout, st->iChannelLayout);
-        av_channel_layout_describe(&layout, buf, sizeof(buf));
-        av_channel_layout_uninit(&layout);
-        st->m_channelLayoutName = buf;
         if (st->iBitsPerSample == 0)
           st->iBitsPerSample = pStream->codecpar->bits_per_coded_sample;
 

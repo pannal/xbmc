@@ -240,6 +240,7 @@ struct SelectionStream
   std::string codec; // Codec name (name definition from ffmpeg)
   std::string codecDesc; // Codec description
   int channels = 0;
+  std::string channelLayout;
   int samplerate = 0;
   int bitrate = 0;
   int width = 0;

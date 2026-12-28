@@ -4090,6 +4090,12 @@ const infomap musicplayer[] =    {{ "title",            MUSICPLAYER_TITLE },
 ///     (they used to return 0)
 ///     <p>
 ///   }
+///   \table_row3{   <b>`VideoPlayer.AudioChannelLayout`</b>,
+///                  \anchor VideoPlayer_AudioChannelLayout
+///                  _string_,
+///     @return The source audio layout reported by FFmpeg (e.g. 6.0 or 5.1(side))\,
+///     or empty when the speaker positions are unknown.
+///   }
 ///   \table_row3{   <b>`VideoPlayer.AudioLanguage`</b>,
 ///                  \anchor VideoPlayer_AudioLanguage
 ///                  _string_,
@@ -4310,6 +4316,7 @@ const infomap videoplayer[] =    {{ "title",            VIDEOPLAYER_TITLE },
                                   { "videomibitrate",   VIDEOPLAYER_VIDEO_MIBIT_RATE },
                                   { "audiocodec",       VIDEOPLAYER_AUDIO_CODEC },
                                   { "audiochannels",    VIDEOPLAYER_AUDIO_CHANNELS },
+                                  { "audiochannellayout", VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT },
                                   { "audiobitrate",     VIDEOPLAYER_AUDIO_BITRATE },
                                   { "audioaltbitrate",  VIDEOPLAYER_AUDIO_BIT_RATE },
                                   { "audiokibitrate",   VIDEOPLAYER_AUDIO_KIBIT_RATE },

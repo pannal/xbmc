@@ -699,6 +699,7 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
       {
         s.codecDesc = aStream->GetStreamType();
         s.channels = aStream->iChannels;
+        s.channelLayout = aStream->m_channelLayoutName;
         s.samplerate = aStream->iSampleRate;
         s.bitrate = aStream->iBitRate;
       }
@@ -706,6 +707,7 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
       {
         s.codecDesc = info.codecDesc;
         s.channels = info.channels;
+        s.channelLayout = info.channelLayout;
         s.samplerate = info.samplerate;
       }
       s.language = g_LangCodeExpander.ConvertToISO6392B(info.language);
@@ -794,6 +796,7 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
         auto* audio = static_cast<CDemuxStreamAudio*>(stream);
         s.codecDesc = audio->GetStreamType();
         s.channels = audio->iChannels;
+        s.channelLayout = audio->m_channelLayoutName;
         s.samplerate = audio->iSampleRate;
         s.bitrate = audio->iBitRate;
       }
@@ -8681,6 +8684,7 @@ void CVideoPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
   info.valid = true;
   info.bitrate = s.bitrate;
   info.channels = s.channels;
+  info.channelLayout = s.channelLayout;
   info.samplerate = s.samplerate;
   info.codecName = s.codec;
   info.codecDesc = s.codecDesc;
