@@ -40,7 +40,11 @@ CBlurayIsoCache::~CBlurayIsoCache()
 
 void CBlurayIsoCache::Cancel()
 {
-  m_cancelled = true;
+  {
+    // Publish under the worker's mutex so its wait cannot miss this wakeup.
+    std::lock_guard lock(m_mutex);
+    m_cancelled = true;
+  }
   m_changed.notify_all();
 }
 
