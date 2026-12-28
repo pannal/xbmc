@@ -1594,10 +1594,12 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
                   "CDVDDemuxFFmpeg::SeekTime - av_seek_frame did not return "
                   "within 15s while scanning the source; treating it as broken");
         m_brokenFileDetected = true;
-        CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning,
-                                              g_localizeStrings.Get(55009),
-                                              g_localizeStrings.Get(55010),
-                                              TOAST_DISPLAY_TIME * 2);
+        // Thumbnail and stream-detail probes have no playback to stop.
+        if (!m_fileInfo)
+          CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning,
+                                                g_localizeStrings.Get(55009),
+                                                g_localizeStrings.Get(55010),
+                                                TOAST_DISPLAY_TIME * 2);
       }
       else
       {
