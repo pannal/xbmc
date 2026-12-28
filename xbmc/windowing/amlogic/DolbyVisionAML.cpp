@@ -632,26 +632,21 @@ void vs10_dv_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOp
   if (cap.SupportsDV()) add_vs10_dv_bypass(list);
 }
 
-void vsvdb_colour_space_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOption>& list, int& current, void* data)
+void vsvdb_colour_space_filler(const SettingConstPtr&,
+                               std::vector<IntegerSettingOption>& list,
+                               int&,
+                               void*)
 {
-  CLog::Log(LOGDEBUG, "CDolbyVisionAML - vsvdb_colour_space_filler: list construction");
   list.clear();
-  
   // Base options
   list.emplace_back(g_localizeStrings.Get(60081), 0); // DCI-P3
   list.emplace_back(g_localizeStrings.Get(60082), 1); // BT.2020
   list.emplace_back(g_localizeStrings.Get(60083), 2); // BT.709
   list.emplace_back("EPSON LS12000", 10);             // ID 10
 
-  enum DV_TYPE dv_type(static_cast<DV_TYPE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE)));
-  CLog::Log(LOGDEBUG, "CDolbyVisionAML - vsvdb_colour_space_filler: DV Type actuel = {}", (int)dv_type);
-
-  // Add DISPLAY (3) only if Display-LED (0) mode
-  if (dv_type == DV_TYPE_DISPLAY_LED)
-  {
-    CLog::Log(LOGDEBUG, "CDolbyVisionAML - vsvdb_colour_space_filler: Add DISPLAY option");
-    list.emplace_back(g_localizeStrings.Get(60563), 3);
-  }
+  // An unlisted value makes the spinner show its first option (DCI-P3).
+  // DISPLAY selects the sink primaries for player-led payloads too.
+  list.emplace_back(g_localizeStrings.Get(60563), 3);
 }
 
 CDolbyVisionAML::CDolbyVisionAML()

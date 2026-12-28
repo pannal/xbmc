@@ -37,7 +37,7 @@ struct CSysfsPath {
  template<class T> std::optional<T> Get(){++reads;return files.at(path);}
 };
 @READ@
-enum DV_TYPE {DV_TYPE_DISPLAY_LED,DV_TYPE_PLAYER_LED_LLDV};
+@DV_TYPE@
 struct CSettings {@IDS@};
 struct Settings {
  std::map<std::string,int> values;
@@ -51,6 +51,10 @@ struct Settings {
 } storage;
 Settings* settings(){return &storage;}
 struct CServiceBroker {static Settings* GetSettingsComponent(){return &storage;}};
+using SettingConstPtr=void*;
+using IntegerSettingOption=std::pair<std::string,int>;
+struct Localize {std::string Get(int id){return std::to_string(id);}} g_localizeStrings;
+@COLOURS@
 @CALCULATIONS@
 @ROUTE@
 '''
@@ -73,6 +77,15 @@ void Empty(const AMLDVCapability& cap,AMLDVCapability::Status status){
  assert(cap.dv_ver_i==0&&cap.dv_max_v1_i==0&&cap.dv_max_v2_i==0&&cap.dv_rx_i==0&&cap.dv_by_i==0&&cap.dv_vsvdb_s.empty());
 }
 int main(){
+ for(auto type:{DV_TYPE_DISPLAY_LED,DV_TYPE_PLAYER_LED_LLDV,DV_TYPE_PLAYER_LED_HDR,DV_TYPE_PLAYER_LED_HDR2}){
+   defaults(true,false,3);
+   storage.SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE,type);
+   int current=3;
+   std::vector<IntegerSettingOption> options;
+   vsvdb_colour_space_filler(nullptr,options,current,nullptr);
+   assert(current==3 && options.size()==5);
+   assert(options.back()==IntegerSettingOption("60563",3));
+ }
  files[edidPath]="Rx Manufacturer Name: LG\nOther: value\n";
  files[dvPath]=valid(1);auto first=aml_read_dv_cap();
  assert(first.Valid()&&first.edid_pnpid=="LG"&&first.dv_ver_i==1&&first.dv_by_i==3);
@@ -151,12 +164,15 @@ def source():
     dv=(ROOT/'xbmc/windowing/amlogic/DolbyVisionAML.cpp').read_text()
     header=(ROOT/'xbmc/utils/AMLUtils.h').read_text()
     cap=function(header,'struct AMLDVCapability')+';'
+    dv_type=function(header,'enum DV_TYPE : int')+';'
+    colours=function(dv,'void vsvdb_colour_space_filler(')
     calculations=dv[dv.index('static double colour_space_data'):dv.index('static bool force_modes()')]
     route=function(aml,'void set_vsvdb_payload_ver(')
     reader=function(aml,'AMLDVCapability aml_read_dv_cap()')
     ids=sorted(set(re.findall(r'CSettings::(SETTING_\w+)',calculations+route)))
     code=PREFIX.replace('@IDS@','\n'.join(f'static constexpr const char* {i}="{i}";' for i in ids))
-    for key,value in [('CAP',cap),('READ',reader),('CALCULATIONS',calculations),('ROUTE',route)]:
+    for key,value in [('CAP',cap),('READ',reader),('CALCULATIONS',calculations),('ROUTE',route),
+                      ('DV_TYPE',dv_type),('COLOURS',colours)]:
         code=code.replace('@'+key+'@',value)
     # The admitted aml_dv_on operation must reuse the same result for colorimetry and payload.
     on=function(aml,'unsigned int aml_dv_on(')
