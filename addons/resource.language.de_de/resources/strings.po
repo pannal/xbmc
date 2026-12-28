@@ -19298,8 +19298,8 @@ msgid "DV VSVDB"
 msgstr "DV VSVDB"
 
 msgctxt "#60032"
-msgid "When Off, colour space and max luminance are auto-detected from the display's EDID. When On, the max luminance below is used instead of the EDID value (colour space is still auto-detected unless manually set). Use Override EDID for full manual control."
-msgstr "Bei Aus werden Farbraum und maximale Helligkeit automatisch aus dem Display-EDID erkannt. Bei Ein wird die unten eingestellte maximale Helligkeit statt des EDID-Werts verwendet (Farbraum wird weiterhin automatisch erkannt, sofern nicht manuell gesetzt). Für volle manuelle Kontrolle EDID-Erkennung überschreiben verwenden."
+msgid "When enabled, use the selected colour space and peak luminance for the VSVDB payload. Select DISPLAY to use the display’s primaries. When disabled, Kodi reads the display’s EDID unless Override EDID is enabled."
+msgstr "Bei aktivierter Injektion verwendet Kodi den gewählten Farbraum und die eingestellte Spitzenhelligkeit für die VSVDB-Daten. DISPLAY übernimmt die Primärfarben des Displays. Bei deaktivierter Injektion liest Kodi die EDID-Daten des Displays, sofern sie nicht überschrieben werden."
 
 msgctxt "#60033"
 msgid "DV VSVDB Payload"
@@ -19474,8 +19474,8 @@ msgid "Colour Space"
 msgstr "Farbraum"
 
 msgctxt "#60072"
-msgid "Colour gamut reported to the DV engine. Should match your display's actual capability. DISPLAY uses the raw EDID primaries. Auto-detected from EDID when DV VSVDB is Off."
-msgstr "Farbraum, der der DV-Engine gemeldet wird. Sollte den tatsächlichen Fähigkeiten des Displays entsprechen. DISPLAY verwendet die EDID-Primärfarben. Wird automatisch aus dem EDID erkannt wenn DV VSVDB auf Aus steht."
+msgid "Choose the colour gamut for VSVDB injection. DISPLAY uses the display’s primaries and falls back to BT.2020 if they are unavailable or EDID is overridden. Turning off injection keeps your selection for next time."
+msgstr "Farbraum für die VSVDB-Injektion auswählen. DISPLAY verwendet die Primärfarben des Displays. Sind sie nicht verfügbar oder werden die EDID-Daten überschrieben, wird BT.2020 verwendet. Beim Ausschalten der Injektion bleibt die Auswahl gespeichert."
 
 msgctxt "#60073"
 msgid "DV VSVDB Minimum Luminance"

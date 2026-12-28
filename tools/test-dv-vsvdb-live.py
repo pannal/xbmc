@@ -20,6 +20,7 @@ preamble = r'''
 #include <vector>
 #define LOGINFO 0
 static bool dv_enabled = true;
+static bool inject = true;
 static std::string configured_payload;
 static std::map<std::string, std::string> sysfs;
 static std::vector<std::string> writes;
@@ -28,6 +29,8 @@ struct CDVCoreGuard { explicit CDVCoreGuard(const char*) {} };
 static bool aml_is_dv_enable() { return dv_enabled; }
 struct CSettings {
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VSVDB_PAYLOAD = "payload";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT = "inject";
+  bool GetBool(const char*) const { return inject; }
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM = "maxlum";
   std::string GetString(const char*) const { return configured_payload; }
   int GetInt(const char*) const { return 1000; }
@@ -107,6 +110,15 @@ int main() {
   aml_dv_refresh_vsvdb_live();
   for (int i = 0; i < 100; ++i) frame(source_max_pq);
   assert(vsvdb_peak == 2900);
+
+  for (bool enabled : {false, true}) {
+    inject = enabled;
+    writes.clear();
+    aml_dv_refresh_vsvdb_live();
+    assert(writes.at(0) == "xbmc_dv_vsvdb_payload");
+    assert(writes.at(1) == "xbmc_dv_vsvdb_inject" && num("xbmc_dv_vsvdb_inject") == enabled);
+    assert(writes.back() == "xbmc_dv_vsvdb_inject_num");
+  }
 
   // VP modes and a disabled DV core are left alone.
   writes.clear();

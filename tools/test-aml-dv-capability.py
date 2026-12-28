@@ -112,6 +112,41 @@ int main(){
      assert(storage.payload.size()==14);
      assert(std::stoi(storage.payload.substr(10),nullptr,16)==((x<<8)|y));
    }
+ // Gx alone cannot identify a preset. Auto must not write back to the
+ // preference, even if a different display is connected while it is off.
+ for(auto build:{CalculateVSVDBPayload,CalculateVSVDBPayload_2})
+   for(int gx:{43,67,76,69}){
+     display.dv_gx_i=gx;
+     defaults(true,false,3);build(display);
+     const auto raw=storage.payload.substr(6);
+     assert(storage.GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS)==3);
+     assert(std::stoi(raw.substr(build==CalculateVSVDBPayload?2:0,2),nullptr,16)>>1==gx);
+     for(int saved:{0,1,2,3,10}){
+       defaults(true,false,saved);build(display);
+       const auto manual=storage.payload.substr(6);
+       storage.SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT,0);
+       build(display);
+       assert(storage.payload.substr(6)==raw);
+       assert(storage.GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS)==saved);
+       storage.SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT,1);
+       build(display);assert(storage.payload.substr(6)==manual);
+     }
+   }
+ defaults(false,false,10);
+ set_vsvdb_payload_ver(DV_TYPE_PLAYER_LED_LLDV,1000,2000,first);
+ assert(storage.payload=="2726014D1A1C5B");
+ assert(storage.GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS)==10);
+ // Long V1 can advertise coordinates outside the compact payload's range.
+ display.dv_ver_i=1;display.dv_len_i=15;display.dv_by_i=16;
+ for(auto build:{CalculateVSVDBPayload,CalculateVSVDBPayload_2}){
+   defaults(true,false,1);build(display);const auto bt2020=storage.payload;
+   defaults(true,false,3);build(display);assert(storage.payload==bt2020);
+   assert(storage.GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS)==3);
+   display.dv_by_i=14;build(display);assert(storage.payload!=bt2020);
+   storage.SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID,1);
+   build(display);assert(storage.payload==bt2020);
+   display.dv_by_i=16;
+ }
  // Missing and invalid reads do not inherit the old sink, even after a late field failure.
  files.erase(dvPath);files.erase(edidPath);auto missing=aml_read_dv_cap();
  Empty(missing,AMLDVCapability::Status::UNAVAILABLE);assert(missing.edid_pnpid.empty());
@@ -125,7 +160,8 @@ int main(){
        largeIndex,negativeIndex,shortPayload}){
    files[dvPath]=bad;auto invalid=aml_read_dv_cap();Empty(invalid,AMLDVCapability::Status::INVALID);
    defaults();CalculateVSVDBPayload_2(invalid);const auto fallback=storage.payload;
-   assert(storage.GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS)==1);
+   assert(storage.GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS)==3);
+   defaults(true,false,1);CalculateVSVDBPayload_2(second);assert(storage.payload==fallback);
    defaults();CalculateVSVDBPayload_2(unsupported);assert(storage.payload==fallback);
  }
  files[dvPath]=valid(0);

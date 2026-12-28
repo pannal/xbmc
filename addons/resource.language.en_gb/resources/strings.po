@@ -26158,7 +26158,7 @@ msgstr ""
 #. "Dolby Vision VSVDB"
 #: system/settings/settings.xml
 msgctxt "#60032"
-msgid "When Off, colour space and max luminance are auto-detected from the display's EDID. When On, the max luminance below is used instead of the EDID value (colour space is still auto-detected unless manually set). Use Override EDID for full manual control."
+msgid "When enabled, use the selected colour space and peak luminance for the VSVDB payload. Select DISPLAY to use the display’s primaries. When disabled, Kodi reads the display’s EDID unless Override EDID is enabled."
 msgstr ""
 
 #. "Dolby Vision VSVDB"
@@ -26416,7 +26416,7 @@ msgstr ""
 #. "Dolby Vision VSVDB"
 #: system/settings/settings.xml
 msgctxt "#60072"
-msgid "Colour gamut reported to the DV engine. Should match your display's actual capability. DISPLAY uses the raw EDID primaries. Auto-detected from EDID when DV VSVDB is Off."
+msgid "Choose the colour gamut for VSVDB injection. DISPLAY uses the display’s primaries and falls back to BT.2020 if they are unavailable or EDID is overridden. Turning off injection keeps your selection for next time."
 msgstr ""
 
 #. "Dolby Vision VSVDB"
