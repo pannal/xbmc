@@ -3556,6 +3556,22 @@ bool CActiveAE::IsSettingVisible(const std::string &settingId)
     if (settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CONFIG) == AE_CONFIG_FIXED)
       return true;
   }
+  else if (settingId == CSettings::SETTING_AUDIOOUTPUT_SPDIFMUTEHDMI)
+  {
+    // While the S/PDIF output of the Amlogic sound card is used, for decoded sound or for
+    // passthrough. Fixed mode never passes through, but keeps the passthrough setting.
+    const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    const auto isSpdif = [this](const std::string& device) {
+      return device.find("AUGESOUND") != std::string::npos &&
+             m_sink.GetDeviceType(device) == AE_DEVTYPE_IEC958;
+    };
+    if (isSpdif(settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE)))
+      return true;
+    if (settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH) &&
+        settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CONFIG) != AE_CONFIG_FIXED &&
+        isSpdif(settings->GetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE)))
+      return true;
+  }
   else if (settingId == CSettings::SETTING_AUDIOOUTPUT_CHANNELS)
   {
     if (m_sink.GetDeviceType(CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE)) != AE_DEVTYPE_IEC958)

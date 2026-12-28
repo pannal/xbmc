@@ -22934,6 +22934,18 @@ msgctxt "#38095"
 msgid "Use 44.1, 88.2 and 176.4 kHz PCM on G12B HDMI Multi Ch PCM output. Turn this off if audio cuts out. Changing it briefly interrupts active audio."
 msgstr ""
 
+#. Label of the setting that mutes HDMI while the S/PDIF output is used
+#: system/settings/settings.xml
+msgctxt "#38096"
+msgid "Mute HDMI when using S/PDIF"
+msgstr ""
+
+#. Help of the setting that mutes HDMI while the S/PDIF output is used
+#: system/settings/settings.xml
+msgctxt "#38097"
+msgid "Send the sound to S/PDIF only. When off, the TV plays it over HDMI as well. Changing it briefly interrupts active audio."
+msgstr ""
+
 #. Used for the rating selection
 #: xbmc/music/MusicUtils.cpp
 #: xbmc/video/dialogs/GUIDialogVideoInfo.cpp

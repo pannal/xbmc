@@ -17093,6 +17093,18 @@ msgctxt "#38095"
 msgid "Use 44.1, 88.2 and 176.4 kHz PCM on G12B HDMI Multi Ch PCM output. Turn this off if audio cuts out. Changing it briefly interrupts active audio."
 msgstr "PCM mit 44,1, 88,2 und 176,4 kHz am G12B-Ausgang „HDMI Multi Ch PCM“ erlauben. Bei Tonaussetzern ausschalten. Eine Änderung unterbricht die laufende Tonausgabe kurz."
 
+#. Label of the setting that mutes HDMI while the S/PDIF output is used
+#: system/settings/settings.xml
+msgctxt "#38096"
+msgid "Mute HDMI when using S/PDIF"
+msgstr "HDMI bei S/PDIF-Ausgabe stummschalten"
+
+#. Help of the setting that mutes HDMI while the S/PDIF output is used
+#: system/settings/settings.xml
+msgctxt "#38097"
+msgid "Send the sound to S/PDIF only. When off, the TV plays it over HDMI as well. Changing it briefly interrupts active audio."
+msgstr "Den Ton nur über S/PDIF ausgeben. Ist dies aus, spielt der Fernseher ihn über HDMI mit. Eine Änderung unterbricht die laufende Tonausgabe kurz."
+
 msgctxt "#38092"
 msgid "Repair VC-1 playback"
 msgstr "VC-1-Wiedergabe reparieren"

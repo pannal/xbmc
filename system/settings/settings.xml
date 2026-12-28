@@ -3676,6 +3676,22 @@
             <update type="change" />
           </updates>
         </setting>
+        <setting id="audiooutput.spdifmutehdmi" type="boolean" label="38096" help="38097">
+          <requirement>HAVE_AMCODEC</requirement>
+          <level>0</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="visible">
+              <or>
+                <condition on="property" name="aesettingvisible" setting="audiooutput.audiodevice">audiooutput.spdifmutehdmi</condition>
+                <condition on="property" name="aesettingvisible" setting="audiooutput.config">audiooutput.spdifmutehdmi</condition>
+                <condition on="property" name="aesettingvisible" setting="audiooutput.passthrough">audiooutput.spdifmutehdmi</condition>
+                <condition on="property" name="aesettingvisible" setting="audiooutput.passthroughdevice">audiooutput.spdifmutehdmi</condition>
+              </or>
+            </dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
         <setting id="audiooutput.channels" type="integer" label="34100" help="36362">
           <level>0</level>
           <default>1</default> <!-- AE_CH_LAYOUT_2_0 -->

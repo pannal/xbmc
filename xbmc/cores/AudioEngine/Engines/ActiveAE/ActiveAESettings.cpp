@@ -99,6 +99,7 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_CONFIG);
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_SAMPLERATE);
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_G12BNATIVERATES);
+  settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_SPDIFMUTEHDMI);
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH);
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_CHANNELS);
   settingSet.insert(CSettings::SETTING_AUDIOOUTPUT_PROCESSQUALITY);
@@ -355,6 +356,8 @@ void CActiveAESettings::OnSettingChanged(const std::shared_ptr<const CSetting>& 
 
   if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_G12BNATIVERATES)
     m_audioEngine.SinkCapabilitiesChanged(); // Re-enumerate cached rates before reopening the sink.
+  else if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_SPDIFMUTEHDMI)
+    m_audioEngine.SinkCapabilitiesChanged(); // Reopen the sink, which applies it.
   else
     m_instance->m_audioEngine.OnSettingsChange();
 }
