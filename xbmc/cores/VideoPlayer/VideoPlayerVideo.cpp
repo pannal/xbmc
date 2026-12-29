@@ -294,6 +294,11 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
   m_pVideoCodec = std::move(codec);
   m_hwDataLevel = 0;
   m_hints = hint;
+  // Both Amlogic and FFmpeg decode AV1 without the bitstream converter
+  // that publishes the source HDR type for HEVC.
+  if (m_pVideoCodec && m_hints.codec == AV_CODEC_ID_AV1)
+    m_dataCacheCore.SetVideoSourceHdrType(m_hints.hdrType);
+
   m_mpeg2SourceRate = m_fFrameRate;
   m_mpeg2RateChanged = false;
   ResetMPEG2Cadence();
