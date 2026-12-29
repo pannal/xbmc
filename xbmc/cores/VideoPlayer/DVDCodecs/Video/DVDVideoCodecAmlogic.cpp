@@ -782,6 +782,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
         CLog::Log(LOGDEBUG, "{}::{} - VP9 hardward decoder is not supported on current platform", __MODULE_NAME__, __FUNCTION__);
         goto FAIL;
       }
+      // VP9 skips CBitstreamConverter, which normally sets the source HDR type.
+      m_dataCacheCore.SetVideoSourceHdrType(hints.hdrType);
       m_pFormatName = "am-vp9";
       break;
     case AV_CODEC_ID_AV1:
