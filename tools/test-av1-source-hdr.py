@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host regression for source HDR labels when installing an AV1 decoder."""
+"""Host regression for source HDR labels when installing a decoder."""
 
 import os
 from pathlib import Path
@@ -30,7 +30,7 @@ def main():
 @HDR@
 @LABEL@
 using Hdr = StreamHdrType;
-enum Codec { AV_CODEC_ID_AV1, AV_CODEC_ID_VP9, AV_CODEC_ID_HEVC };
+enum Codec { AV_CODEC_ID_AV1, AV_CODEC_ID_VP9, AV_CODEC_ID_HEVC, AV_CODEC_ID_H264, AV_CODEC_ID_PRORES, AV_CODEC_ID_VVC };
 struct Hints { Codec codec; Hdr hdrType; };
 struct Cache
 {
@@ -59,6 +59,17 @@ int main()
   player.Install({AV_CODEC_ID_AV1, Hdr::HDR_TYPE_NONE});
   assert(HdrTypeToString(source) == "SDR");
 
+  for (auto codec : {AV_CODEC_ID_H264, AV_CODEC_ID_PRORES, AV_CODEC_ID_VVC})
+  {
+    player.Install({codec, Hdr::HDR_TYPE_HLG});
+    assert(source == Hdr::HDR_TYPE_HLG);
+    player.Install({codec, Hdr::HDR_TYPE_HDR10}, nullptr);
+    assert(source == Hdr::HDR_TYPE_HLG);
+    player.Install({codec, Hdr::HDR_TYPE_HDR10});
+    assert(source == Hdr::HDR_TYPE_HDR10);
+    player.Install({codec, Hdr::HDR_TYPE_NONE});
+    assert(source == Hdr::HDR_TYPE_NONE);
+  }
   // A failed open must not publish the rejected stream's hints.
   player.Install({AV_CODEC_ID_AV1, Hdr::HDR_TYPE_HDR10}, nullptr);
   assert(source == Hdr::HDR_TYPE_NONE);
