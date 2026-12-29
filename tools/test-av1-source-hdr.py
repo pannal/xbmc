@@ -23,6 +23,8 @@ def main():
                     'std::string DoViELTypeToString(')
     install = section('cores/VideoPlayer/VideoPlayerVideo.cpp', '  m_pVideoCodec = std::move(codec);',
                       '  m_mpeg2SourceRate =')
+    picture = section('cores/VideoPlayer/VideoPlayerVideo.cpp',
+                      '    if (m_picture.hasHdr10Plus', '    bool hasTimestamp =')
     test = r'''
 #include <cassert>
 #include <memory>
@@ -35,6 +37,7 @@ struct Hints { Codec codec; Hdr hdrType; };
 struct Cache
 {
   Hdr source = Hdr::HDR_TYPE_NONE;
+  Hdr GetVideoSourceHdrType() const { return source; }
   void SetVideoSourceHdrType(Hdr type) { source = type; }
 };
 struct Player
@@ -47,13 +50,27 @@ struct Player
   {
 @INSTALL@
   }
+  void Frame(bool plus)
+  {
+    struct { bool hasHdr10Plus; } m_picture{plus};
+@PICTURE@
+  }
 };
 int main()
 {
   Player player;
   auto& source = player.m_dataCacheCore.source;
   player.Install({AV_CODEC_ID_AV1, Hdr::HDR_TYPE_HDR10});
+  player.Frame(false);
   assert(HdrTypeToString(source) == "HDR10");
+  player.Frame(true);
+  assert(HdrTypeToString(source) == "HDR10+");
+  player.Frame(false);
+  assert(source == Hdr::HDR_TYPE_HDR10PLUS);
+  assert(player.m_hints.hdrType == Hdr::HDR_TYPE_HDR10);
+  player.Install({AV_CODEC_ID_AV1, Hdr::HDR_TYPE_DOLBYVISION});
+  player.Frame(true);
+  assert(source == Hdr::HDR_TYPE_DOLBYVISION);
   player.Install({AV_CODEC_ID_AV1, Hdr::HDR_TYPE_HLG});
   assert(HdrTypeToString(source) == "HLG HDR");
   player.Install({AV_CODEC_ID_AV1, Hdr::HDR_TYPE_NONE});
@@ -84,12 +101,13 @@ int main()
 }
 '''
     test = test.replace('@HDR@', hdr).replace('@LABEL@', label).replace('@INSTALL@', install)
+    test = test.replace('@PICTURE@', picture)
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / 'av1-source-hdr'
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
                         '-x', 'c++', '-', '-o', exe], input=test, text=True, check=True)
         subprocess.run([exe], cwd=tmp, check=True)
-    print('PASS: AV1 HDR10, HLG, SDR, failed open and HEVC/VP9 source preservation')
+    print('PASS: AV1 HDR10+, DV, HLG, SDR, AVC/ProRes/VVC, failed open and HEVC/VP9 preservation')
 
 
 if __name__ == '__main__':

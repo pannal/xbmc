@@ -1237,6 +1237,14 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   if (decoderState == CDVDVideoCodec::VC_PICTURE)
   {
     m_decoderFlushRecovery.OnDecoderOutput();
+
+    // AV1 may only reveal HDR10+ in decoded frame side data. Keep the source
+    // label across frames without metadata and leave renderer signalling alone.
+    if (m_picture.hasHdr10Plus && m_hints.codec == AV_CODEC_ID_AV1 &&
+        m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 &&
+        m_dataCacheCore.GetVideoSourceHdrType() == StreamHdrType::HDR_TYPE_HDR10)
+      m_dataCacheCore.SetVideoSourceHdrType(StreamHdrType::HDR_TYPE_HDR10PLUS);
+
     bool hasTimestamp = true;
 
     // Corrupt-splice recovery: the decoder flagged a frame whose pts stepped
