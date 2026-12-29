@@ -19688,8 +19688,8 @@ msgstr "Zu große Dolby-Vision-Randwerte reduzieren"
 
 #: system/settings/settings.xml
 msgctxt "#60354"
-msgid "Use the measured border when the Level 5 value on that side is more than 16 source pixels too large. Missing borders stay unchanged. Enable before playing native Profile 8.1 video at 1080p or 2160p in TV-led mode."
-msgstr "Für jede Seite den live gemessenen Rand übernehmen, wenn der Level-5-Wert um mehr als 16 Quellpixel zu groß ist. Fehlende Werte werden nicht ergänzt. Vor der Wiedergabe von nativem Profil 8.1 mit 1080p oder 2160p im TV-led-Modus aktivieren."
+msgid "On full frames, reduce authored Level 5 borders that exceed measured borders by more than 16 source pixels. On supported cropped videos with Auto Level 5, ignore authored borders where the picture reaches the edge and keep the added padding. Enable before playing native Profile 8.1 video in TV-led mode."
+msgstr "Bei Vollbildern werden vorgegebene Level-5-Ränder verkleinert, wenn sie die gemessenen Ränder um mehr als 16 Quellpixel überschreiten. Bei unterstützten beschnittenen Videos mit Auto Level 5 werden vorgegebene Ränder dort ignoriert, wo das Bild bis zum Rand reicht. Hinzugefügte Balken bleiben erhalten. Vor der Wiedergabe von nativem Profil 8.1 im TV-led-Modus aktivieren."
 
 msgctxt "#60196"
 msgid "Throttle detection I/O"

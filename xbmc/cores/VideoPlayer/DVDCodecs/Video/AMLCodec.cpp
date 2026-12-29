@@ -2454,6 +2454,18 @@ bool LiveFELBordersEnabled()
   return (enabled >> value) && value == 'Y';
 }
 
+bool UseFrameL5(int width, int height, bool nativeL5, bool clamp)
+{
+  if ((width == 3840 && height == 2160) || (width == 1920 && height == 1080))
+    return nativeL5 || clamp;
+
+  // Cropped pictures supply edge evidence only. Keep the existing full-frame
+  // restrictions for missing L5 fill and for the subtitle rectangle.
+  const bool cropped = (width == 3840 && height < 2160) || (width == 1920 && height < 1080) ||
+                       (height == 2160 && width < 3840) || (height == 1080 && width < 1920);
+  return cropped && clamp && aml_dv_auto_letterbox_active() && aml_dv_auto_letterbox_additive();
+}
+
 bool LiveFrameL5Enabled()
 {
   std::ifstream enabled("/sys/module/amdolby_vision/parameters/xbmc_live_frame_l5");
@@ -2865,11 +2877,10 @@ bool CAMLCodec::OpenDecoderInternal()
   am_private->liveFELWithL5Scan = liveFEL && aml_dv_active_area_detection_requested();
   const bool nativeL5 = nativeP81 && aml_dv_live_frame_l5_eligible(m_dvSession);
   am_private->liveBorderToken = 0;
-  const bool frameL5Size = (hints.width == 3840 && hints.height == 2160) ||
-                           (hints.width == 1920 && hints.height == 1080);
-  am_private->liveFrameL5 = nativeP81 && frameL5Size &&
-                           (nativeL5 || aml_dv_live_l5_clamp_eligible(m_dvSession)) &&
-                           LiveFrameL5Enabled();
+  am_private->liveFrameL5 =
+      nativeP81 && UseFrameL5(hints.width, hints.height, nativeL5,
+                              aml_dv_live_l5_clamp_eligible(m_dvSession)) &&
+      LiveFrameL5Enabled();
   if (aml_subtitle_active_area_configure(hints.width, hints.height, nativeDV,
                                         !nativeDV || hints.dovi.dv_profile != 9,
                                         hints.subtitleProbeSource, hints.aspect, true,

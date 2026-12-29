@@ -34,7 +34,7 @@ unsigned char reversed_meta_buffer[CORE_META_LENGTH]{},combo_meta_buffer[CORE_ME
 constexpr int DV_SRC_MD_YCC2RGB=2,DV_SRC_MD_CHROMA=62,DV_SRC_MD_MIN_PQ=64;
 struct vinfo_s{u32 width,height;};
 struct md_reg_ipcore3{std::vector<unsigned char> data;};
-struct provider_active_area_req_s {const void* vf;bool valid;u16 top,bottom,left,right;};
+struct provider_active_area_req_s {const void* vf;bool valid;u8 clear_edges;u16 top,bottom,left,right;};
 size_t reverse_dv_meta(unsigned char* out,md_reg_ipcore3*){memset(out,0,ETSI_META_OFFSET);return ETSI_META_OFFSET;}
 int prepare_dv_meta(md_reg_ipcore3* out,unsigned char* data,size_t size){out->data.assign(data,data+size);return int(size);}
 u16 get_unaligned_be16(const u8* p){return (u16(p[0])<<8)|p[1];}
@@ -60,6 +60,7 @@ int aml_dv_type(){return dvType;}
 bool clampSupported=true;
 bool aml_dv_l5_clamp_supported(){return clampSupported;}
 bool aml_dv_auto_letterbox_active(){return autoLetterbox;}
+bool aml_dv_auto_letterbox_additive(){return s_autoLbAdditive.load();}
 bool aml_dv_l5_override_active(){return manual;}
 constexpr int DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL=1;
 int dolby_vision_mode=DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL,xbmc_dv_vp=0;
@@ -117,7 +118,7 @@ std::array<u16,4> output(std::array<u16,4> authored,bool hasL5=true,
 int main(){
  const std::array<u16,4> authored{7,7,1,2},zero{};
  const std::array<u16,4> pillars{0,0,300,300};
- const provider_active_area_req_s live{nullptr,true,272,272,0,0},full{nullptr,true,0,0,0,0};
+ const provider_active_area_req_s live{nullptr,true,0,272,272,0,0},full{nullptr,true,0,0,0,0,0};
  mode={1920,1080};
  assert(output(zero,false,&live)==(std::array<u16,4>{136,136,0,0}));
  assert(output(pillars)==(std::array<u16,4>{0,0,150,150}));
@@ -173,8 +174,29 @@ int main(){
  assert(xbmc_clamp_l5 && !xbmc_detect_active_area && !detect_native_result_enabled(s_detectSource));
  assert(aml_dv_live_l5_clamp_eligible(liveL5Session));
  assert(!aml_dv_live_l5_clamp_eligible({}) && !aml_dv_live_l5_clamp_eligible(std::make_shared<int>(2)));
- const provider_active_area_req_s scope{nullptr,true,274,274,0,0},tall{nullptr,true,118,118,0,0},
-     narrow{nullptr,true,0,0,114,114},control{nullptr,true,278,278,0,0};
+ const provider_active_area_req_s scope{nullptr,true,0,274,274,0,0},tall{nullptr,true,0,118,118,0,0},
+     narrow{nullptr,true,0,0,0,114,114},control{nullptr,true,0,278,278,0,0};
+ assert(UseFrameL5(1920,1080,true,false) && UseFrameL5(3840,2160,false,true));
+ assert(!UseFrameL5(3840,1744,true,true));
+ autoLetterbox=true;s_autoLbAdditive=true;
+ assert(!UseFrameL5(3840,1744,true,false) && !UseFrameL5(1280,544,true,true));
+ assert(UseFrameL5(3840,1744,false,true) && UseFrameL5(1920,800,false,true));
+ assert(UseFrameL5(2816,2160,false,true) && UseFrameL5(1536,1080,false,true));
+ const provider_active_area_req_s clear{nullptr,false,3,0,0,0,0};
+ const std::array<u16,4> crop{170,170,0,0};
+ source={3840,1744};autoOffsets={208,208,0,0};
+ aml_dv_apply_l5_sysfs();aml_dv_apply_l5_override_sysfs();
+ assert(output(crop,true,&clear)==autoOffsets && output(crop,false,&clear)==autoOffsets);
+ assert(output(crop,true,&full)==(std::array<u16,4>{378,378,0,0})); // no fresh edge evidence
+ assert(output(crop)==(std::array<u16,4>{378,378,0,0}));
+ xbmc_meta_level_5_subt=dolby_vision_subtitles=true;
+ assert(output(crop,true,&clear)==zero);
+ xbmc_meta_level_5_subt=dolby_vision_subtitles=false;
+ source={3840,2024};autoOffsets={68,68,0,0};aml_dv_apply_l5_override_sysfs();
+ assert(output({208,208,0,0},true,&live)==(std::array<u16,4>{276,276,0,0}));
+ s_autoLbAdditive=false;aml_dv_apply_l5_override_sysfs();
+ assert(!UseFrameL5(3840,2024,true,true) && output(crop,true,&clear)==autoOffsets);
+ autoLetterbox=false;source={3840,2160};aml_dv_apply_l5_sysfs();aml_dv_apply_l5_override_sysfs();
  const std::array<u16,4> wide{414,414,0,0},normal{276,276,0,0},side{0,0,116,116},correct{280,280,0,0};
  assert(output(wide,true,&scope)==(std::array<u16,4>{274,274,0,0}));
  assert(output(side,true,&scope)==zero && output(side,true,&narrow)==side);
@@ -201,6 +223,9 @@ int main(){
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--kernel-source',type=pathlib.Path,required=True);p.add_argument('--output',type=pathlib.Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
  aml=(ROOT/'xbmc/utils/AMLUtils.cpp').read_text();kernel=a.kernel_source.read_text();code=PREFIX
+ codec_path=ROOT/'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp'
+ codec=codec_path.read_text()
+ code+='\n'+F(codec,'bool UseFrameL5(')
  code+='\n'+next(line for line in aml.splitlines() if line.startswith('static constexpr char L5_CLAMP_PATH'))
  for signature in ['static bool aml_dv_l5_clamp_requested(', 'void aml_dv_apply_l5_sysfs(',
                    'bool aml_dv_active_area_detection_requested(', 'static bool aml_dv_live_l5_output(',
@@ -211,5 +236,5 @@ def main():
  with (a.output/'compile.log').open('w') as log:subprocess.run(argv,stdout=log,stderr=subprocess.STDOUT,check=True)
  import os
  with (a.output/'result.log').open('w') as log:subprocess.run([str(exe)],stdout=log,stderr=subprocess.STDOUT,check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'})
- (a.output/'verification.json').write_text(json.dumps(dict(result='PASS',compiler_argv=argv,kernel_source=str(a.kernel_source),source_sha256={str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in [ROOT/'xbmc/utils/AMLUtils.cpp',ROOT/'xbmc/utils/DetectorPlayback.h',pathlib.Path(__file__),a.kernel_source,cpp]},driver_register_packing_stubbed=True,device_verified=False),indent=2));print((a.output/'result.log').read_text().strip())
+ (a.output/'verification.json').write_text(json.dumps(dict(result='PASS',compiler_argv=argv,kernel_source=str(a.kernel_source),source_sha256={str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in [codec_path,ROOT/'xbmc/utils/AMLUtils.cpp',ROOT/'xbmc/utils/DetectorPlayback.h',pathlib.Path(__file__),a.kernel_source,cpp]},driver_register_packing_stubbed=True,device_verified=False),indent=2));print((a.output/'result.log').read_text().strip())
 if __name__=='__main__':main()
