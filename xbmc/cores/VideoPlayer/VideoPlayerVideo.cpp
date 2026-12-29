@@ -294,9 +294,12 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
   m_pVideoCodec = std::move(codec);
   m_hwDataLevel = 0;
   m_hints = hint;
-  // Both Amlogic and FFmpeg decode AV1 without the bitstream converter
-  // that publishes the source HDR type for HEVC.
-  if (m_pVideoCodec && m_hints.codec == AV_CODEC_ID_AV1)
+  // Annex B H.264 and software decoders can bypass the bitstream converter.
+  // Publish the accepted stream's original hints. Leave HEVC and VP9 to their
+  // existing paths, which can already have identified a more specific format.
+  if (m_pVideoCodec &&
+      (m_hints.codec == AV_CODEC_ID_AV1 || m_hints.codec == AV_CODEC_ID_H264 ||
+       m_hints.codec == AV_CODEC_ID_PRORES || m_hints.codec == AV_CODEC_ID_VVC))
     m_dataCacheCore.SetVideoSourceHdrType(m_hints.hdrType);
 
   m_mpeg2SourceRate = m_fFrameRate;
@@ -1234,6 +1237,14 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   if (decoderState == CDVDVideoCodec::VC_PICTURE)
   {
     m_decoderFlushRecovery.OnDecoderOutput();
+
+    // AV1 may only reveal HDR10+ in decoded frame side data. Keep the source
+    // label across frames without metadata and leave renderer signalling alone.
+    if (m_picture.hasHdr10Plus && m_hints.codec == AV_CODEC_ID_AV1 &&
+        m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 &&
+        m_dataCacheCore.GetVideoSourceHdrType() == StreamHdrType::HDR_TYPE_HDR10)
+      m_dataCacheCore.SetVideoSourceHdrType(StreamHdrType::HDR_TYPE_HDR10PLUS);
+
     bool hasTimestamp = true;
 
     // Corrupt-splice recovery: the decoder flagged a frame whose pts stepped
