@@ -3,8 +3,8 @@
 
 Extracts actual public lifecycle methods, full AddData and wrapper Close/reset cleanup;
 uses the real AMLSession and full PollFrame/SetPollDevice and SetSpeed methods.
-The initial speed setup is extracted from real OpenDecoderInternal, so preopen
-pause/trickplay preservation is tested through Open/Reset/Reopen.
+The speed setup and HEVC DV mode selection are extracted from OpenDecoderInternal
+to exercise preopen speed changes and the FEL seek workaround.
 Controlled write callbacks exercise display fencing inside an admitted AddData;
 requested/applied speed and wrapper cleanup are checked across display fencing. The poll syscall
 and sync event are recording stubs. Internal decoder Open/Reset/Close, packet writers,
@@ -48,6 +48,12 @@ def harness():
     opened = function(codec, 'bool CAMLCodec::OpenDecoderInternal()')
     setup = opened[opened.index('  aml_video_fps_reset();'):opened.index('  m_drain = false;')]
     prelude = prelude.replace('@OPEN_SPEED_SETUP@', setup.replace('  aml_video_fps_reset();', ''))
+    defaults = opened[opened.index('  am_private->gcodec.dec_mode '):
+                      opened.index('  am_private->gcodec.video_path ')]
+    dv = opened[opened.index('  bool fel = false;'):opened.index('  aml_native_gui_set_video(')]
+    commit = opened[opened.index('  m_dvStreamMode ='):opened.index('  m_opened = true;')]
+    prelude = prelude.replace('@DV_SETUP@', defaults + dv).replace('@DV_COMMIT@', commit)
+    prelude = prelude.replace('@DV_STREAM@', function(header, 'bool          UsesDolbyVisionStream()'))
     close = function(codec, 'void CAMLCodec::CloseDecoderInternal()')
     config_free = close[close.index('  free(am_private->vcodec.config);'):close.index('  // return tsync')]
     prelude = prelude.replace('@CONFIG_FREE@', config_free)
@@ -86,6 +92,9 @@ def main():
     source = harness()
     if args.negative_controls:
         controls = [
+            ('FEL tag reopens HDR10 fallback', ' && m_Codec->UsesDolbyVisionStream()', ''),
+            ('native FEL reopens on G12B', 'aml_get_cpufamily_id() != AML_G12B && ', ''),
+            ('stale DV enable after reopen', 'am_private->gcodec.dv_enable   = 0;', ''),
             ('ToDecoder adds BASE before flooring', 'return std::floor(pts) + BASE;',
              'return pts + BASE;'),
             ('FEL trailer uses unshifted time', 'const double decoderPts = AML::PTS::ToDecoder(pts);',
@@ -194,7 +203,8 @@ constexpr unsigned int RW_WAIT_TIME=1;
 constexpr int TRICKMODE_NONE=0,TRICKMODE_FFFB=1,TRICKMODE_I=2;
 constexpr int VFORMAT_H264=4,VFORMAT_H264_4K2K=5;
 constexpr int AV_CODEC_ID_H264=27,AV_CODEC_ID_VC1=70,AV_CODEC_ID_HEVC=173;
-enum class DOVIELType {NONE,TYPE_FEL};
+constexpr int STREAM_TYPE_FRAME=0;
+enum class DOVIELType {NONE,TYPE_FEL,TYPE_MEL};
 void usleep(unsigned int) {} // Error-policy waits do not sleep in this fixture.
 int calc_chunk_size(size_t size) {return static_cast<int>(size);}
 struct Packet {uint8_t* data{}; size_t size{}; void* buf{};};
@@ -248,6 +258,7 @@ struct AMLVc1Headers {};
 @DV_CANCEL@
 class CAMLCodec {
 public:
+  enum class StreamHdrType {HDR_TYPE_HDR10,HDR_TYPE_DOLBYVISION};
   enum class Lifecycle {NONE,OPEN,RESET,REOPEN,CLOSE};
   CAMLSession m_session;
   std::shared_ptr<const void> m_dvSession;
@@ -269,6 +280,11 @@ public:
   std::chrono::system_clock::time_point m_tp_last_frame;
   void SetSpeed(int); void SetSpeedInternal(int);
   @FAILED_METHOD@
+  @DV_STREAM@
+  bool m_dvStreamMode{false}, dvEnabled{false};
+  bool aml_is_dv_enable() const {return dvEnabled;}
+  void SetVfmMap(const char*,const char*) {}
+  void aml_dv_enable_fel() {}
   bool m_opened{false},openSucceeds{true},m_decoderNeedsClose{false};
   bool acquireDevice{true},deviceAcquired{false},holdWanted{true},holdActive{false},m_dvOpened{false};
   unsigned handoffCalls{0};
@@ -295,8 +311,14 @@ public:
     HoldVideo(VideoRestartHoldWanted());
     assert(!storage.vcodec.config);
     storage.vcodec.config=malloc(16); storage.vcodec.config_len=16;
+    const auto& hints=m_hints;
+    @DV_SETUP@
+    (void)fel;
     m_opened=openSucceeds;
-    if(m_opened) {++generation;SetPollDevice(nextDescriptor);}
+    if(m_opened) {
+      @DV_COMMIT@
+      ++generation;SetPollDevice(nextDescriptor);
+    }
     return m_opened;
   }
   bool VideoRestartHoldWanted()const{return holdWanted;}
@@ -340,6 +362,9 @@ public:
     bool ptsinvalid{false};
     int codec{AV_CODEC_ID_H264};
     DOVIELType dovi_el_type{DOVIELType::NONE};
+    StreamHdrType hdrType{StreamHdrType::HDR_TYPE_HDR10};
+    struct {int dv_profile{0};} dovi;
+    bool interlaced{false};
   } m_hints;
   int m_state{0}; double m_cur_pts{DVD_NOPTS_VALUE};
   double m_felInputDts{DVD_NOPTS_VALUE}, m_felInputStartDts{DVD_NOPTS_VALUE};
@@ -606,11 +631,51 @@ void FailedOpen() {
   assert((early.trace==std::vector<std::string>{"open"}));
   assert(!early.m_decoderNeedsClose && !early.storage.vcodec.config);
 }
+void ConfigureP7(CDVDVideoCodecAmlogic& wrapper, bool dv, DOVIELType el=DOVIELType::TYPE_FEL) {
+  auto& codec=*wrapper.m_Codec;
+  codec.dvEnabled=dv;
+  // The separate wrapper stub keeps H.264 in cleanup tests to exercise ResetStartDecode.
+  codec.m_hints.codec=AV_CODEC_ID_HEVC;
+  wrapper.m_hints.dovi_el_type=codec.m_hints.dovi_el_type=el;
+  codec.m_hints.hdrType=CAMLCodec::StreamHdrType::HDR_TYPE_DOLBYVISION;
+  codec.m_hints.dovi.dv_profile=7;
+}
+void SeekMode() {
+  constexpr int G12A=0x28, SM1=0x2b;
+  for(int soc : {G12A, SM1, AML_G12B})
+    for(bool dv : {false,true})
+      for(bool dvSource : {false,true})
+        for(auto el : {DOVIELType::TYPE_FEL,DOVIELType::TYPE_MEL})
+          for(float speed : {0.0f,1.0f,2.0f}) {
+            CDVDVideoCodecAmlogic wrapper;
+            ConfigureP7(wrapper,dv,el);
+            wrapper.m_hints.codec=AV_CODEC_ID_HEVC;
+            cpu=soc;
+            auto& codec=*wrapper.m_Codec;
+            if(!dvSource) codec.m_hints.hdrType=CAMLCodec::StreamHdrType::HDR_TYPE_HDR10;
+            assert(codec.OpenDecoder());
+            wrapper.m_dataCacheCore.speed=speed;
+            const bool reopen=soc!=AML_G12B && dv && dvSource &&
+                              el==DOVIELType::TYPE_FEL && speed==1.0f;
+            for(bool hold : {true,false}) {
+              codec.trace.clear();
+              if(hold) wrapper.Reset();
+              else wrapper.ResetDecoder(false);
+              assert(codec.trace==(reopen ? std::vector<std::string>{"close","open"}
+                                         : std::vector<std::string>{"reset"}));
+              if(!reopen) assert(codec.m_resetHoldsVideo==hold);
+            }
+          }
+  cpu=AML_G12B;
+}
 void WrapperFailure(bool delayed) {
   CDVDVideoCodecAmlogic wrapper;
+  ConfigureP7(wrapper,true);
   assert(wrapper.m_Codec->OpenDecoder()); wrapper.m_Codec->trace.clear();
+  // The replacement attempts HDR10 fallback. A failed open must still allow retry.
+  wrapper.m_Codec->dvEnabled=false;
   wrapper.m_Codec->openSucceeds=false;
-  cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
+  cpu=AML_G12B+1;
   const int initialFreed=freed;
   wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   if(delayed) {
@@ -638,16 +703,21 @@ void WrapperFailure(bool delayed) {
   assert(wrapper.m_baseLayers.empty() && freed==initialFreed+1);
   assert(wrapper.m_bitstream->resets==1 && wrapper.m_Codec->generation==2);
   assert((wrapper.m_Codec->trace==std::vector<std::string>{"close","open","close","open"}));
+  assert(!wrapper.m_Codec->storage.gcodec.dv_enable);
+  wrapper.m_Codec->trace.clear();
+  wrapper.Reset();
+  assert(wrapper.m_Codec->trace==std::vector<std::string>{"reset"});
   cpu=AML_G12B;
 }
 void CloseDeferredCleanup(bool failed) {
   CDVDVideoCodecAmlogic wrapper;
+  ConfigureP7(wrapper,true);
   assert(wrapper.m_Codec->OpenDecoder());
   wrapper.m_Codec->trace.clear();
   wrapper.m_mpeg2_sequence=new int(1);
   wrapper.m_h264_sequence=new int(2);
   wrapper.m_bitparser=new int(3);
-  cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
+  cpu=AML_G12B+1;
   wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   const int initialFreed=freed;
   if(failed) {
@@ -701,9 +771,9 @@ void WaitPinsOriginalSession() {
 }
 void WrapperCleanup(bool reopen) {
   CDVDVideoCodecAmlogic wrapper;
+  ConfigureP7(wrapper,true);
   assert(wrapper.m_Codec->OpenDecoder()); wrapper.m_Codec->trace.clear();
   cpu=reopen ? AML_G12B+1 : AML_G12B;
-  wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
   const int initialFreed=freed;
   wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   wrapper.m_layerDtsOffset=41708;
@@ -900,7 +970,7 @@ int main() {
   WaitPinsOriginalSession(); WrapperCleanup(false); WrapperCleanup(true); InternalRecovery();
   FELInputBackpressure();
   NegativeStartCheckIn();
-  WrapperFailure(false); WrapperFailure(true);
+  SeekMode(); WrapperFailure(false); WrapperFailure(true);
   CloseDeferredCleanup(false); CloseDeferredCleanup(true);
 }
 '''

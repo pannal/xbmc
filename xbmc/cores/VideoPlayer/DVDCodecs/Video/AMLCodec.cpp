@@ -2827,6 +2827,7 @@ bool CAMLCodec::OpenDecoderInternal()
   am_private->gcodec.ratio64     = am_private->video_ratio64;
   am_private->gcodec.param       = NULL;
   am_private->gcodec.dec_mode    = STREAM_TYPE_FRAME;
+  am_private->gcodec.dv_enable   = 0;
   am_private->gcodec.video_path  = FRAME_BASE_PATH_AMLVIDEO_AMVIDEO;
 
   if (hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
@@ -3108,6 +3109,8 @@ bool CAMLCodec::OpenDecoderInternal()
   CSysfsPath("/sys/class/video/freerun_mode", 1);
 
   forceFrameintGuard.armed = false;
+  // Retain the last successful mode if a reopen fails and has to be retried.
+  m_dvStreamMode = am_private->gcodec.dv_enable && am_private->gcodec.dec_mode == STREAM_TYPE_STREAM;
   m_opened = true;
   // vcodec is open, update speed if it was
   // changed before VideoPlayer called OpenDecoder.

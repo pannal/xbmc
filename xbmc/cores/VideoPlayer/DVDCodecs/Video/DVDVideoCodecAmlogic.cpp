@@ -1353,7 +1353,9 @@ void CDVDVideoCodecAmlogic::Reset(void)
 
 void CDVDVideoCodecAmlogic::ResetDecoder(bool holdVideo)
 {
-  if ((aml_get_cpufamily_id() != AML_G12B) && (m_hints.dovi_el_type == DOVIELType::TYPE_FEL) && (m_dataCacheCore.GetSpeed() == 1.0f))
+  // HDR10 fallback can retain the source's FEL tag while decoding in frame mode.
+  if (aml_get_cpufamily_id() != AML_G12B && m_hints.dovi_el_type == DOVIELType::TYPE_FEL &&
+      m_dataCacheCore.GetSpeed() == 1.0f && m_Codec->UsesDolbyVisionStream())
   {
     m_Codec->ReopenDecoder();
   }

@@ -119,6 +119,7 @@ public:
   // A reset without the video hold keeps the shown picture until the next one
   bool          Reset(bool holdVideo = true);
   bool          ReopenDecoder();
+  bool          UsesDolbyVisionStream() const { return m_dvStreamMode; }
   bool          ContinueLifecycle();
   bool IsPresentationPermit(const CAMLSession::Permit& permit, uint64_t epoch) const
   {
@@ -251,6 +252,7 @@ private:
 
   DllLibAmCodec   *m_dll;
   bool             m_opened;
+  bool             m_dvStreamMode{false};
   bool             m_decoderNeedsClose{false};
   // Buffered frames can outlive CloseDecoder. Drain their presentation calls
   // before teardown, then reject them even if this codec is reopened by a reset.
