@@ -62,10 +62,10 @@ void CScriptInvocationManager::Process()
   // we can leave the lock now
   lock.unlock();
 
-  // finally remove the finished threads but we do it outside of any locks in
-  // case of any callbacks from the destruction of the CLanguageInvokerThread
+  // finally remove the finished threads outside of any locks in case of any
+  // callbacks from the release or destruction of the CLanguageInvokerThread
   tempList.clear();
-  dropped.clear();
+  dropped.Release();
 
   // let the invocation handlers do their processing
   for (auto& it : m_invocationHandlers)
@@ -94,6 +94,7 @@ void CScriptInvocationManager::Uninitialize()
 
   // we can leave the lock now
   lock.unlock();
+  dropped.Release();
 
   // finally stop and remove the finished threads but we do it outside of any
   // locks in case of any callbacks from the stop or destruction logic of
@@ -104,7 +105,6 @@ void CScriptInvocationManager::Uninitialize()
       it.thread->Stop(true);
   }
   tempList.clear();
-  dropped.clear();
 
   lock.lock();
 
@@ -200,8 +200,8 @@ int CScriptInvocationManager::GetReusablePluginHandle(const std::string& script)
 
   if (kept->pluginHandle < 0)
   {
-    // A context menu item kept the thread without a plugin handle, so plugin
-    // calls can't claim the thread. Drop the thread, busy or not.
+    // The thread was kept by a call without a plugin handle, so plugin calls
+    // can't claim the thread. Drop the thread, busy or not.
     DropKeptInvoker(kept, dropped);
     return -1;
   }
@@ -215,6 +215,14 @@ int CScriptInvocationManager::GetReusablePluginHandle(const std::string& script)
   return pluginHandle;
 }
 
+void CScriptInvocationManager::ReleaseReusableInvokers()
+{
+  DroppedThreads dropped;
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  while (!m_keptInvokers.empty())
+    DropKeptInvoker(std::prev(m_keptInvokers.end()), dropped);
+}
+
 CScriptInvocationManager::KeptInvokers::iterator CScriptInvocationManager::FindKeptInvoker(
     const std::string& script)
 {
@@ -222,12 +230,19 @@ CScriptInvocationManager::KeptInvokers::iterator CScriptInvocationManager::FindK
                       [&script](const KeptInvoker& kept) { return kept.script == script; });
 }
 
+void CScriptInvocationManager::DroppedThreads::Release()
+{
+  for (const auto& thread : threads)
+    thread->Release();
+  threads.clear();
+}
+
 CScriptInvocationManager::KeptInvokers::iterator CScriptInvocationManager::DropKeptInvoker(
     KeptInvokers::iterator kept, DroppedThreads& dropped)
 {
-  // Without the release the thread idles, interpreter included, until shutdown
-  kept->thread->Release();
-  dropped.push_back(std::move(kept->thread));
+  // Release runs after m_critSection unlocks so a starting thread's mutex
+  // cannot stall other manager callers.
+  dropped.Push(std::move(kept->thread));
   return m_keptInvokers.erase(kept);
 }
 
@@ -247,8 +262,14 @@ bool CScriptInvocationManager::MakeRoomForKeptInvoker(DroppedThreads& dropped)
   if (m_keptInvokers.size() < MAX_REUSABLE_INVOKERS)
     return true;
 
-  const auto oldest = std::find_if(m_keptInvokers.begin(), m_keptInvokers.end(),
-                                   [](const KeptInvoker& kept) { return !kept.claimed; });
+  // Evicting a busy thread throws away an interpreter that is in use right now,
+  // so prefer the oldest idle one
+  auto oldest = std::find_if(m_keptInvokers.begin(), m_keptInvokers.end(),
+                             [](const KeptInvoker& kept)
+                             { return !kept.claimed && kept.thread->IsIdle(); });
+  if (oldest == m_keptInvokers.end())
+    oldest = std::find_if(m_keptInvokers.begin(), m_keptInvokers.end(),
+                          [](const KeptInvoker& kept) { return !kept.claimed; });
   if (oldest == m_keptInvokers.end())
     return false;
 
@@ -326,34 +347,39 @@ int CScriptInvocationManager::ExecuteAsync(
     return -1;
   }
 
-  DroppedThreads dropped;
-  std::unique_lock<CCriticalSection> lock(m_critSection);
-
-  // Choosing the kept thread and handing it the script happen under one lock,
-  // so no other invocation can release the thread or take its interpreter in
-  // between. Execute() only takes the thread's own mutex, which is never held
-  // while a script runs.
-  CLanguageInvokerThreadPtr invokerThread = TakeReusableThread(script, pluginHandle, dropped);
-  if (invokerThread)
   {
-    CLog::Log(LOGDEBUG, "{} - Reusing LanguageInvokerThread {} for script {}", __FUNCTION__,
-              invokerThread->GetId(), script);
-    invokerThread->GetInvoker()->Reset();
-    if (addon != NULL)
-      invokerThread->SetAddon(addon);
-    if (invokerThread->Execute(script, arguments))
-      return invokerThread->GetId();
+    DroppedThreads dropped;
+    std::unique_lock<CCriticalSection> lock(m_critSection);
 
-    // Stopped after selection. The interpreter is being torn down, run the
-    // script in a new one.
-    CLog::Log(LOGDEBUG, "{} - LanguageInvokerThread {} stopped before it could run script {}",
-              __FUNCTION__, invokerThread->GetId(), script);
-    const auto kept = FindKeptInvoker(script);
-    if (kept != m_keptInvokers.end() && kept->thread == invokerThread)
-      DropKeptInvoker(kept, dropped);
-    DropRetiredInvokers(dropped);
+    // Choosing the kept thread and handing it the script happen under one lock,
+    // so no other invocation can release the thread or take its interpreter in
+    // between. Execute() only takes the thread's own mutex, which is never held
+    // while a script runs.
+    CLanguageInvokerThreadPtr invokerThread;
+    if (reuseable)
+      invokerThread = TakeReusableThread(script, pluginHandle, dropped);
+    else
+      DropClaim(pluginHandle);
+    if (invokerThread)
+    {
+      CLog::Log(LOGDEBUG, "{} - Reusing LanguageInvokerThread {} for script {}", __FUNCTION__,
+                invokerThread->GetId(), script);
+      invokerThread->GetInvoker()->Reset();
+      if (addon != NULL)
+        invokerThread->SetAddon(addon);
+      if (invokerThread->Execute(script, arguments))
+        return invokerThread->GetId();
+
+      // Stopped after selection. The interpreter is being torn down, run the
+      // script in a new one.
+      CLog::Log(LOGDEBUG, "{} - LanguageInvokerThread {} stopped before it could run script {}",
+                __FUNCTION__, invokerThread->GetId(), script);
+      const auto kept = FindKeptInvoker(script);
+      if (kept != m_keptInvokers.end() && kept->thread == invokerThread)
+        DropKeptInvoker(kept, dropped);
+      DropRetiredInvokers(dropped);
+    }
   }
-  lock.unlock();
 
   LanguageInvokerPtr invoker = GetLanguageInvoker(script);
   return ExecuteAsync(script, invoker, addon, arguments, reuseable, pluginHandle);
@@ -419,6 +445,7 @@ int CScriptInvocationManager::ExecuteAsync(
   m_scripts.insert(std::make_pair(invokerThread->GetId(), thread));
   m_scriptPaths.insert(std::make_pair(script, invokerThread->GetId()));
   lock.unlock();
+  dropped.Release();
   if (!invokerThread->Execute(script, arguments))
   {
     RemoveFailedInvocation(invokerThread);

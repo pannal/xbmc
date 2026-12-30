@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "addons/IAddon.h"
 #include "interfaces/generic/ScriptInvocationManager.h"
 #include "interfaces/generic/ScriptRunner.h"
 #include "threads/CriticalSection.h"
@@ -40,7 +41,10 @@ protected:
       return false;
 
     // reuse an existing script handle or get a new one if necessary
-    int handle = CScriptInvocationManager::GetInstance().GetReusablePluginHandle(addon->LibPath());
+    int handle = -1;
+    const auto reuse = addon->ExtraInfo().find("reuselanguageinvoker");
+    if (reuse != addon->ExtraInfo().end() && reuse->second == "true")
+      handle = CScriptInvocationManager::GetInstance().GetReusablePluginHandle(addon->LibPath());
     if (handle < 0)
       handle = GetNewScriptHandle(script);
     else

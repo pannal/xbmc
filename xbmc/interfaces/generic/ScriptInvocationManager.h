@@ -50,6 +50,12 @@ public:
   int GetReusablePluginHandle(const std::string& script);
 
   /*!
+   * \brief Drops all interpreters kept for reuse, e.g. because the add-on code
+   * they imported changed. Running scripts finish and aren't waited for.
+   */
+  void ReleaseReusableInvokers();
+
+  /*!
    * \brief Executes the given script asynchronously in a separate thread.
    *
    * \param script Path to the script to be executed
@@ -153,11 +159,24 @@ private:
     bool claimed = false;
   };
   using KeptInvokers = std::vector<KeptInvoker>;
-  using DroppedThreads = std::vector<CLanguageInvokerThreadPtr>;
+
+  struct DroppedThreads
+  {
+    std::vector<CLanguageInvokerThreadPtr> threads;
+
+    ~DroppedThreads() { Release(); }
+
+    void Push(CLanguageInvokerThreadPtr thread) { threads.push_back(std::move(thread)); }
+
+    // Without the release each dropped thread idles, interpreter included,
+    // until shutdown. Call only after unlocking m_critSection.
+    void Release();
+  };
 
   // These need m_critSection. Callers declare DroppedThreads before taking the
-  // lock, so the last reference to a thread goes away after the lock is
-  // released: destroying a thread joins the thread, whose OnExit() needs the lock.
+  // lock, so Release() and thread destruction run after the lock is released:
+  // Release() takes the thread's mutex (held during Create()), and destroying a
+  // thread joins the thread, whose OnExit() needs m_critSection.
   KeptInvokers::iterator FindKeptInvoker(const std::string& script);
   KeptInvokers::iterator DropKeptInvoker(KeptInvokers::iterator kept, DroppedThreads& dropped);
   void DropRetiredInvokers(DroppedThreads& dropped);

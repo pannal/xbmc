@@ -43,12 +43,16 @@ void CServiceAddonManager::OnEvent(const ADDON::AddonEvent& event)
   else if (typeid(event) == typeid(ADDON::AddonEvents::ReInstalled))
   {
     Stop(event.addonId);
+    CScriptInvocationManager::GetInstance().ReleaseReusableInvokers();
     Start(event.addonId);
   }
   else if (typeid(event) == typeid(ADDON::AddonEvents::Disabled) ||
-           typeid(event) == typeid(ADDON::AddonEvents::Unload))
+           typeid(event) == typeid(ADDON::AddonEvents::Unload) ||
+           typeid(event) == typeid(ADDON::AddonEvents::UnInstalled))
   {
     Stop(event.addonId);
+    // Any kept interpreter may have imported modules of this add-on
+    CScriptInvocationManager::GetInstance().ReleaseReusableInvokers();
   }
 }
 

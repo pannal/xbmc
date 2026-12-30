@@ -8,6 +8,7 @@
 
 #include "interfaces/generic/ILanguageInvocationHandler.h"
 #include "interfaces/generic/ILanguageInvoker.h"
+#include "interfaces/generic/LanguageInvokerThread.h"
 #include "interfaces/generic/ScriptInvocationManager.h"
 #include "commons/Exception.h"
 
@@ -17,6 +18,7 @@
 #include <future>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
@@ -36,6 +38,7 @@ std::atomic<int> g_alive{0};
 std::atomic<int> g_created{0}; // interpreters ever started
 std::atomic<int> g_errors{0};
 std::atomic<bool> g_block{false};
+std::atomic<bool> g_blockStarted{false}; // only block scripts run by Start()
 std::atomic<bool> g_throw{false};
 std::atomic<int> g_entered{0}; // scripts that started running
 std::mutex g_doneLock;
@@ -66,7 +69,7 @@ protected:
       --m_executing;
       throw XbmcCommons::UncheckedException("script threw");
     }
-    while (g_block)
+    while (g_block || (g_blockStarted && arguments.at(1) == "0"))
       std::this_thread::sleep_for(1ms);
     std::this_thread::sleep_for(std::chrono::microseconds(std::rand() % 2000));
     --m_executing;
@@ -120,6 +123,7 @@ protected:
     g_entered = 0;
     g_errors = 0;
     g_block = false;
+    g_blockStarted = false;
     g_throw = false;
     {
       std::unique_lock<std::mutex> lock(g_doneLock);
@@ -131,6 +135,7 @@ protected:
   void TearDown() override
   {
     g_block = false;
+    g_blockStarted = false;
     Settle();
     Manager().StopRunningScripts();
     Settle();
@@ -150,8 +155,7 @@ protected:
   bool RunPlugin(const std::string& script, bool reuse, int* scriptId = nullptr)
   {
     const int call = m_nextCall++;
-    // like CRunningScriptsHandler, also for add-ons that don't reuse
-    int handle = Manager().GetReusablePluginHandle(script);
+    int handle = reuse ? Manager().GetReusablePluginHandle(script) : -1;
     if (handle < 0)
       handle = g_nextHandle++;
 
@@ -175,8 +179,8 @@ protected:
     return false;
   }
 
-  // Reusing call that doesn't wait, by default without a plugin handle like
-  // CContextMenuItem. Returns the script id.
+  // Reusing call that doesn't wait, by default without a plugin handle.
+  // Returns the script id.
   int Start(const std::string& name, int handle = -1)
   {
     return Manager().ExecuteAsync(Script(name), ADDON::AddonPtr(), {Script(name), "0"}, true,
@@ -241,6 +245,19 @@ protected:
     processor.join();
     Settle();
     return lost;
+  }
+
+  template<typename Condition>
+  static bool WaitFor(Condition condition)
+  {
+    const auto end = std::chrono::steady_clock::now() + 10s;
+    while (!condition())
+    {
+      if (std::chrono::steady_clock::now() > end)
+        return false;
+      std::this_thread::sleep_for(1ms);
+    }
+    return true;
   }
 
   static void Settle()
@@ -375,7 +392,7 @@ TEST_F(TestScriptInvocationManager, KeptHandleGoesToOneCaller)
 
 TEST_F(TestScriptInvocationManager, PluginCallsReplaceThreadKeptWithoutHandle)
 {
-  // like CContextMenuItem: own invoker, reusable, no plugin handle
+  // own invoker, reusable, no plugin handle
   LanguageInvokerPtr invoker(g_handler.CreateInvoker());
   ASSERT_GE(Manager().ExecuteAsync(Script("a"), invoker, ADDON::AddonPtr(), {Script("a"), "0"},
                                    true),
@@ -436,6 +453,166 @@ TEST_F(TestScriptInvocationManager, ReleaseDoesNotWaitForRunningScript)
   EXPECT_TRUE(aStillRunning);
   EXPECT_EQ(4, g_alive); // b to e are kept, a was released
   EXPECT_EQ("bcde", Kept(ids));
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, FifthScriptEvictsAnIdleInterpreterBeforeABusyOne)
+{
+  g_blockStarted = true;
+  std::map<std::string, int> ids{{"a", Start("a", g_nextHandle++)}};
+  ASSERT_TRUE(WaitFor([] { return g_entered == 1; }));
+
+  // a is the oldest, but only b to d are idle
+  ids.merge(Keep({"b", "c", "d"}));
+  ids.merge(Keep({"e"}));
+  EXPECT_EQ("acde", Kept(ids));
+
+  g_blockStarted = false;
+  Settle();
+  EXPECT_EQ("acde", Kept(ids));
+
+  int again = -1;
+  EXPECT_TRUE(RunPlugin(Script("a"), true, &again));
+  EXPECT_EQ(ids["a"], again);
+  EXPECT_EQ(5, g_created);
+  EXPECT_EQ(4, g_alive);
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, ReleaseReusableInvokersDropsAllWithoutWaiting)
+{
+  auto ids = Keep({"b", "c"});
+  const int claimed = Manager().GetReusablePluginHandle(Script("c"));
+  ASSERT_GE(claimed, 0);
+  g_blockStarted = true;
+  ids["a"] = Start("a", g_nextHandle++);
+  EXPECT_TRUE(WaitFor([] { return g_entered == 3; }));
+
+  auto released =
+      std::async(std::launch::async, [] { Manager().ReleaseReusableInvokers(); });
+  const bool returned = released.wait_for(5s) == std::future_status::ready;
+  Settle();
+  EXPECT_TRUE(returned); // a's script is still blocked
+  EXPECT_EQ("a", Kept(ids));
+  EXPECT_EQ(1, g_alive);
+
+  g_blockStarted = false;
+  Settle();
+  EXPECT_EQ("", Kept(ids));
+  EXPECT_EQ(0, g_alive);
+
+  // the claim is void, but the claimed handle still works for the claiming call
+  const int fresh = Start("c", claimed);
+  EXPECT_GE(fresh, 0);
+  EXPECT_NE(ids["c"], fresh);
+  Settle();
+  EXPECT_EQ(claimed, Manager().GetReusablePluginHandle(Script("c")));
+  EXPECT_EQ(4, g_created);
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, ReleaseReusableInvokersDuringCallsLosesNone)
+{
+  std::atomic<bool> stop{false};
+  std::thread releaser(
+      [&stop]
+      {
+        while (!stop)
+        {
+          Manager().ReleaseReusableInvokers();
+          std::this_thread::sleep_for(3ms);
+        }
+      });
+  const int lost =
+      CallConcurrently({{"a", true}, {"b", true}, {"c", true}, {"d", true}, {"e", true}});
+  stop = true;
+  releaser.join();
+  Settle();
+
+  EXPECT_EQ(0, lost);
+  EXPECT_EQ(0, g_alive);
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, CallWithoutReuseLeavesTheKeptInterpreterUnclaimed)
+{
+  auto ids = Keep({"a"});
+  const int handle = Manager().GetReusablePluginHandle(Script("a"));
+  ASSERT_GE(handle, 0);
+  const auto runOnce = [this](const std::string& name, int pluginHandle)
+  {
+    return Manager().ExecuteAsync(Script(name), ADDON::AddonPtr(), {Script(name), "0"}, false,
+                                  pluginHandle);
+  };
+  const int once = runOnce("a", handle);
+  EXPECT_GE(once, 0);
+  EXPECT_NE(ids["a"], once);
+  Settle();
+  EXPECT_FALSE(Manager().IsRunning(once));
+  EXPECT_EQ(handle, Manager().GetReusablePluginHandle(Script("a")));
+  EXPECT_EQ(ids["a"], Start("a", handle));
+
+  // the same without any plugin handle
+  ids["b"] = Start("b");
+  Settle();
+  EXPECT_NE(ids["b"], runOnce("b", -1));
+  Settle();
+  EXPECT_EQ("ab", Kept(ids));
+  EXPECT_EQ(4, g_created);
+  EXPECT_EQ(2, g_alive);
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, ThreadReportsIdleAndRetired)
+{
+  const std::string script = Script("a");
+  CLanguageInvokerThread thread(LanguageInvokerPtr(g_handler.CreateInvoker()), &Manager(), true);
+  EXPECT_FALSE(thread.IsIdle());
+  EXPECT_FALSE(thread.Retired());
+  EXPECT_FALSE(thread.Reuseable(script));
+
+  // read the state all along, like Process() and plugin calls do
+  std::atomic<bool> stop{false};
+  std::atomic<bool> retired{false};
+  std::thread reader(
+      [&]
+      {
+        while (!stop)
+        {
+          if (thread.Retired())
+            retired = true;
+          else if (retired)
+            ++g_errors; // retiring is final
+          thread.Reuseable(script);
+          thread.IsIdle();
+          std::this_thread::yield();
+        }
+      });
+
+  for (int run = 1; run <= 3; ++run)
+  {
+    g_block = true;
+    if (run > 1)
+      thread.GetInvoker()->Reset();
+    EXPECT_TRUE(thread.Execute(script, {script, "0"}));
+    EXPECT_TRUE(WaitFor([run] { return g_entered == run; }));
+    EXPECT_FALSE(thread.IsIdle());
+    EXPECT_FALSE(thread.Reuseable(script));
+    g_block = false;
+    EXPECT_TRUE(WaitFor([&thread] { return thread.IsIdle(); }));
+    EXPECT_TRUE(thread.Reuseable(script));
+    EXPECT_FALSE(thread.Reuseable(Script("b")));
+    EXPECT_FALSE(thread.Retired());
+  }
+
+  thread.Release();
+  EXPECT_TRUE(thread.Retired());
+  EXPECT_FALSE(thread.Reuseable(script));
+  EXPECT_TRUE(WaitFor([&thread] { return !thread.IsIdle(); }));
+  EXPECT_TRUE(WaitFor([&retired] { return retired.load(); }));
+  stop = true;
+  reader.join();
+  EXPECT_EQ(1, g_created);
   EXPECT_EQ(0, g_errors);
 }
 
@@ -574,7 +751,7 @@ TEST_F(TestScriptInvocationManager, RejectedCallDropsOnlyItsOwnClaim)
 
 TEST_F(TestScriptInvocationManager, PluginCallOnlyReplacesThreadKeptWithoutHandleOfThatScript)
 {
-  // a and b are kept by context menu items, c by a plugin call
+  // a and b are kept by calls without a plugin handle, c by a plugin call
   std::map<std::string, int> ids{{"a", Start("a")}, {"b", Start("b")}};
   ids.merge(Keep({"c"}));
   ASSERT_EQ("abc", Kept(ids));
@@ -587,7 +764,7 @@ TEST_F(TestScriptInvocationManager, PluginCallOnlyReplacesThreadKeptWithoutHandl
   EXPECT_EQ("bc", Kept(ids));
   EXPECT_EQ(3, g_alive);
 
-  // b's thread still serves the next context menu call
+  // b's thread still serves the next call without a plugin handle
   EXPECT_EQ(ids["b"], Start("b"));
   Settle();
   EXPECT_EQ(4, g_created);
