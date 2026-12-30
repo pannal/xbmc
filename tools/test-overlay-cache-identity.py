@@ -126,7 +126,12 @@ struct CDVDDemuxSPU{};
 struct CDVDInputStreamNavigator {
   int value=0;bool changed=true;void CheckButtons(){}
   bool GetCurrentButtonInfo(CDVDOverlaySpu& o,CDVDDemuxSPU*,int){
-    if(changed){o.highlight_color[0][0]=value;o.crop_i_x_start=value;}return changed;
+    if(changed){
+      o.highlight_color[0][0]=value;
+      o.crop_i_x_start=value;o.crop_i_x_end=value+199;
+      o.crop_i_y_start=100;o.crop_i_y_end=139;
+    }
+    return changed;
   }
 };
 struct CDVDOverlayContainer:CCriticalSection{
@@ -320,8 +325,28 @@ int main(){
    container.UpdateOverlayInfo(nav,nullptr,0);auto next=std::static_pointer_cast<CDVDOverlaySpu>(container.m_overlays[0]);
    assert(next!=p&&next->highlight_color[0][0]==20&&next->result[0]==77&&p->highlight_color[0][0]==10);
    auto prepared=r.Convert(*next->GetPublishedRenderContent(),1);assert(prepared!=old&&prepared->value==20&&old->value==10);
+   // Only the rendered highlight gets menu geometry. The queue still owns an SPU.
+   assert(!old->m_discMenuOverlay&&!next->IsDiscMenuOverlay()&&prepared->m_discMenuOverlay);
+   assert(r.Convert(*next->GetPublishedRenderContent(),2)==prepared&&prepared->m_discMenuOverlay);
+   assert(r.Convert(*p->GetPublishedRenderContent(),2)==old&&!old->m_discMenuOverlay);
    nav->value=30;container.UpdateOverlayInfo(nav,nullptr,0);assert(next->highlight_color[0][0]==20&&prepared->value==20);
    nav->changed=false;container.UpdateOverlayInfo(nav,nullptr,0);assert(r.Convert(*container.m_overlays[0]->GetPublishedRenderContent(),2)->value==30);}
+  // A single-row highlight is valid. An absent or inverted rectangle is not.
+  {CRenderer r;
+   auto checkSpu=[&](bool forced,int x1,int y1,int x2,int y2,bool menu){
+     auto spu=std::make_shared<CDVDOverlaySpu>();
+     spu->bForced=forced;
+     spu->crop_i_x_start=x1;spu->crop_i_x_end=x2;
+     spu->crop_i_y_start=y1;spu->crop_i_y_end=y2;
+     auto content=spu->GetPublishedRenderContent();
+     assert(r.Convert(*content,0)->m_discMenuOverlay==menu);
+     assert(r.Convert(*content,1)->m_discMenuOverlay==menu);
+   };
+   checkSpu(true,0,0,0,0,false);
+   checkSpu(false,0,0,199,39,false);
+   checkSpu(true,0,0,199,0,true);
+   checkSpu(true,200,0,199,39,false);
+   checkSpu(true,0,40,199,39,false);}
   // Run complete production libass conversion with controlled change/output
   // signals: timing, animation/style and empty output retain their policy.
   {CRenderer r;auto handler=std::make_shared<CDVDSubtitlesLibass>();

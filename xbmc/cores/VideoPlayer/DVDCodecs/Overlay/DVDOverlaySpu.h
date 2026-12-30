@@ -67,6 +67,14 @@ public:
 
   ~CDVDOverlaySpu() override = default;
 
+  bool IsMenuHighlight() const
+  {
+    // DVD button coordinates are inclusive. Forced subtitles have no button
+    // area and retain the all-zero crop set by the constructor.
+    return bForced && (crop_i_x_end > 0 || crop_i_y_end > 0) &&
+           crop_i_x_end >= crop_i_x_start && crop_i_y_end >= crop_i_y_start;
+  }
+
   uint8_t result[2*65536 + 20]; // rle data
   int pTFData; // pointer to top field picture data (needs rle parsing)
   int pBFData; // pointer to bottom field picture data (needs rle parsing)
