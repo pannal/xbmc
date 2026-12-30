@@ -746,6 +746,13 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
     return false;
   }
 
+  if (!m_passthrough && inconfig.channels > 2 && aml_get_cpufamily_id() == AML_G12B &&
+      device == "hdmi:CARD=AMLAUGESOUND,DEV=0")
+  {
+    CLog::Log(LOGINFO, "CAESinkALSA::Initialize - Routing G12B multichannel PCM through HDMI Multi Ch PCM");
+    device = "surround71:CARD=AMLAUGESOUND,DEV=0";
+  }
+
   AEDeviceType devType = AEDeviceTypeFromName(device);
 
   std::string AESParams;
