@@ -72,6 +72,9 @@ CInputStreamAddon::CInputStreamAddon(const AddonInfoPtr& addonInfo,
     key = name + "." + key;
   }
   m_caps = {};
+
+  if (Addon())
+    *Addon()->MediaReadAbort() = false;
 }
 
 CInputStreamAddon::~CInputStreamAddon()
@@ -626,6 +629,12 @@ bool CInputStreamAddon::SeekTime(double time, bool backward, double* startpts)
   }
 
   return m_ifc.inputstream->toAddon->demux_seek_time(m_ifc.inputstream, time, backward, startpts);
+}
+
+void CInputStreamAddon::Abort()
+{
+  if (Addon())
+    *Addon()->MediaReadAbort() = true;
 }
 
 void CInputStreamAddon::AbortDemux()

@@ -11,6 +11,7 @@
 #include "addons/Addon.h"
 #include "addons/kodi-dev-kit/include/kodi/c-api/addon_base.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -111,6 +112,13 @@ public:
 
   bool Initialized() const { return m_initialized; }
 
+  /*!
+   * @brief Set while playback closes, ends blocked media stream reads of the addon
+   *
+   * Shared, as the files that the addon opened poll this on their own threads.
+   */
+  const std::shared_ptr<std::atomic<bool>>& MediaReadAbort() const { return m_mediaReadAbort; }
+
 protected:
   static std::string GetDllPath(const std::string& strFileName);
 
@@ -148,6 +156,8 @@ private:
   bool LoadDll();
   std::map<ADDON_INSTANCE_HANDLER, KODI_ADDON_INSTANCE_STRUCT*> m_usedInstances;
   CAddonDllInformer* m_informer = nullptr;
+  const std::shared_ptr<std::atomic<bool>> m_mediaReadAbort =
+      std::make_shared<std::atomic<bool>>(false);
 
   virtual ADDON_STATUS TransferSettings(AddonInstanceId instanceId);
 

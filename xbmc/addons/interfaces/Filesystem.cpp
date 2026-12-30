@@ -1176,6 +1176,10 @@ bool Interface_Filesystem::curl_open(void* kodiBase, void* file, unsigned int fl
     return false;
   }
 
+  if (flags & ADDON_READ_AUDIO_VIDEO)
+    static_cast<CFile*>(file)->SetReadInterrupt([abort = addon->MediaReadAbort()]
+                                                { return abort->load(); });
+
   return static_cast<CFile*>(file)->CURLOpen(TranslateFileReadBitsToKodi(flags));
 }
 
