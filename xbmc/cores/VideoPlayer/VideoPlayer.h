@@ -128,6 +128,7 @@ public:
   int changes; // remembered counter from stream to track codec changes
   bool inited;
   bool demuxDisabled; // disabled in the demuxer since it was opened
+  bool deferredOpen; // selected while hidden, the stream player opens when shown
   bool replaying; // Demuxer re-reads what was already delivered, up to replayDts
   double replayDts; // last dts delivered before the re-read
   bool replayPasses; // a packet that can't be told apart went on during the replay
@@ -200,6 +201,7 @@ public:
     changes = 0;
     inited = false;
     demuxDisabled = false;
+    deferredOpen = false;
     ResetReplayHistory();
     packets = 0;
     syncState = IDVDStreamPlayer::SYNC_STARTING;

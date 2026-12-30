@@ -1407,24 +1407,50 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   if (m_CurrentSubtitle.source == STREAM_SOURCE_VIDEOMUX)
     CloseStream(m_CurrentSubtitle, false);
 
+  // The dvd navigator restores the visibility from the stored state without a show request.
+  const bool navigatorRestoresVisibility =
+      std::dynamic_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream) &&
+      !m_playerOptions.state.empty();
+
   for (const auto &stream : m_SelectionStreams.Get(STREAM_SUBTITLE, psp))
   {
+    const bool streamVisible =
+        psp.relevant(stream) && (visible || (stream.flags & StreamFlags::FLAG_FORCED));
+    const bool alreadyOpen = !m_CurrentSubtitle.deferredOpen && m_CurrentSubtitle.id == stream.id &&
+                             m_CurrentSubtitle.demuxerId == stream.demuxerId &&
+                             m_CurrentSubtitle.source == stream.source;
+
+    // Opening external text reads and parses the whole file, which can be remote. Do not
+    // delay the start of playback for a subtitle that is hidden.
+    if (!streamVisible && !navigatorRestoresVisibility && !alreadyOpen &&
+        STREAM_SOURCE_MASK(stream.source) == STREAM_SOURCE_TEXT)
+    {
+      CloseStream(m_CurrentSubtitle, false);
+      m_CurrentSubtitle.id = stream.id;
+      m_CurrentSubtitle.demuxerId = stream.demuxerId;
+      m_CurrentSubtitle.source = stream.source;
+      m_CurrentSubtitle.deferredOpen = true;
+      UpdateContentState();
+      valid = true;
+      visible = false;
+      break;
+    }
+
     if (OpenStream(m_CurrentSubtitle, stream.demuxerId, stream.id, stream.source))
     {
       valid = true;
-      if(!psp.relevant(stream))
-        visible = false;
-      else if(stream.flags & StreamFlags::FLAG_FORCED)
-        visible = true;
+      visible = streamVisible;
       break;
     }
   }
-  if(!valid)
+  if (!valid)
+  {
     CloseStream(m_CurrentSubtitle, false);
+    UpdateContentState();
+  }
 
   // only set subtitle visibility if state not stored by dvd navigator, because navigator will restore it (if visible)
-  if (!std::dynamic_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream) ||
-      m_playerOptions.state.empty())
+  if (!navigatorRestoresVisibility)
   {
     // SetEnableStream only if not visible, when visible OpenStream already implied that stream is enabled
     if (valid && !visible)
@@ -2189,6 +2215,11 @@ void CVideoPlayer::Process()
     // update player state
     UpdatePlayState(200);
 
+    // Disc navigation and SetVideoSettings show subtitles without a visibility message.
+    if (m_CurrentSubtitle.deferredOpen && m_VideoPlayerVideo->IsSubtitleEnabled())
+      ReopenSubtitleStream(m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id,
+                           m_CurrentSubtitle.source);
+
     // make sure we run subtitle process here
     m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset);
 
@@ -2339,6 +2370,7 @@ void CVideoPlayer::Process()
         m_bdVideoReuse = false;
         CloseStream(m_CurrentAudio, !flushOldStreams);
         CloseStream(m_CurrentVideo, !flushOldStreams);
+        CloseStream(m_CurrentSubtitle, false);
 
         m_CurrentAudio.Clear();
         m_CurrentVideo.Clear();
@@ -4979,7 +5011,7 @@ void CVideoPlayer::HandleMessages()
 
       if (!isVisible)
         SetEnableStream(m_CurrentSubtitle, false);
-      else if (m_CurrentSubtitle.demuxDisabled)
+      else if (m_CurrentSubtitle.demuxDisabled || m_CurrentSubtitle.deferredOpen)
         ReopenSubtitleStream(m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id,
                              m_CurrentSubtitle.source);
 
@@ -6244,6 +6276,7 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
     current.demuxerId = demuxerId;
     current.source = source;
     current.demuxDisabled = false;
+    current.deferredOpen = false;
     current.hint = hint;
     current.stream = (void*)stream;
     current.lastdts = DVD_NOPTS_VALUE;
@@ -6522,8 +6555,8 @@ bool CVideoPlayer::OpenSubtitleStream(const CDVDStreamInfo& hint)
   if(player == nullptr)
     return false;
 
-  if(m_CurrentSubtitle.id < 0 ||
-     m_CurrentSubtitle.hint != hint)
+  if (m_CurrentSubtitle.deferredOpen || m_CurrentSubtitle.id < 0 ||
+      m_CurrentSubtitle.hint != hint)
   {
     // Propagate video color info so subtitle codecs can detect PGS HDR authoring.
     CDVDStreamInfo subHint(hint);
