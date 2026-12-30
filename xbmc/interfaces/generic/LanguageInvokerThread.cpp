@@ -45,12 +45,6 @@ bool CLanguageInvokerThread::Reuseable(const std::string& script) const
          m_script == script;
 }
 
-bool CLanguageInvokerThread::Keeps(const std::string& script) const
-{
-  std::unique_lock<std::mutex> lck(m_mutex);
-  return !m_released && !m_cancelled && m_reusable && m_script == script;
-}
-
 bool CLanguageInvokerThread::Retired() const
 {
   std::unique_lock<std::mutex> lck(m_mutex);

@@ -29,8 +29,6 @@ public:
   const std::string& GetScript() const { return m_script; }
   LanguageInvokerPtr GetInvoker() const { return m_invoker; }
   bool Reuseable(const std::string& script) const;
-  /*! \brief Whether the thread is kept for the script, busy or not. */
-  bool Keeps(const std::string& script) const;
   /*! \brief Whether the thread will run no further scripts. */
   bool Retired() const;
   virtual void Release();

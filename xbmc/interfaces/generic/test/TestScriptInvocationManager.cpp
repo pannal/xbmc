@@ -16,11 +16,13 @@
 #include <filesystem>
 #include <future>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -111,7 +113,7 @@ protected:
   {
     m_dir = std::filesystem::temp_directory_path() / "kodi-test-script-invocation";
     std::filesystem::create_directories(m_dir);
-    for (const char* name : {"a", "b", "c"})
+    for (const char* name : {"a", "b", "c", "d", "e", "f"})
       std::ofstream(Script(name)) << "";
     g_alive = 0;
     g_created = 0;
@@ -128,6 +130,7 @@ protected:
 
   void TearDown() override
   {
+    g_block = false;
     Settle();
     Manager().StopRunningScripts();
     Settle();
@@ -170,6 +173,74 @@ protected:
       std::this_thread::sleep_for(1ms);
     }
     return false;
+  }
+
+  // Reusing call that doesn't wait, by default without a plugin handle like
+  // CContextMenuItem. Returns the script id.
+  int Start(const std::string& name, int handle = -1)
+  {
+    return Manager().ExecuteAsync(Script(name), ADDON::AddonPtr(), {Script(name), "0"}, true,
+                                  handle);
+  }
+
+  // Runs reusing plugin calls in the given order, returns their script ids
+  std::map<std::string, int> Keep(const std::vector<std::string>& names)
+  {
+    std::map<std::string, int> ids;
+    for (const auto& name : names)
+      EXPECT_TRUE(RunPlugin(Script(name), true, &ids[name]));
+    Settle();
+    return ids;
+  }
+
+  // Names of the scripts whose thread still exists. After Settle() only kept
+  // threads do.
+  static std::string Kept(const std::map<std::string, int>& ids)
+  {
+    std::string names;
+    for (const auto& [name, id] : ids)
+    {
+      if (Manager().IsRunning(id))
+        names += name;
+    }
+    return names;
+  }
+
+  // Plugin calls picked at random from {script, reuse} by several threads while
+  // Process() runs. Returns the number of scripts that never ran.
+  int CallConcurrently(const std::vector<std::pair<std::string, bool>>& calls)
+  {
+    std::atomic<int> lost{0};
+    std::atomic<bool> stop{false};
+    std::thread processor(
+        [&stop]
+        {
+          while (!stop)
+          {
+            Manager().Process();
+            std::this_thread::sleep_for(2ms);
+          }
+        });
+
+    std::vector<std::thread> workers;
+    for (int w = 0; w < 8; ++w)
+      workers.emplace_back(
+          [this, w, &calls, &lost]
+          {
+            std::mt19937 random(w);
+            for (int i = 0; i < 200; ++i)
+            {
+              const auto& [name, reuse] = calls[random() % calls.size()];
+              if (!RunPlugin(Script(name), reuse))
+                ++lost;
+            }
+          });
+    for (auto& worker : workers)
+      worker.join();
+    stop = true;
+    processor.join();
+    Settle();
+    return lost;
   }
 
   static void Settle()
@@ -341,54 +412,218 @@ TEST_F(TestScriptInvocationManager, CallsWithoutReuseDontRetireTheKeptInterprete
 TEST_F(TestScriptInvocationManager, ReleaseDoesNotWaitForRunningScript)
 {
   g_block = true;
-  std::thread caller([this] { RunPlugin(Script("a"), true); });
-  while (g_entered == 0)
+  std::map<std::string, int> ids;
+  for (const char* name : {"a", "b", "c", "d"})
+  {
+    ids[name] = Start(name);
+    ASSERT_GE(ids[name], 0);
+  }
+  const auto enteredDeadline = std::chrono::steady_clock::now() + 10s;
+  while (g_entered < 4 && std::chrono::steady_clock::now() < enteredDeadline)
     std::this_thread::sleep_for(1ms);
+  const bool allEntered = g_entered >= 4;
 
-  // another reusing add-on replaces the kept thread while its script runs
+  // a fifth reusing add-on evicts the oldest kept thread while that thread's script runs
   const auto start = std::chrono::steady_clock::now();
-  EXPECT_GE(Manager().ExecuteAsync(Script("b"), ADDON::AddonPtr(), {Script("b"), "0"}, true), 0);
-  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s); // a's script is still blocked
+  ids["e"] = Start("e");
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  const bool aStillRunning = Manager().IsRunning(ids["a"]);
 
   g_block = false;
-  caller.join();
   Settle();
-  EXPECT_EQ(1, g_alive); // b is kept, a was released
+  EXPECT_TRUE(allEntered);
+  EXPECT_LT(elapsed, 1s); // a's script is still blocked
+  EXPECT_TRUE(aStillRunning);
+  EXPECT_EQ(4, g_alive); // b to e are kept, a was released
+  EXPECT_EQ("bcde", Kept(ids));
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, ScriptsUpToTheLimitKeepTheirInterpreters)
+{
+  for (int round = 0; round < 3; ++round)
+  {
+    for (const char* name : {"a", "b", "c", "d"})
+      EXPECT_TRUE(RunPlugin(Script(name), true));
+    Settle();
+  }
+
+  EXPECT_EQ(4, g_created);
+  EXPECT_EQ(4, g_alive);
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, FifthScriptEvictsTheLeastRecentlyUsed)
+{
+  auto ids = Keep({"a", "b", "c", "d"});
+
+  // a is used again, which leaves b as the oldest
+  int again = -1;
+  EXPECT_TRUE(RunPlugin(Script("a"), true, &again));
+  EXPECT_EQ(ids["a"], again);
+  Settle();
+
+  ids.merge(Keep({"e"}));
+  EXPECT_EQ("acde", Kept(ids));
+  EXPECT_EQ(5, g_created);
+  EXPECT_EQ(4, g_alive);
+
+  // the kept ones still serve calls, and b replaces the next oldest one, c
+  EXPECT_TRUE(RunPlugin(Script("a"), true, &again));
+  EXPECT_EQ(ids["a"], again);
+  Settle();
+  ids.erase("b");
+  ids.merge(Keep({"b"}));
+  EXPECT_EQ("abde", Kept(ids));
+  EXPECT_EQ(6, g_created);
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, StoppedInterpreterIsReplacedBeforeOthersAreEvicted)
+{
+  auto ids = Keep({"a", "b", "c", "d"});
+  EXPECT_TRUE(Manager().Stop(ids["c"], true));
+
+  ids.merge(Keep({"e"}));
+  EXPECT_EQ("abde", Kept(ids));
+  EXPECT_EQ(4, g_alive);
+}
+
+TEST_F(TestScriptInvocationManager, BurstOfOneScriptKeepsOneInterpreter)
+{
+  const auto ids = Keep({"b", "c", "d"});
+
+  // a isn't kept yet, so all calls compete for the one free place
+  g_block = true;
+  std::atomic<int> lost{0};
+  std::vector<std::thread> callers;
+  for (int i = 0; i < 6; ++i)
+    callers.emplace_back(
+        [this, &lost]
+        {
+          if (!RunPlugin(Script("a"), true))
+            ++lost;
+        });
+  const auto enteredDeadline = std::chrono::steady_clock::now() + 10s;
+  while (g_entered < 3 + 6 && std::chrono::steady_clock::now() < enteredDeadline)
+    std::this_thread::sleep_for(1ms);
+  const bool allEntered = g_entered >= 3 + 6;
+  g_block = false;
+  for (auto& caller : callers)
+    caller.join();
+  Settle();
+
+  EXPECT_TRUE(allEntered);
+  EXPECT_EQ(0, lost);
+  EXPECT_EQ("bcd", Kept(ids));
+  EXPECT_EQ(3 + 6, g_created);
+  EXPECT_EQ(4, g_alive); // b, c, d and one for a
+
+  EXPECT_TRUE(RunPlugin(Script("a"), true));
+  EXPECT_EQ(3 + 6, g_created);
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, ClaimedInterpretersAreNotEvicted)
+{
+  auto ids = Keep({"a", "b", "c", "d"});
+  std::map<std::string, int> handles;
+  handles["a"] = Manager().GetReusablePluginHandle(Script("a"));
+  ASSERT_GE(handles["a"], 0);
+
+  // a is the oldest again, but claimed
+  EXPECT_EQ(ids["b"], Keep({"b", "c", "d"})["b"]);
+  ids.merge(Keep({"e"}));
+  EXPECT_EQ("acde", Kept(ids));
+
+  for (const char* name : {"c", "d", "e"})
+  {
+    handles[name] = Manager().GetReusablePluginHandle(Script(name));
+    ASSERT_GE(handles[name], 0);
+  }
+
+  // nothing may be evicted now, so f runs once
+  ids.merge(Keep({"f"}));
+  EXPECT_EQ("acde", Kept(ids));
+  EXPECT_EQ(4, g_alive);
+  EXPECT_EQ(6, g_created);
+
+  // every claim still gets the claimed interpreter
+  for (const auto& [name, handle] : handles)
+    EXPECT_EQ(ids[name], Start(name, handle));
+  Settle();
+  EXPECT_EQ(6, g_created);
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, RejectedCallDropsOnlyItsOwnClaim)
+{
+  Keep({"a", "b"});
+  const int a = Manager().GetReusablePluginHandle(Script("a"));
+  const int b = Manager().GetReusablePluginHandle(Script("b"));
+  ASSERT_GE(a, 0);
+  ASSERT_GE(b, 0);
+
+  EXPECT_LT(Manager().ExecuteAsync(Script("missing"), ADDON::AddonPtr(), {"", "0"}, true, a), 0);
+  EXPECT_EQ(a, Manager().GetReusablePluginHandle(Script("a")));
+  EXPECT_LT(Manager().GetReusablePluginHandle(Script("b")), 0);
+
+  EXPECT_GE(Start("a", a), 0);
+  EXPECT_GE(Start("b", b), 0);
+}
+
+TEST_F(TestScriptInvocationManager, PluginCallOnlyReplacesThreadKeptWithoutHandleOfThatScript)
+{
+  // a and b are kept by context menu items, c by a plugin call
+  std::map<std::string, int> ids{{"a", Start("a")}, {"b", Start("b")}};
+  ids.merge(Keep({"c"}));
+  ASSERT_EQ("abc", Kept(ids));
+
+  int plugin = -1;
+  EXPECT_TRUE(RunPlugin(Script("a"), true, &plugin));
+  Settle();
+  EXPECT_NE(ids["a"], plugin);
+  EXPECT_TRUE(Manager().IsRunning(plugin));
+  EXPECT_EQ("bc", Kept(ids));
+  EXPECT_EQ(3, g_alive);
+
+  // b's thread still serves the next context menu call
+  EXPECT_EQ(ids["b"], Start("b"));
+  Settle();
+  EXPECT_EQ(4, g_created);
+  EXPECT_EQ(0, g_errors);
+}
+
+TEST_F(TestScriptInvocationManager, UninitializeEndsAllKeptInterpreters)
+{
+  Keep({"a", "b", "c", "d"});
+  auto done = std::async(std::launch::async, [] { Manager().Uninitialize(); });
+  EXPECT_EQ(std::future_status::ready, done.wait_for(5s));
+  EXPECT_EQ(0, g_alive);
+  EXPECT_EQ(0, g_errors);
 }
 
 TEST_F(TestScriptInvocationManager, ConcurrentCallsNeitherShareNorLeakInterpreters)
 {
-  std::atomic<int> lost{0};
-  std::atomic<bool> stop{false};
-  std::thread processor([&stop] {
-    while (!stop)
-    {
-      Manager().Process();
-      std::this_thread::sleep_for(2ms);
-    }
-  });
-
-  std::vector<std::thread> workers;
-  for (int w = 0; w < 8; ++w)
-    workers.emplace_back(
-        [this, w, &lost]
-        {
-          std::mt19937 random(w);
-          for (int i = 0; i < 200; ++i)
-          {
-            const unsigned int pick = random() % 4;
-            const bool reuse = pick != 3;
-            if (!RunPlugin(Script(pick < 2 ? "a" : (pick == 2 ? "b" : "c")), reuse))
-              ++lost;
-          }
-        });
-  for (auto& worker : workers)
-    worker.join();
-  stop = true;
-  processor.join();
-  Settle();
+  const int lost = CallConcurrently({{"a", true}, {"a", true}, {"b", true}, {"c", false}});
 
   EXPECT_EQ(0, lost);
   EXPECT_EQ(0, g_errors);
-  EXPECT_LE(g_alive, 1);
+  EXPECT_LE(g_alive, 2); // a and b
+}
+
+TEST_F(TestScriptInvocationManager, ConcurrentCallsOfManyScriptsStayWithinTheLimit)
+{
+  const int lost = CallConcurrently({{"a", true},
+                                     {"a", true},
+                                     {"b", true},
+                                     {"c", true},
+                                     {"d", true},
+                                     {"e", true},
+                                     {"f", true},
+                                     {"f", false}});
+
+  EXPECT_EQ(0, lost);
+  EXPECT_EQ(0, g_errors);
+  EXPECT_EQ(4, g_alive);
 }
