@@ -1173,6 +1173,7 @@ bool CVideoPlayer::OpenInputStream()
   m_bdVideoReuse = false;
   m_bdTimedStill = false;
   m_bdjPopupPaused = false;
+  m_failedDeferredSubtitles.clear();
   m_overlayContainer.SetMenuStill(false);
   UpdateMenuDomainQueueDepth(false);
 
@@ -1382,25 +1383,11 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   }
 
   // enable  or disable subtitles
-  const auto settings = m_processInfo->GetVideoSettings();
-  bool visible = settings.m_SubtitleOn;
+  bool visible = m_processInfo->GetVideoSettings().m_SubtitleOn;
 
   // open subtitle stream
   SelectionStream as = m_SelectionStreams.Get(STREAM_AUDIO, GetAudioStream());
-  int savedIndex = settings.m_SubtitleStream;
-  if (settings.m_subtitleIdentity)
-  {
-    // A demux stream change can reopen defaults within the same playback. Keep an
-    // explicitly opened track (including a temporary addon attachment) while it exists.
-    const int liveIndex = m_SelectionStreams.TypeIndexOf(
-        STREAM_SUBTITLE, m_CurrentSubtitle.source, m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id);
-    if (savedIndex >= 0 && liveIndex >= 0 &&
-        m_SelectionStreams.Get(STREAM_SUBTITLE, liveIndex).GetSubtitleIdentity() ==
-            *settings.m_subtitleIdentity)
-      savedIndex = liveIndex;
-    else
-      savedIndex = m_SelectionStreams.ResolveSubtitle(*settings.m_subtitleIdentity);
-  }
+  const int savedIndex = ResolveSavedSubtitleIndex();
   PredicateSubtitlePriority psp(as.language, savedIndex, visible);
   valid = false;
   // We need to close CC subtitles to avoid conflicts with external sub stream
@@ -1414,6 +1401,9 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
 
   for (const auto &stream : m_SelectionStreams.Get(STREAM_SUBTITLE, psp))
   {
+    if (m_failedDeferredSubtitles.count({stream.source, stream.demuxerId, stream.id}))
+      continue;
+
     const bool streamVisible =
         psp.relevant(stream) && (visible || (stream.flags & StreamFlags::FLAG_FORCED));
     const bool alreadyOpen = !m_CurrentSubtitle.deferredOpen && m_CurrentSubtitle.id == stream.id &&
@@ -2217,8 +2207,7 @@ void CVideoPlayer::Process()
 
     // Disc navigation and SetVideoSettings show subtitles without a visibility message.
     if (m_CurrentSubtitle.deferredOpen && m_VideoPlayerVideo->IsSubtitleEnabled())
-      ReopenSubtitleStream(m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id,
-                           m_CurrentSubtitle.source);
+      OpenDeferredSubtitleStream();
 
     // make sure we run subtitle process here
     m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset);
@@ -2375,6 +2364,7 @@ void CVideoPlayer::Process()
         m_CurrentAudio.Clear();
         m_CurrentVideo.Clear();
         m_CurrentSubtitle.Clear();
+        m_failedDeferredSubtitles.clear();
         // A menu jump can reopen on a clip with a different timestamp origin.
         // Do not send the old clip's seek target to the new decoder.
         if (flushOldStreams)
@@ -5011,7 +5001,9 @@ void CVideoPlayer::HandleMessages()
 
       if (!isVisible)
         SetEnableStream(m_CurrentSubtitle, false);
-      else if (m_CurrentSubtitle.demuxDisabled || m_CurrentSubtitle.deferredOpen)
+      else if (m_CurrentSubtitle.deferredOpen)
+        OpenDeferredSubtitleStream();
+      else if (m_CurrentSubtitle.demuxDisabled)
         ReopenSubtitleStream(m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id,
                              m_CurrentSubtitle.source);
 
@@ -5844,6 +5836,53 @@ bool CVideoPlayer::ReopenSubtitleStream(int64_t demuxerId, int id, int source)
   return true;
 }
 
+bool CVideoPlayer::OpenDeferredSubtitleStream()
+{
+  const int64_t demuxerId = m_CurrentSubtitle.demuxerId;
+  const int id = m_CurrentSubtitle.id;
+  const int source = m_CurrentSubtitle.source;
+  if (ReopenSubtitleStream(demuxerId, id, source))
+    return true;
+
+  m_failedDeferredSubtitles.insert({source, demuxerId, id});
+
+  const SelectionStream as = m_SelectionStreams.Get(STREAM_AUDIO, GetAudioStream());
+  const PredicateSubtitlePriority psp(as.language, ResolveSavedSubtitleIndex(), true);
+  for (const auto& stream : m_SelectionStreams.Get(STREAM_SUBTITLE, psp))
+  {
+    if (m_failedDeferredSubtitles.count({stream.source, stream.demuxerId, stream.id}))
+      continue;
+
+    if (ReopenSubtitleStream(stream.demuxerId, stream.id, stream.source))
+    {
+      UpdateContentState();
+      return true;
+    }
+
+    if (STREAM_SOURCE_MASK(stream.source) == STREAM_SOURCE_TEXT)
+      m_failedDeferredSubtitles.insert({stream.source, stream.demuxerId, stream.id});
+  }
+  return false;
+}
+
+int CVideoPlayer::ResolveSavedSubtitleIndex()
+{
+  const auto settings = m_processInfo->GetVideoSettings();
+  if (!settings.m_subtitleIdentity)
+    return settings.m_SubtitleStream;
+
+  // A demux stream change can reopen defaults within the same playback. Keep an
+  // explicitly opened track (including a temporary addon attachment) while that track exists.
+  const int liveIndex = m_SelectionStreams.TypeIndexOf(
+      STREAM_SUBTITLE, m_CurrentSubtitle.source, m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id);
+  if (settings.m_SubtitleStream >= 0 && liveIndex >= 0 &&
+      m_SelectionStreams.Get(STREAM_SUBTITLE, liveIndex).GetSubtitleIdentity() ==
+          *settings.m_subtitleIdentity)
+    return liveIndex;
+
+  return m_SelectionStreams.ResolveSubtitle(*settings.m_subtitleIdentity);
+}
+
 void CVideoPlayer::SeekForSubtitleData()
 {
   CDVDMsgPlayerSeek::CMode mode;
@@ -6155,6 +6194,7 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
 {
   CDemuxStream* stream = NULL;
   CDVDStreamInfo hint;
+  std::shared_ptr<CDVDDemux> subtitleDemuxer;
 
   CLog::Log(LOGINFO, "Opening stream: {} source: {}", iStream, source);
 
@@ -6166,7 +6206,6 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
     const SelectionStream& st = m_SelectionStreams.Get(current.type, index);
 
     CLog::Log(LOGINFO, "Opening Subtitle file: {}", CURL::GetRedacted(st.filename));
-    m_pSubtitleDemuxer.reset();
     const auto demux = m_subtitleDemuxerMap.find(demuxerId);
     if (demux == m_subtitleDemuxerMap.end())
     {
@@ -6174,7 +6213,7 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
       return false;
     }
 
-    m_pSubtitleDemuxer = demux->second;
+    subtitleDemuxer = demux->second;
 
     double pts = m_VideoPlayerVideo->GetCurrentPts();
     if(pts == DVD_NOPTS_VALUE)
@@ -6182,13 +6221,13 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
     if(pts == DVD_NOPTS_VALUE)
       pts = 0;
     pts += m_offset_pts;
-    if (!m_pSubtitleDemuxer->SeekTime((int)(1000.0 * pts / (double)DVD_TIME_BASE)))
+    if (!subtitleDemuxer->SeekTime((int)(1000.0 * pts / (double)DVD_TIME_BASE)))
       CLog::Log(LOGDEBUG, "{} - failed to start subtitle demuxing from: {:f}", __FUNCTION__, pts);
-    stream = m_pSubtitleDemuxer->GetStream(demuxerId, iStream);
+    stream = subtitleDemuxer->GetStream(demuxerId, iStream);
     if(!stream || stream->disabled)
       return false;
 
-    m_pSubtitleDemuxer->EnableStream(demuxerId, iStream, true);
+    subtitleDemuxer->EnableStream(demuxerId, iStream, true);
 
     hint.Assign(*stream, true);
   }
@@ -6277,6 +6316,12 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
     current.source = source;
     current.demuxDisabled = false;
     current.deferredOpen = false;
+    if (current.type == STREAM_SUBTITLE)
+    {
+      // Replaced only on success, because a failed open can leave the previous track selected.
+      m_pSubtitleDemuxer = subtitleDemuxer;
+      m_failedDeferredSubtitles.erase({source, demuxerId, iStream});
+    }
     current.hint = hint;
     current.stream = (void*)stream;
     current.lastdts = DVD_NOPTS_VALUE;
@@ -6556,7 +6601,7 @@ bool CVideoPlayer::OpenSubtitleStream(const CDVDStreamInfo& hint)
     return false;
 
   if (m_CurrentSubtitle.deferredOpen || m_CurrentSubtitle.id < 0 ||
-      m_CurrentSubtitle.hint != hint)
+      m_CurrentSubtitle.hint != hint || m_CurrentSubtitle.hint.filename != hint.filename)
   {
     // Propagate video color info so subtitle codecs can detect PGS HDR authoring.
     CDVDStreamInfo subHint(hint);
@@ -6565,7 +6610,14 @@ bool CVideoPlayer::OpenSubtitleStream(const CDVDStreamInfo& hint)
     subHint.dovi = m_CurrentVideo.hint.dovi;
 
     if (!player->OpenStream(subHint))
+    {
+      // The player closed the previous track. Mark any surviving selection
+      // deferred and clear the cached hint so the next show or open reloads.
+      m_CurrentSubtitle.hint.Clear();
+      if (m_CurrentSubtitle.id >= 0)
+        m_CurrentSubtitle.deferredOpen = true;
       return false;
+    }
   }
 
   return true;
@@ -6580,6 +6632,8 @@ void CVideoPlayer::AdaptForcedSubtitles()
     bool isVisible = false;
     for (const auto &stream : m_SelectionStreams.Get(STREAM_SUBTITLE))
     {
+      if (m_failedDeferredSubtitles.count({stream.source, stream.demuxerId, stream.id}))
+        continue;
       if (stream.flags & StreamFlags::FLAG_FORCED && g_LangCodeExpander.CompareISO639Codes(stream.language, as.language))
       {
         if (OpenStream(m_CurrentSubtitle, stream.demuxerId, stream.id, stream.source))
@@ -6587,6 +6641,8 @@ void CVideoPlayer::AdaptForcedSubtitles()
           isVisible = true;
           break;
         }
+        if (STREAM_SOURCE_MASK(stream.source) == STREAM_SOURCE_TEXT)
+          m_failedDeferredSubtitles.insert({stream.source, stream.demuxerId, stream.id});
       }
     }
     // SetEnableStream only if not visible, when visible OpenStream already implied that stream is enabled
@@ -6683,6 +6739,10 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
       bWaitForBuffers = false;
     player->CloseStream(bWaitForBuffers);
   }
+
+  if (current.type == STREAM_SUBTITLE &&
+      STREAM_SOURCE_MASK(current.source) == STREAM_SOURCE_DEMUX_SUB)
+    m_pSubtitleDemuxer.reset();
 
   current.Clear();
   return true;

@@ -37,6 +37,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -507,6 +509,9 @@ protected:
 
   void SetSubtitleVisibleInternal(bool bVisible);
   bool ReopenSubtitleStream(int64_t demuxerId, int id, int source);
+  /** \brief Opens the deferred subtitle, or the best remaining track if the deferred one fails. */
+  bool OpenDeferredSubtitleStream();
+  int ResolveSavedSubtitleIndex();
   bool RereadSubtitleData();
   void SeekForSubtitleData();
   // A re-read that can't tell replayed packets seeks instead; its flush ends the replay.
@@ -738,6 +743,8 @@ protected:
   std::unique_ptr<CDVDDemux> m_pDemuxer;
   std::shared_ptr<CDVDDemux> m_pSubtitleDemuxer;
   std::unordered_map<int64_t, std::shared_ptr<CDVDDemux>> m_subtitleDemuxerMap;
+  // {source, demuxerId, id} of text tracks that failed to open when shown
+  std::set<std::tuple<int, int64_t, int>> m_failedDeferredSubtitles;
   std::unique_ptr<CDVDDemuxCC> m_pCCDemuxer;
 
   // Seek-back recall for the selected embedded text subtitle. Packets are keyed
