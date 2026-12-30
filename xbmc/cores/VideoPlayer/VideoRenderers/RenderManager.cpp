@@ -1771,7 +1771,10 @@ bool CRenderManager::ContinueDeferredDV(bool staleOnly)
   {
     m_appliedResolution.reset();
     m_bTriggerUpdateResolution = false;
-    m_hdrType_override = StreamHdrType::HDR_TYPE_NONE;
+    // Leaving and re-entering fullscreen applies the resolution again. Keep the
+    // type of converted output for that, as the source type still says HDR10.
+    m_hdrOverrideSession = session;
+    m_hdrOverrideApplied = true;
   }
   if (pending)
   {
@@ -1813,6 +1816,9 @@ void CRenderManager::UpdateResolution(bool force)
           CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF && m_fps > 0.0f)
       {
 
+        if (m_hdrOverrideApplied &&
+            (!m_hdrOverrideSession || m_hdrOverrideSession != m_picture.amlDVSession))
+          m_hdrType_override = StreamHdrType::HDR_TYPE_NONE;
         StreamHdrType actual_hdrType = (m_hdrType_override != StreamHdrType::HDR_TYPE_NONE) ? m_hdrType_override : m_picture.hdrType;
 
         auto* window = CServiceBroker::GetWinSystem();
@@ -1895,6 +1901,7 @@ void CRenderManager::TriggerUpdateResolutionHdr(StreamHdrType hdrType)
     __FUNCTION__, CStreamDetails::DynamicRangeToString(hdrType), m_bTriggerUpdateResolution);
 
   m_hdrType_override = hdrType;
+  m_hdrOverrideApplied = false;
   m_bTriggerUpdateResolution = true;
 }
 

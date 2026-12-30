@@ -217,7 +217,7 @@ struct CRenderManager {
  std::optional<AppliedResolution> m_appliedResolution;
  struct {void SetVideoActivePicture(std::initializer_list<int>){}} m_dataCacheCore;
  CCriticalSection m_resolutionlock;bool m_bTriggerUpdateResolution=true;
- float m_fps=24.f;StreamHdrType m_hdrType_override=StreamHdrType::HDR_TYPE_NONE;
+ float m_fps=24.f;StreamHdrType m_hdrType_override=StreamHdrType::HDR_TYPE_NONE;bool m_hdrOverrideApplied=false;std::shared_ptr<const void> m_hdrOverrideSession;
  struct {std::string stereoMode;StreamHdrType hdrType=StreamHdrType::HDR_TYPE_DOLBYVISION;
   unsigned int iWidth=3840,iHeight=1606;std::shared_ptr<const void> amlDVSession=std::make_shared<int>(1);} m_picture;
  Renderer renderer;Renderer* m_pRenderer=&renderer;Port port;Port* m_playerPort=&port;int latency=0;
@@ -390,6 +390,16 @@ void deferred_dv(){
  f.render.UpdateResolution();assert(f.win.context.sets==2);
  f.ready();assert(dvEffects==1 && f.win.context.sets==2);
 }
+void converted_type_survives_fullscreen_reentry(){
+ Fixture f;f.render.m_picture.hdrType=StreamHdrType::HDR_TYPE_HDR10;std::string stereo;
+ f.render.TriggerUpdateResolutionHdr(StreamHdrType::HDR_TYPE_DOLBYVISION);
+ f.render.UpdateResolution();f.ready();
+ f.render.TriggerUpdateResolution(0.f,0,0,stereo);f.render.UpdateResolution();f.ready();
+ assert(f.win.context.GetHDRType()==StreamHdrType::HDR_TYPE_DOLBYVISION);
+ f.render.m_picture.amlDVSession=std::make_shared<int>(2);
+ f.render.TriggerUpdateResolution(0.f,0,0,stereo);f.render.UpdateResolution();f.ready();
+ assert(f.win.context.GetHDRType()==StreamHdrType::HDR_TYPE_HDR10);
+}
 void unchanged_trigger_and_adjust_off(){
  Fixture f;f.render.UpdateResolution();std::string stereo;
  f.render.TriggerUpdateResolution(0.f,0,0,stereo);f.render.UpdateResolution();
@@ -402,7 +412,7 @@ int main(){apply_once();failed_applies();pending_admission();automatic_graphics_
  abandoned_fullscreen_request(PlaybackModeChange::LeaveFullscreen);
  abandoned_fullscreen_request(PlaybackModeChange::SelectGuiMode);
  abandoned_fullscreen_request(PlaybackModeChange::DisableRefreshSwitching);changed_intents();replaced_display();
- replaced_configuration();deferred_dv();unchanged_trigger_and_adjust_off();
+ replaced_configuration();deferred_dv();converted_type_survives_fullscreen_reentry();unchanged_trigger_and_adjust_off();
  std::cout<<"apply once, failures, pending admission, supersession, display/config replacement, DV reentrancy and admission: PASS\n";}
 '''
 
