@@ -29,8 +29,9 @@ def harness():
     frame = section(audio, 'int framesOutput = m_audioSink.AddPackets(audioframe);', '\n}')
     assert 'SetAudioChannels(' in frame.split('if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)')[0]
     util = (ROOT / 'cores/AudioEngine/Utils/AEUtil.cpp').read_text()
+    names = (ROOT / 'utils/StreamUtils.cpp').read_text()
     gui = (ROOT / 'guilib/guiinfo/VideoGUIInfo.cpp').read_text()
-    assert re.search(r'"audiochannellayout",\s+VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT\b',
+    assert re.search(r'"audiolayout",\s+VIDEOPLAYER_AUDIO_LAYOUT\b',
                      (ROOT / 'GUIInfoManager.cpp').read_text())
     return r"""
 #include <algorithm>
@@ -43,6 +44,8 @@ extern "C" {
 }
 struct CAEUtil { static CAEChannelInfo GetAEChannelLayout(uint64_t layout); };
 @util@
+struct StreamUtils { static std::string GetAudioLayoutName(uint64_t channelMask); };
+@names@
 @list@
 // Player.Process(AudioChannels) for a file with this mask and a frame with these channels.
 std::string speakers(bool passthrough, uint64_t mask, const CAEChannelInfo& channels) {
@@ -61,7 +64,7 @@ std::string speakers(bool passthrough, uint64_t mask, const CAEChannelInfo& chan
 struct Demux {
   int iChannels = 0;
   uint64_t iChannelLayout = 0;
-  std::string m_channelLayoutName;
+  std::string m_channelLayoutName; // for the codec description, not for the label
 };
 struct Info { int channels = 0; std::string channelLayout; };
 std::string label(const Info& m_audioInfo, int id) {
@@ -88,19 +91,26 @@ int main() {
     auto* audio = st;
 @select@
 @publish@
-    assert(label(info, VIDEOPLAYER_AUDIO_CHANNELS) == "6");
-    assert(label(info, VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT) == name);
+    assert(label(info, VIDEOPLAYER_AUDIO_CHANNELS) == std::to_string(ch_layout.nb_channels));
+    assert(label(info, VIDEOPLAYER_AUDIO_LAYOUT) == name);
   };
+  check(AV_CHANNEL_LAYOUT_STEREO, 0x3, "2.0");
+  check(AV_CHANNEL_LAYOUT_SURROUND, 0x7, "3.0");
+  check(AV_CHANNEL_LAYOUT_2POINT1, 0xb, "2.1");
+  check(AV_CHANNEL_LAYOUT_3POINT1, 0xf, "3.1");
+  check(AV_CHANNEL_LAYOUT_4POINT0, 0x107, "4.0");
+  check(AV_CHANNEL_LAYOUT_QUAD, 0x33, "4.0");
+  check(AV_CHANNEL_LAYOUT_4POINT1, 0x10f, "4.1");
   check(AV_CHANNEL_LAYOUT_6POINT0, 0x707, "6.0");
-  check(AV_CHANNEL_LAYOUT_5POINT1, 0x60f, "5.1(side)");
+  check(AV_CHANNEL_LAYOUT_5POINT1, 0x60f, "5.1");
   check(AV_CHANNEL_LAYOUT_5POINT1_BACK, 0x3f, "5.1");
-  check(AV_CHANNEL_LAYOUT_HEXAGONAL, 0x137, "hexagonal");
-  check(AV_CHANNEL_LAYOUT_6POINT0_FRONT, 0x6c3, "6.0(front)");
+  check(AV_CHANNEL_LAYOUT_HEXAGONAL, 0x137, "6.0");
+  check(AV_CHANNEL_LAYOUT_6POINT0_FRONT, 0x6c3, "6.0");
+  check(AV_CHANNEL_LAYOUT_7POINT0, 0x637, "7.0");
+  check(AV_CHANNEL_LAYOUT_7POINT1, 0x63f, "7.1");
   AVChannelLayout wide = AV_CHANNEL_LAYOUT_6POINT0;
   wide.u.mask = AV_CH_LAYOUT_SURROUND | AV_CH_BACK_CENTER | AV_CH_WIDE_LEFT | AV_CH_WIDE_RIGHT;
-  char description[128];
-  assert(av_channel_layout_describe(&wide, description, sizeof(description)) > 0);
-  check(wide, wide.u.mask, description);
+  check(wide, wide.u.mask, "6.0");
   AVChannelLayout unknown = AV_CHANNEL_LAYOUT_6POINT0;
   unknown.order = AV_CHANNEL_ORDER_UNSPEC;
   check(unknown, 0, "");
@@ -138,7 +148,9 @@ int main() {
                                'st->iSampleRate =')).replace(
         '@select@', section(player, 's.channels = audio->iChannels;', 's.samplerate =')).replace(
         '@publish@', section(player, 'info.channels = s.channels;', 'info.samplerate =')).replace(
-        '@labels@', section(gui, 'case VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT:', 'case VIDEOPLAYER_AUDIO_BITRATE:')).replace(
+        '@labels@', section(gui, 'case VIDEOPLAYER_AUDIO_LAYOUT:', 'case VIDEOPLAYER_AUDIO_BITRATE:')).replace(
+        '@names@', section(names, 'constexpr uint64_t CHANNEL_MASK_LFE', '\n/*') +
+        section(names, 'std::string StreamUtils::GetAudioLayoutName(uint64_t channelMask)', '\n}') + '\n}').replace(
         '@util@', section(util, 'CAEChannelInfo CAEUtil::GetAEChannelLayout(uint64_t layout)', '\n}') + '\n}').replace(
         '@list@', section(audio, 'std::string DescribeSpeakers(uint64_t channelMask)', '\n}') + '\n}').replace(
         '@speakers@', section(audio, 'if (audioframe.passthrough && m_streaminfo.channellayout)', '\n\n'))
@@ -147,25 +159,53 @@ int main() {
 def check_skin(skin):
     variables = ET.parse(skin / 'xml/Variables.xml')
 
-    def display(variable, layout):
-        # Resolve the first matching six-channel rule with no object renderer.
-        for item in variables.findall(f".//variable[@name='{variable}']/value"):
-            condition = item.get('condition', '')
-            channels = 'Integer.IsEqual(VideoPlayer.AudioChannels,6)'
-            if condition in (channels, channels + ' | Integer.IsEqual(MusicPlayer.Channels,6)',
-                              channels + f' + String.IsEqual(VideoPlayer.AudioChannelLayout,{layout})'):
-                return item.text
-        raise AssertionError(variable)
+    def holds(condition, labels):
+        name, _, args = condition.lower().partition('(')
+        if name.startswith('!'):
+            return not holds(condition[1:], labels)
+        if name == 'string.isempty':
+            return not labels.get(args[:-1])
+        if not args:
+            return name in labels
+        label, text = args[:-1].rsplit(',', 1)
+        value = labels.get(label, '').lower()
+        return {'string.contains': text in value, 'integer.isequal': text == value}[name]
 
-    for name, badge, speakers in [
-            ('6.0', '6.0', 'FL, FR, FC, BC, SL, SR'),
-            ('hexagonal', '6.0', 'FL, FR, FC, BL, BR, BC'),
-            ('6.0(front)', '6.0', 'FL, FR, FLC, FRC, SL, SR'),
-            ('5.1(side)', '5.1', 'FL, FR, FC, LFE, SL, SR'),
-            ('5.1', '5.1', 'FL, FR, FC, LFE, BL, BR'),
-            ('', '5.1', 'FL, FR, FC, LFE, SL, SR')]:
-        assert display('AudioChannelsPlayVar', name) == badge, name
-        assert display('AudioLayoutVar', name) == speakers, name
+    def show(variable, labels):
+        # The first value that applies. These variables have no brackets in their conditions.
+        for item in variables.findall(f".//variable[@name='{variable}']/value"):
+            if any(all(holds(part, labels) for part in either.split(' + '))
+                   for either in item.get('condition').split(' | ')):
+                return re.sub(r'\$INFO\[(.+)\]', lambda info: labels[info[1].lower()], item.text)
+        return ''
+
+    for layout, speakers in [
+            ('2.0', 'FL, FR'), ('2.1', 'FL, FR, LFE'), ('3.0', 'FL, FR, FC'), ('3.0', 'FL, FR, BC'),
+            ('3.1', 'FL, FR, FC, LFE'), ('4.0', 'FL, FR, FC, BC'), ('4.0', 'FL, FR, BL, BR'),
+            ('4.1', 'FL, FR, FC, LFE, BC'), ('5.0', 'FL, FR, FC, SL, SR'),
+            ('5.1', 'FL, FR, FC, LFE, SL, SR'), ('5.1', 'FL, FR, FC, LFE, BL, BR'),
+            ('6.0', 'FL, FR, FC, BC, SL, SR'), ('6.0', 'FL, FR, FC, BL, BR, BC'),
+            ('6.0', 'FL, FR, FLOC, FROC, SL, SR'), ('6.1', 'FL, FR, FC, LFE, BC, SL, SR'),
+            ('7.0', 'FL, FR, FC, BL, BR, SL, SR'), ('7.1', 'FL, FR, FC, LFE, BL, BR, SL, SR'),
+            ('5.1.2', 'FL, FR, FC, LFE, SL, SR, TFL, TFR')]:
+        channels = str(speakers.count(',') + 1)
+        file = {'player.hasvideo': '1', 'videoplayer.audiochannels': channels,
+                'videoplayer.audiolayout': layout, 'player.process(audiochannels)': speakers}
+        assert show('AudioChannelsPlayVar', file) == layout, speakers
+        assert show('AudioLayoutVar', file) == speakers, speakers
+
+    # By the number of channels: a file that names no speakers, an older Kodi, the moment before the
+    # sound starts, and music, where the speakers can still be those of the last film.
+    for channels, (badge, speakers) in enumerate([
+            ('1.0', 'Mono'), ('2.0', 'FL, FR'), ('2.1', 'FL, FR, LFE'), ('4.0', 'FL, FR, BL, BR'),
+            ('5.0', 'FL, FR, FC, SL, SR'), ('5.1', 'FL, FR, FC, LFE, SL, SR'),
+            ('6.1', 'FL, FR, FC, LFE, BC, SL, SR'), ('7.1', 'FL, FR, FC, LFE, BL, BR, SL, SR')], 1):
+        for other in [{'player.hasvideo': '1', 'player.process(audiochannels)': ', '.join(['RAW'] * channels)},
+                      {'player.hasvideo': '1', 'player.process(audiochannels)': 'unknown'},
+                      {'musicplayer.channels': str(channels), 'player.process(audiochannels)': 'FL, FR, BC'}]:
+            labels = {'videoplayer.audiochannels': str(channels), **other}
+            assert show('AudioChannelsPlayVar', labels) == badge, labels
+            assert show('AudioLayoutVar', labels) == speakers, labels
     rules = variables.findall(".//variable[@name='AudioLayoutVar']/value")
     assert 'omniphony.input' in rules[0].get('condition')
     assert 'audio.object.layout' in rules[1].get('condition')

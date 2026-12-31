@@ -67,6 +67,18 @@ public:
   static std::string GetCodecName(int codecId, int profile);
 
   /*!
+   * \brief Get the short name of a speaker layout, e.g. 2.0, 5.1, 6.0 or 5.1.2
+   *
+   * That is the number of speakers around the listener, the number of LFE channels and, if there
+   * are any, the number of height speakers. Layouts that differ only in where the surround
+   * speakers stand have the same name.
+   *
+   * \param channelMask The ffmpeg channel mask, or 0 if the speakers are not known
+   * \return The name, or empty without a mask
+   */
+  static std::string GetAudioLayoutName(uint64_t channelMask);
+
+  /*!
    * \brief Whether a profile names DTS:X on an MA or HRA carrier
    *
    * DTS:X IMAX is DTS:X with a badge on it, so anything asking what shape the

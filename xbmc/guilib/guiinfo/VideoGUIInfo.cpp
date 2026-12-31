@@ -632,7 +632,7 @@ bool CVideoGUIInfo::GetLabel(std::string& value, const CFileItem *item, int cont
     case VIDEOPLAYER_AUDIO_CODEC:
       value = m_audioInfo.codecName;
       return true;
-    case VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT:
+    case VIDEOPLAYER_AUDIO_LAYOUT:
       value = m_audioInfo.channelLayout;
       return true;
     case VIDEOPLAYER_AUDIO_CHANNELS:

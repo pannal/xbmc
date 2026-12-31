@@ -8,12 +8,17 @@
 
 #include "utils/StreamUtils.h"
 
+#include <cstdint>
+#include <ios>
+#include <utility>
+
 #include <gtest/gtest.h>
 
 extern "C"
 {
 #include <libavcodec/codec_id.h>
 #include <libavcodec/defs.h>
+#include <libavutil/channel_layout.h>
 }
 
 TEST(TestStreamUtils, General)
@@ -35,6 +40,46 @@ TEST(TestStreamUtils, General)
   EXPECT_EQ(11, StreamUtils::GetCodecPriority("dtshd_ma_auro3d"));
   EXPECT_EQ(12, StreamUtils::GetCodecPriority("dtshd_ma_x_imax"));
   EXPECT_EQ(13, StreamUtils::GetCodecPriority("truehd_atmos"));
+}
+
+TEST(TestStreamUtils, NamesTheSpeakerLayout)
+{
+  EXPECT_EQ("", StreamUtils::GetAudioLayoutName(0));
+
+  const std::pair<uint64_t, const char*> layouts[] = {
+      {AV_CH_LAYOUT_MONO, "1.0"},
+      {AV_CH_LAYOUT_STEREO, "2.0"},
+      {AV_CH_LAYOUT_2POINT1, "2.1"},
+      {AV_CH_LAYOUT_SURROUND, "3.0"},
+      {AV_CH_LAYOUT_2_1, "3.0"},
+      {AV_CH_LAYOUT_3POINT1, "3.1"},
+      {AV_CH_LAYOUT_4POINT0, "4.0"},
+      {AV_CH_LAYOUT_QUAD, "4.0"},
+      {AV_CH_LAYOUT_2_2, "4.0"},
+      {AV_CH_LAYOUT_4POINT1, "4.1"},
+      {AV_CH_LAYOUT_5POINT0, "5.0"},
+      {AV_CH_LAYOUT_5POINT0_BACK, "5.0"},
+      {AV_CH_LAYOUT_5POINT1, "5.1"},
+      {AV_CH_LAYOUT_5POINT1_BACK, "5.1"},
+      {AV_CH_LAYOUT_6POINT0, "6.0"},
+      {AV_CH_LAYOUT_6POINT0_FRONT, "6.0"},
+      {AV_CH_LAYOUT_HEXAGONAL, "6.0"},
+      {AV_CH_LAYOUT_6POINT1, "6.1"},
+      {AV_CH_LAYOUT_6POINT1_BACK, "6.1"},
+      {AV_CH_LAYOUT_7POINT0, "7.0"},
+      {AV_CH_LAYOUT_7POINT1, "7.1"},
+      {AV_CH_LAYOUT_7POINT1_WIDE, "7.1"},
+      {AV_CH_LAYOUT_OCTAGONAL, "8.0"},
+      {AV_CH_LAYOUT_5POINT1 | AV_CH_TOP_FRONT_LEFT | AV_CH_TOP_FRONT_RIGHT, "5.1.2"},
+      {AV_CH_LAYOUT_5POINT1 | AV_CH_TOP_CENTER, "5.1.1"},
+      {AV_CH_LAYOUT_7POINT1 | AV_CH_TOP_FRONT_LEFT | AV_CH_TOP_FRONT_RIGHT | AV_CH_TOP_BACK_LEFT |
+           AV_CH_TOP_BACK_RIGHT,
+       "7.1.4"},
+      {AV_CH_LAYOUT_7POINT1 | AV_CH_LOW_FREQUENCY_2, "7.2"},
+      {AV_CH_LAYOUT_5POINT1 | AV_CH_WIDE_LEFT | AV_CH_WIDE_RIGHT, "7.1"},
+  };
+  for (const auto& [mask, name] : layouts)
+    EXPECT_EQ(name, StreamUtils::GetAudioLayoutName(mask)) << std::hex << mask;
 }
 
 TEST(TestStreamUtils, NamesTheDtsProfiles)
