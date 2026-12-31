@@ -515,6 +515,12 @@ void XBPython::OnScriptStarted(ILanguageInvoker* invoker)
   inf.bDone = false;
   inf.pyThread = static_cast<CPythonInvoker*>(invoker);
   std::unique_lock lock(m_vecPyList);
+  // A reused invoker starts many scripts but ends only once
+  for (const auto& elem : m_vecPyList)
+  {
+    if (!elem.bDone && elem.id == inf.id && elem.pyThread == inf.pyThread)
+      return;
+  }
   m_vecPyList.push_back(inf);
 }
 

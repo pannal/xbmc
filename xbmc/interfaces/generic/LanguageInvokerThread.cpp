@@ -40,21 +40,26 @@ InvokerState CLanguageInvokerThread::GetState() const
 
 bool CLanguageInvokerThread::Reuseable(const std::string& script) const
 {
-  std::unique_lock<std::mutex> lck(m_mutex);
-  return !m_released && m_reusable && m_idle && GetState() == InvokerStateScriptDone &&
-         m_script == script;
-}
+  const auto ready = [this]
+  {
+    return !m_released.load(std::memory_order_acquire) &&
+           m_reusable.load(std::memory_order_acquire) && IsIdle() &&
+           GetState() == InvokerStateScriptDone;
+  };
 
-bool CLanguageInvokerThread::Keeps(const std::string& script) const
-{
+  // An idle thread has started, so the mutex isn't held for a launch anymore
+  if (!ready())
+    return false;
+
   std::unique_lock<std::mutex> lck(m_mutex);
-  return !m_released && !m_cancelled && m_reusable && m_script == script;
+  return ready() && m_script == script;
 }
 
 bool CLanguageInvokerThread::Retired() const
 {
-  std::unique_lock<std::mutex> lck(m_mutex);
-  return m_released || m_cancelled || !m_reusable;
+  return m_released.load(std::memory_order_acquire) ||
+         m_cancelled.load(std::memory_order_acquire) ||
+         !m_reusable.load(std::memory_order_acquire);
 }
 
 void CLanguageInvokerThread::Release()
@@ -65,7 +70,7 @@ void CLanguageInvokerThread::Release()
     // m_bStop can't be used: Create() clears it, losing a Release() that came
     // before the thread started.
     std::unique_lock<std::mutex> lck(m_mutex);
-    m_released = true;
+    m_released.store(true, std::memory_order_release);
   }
   m_condition.notify_one();
 }
@@ -86,7 +91,7 @@ bool CLanguageInvokerThread::execute(const std::string &script, const std::vecto
     m_script = script;
     m_args = arguments;
     m_restart = true;
-    m_idle = false;
+    m_idle.store(false, std::memory_order_release);
     m_condition.notify_one();
   }
   else
@@ -136,8 +141,8 @@ void CLanguageInvokerThread::OnLaunchFailed()
 {
   {
     std::unique_lock<std::mutex> lck(m_mutex);
-    m_reusable = false;
-    m_released = true;
+    m_reusable.store(false, std::memory_order_release);
+    m_released.store(true, std::memory_order_release);
   }
   m_bStop = true;
   m_invoker->setState(InvokerStateFailed);
@@ -155,8 +160,8 @@ bool CLanguageInvokerThread::stop(bool wait)
     // Cancel and release together, so no restart is accepted in between. This
     // also cancels a launch that hasn't happened yet, e.g. during shutdown.
     std::unique_lock<std::mutex> lck(m_mutex);
-    m_cancelled = true;
-    m_released = true;
+    m_cancelled.store(true, std::memory_order_release);
+    m_released.store(true, std::memory_order_release);
   }
   m_condition.notify_one();
 
@@ -210,18 +215,19 @@ void CLanguageInvokerThread::Process()
     {
       // retired, not kept as busy forever, whoever catches this
       lckdl.lock();
-      m_reusable = false;
+      m_reusable.store(false, std::memory_order_release);
       throw;
     }
     lckdl.lock();
 
     if (m_invoker->GetState() != InvokerStateScriptDone)
-      m_reusable = false;
+      m_reusable.store(false, std::memory_order_release);
 
     // Only now may the thread be reused: the state checked above must not be
     // reset by a new caller while the script is still finishing.
-    m_idle = true;
+    m_idle.store(true, std::memory_order_release);
     m_condition.wait(lckdl, [this] { return m_released || m_restart || !m_reusable; });
+    m_idle.store(false, std::memory_order_release);
 
     // A restart accepted by execute() before Release() still runs, its caller
     // is waiting for the result.

@@ -12,9 +12,11 @@
 #include "interfaces/generic/ILanguageInvoker.h"
 #include "threads/CriticalSection.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <set>
+#include <string>
 #include <vector>
 
 class CLanguageInvokerThread;
@@ -41,10 +43,17 @@ public:
   LanguageInvokerPtr GetLanguageInvoker(const std::string& script);
 
   /*!
-   * \brief Returns the addon_handle of the kept reusable invoker and claims it
-   * for the caller's next ExecuteAsync() with that handle, or -1.
+   * \brief Returns the addon_handle of the reusable invoker kept for the script
+   * and claims that invoker for the caller's next ExecuteAsync() with the
+   * handle, or -1.
    */
   int GetReusablePluginHandle(const std::string& script);
+
+  /*!
+   * \brief Drops all interpreters kept for reuse, e.g. because the add-on code
+   * they imported changed. Running scripts finish and aren't waited for.
+   */
+  void ReleaseReusableInvokers();
 
   /*!
    * \brief Executes the given script asynchronously in a separate thread.
@@ -138,9 +147,45 @@ protected:
 
 private:
   void RemoveFailedInvocation(const CLanguageInvokerThreadPtr& thread);
-  void ReleaseLastInvokerThread();
-  bool OwnsClaim(int pluginHandle) const;
-  CLanguageInvokerThreadPtr TakeReusableThread(const std::string& script, int pluginHandle);
+
+  // Interpreters kept for reuse, each costs memory while idle
+  static constexpr size_t MAX_REUSABLE_INVOKERS = 4;
+
+  struct KeptInvoker
+  {
+    CLanguageInvokerThreadPtr thread;
+    std::string script;
+    int pluginHandle = -1;
+    bool claimed = false;
+  };
+  using KeptInvokers = std::vector<KeptInvoker>;
+
+  struct DroppedThreads
+  {
+    std::vector<CLanguageInvokerThreadPtr> threads;
+
+    ~DroppedThreads() { Release(); }
+
+    void Push(CLanguageInvokerThreadPtr thread) { threads.push_back(std::move(thread)); }
+
+    // Without the release each dropped thread idles, interpreter included,
+    // until shutdown. Call only after unlocking m_critSection.
+    void Release();
+  };
+
+  // These need m_critSection. Callers declare DroppedThreads before taking the
+  // lock, so Release() and thread destruction run after the lock is released:
+  // Release() takes the thread's mutex (held during Create()), and destroying a
+  // thread joins the thread, whose OnExit() needs m_critSection.
+  KeptInvokers::iterator FindKeptInvoker(const std::string& script);
+  KeptInvokers::iterator DropKeptInvoker(KeptInvokers::iterator kept, DroppedThreads& dropped);
+  void DropRetiredInvokers(DroppedThreads& dropped);
+  bool MakeRoomForKeptInvoker(DroppedThreads& dropped);
+  void DropClaim(int pluginHandle);
+  CLanguageInvokerThreadPtr TakeReusableThread(const std::string& script,
+                                               int pluginHandle,
+                                               DroppedThreads& dropped);
+
   void RemoveScriptPath(const std::string& script, int id);
   CScriptInvocationManager() = default;
   CScriptInvocationManager(const CScriptInvocationManager&) = delete;
@@ -159,9 +204,7 @@ private:
 
   LanguageInvocationHandlerMap m_invocationHandlers;
   LanguageInvokerThreadMap m_scripts;
-  CLanguageInvokerThreadPtr m_lastInvokerThread;
-  int m_lastPluginHandle = -1;
-  bool m_lastInvokerClaimed = false;
+  KeptInvokers m_keptInvokers; // at most one per script, most recently used last
 
   std::map<std::string, int> m_scriptPaths;
   int m_nextId = 0;

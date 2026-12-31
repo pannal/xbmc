@@ -11,6 +11,7 @@
 #include "interfaces/generic/ILanguageInvoker.h"
 #include "threads/Thread.h"
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -29,10 +30,10 @@ public:
   const std::string& GetScript() const { return m_script; }
   LanguageInvokerPtr GetInvoker() const { return m_invoker; }
   bool Reuseable(const std::string& script) const;
-  /*! \brief Whether the thread is kept for the script, busy or not. */
-  bool Keeps(const std::string& script) const;
   /*! \brief Whether the thread will run no further scripts. */
   bool Retired() const;
+  /*! \brief Whether the thread has finished a script and waits for the next one. */
+  bool IsIdle() const { return m_idle.load(std::memory_order_acquire); }
   virtual void Release();
 
 protected:
@@ -54,8 +55,11 @@ private:
   mutable std::mutex m_mutex;
   std::condition_variable m_condition;
   bool m_restart = false;
-  bool m_idle = false;
-  bool m_released = false;
-  bool m_cancelled = false;
-  bool m_reusable = false;
+
+  // Written under m_mutex, which execute() holds until the worker has started.
+  // Atomic so that the invocation manager can read them without that wait.
+  std::atomic<bool> m_idle{false};
+  std::atomic<bool> m_released{false};
+  std::atomic<bool> m_cancelled{false};
+  std::atomic<bool> m_reusable{false};
 };
