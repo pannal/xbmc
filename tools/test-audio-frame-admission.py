@@ -72,6 +72,7 @@ struct DVDAudioFrame { int nb_frames = 4, framesOut = 0; bool passthrough = fals
 using CAudioSinkAE = Sink;
 @WAITS@
 struct Player {
+  bool m_rendererPending = false;
   int m_syncState = IDVDStreamPlayer::SYNC_STARTING;
   bool canDrain=false;
   int m_speed = DVD_PLAYSPEED_NORMAL;

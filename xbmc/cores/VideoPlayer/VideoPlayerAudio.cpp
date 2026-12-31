@@ -633,7 +633,9 @@ void CVideoPlayerAudio::Process()
     if (!m_paused && (onlyPrioMsgs || pendingOutput))
     {
       priority = 1;
-      timeout = 0ms;
+      // AE can still be suspended from the preceding title's mode switch.
+      // Wait on the control queue so flush, pause and stop remain immediate.
+      timeout = pendingOutput && m_rendererPending ? 50ms : 0ms;
     }
 
     MsgQueueReturnCode ret = m_messageQueue.Get(pMsg, timeout, priority);
@@ -867,6 +869,8 @@ void CVideoPlayerAudio::Process()
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_STREAMCHANGE))
     {
+      // The outgoing codec owns any frame still awaiting a renderer.
+      audioframe.nb_frames = 0;
       auto msg = std::static_pointer_cast<CDVDMsgAudioCodecChange>(pMsg);
       OpenStream(msg->m_hints, std::move(msg->m_codec));
       msg->m_codec = NULL;
@@ -950,6 +954,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 {
   if (audioframe.nb_frames <= audioframe.framesOut)
   {
+    m_rendererPending = false;
+    m_rendererFailures = 0;
     audioframe.hasDownmix = false;
 
     m_pAudioCodec->GetData(audioframe);
@@ -1154,7 +1160,20 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       }
     }
     
-    if (audioframe.format.m_sampleRate && m_streaminfo.samplerate != (int) audioframe.format.m_sampleRate)
+    m_rendererPending = true;
+  }
+
+  // Retry only renderer setup. The frame and its adjusted timestamps still
+  // belong to the codec. AE refreshes sink capabilities before it resumes.
+  if (m_rendererPending)
+  {
+    const bool rateChanged = audioframe.format.m_sampleRate &&
+                             m_streaminfo.samplerate != static_cast<int>(audioframe.format.m_sampleRate);
+    if ((m_displayReset || rateChanged || m_audioSettingsChanged.load()) &&
+        CServiceBroker::GetActiveAE()->IsSuspended())
+      return true;
+
+    if (rateChanged)
     {
       // The sample rate has changed or we just got it for the first time
       // for this stream. See if we should enable/disable passthrough due
@@ -1215,13 +1234,26 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
     // we have successfully decoded an audio frame, setup renderer to match
     if (!m_audioSink.IsValidFormat(audioframe))
     {
+      auto* engine = CServiceBroker::GetActiveAE();
+      if (engine->IsSuspended())
+        return true;
+
       if (m_speed)
         m_audioSink.Drain();
 
       m_audioSink.Destroy(false);
 
       if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
-        CLog::Log(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
+      {
+        // Suspension can race MakeStream. Bound actual creation failures per
+        // frame so a rejected format cannot pin the queue behind this frame.
+        if (engine->IsSuspended() || ++m_rendererFailures < 3)
+          return true;
+        CLog::Log(LOGERROR, "{} - failed to create audio renderer, dropping frame", __FUNCTION__);
+        audioframe.nb_frames = 0;
+        // The codec may still have more frames to drain before EOF.
+        return true;
+      }
 
       m_prevsynctype = -1;
 
@@ -1229,6 +1261,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
         m_audioSink.Resume();
     }
 
+    m_rendererPending = false;
     m_audioSink.SetDynamicRangeCompression(
         static_cast<long>(m_processInfo.GetVideoSettings().m_VolumeAmplification * 100));
 

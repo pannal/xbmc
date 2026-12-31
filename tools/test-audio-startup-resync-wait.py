@@ -121,6 +121,7 @@ struct ProcessInfo {
 };
 
 struct Player {
+  bool m_rendererPending = false;
   IDVDStreamPlayer::ESyncState m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
   int m_speed = DVD_PLAYSPEED_PAUSE;
   bool m_paused = false, onlyPrioMsgs = false;

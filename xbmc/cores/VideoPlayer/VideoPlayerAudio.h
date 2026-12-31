@@ -170,6 +170,8 @@ protected:
   SInfo            m_info;
 
   bool m_displayReset = false;
+  bool m_rendererPending = false;
+  unsigned int m_rendererFailures = 0;
   std::atomic<bool> m_audioSettingsChanged{false};
 
   // GENERAL_EOF is queued, or the codec is still handing over what it asked
