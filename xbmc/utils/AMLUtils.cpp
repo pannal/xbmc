@@ -3802,6 +3802,11 @@ static int64_t detect_steady_ms()
 
 static int detect_check_interrupted(void* opaque, const std::function<bool()>& stop)
 {
+  // A post-read abort can discard bytes after the VFS cursor advanced.
+  // Keep the entire scan cancelled, even if FFmpeg retries after a refill.
+  // Scanner admission clears this flag for the next run.
+  if (s_detectCacheStarved.load())
+    return 1;
   const auto* run = static_cast<const CAMLNativeWorker::Run*>(opaque);
   if ((stop && stop()) || !run || !detect_wait_for_startup_hold(*run, stop))
     return 1;
@@ -3816,8 +3821,8 @@ static int detect_check_interrupted(void* opaque, const std::function<bool()>& s
       s_detectLastCacheCheckMs.store(now);
       auto& components = CServiceBroker::GetAppComponents();
       const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-      if (appPlayer && appPlayer->IsPlaying() &&
-          appPlayer->GetCacheLevel() < kDetectCacheCriticalPct)
+      const int level = appPlayer && appPlayer->IsPlaying() ? appPlayer->GetCacheLevel() : 100;
+      if (level < kDetectCacheCriticalPct)
       {
         // A hold can be lost between the admission check and cache query.
         // Wait for resynchronization instead of terminating startup detection.
@@ -3826,6 +3831,7 @@ static int detect_check_interrupted(void* opaque, const std::function<bool()>& s
         if (detect_startup_wait_active(*run))
           return 0;
         s_detectCacheStarved.store(true);
+        CLog::Log(LOGDEBUG, "DetectActiveArea: cancelling scan at {}% playback cache", level);
         return 1;
       }
     }

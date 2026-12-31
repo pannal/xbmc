@@ -33,7 +33,8 @@ def source():
 constexpr int AVERROR_EOF=-1,AVERROR_EXIT=-2,AVSEEK_SIZE=0x10000,AVSEEK_FORCE=0x20000;
 std::atomic<int> reads{0},seeks{0},entries{0},gateChecks{0};
 namespace XFILE {struct CFile {
- int Read(uint8_t*,int){++reads;return 1;}
+ std::function<void()> onRead;
+ int Read(uint8_t*,int){++reads;if(onRead)onRead();return 1;}
  int64_t Seek(int64_t p,int){++seeks;return p;}
  int64_t GetLength(){return 100;}
 };}
@@ -196,12 +197,33 @@ int main(){
  settingsValue.wait=false;select("background",false);aml_subtitle_active_area_startup_begin();
  cacheLevel=100;s_detectThrottleActive=true;s_detectLastCacheCheckMs=0;s_detectCacheStarved=false;
  scanHook=[&](const auto&,const CAMLNativeWorker::Run& r){
-  assert(detect_wait_for_cache(r,80,0)==100);cacheLevel=10;
+  assert(detect_wait_for_cache(r,80,0)==100);
   XFILE::CFile file;DetectInput input{file,r};uint8_t b=0;
+  const int initial=reads.load();
+  file.onRead=[] { cacheLevel=10;s_detectLastCacheCheckMs=0; };
   assert(detect_avio_read(&input,&b,1)==AVERROR_EXIT&&s_detectCacheStarved);
+  assert(reads==initial+1);
+  const auto rd=reads.load(),sk=seeks.load(),queries=cacheQueries.load();
+  // FFmpeg can retry immediately and after the cache has recovered. Neither
+  // case may resume this input, even if the VFS cursor already advanced.
+  assert(detect_input_interrupt_cb(&input));
+  assert(detect_avio_read(&input,&b,1)==AVERROR_EXIT);
+  assert(detect_avio_seek(&input,18,0)==AVERROR_EXIT);
+  cacheLevel=100;s_detectLastCacheCheckMs=0;
+  assert(detect_avio_read(&input,&b,1)==AVERROR_EXIT);
+  assert(detect_avio_seek(&input,0,AVSEEK_SIZE)==AVERROR_EXIT);
+  assert(reads==rd&&seeks==sk&&cacheQueries==queries);
  };
  aml_dv_detect_active_area_start();until([]{return !s_detectSource->pending.load();});s_detectWorker.Stop();
  assert(s_detectCacheStarved&&!aml_subtitle_active_area_startup_pending(aml_subtitle_active_area_source()));
+ select("after-starvation",false);aml_subtitle_active_area_startup_begin();
+ const int before=reads.load();
+ scanHook=[](const auto&,const CAMLNativeWorker::Run& r){
+  XFILE::CFile file;DetectInput input{file,r};uint8_t b=0;
+  assert(!s_detectCacheStarved&&detect_avio_read(&input,&b,1)==1);
+ };
+ aml_dv_detect_active_area_start();until([]{return !s_detectSource->pending.load();});s_detectWorker.Stop();
+ assert(reads==before+1);
  std::cout<<"PASS: connected initial/replacement I/O admission,6/14 seek,14/14 finish,pause,Stop,terminal,cache,unsupported,waitOFF guard\n";
 }
 '''
@@ -219,6 +241,7 @@ def main():
             ('temporary EOF cancels replacement','if (m_inputEnded && m_syncState == IDVDStreamPlayer::SYNC_STARTING)','if ((m_inputEnded || true) && m_syncState == IDVDStreamPlayer::SYNC_STARTING)'),
             ('hold published before pause','pause();\n  source->startupHeld->store(true);','source->startupHeld->store(true);\n  pause();'),
             ('waitOFF loses buffer protection','if (s_detectThrottleActive.load() && !detect_startup_wait_active(*run))','if (false)'),
+            ('retry after starvation','if (s_detectCacheStarved.load())\n    return 1;', 'if (false) return 1;'),
             ('EOF strands deferred worker','::aml_subtitle_active_area_startup_complete(m_hints.subtitleProbeSource);','(void)0; /* no retirement */'),
         ]:
             # TerminalEOF was assembled in global scope, without qualification.
