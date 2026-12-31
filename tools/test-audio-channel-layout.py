@@ -24,15 +24,39 @@ def section(text, start, end):
 def harness():
     demux = (PLAYER / 'DVDDemuxers/DVDDemuxFFmpeg.cpp').read_text()
     player = (PLAYER / 'VideoPlayer.cpp').read_text()
+    audio = (PLAYER / 'VideoPlayerAudio.cpp').read_text()
+    # With every frame and not only at the start, because ActiveAE empties the label in between.
+    frame = section(audio, 'int framesOutput = m_audioSink.AddPackets(audioframe);', '\n}')
+    assert 'SetAudioChannels(' in frame.split('if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)')[0]
+    util = (ROOT / 'cores/AudioEngine/Utils/AEUtil.cpp').read_text()
     gui = (ROOT / 'guilib/guiinfo/VideoGUIInfo.cpp').read_text()
     assert re.search(r'"audiochannellayout",\s+VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT\b',
                      (ROOT / 'GUIInfoManager.cpp').read_text())
     return r"""
+#include <algorithm>
 #include <cassert>
 #include <string>
+#include "cores/AudioEngine/Utils/AEChannelInfo.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
 extern "C" {
 #include <libavutil/channel_layout.h>
+}
+struct CAEUtil { static CAEChannelInfo GetAEChannelLayout(uint64_t layout); };
+@util@
+@list@
+// Player.Process(AudioChannels) for a file with this mask and a frame with these channels.
+std::string speakers(bool passthrough, uint64_t mask, const CAEChannelInfo& channels) {
+  struct { uint64_t channellayout; } m_streaminfo{mask};
+  struct {
+    std::string text;
+    void SetAudioChannels(const std::string& value) { text = value; }
+  } m_processInfo;
+  struct {
+    bool passthrough;
+    struct { CAEChannelInfo m_channelLayout; } format;
+  } audioframe{passthrough, {channels}};
+@speakers@
+  return m_processInfo.text;
 }
 struct Demux {
   int iChannels = 0;
@@ -85,12 +109,39 @@ int main() {
   unknown.order = AV_CHANNEL_ORDER_NATIVE;
   unknown.u.mask = AV_CH_LAYOUT_STEREO;
   check(unknown, 0, "");
+
+  CAEChannelInfo raw;
+  raw += AE_CH_RAW;
+  raw += AE_CH_RAW;
+  assert(speakers(true, AV_CH_LAYOUT_6POINT0, raw) == "FL, FR, FC, BC, SL, SR");
+  assert(speakers(true, AV_CH_LAYOUT_5POINT1, raw) == "FL, FR, FC, LFE, SL, SR");
+  assert(speakers(true, AV_CH_LAYOUT_5POINT1_BACK, raw) == "FL, FR, FC, LFE, BL, BR");
+  assert(speakers(true, AV_CH_LAYOUT_QUAD, raw) == "FL, FR, BL, BR");
+  assert(speakers(true, 0, raw) == "RAW, RAW");
+  // The names of decoded sound, and FFmpeg's for the speakers that routing leaves out.
+  assert(speakers(true, AV_CH_LAYOUT_6POINT0_FRONT, raw) == "FL, FR, FLOC, FROC, SL, SR");
+  assert(speakers(true, wide.u.mask, raw) == "FL, FR, FC, BC, WL, WR");
+  assert(speakers(true, AV_CH_LAYOUT_5POINT1 | AV_CH_TOP_SIDE_LEFT | AV_CH_TOP_SIDE_RIGHT, raw) ==
+         "FL, FR, FC, LFE, SL, SR, TSL, TSR");
+  assert(speakers(true, AV_CH_LAYOUT_5POINT1 | AV_CH_LOW_FREQUENCY_2, raw) ==
+         "FL, FR, FC, LFE, SL, SR, LFE2");
+  // No layout has fewer speakers in the list than in its number of channels.
+  void* next = nullptr;
+  while (const AVChannelLayout* layout = av_channel_layout_standard(&next)) {
+    const std::string list = speakers(true, layout->u.mask, raw);
+    assert(std::count(list.begin(), list.end(), ',') + 1 == layout->nb_channels);
+  }
+  // A decoder that renders to other speakers than the file's has the last word.
+  assert(speakers(false, AV_CH_LAYOUT_5POINT1, AE_CH_LAYOUT_2_0) == "FL, FR");
 }
 """.replace('@demux@', section(demux, 'const AVChannelLayout& layout = pStream->codecpar',
                                'st->iSampleRate =')).replace(
         '@select@', section(player, 's.channels = audio->iChannels;', 's.samplerate =')).replace(
         '@publish@', section(player, 'info.channels = s.channels;', 'info.samplerate =')).replace(
-        '@labels@', section(gui, 'case VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT:', 'case VIDEOPLAYER_AUDIO_BITRATE:'))
+        '@labels@', section(gui, 'case VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT:', 'case VIDEOPLAYER_AUDIO_BITRATE:')).replace(
+        '@util@', section(util, 'CAEChannelInfo CAEUtil::GetAEChannelLayout(uint64_t layout)', '\n}') + '\n}').replace(
+        '@list@', section(audio, 'std::string DescribeSpeakers(uint64_t channelMask)', '\n}') + '\n}').replace(
+        '@speakers@', section(audio, 'if (audioframe.passthrough && m_streaminfo.channellayout)', '\n\n'))
 
 
 def check_skin(skin):
@@ -130,10 +181,11 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / 'layout'
         subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(ROOT),
-                        '-x', 'c++', '-', '-o', str(exe), '-l:' + library],
+                        '-x', 'c++', '-', str(ROOT / 'cores/AudioEngine/Utils/AEChannelInfo.cpp'),
+                        '-o', str(exe), '-l:' + library],
                        input=harness(), text=True, check=True)
         subprocess.run([exe], check=True)
-        print('Source audio layout and numeric channel count passed')
+        print('Source audio layout, numeric channel count and speaker list passed')
     if args.skin:
         check_skin(args.skin)
         print('p3i.Estuary channel badge and speaker list passed')

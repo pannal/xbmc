@@ -192,6 +192,29 @@ std::string DescribeAtmosLayout(int elementCount, int objectCount)
 
   return ObjectCountName(objectCount);
 }
+
+/*
+ * The speakers of a file, listed the way AudioEngine lists those of a decoded
+ * frame. CAEUtil::GetAEChannelLayout() is for routing and leaves out every
+ * speaker that AudioEngine has no channel for, such as wide, top side or a
+ * second LFE, so these get FFmpeg's names.
+ */
+std::string DescribeSpeakers(uint64_t channelMask)
+{
+  std::string speakers;
+  for (int channel = 0; channel < 64; ++channel)
+  {
+    const uint64_t bit = channelMask & (uint64_t{1} << channel);
+    if (!bit)
+      continue;
+
+    char name[16];
+    av_channel_name(name, sizeof(name), static_cast<AVChannel>(channel));
+    const CAEChannelInfo known = CAEUtil::GetAEChannelLayout(bit);
+    speakers += (speakers.empty() ? "" : ", ") + (known.Count() ? std::string(known) : name);
+  }
+  return speakers;
+}
 } // unnamed namespace
 
 //==============================================================================
@@ -1547,6 +1570,13 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
             ? DescribeDTSXLayout(dtsxBedChannels, dtsxHeights, dtsxObjects)
             : DescribeAtmosLayout(atmosElements, haveAtmosInfo ? streamInfo.m_atmosObjects : -1));
 
+  // The speakers per frame too: ActiveAE empties the label whenever its format changes. A
+  // passthrough frame names none, only RAW. List the file's instead.
+  if (audioframe.passthrough && m_streaminfo.channellayout)
+    m_processInfo.SetAudioChannels(DescribeSpeakers(m_streaminfo.channellayout));
+  else
+    m_processInfo.SetAudioChannels(audioframe.format.m_channelLayout);
+
   // guess next pts
   m_audioClock += audioframe.duration * ((double)framesOutput / audioframe.nb_frames);
 
@@ -1578,7 +1608,6 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
 
       m_streaminfo.channels = audioframe.format.m_channelLayout.Count();
-      m_processInfo.SetAudioChannels(audioframe.format.m_channelLayout);
       if (audioframe.format.m_streamInfo.m_sampleRate > 0)
         m_processInfo.SetAudioSampleRate(audioframe.format.m_streamInfo.m_sampleRate);
       else
