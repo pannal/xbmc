@@ -565,6 +565,7 @@ void CDVDInputStreamBluray::Close()
   m_videoCompatBoundary = false;
   m_naturalChainBoundary = false;
   m_currentTitleIsBdj = false;
+  m_resumeMenu = {};
   m_bdjMenuStill = false;
   m_pausedBoundary = {};
   m_endOfTitleSpinStart = {};
@@ -912,6 +913,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_SEEK:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_SEEK");
+    if (m_resumeMenu == ResumeMenu::Playlist)
+      m_resumeMenu = ResumeMenu::Seek;
     {
       std::lock_guard lock(m_overlayLock);
       m_bdjRedrawUntil = {};
@@ -925,6 +928,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_STILL_TIME:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_STILL_TIME {}", m_event.param);
+    m_resumeMenu = {};
     pid = m_event.param;
     m_bdjMenuStill = pid == 0 && m_currentTitleIsBdj;
     if (m_bdjMenuStill)
@@ -943,6 +947,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
     if (pid == 1)
     {
+      if (m_resumeMenu == ResumeMenu::Seek)
+        m_resumeMenu = ResumeMenu::Prompt;
       m_bdStillActive = true;
       m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL);
     }
@@ -950,6 +956,12 @@ void CDVDInputStreamBluray::ProcessEvent() {
     // even then. The player ignores it unless it is waiting for a still.
     else if (pid == 0)
     {
+      // First Play can leave its Java plane open over the resumed feature.
+      // Keep Select routed to the prompt until Java actually resumes playback.
+      if (m_resumeMenu == ResumeMenu::Prompt && m_bdStillActive && !m_bdjPopupVisible &&
+          !(m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK))
+        m_menu = false;
+      m_resumeMenu = {};
       m_bdjMenuStill = false;
       m_bdStillActive = false;
       m_stillDrainPending = false;
@@ -1012,6 +1024,10 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
     if (m_titleNumber != m_event.param)
     {
+      m_resumeMenu = {};
+      if (m_titleNumber == BLURAY_TITLE_FIRST_PLAY && m_currentTitleIsBdj && m_menu &&
+          m_event.param != BLURAY_TITLE_TOP_MENU)
+        m_resumeMenu = ResumeMenu::Inherited;
       EndBdjMenuStill();
       std::lock_guard lock(m_overlayLock);
       m_bdjMenuOpening = false;
@@ -1040,12 +1056,18 @@ void CDVDInputStreamBluray::ProcessEvent() {
       title = nullptr;
 
     m_currentTitleIsBdj = title && title->bdj != 0;
+    if (!m_currentTitleIsBdj)
+      m_resumeMenu = {};
     m_titleNumber = m_event.param;
     break;
   }
   case BD_EVENT_PLAYLIST:
   {
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PLAYLIST {}", m_event.param);
+    if (m_resumeMenu == ResumeMenu::Inherited)
+      m_resumeMenu = ResumeMenu::Playlist;
+    else if (m_playlist != m_event.param)
+      m_resumeMenu = {};
     if (m_menuRestorePlaylist <= MAX_PLAYLIST_ID)
     {
       if (m_event.param == m_menuRestorePlaylist && !m_menu)
@@ -1153,6 +1175,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_MENU:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_MENU {}", m_event.param);
+    m_resumeMenu = {};
     {
       std::lock_guard lock(m_overlayLock);
       if (!m_event.param && m_overlayCloseDeferred && m_pendingOverlayGroup &&
@@ -1212,6 +1235,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_PLAYLIST_STOP:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PLAYLIST_STOP: flush buffers");
+    m_resumeMenu = {};
     // A seek can stop and restart the same playlist between a popup key
     // and Java's first draw. Suspend input until the playlist is known.
     m_bdjPlaylistStopped = true;

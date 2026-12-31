@@ -213,6 +213,8 @@ public:
  void ResetBdjPopup();
  bool TogglePopup(bool);
  bool m_bdStillActive=false,m_stillDrainPending=false;
+ enum class ResumeMenu { None, Inherited, Playlist, Seek, Prompt };
+ ResumeMenu m_resumeMenu{};
  bool ConsumeTerminalMenuStill();
  bool CanSeek();
  void MenuEvent(uint32_t event,uint32_t param);
@@ -385,6 +387,58 @@ int main(){
   m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(!m.ConsumeTerminalMenuStill());
   m.MenuEvent(BD_EVENT_STILL,0);assert(!m.m_bdStillActive&&player.lastEvent==BD_EVENT_STILL);
   m.ReplaceTitleInfo(nullptr);
+ }
+ { // CoreELEC #184: First Play opens Java graphics before jumping to the
+   // saved position. Rate changes use STILL, without an authored STILL_TIME.
+  Player p;
+  BLURAY_TITLE first{},feature{};first.bdj=feature.bdj=1;
+  const BLURAY_TITLE* titles[]={&first,&feature,nullptr,&feature};
+  discInfo.first_play=&first;discInfo.num_titles=3;discInfo.titles=titles;
+  enum Scenario { Resume, Decline, NoSeek, FreshMenu, Blocked, OtherTitle, OtherPlaylist,
+                  Popup, Timed, Hdmv, NoPause, Restart, AnotherDisc };
+  for(auto mode:{Resume,Decline,NoSeek,FreshMenu,Blocked,OtherTitle,OtherPlaylist,Popup,
+                 Timed,Hdmv,NoPause,Restart,AnotherDisc}){
+   CDVDInputStreamBluray m;m.m_player=&p;
+   feature.bdj=mode!=Hdmv;
+   m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_FIRST_PLAY);
+   m.MenuEvent(BD_EVENT_MENU,1);
+   m.MenuEvent(BD_EVENT_TITLE,mode==AnotherDisc?3:1);
+   const auto playlist=mode==AnotherDisc?75:800;
+   m.MenuEvent(BD_EVENT_PLAYLIST,playlist);
+   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,mode==Blocked?BLURAY_UO_TIME_SEARCH_MASK:0x3e100802);
+   if(mode!=NoSeek)m.MenuEvent(BD_EVENT_SEEK,0);
+   if(mode!=NoPause){
+    m.MenuEvent(BD_EVENT_STILL,1);m.MenuEvent(BD_EVENT_STILL,1);
+    assert(m.IsInMenu()&&m.m_bdStillActive&&!m.HasBdjStillMenu());
+   }
+   if(mode==FreshMenu)m.MenuEvent(BD_EVENT_MENU,1);
+   if(mode==OtherTitle)m.MenuEvent(BD_EVENT_TITLE,3);
+   if(mode==OtherPlaylist)m.MenuEvent(BD_EVENT_PLAYLIST,801);
+   if(mode==Popup)m.m_bdjPopupVisible=true;
+   if(mode==Timed)m.MenuEvent(BD_EVENT_STILL_TIME,5);
+   if(mode==Restart){
+    m.m_hasMenuOverlay=true;
+    m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,playlist);
+   }
+   m.MenuEvent(BD_EVENT_STILL,0);
+   if(mode==Decline){
+    assert(!m.IsInMenu());
+    m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_TITLE,3);
+    m.MenuEvent(BD_EVENT_PLAYLIST,12);m.MenuEvent(BD_EVENT_STILL,0);
+    assert(!m.IsInMenu());
+    m.MenuEvent(BD_EVENT_PLAYLIST,13);
+    m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,BLURAY_UO_TIME_SEARCH_MASK);
+    m.m_hasMenuOverlay=true;
+    m.MenuEvent(BD_EVENT_STILL_TIME,0);
+   }
+   if(mode==Resume||mode==AnotherDisc){
+    assert(!m.IsInMenu()&&m.CanSeek()&&!m.m_bdStillActive);
+    m.MenuEvent(BD_EVENT_MENU,1);m.MenuEvent(BD_EVENT_STILL,0);
+   }
+   assert(m.IsInMenu());
+   m.ReplaceTitleInfo(nullptr);m.FreePrevTitleInfo();
+  }
+  discInfo.first_play=nullptr;
  }
  { // Avatar UHD keeps the BD-J plane open across playlists. Only INIT sends MENU 1.
   Player player;CDVDInputStreamBluray m;m.m_player=&player;

@@ -287,6 +287,9 @@ protected:
   double m_seamTimeOffsetPrev = 0.0;
   std::atomic<uint32_t> m_uoMask{0};
   bool m_bdStillActive = false;
+  // Only the navigation thread tracks a prompt inherited from BD-J First Play.
+  enum class ResumeMenu { None, Inherited, Playlist, Seek, Prompt };
+  ResumeMenu m_resumeMenu{};
   bool m_stillDrainPending = false;
   // aml_dv_set_disc_hold() taken at Open, released at Close.
   bool m_dvDiscHold = false;
