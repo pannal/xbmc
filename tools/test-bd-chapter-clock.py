@@ -228,7 +228,7 @@ struct CVideoPlayer {
   std::shared_ptr<CDVDMsg> m_pendingLargeSkip,m_pendingSeek;
   struct SeekQueueState {bool queued=false;bool HasQueuedUserSeek() const{return queued;}} seekQueue;
   SeekQueueState GetVideoSeekQueueState(){return seekQueue;}void ClearSeekTarget(){m_pendingSeek.reset();}
-  int m_playlistAnchor=-1;
+  int m_playlistAnchor=-1,m_playSpeed=1000;
   double m_demuxSeekBasePts=DVD_NOPTS_VALUE;int m_caching=CACHESTATE_DONE,m_messageQueueTimeSize=10;
   struct {int state=0;std::chrono::steady_clock::time_point iDVDStillStartTime;std::chrono::milliseconds iDVDStillTime{0};}m_dvd;
   bool lifecycle=false,playerThread=true;int timedSeeks=0;
@@ -463,6 +463,7 @@ int main(){
    r.At(1017900,1033824.366,d.Display(83333.));
    assert(r.p.GetChapter()==3 && std::abs(r.p.GetTime()-1017900)<150);
    auto& v=r.p.m_CurrentVideo;auto& a=r.p.m_CurrentAudio;
+   r.p.m_playlistAnchor=-1; // fresh playback at four seconds
    r.At(4000,18000,18000);
    r.p.m_playlistAnchor=-1;
    v.dts=DVD_NOPTS_VALUE;v.startpts=940000000.;v.syncState=IDVDStreamPlayer::SYNC_STARTING;
@@ -478,7 +479,23 @@ int main(){
    r.p.Publish();assert(r.p.GetTime()==4000);
    v.syncState=IDVDStreamPlayer::SYNC_INSYNC;
    r.At(940000,940000,940000);assert(r.p.GetChapter()==3 && r.p.GetTime()==940000);
-   r.At(2000,2000,0);assert(r.p.GetTime()==0);
+   // An explicit backward seek resets the anchor. Decoder preroll can
+   // precede the beginning of the title, even after audio has synced.
+   r.p.m_playlistAnchor=-1;
+   r.At(-100,0,0);
+   assert(r.p.GetTime()==0 && r.p.GetChapter()==1 && "preroll_before_title_zero");
+   r.At(2000,2000,0);assert(r.p.GetTime()==2000);
+   r.At(1126020,1126100,1126100);assert(r.p.GetChapter()==4);
+   // Read-ahead advances in bursts. A fresh anchor must not unpublish a
+   // chapter already reached by the advancing presentation clock.
+   r.At(1126050,1126400,1126200);
+   assert(r.p.GetTime()==1126020 && r.p.GetChapter()==4 && "no_reverse_chapter_jitter");
+   r.At(1126350,1126500,1126200);assert(r.p.GetTime()==1126150);
+   r.p.m_playSpeed=-1000;
+   r.At(1126050,1126400,1126200);assert(r.p.GetChapter()==3);
+   r.p.m_playSpeed=1000;
+   r.p.m_playlistAnchor=-1;
+   r.At(940000,940000,940000);assert(r.p.GetTime()==940000 && r.p.GetChapter()==3);
    for(int n=0;n<5;++n){
      const double off=-1033741033.*n;
      assert(Preroll(d.Target(940000),off)==940000000.-off && "project_direct_target_once");
@@ -533,10 +550,14 @@ def main():
             controls = [
                 ('raw-interpolation', 'inputStream && !m_pSSIF && inputStream->UsePlayerDisplayClock()',
                  'false', 'continuous_title_at_clip_reset'),
-                ('publish-preroll-target', 'if (pDisplayTime->UsePlayerDisplayClock())',
-                 'if (pDisplayTime->UsePlayerDisplayClock() && m_CurrentVideo.startpts == DVD_NOPTS_VALUE)', 'seek_target_is_not_a_packet'),
+                ('publish-preroll-target', 'if (playlistClock)',
+                 'if (playlistClock && m_CurrentVideo.startpts == DVD_NOPTS_VALUE)', 'seek_target_is_not_a_packet'),
                 ('reuse-title-target', 'clip.in_time + relative);\n  }\n  return -1;',
                  'target);\n  }\n  return -1;', 'Preroll(d.Target(1033783)'),
+                ('show-negative-preroll', 'state.time = std::max(state.time, state.timeMin);',
+                 'state.time += 0;', 'preroll_before_title_zero'),
+                ('chapter-regression', 'state.time = std::max(state.time, m_State.time);',
+                 'state.time += 0;', 'no_reverse_chapter_jitter'),
                 ('mixed-scene-clocks', 'state.time = m_State.time;',
                  'state.time = chapterTime;', 'no_mixed_clip_clocks'),
                 ('carry-wrap-into-title', 'delta = std::remainder(delta, wrap);',

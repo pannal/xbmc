@@ -878,6 +878,10 @@ int main() {
     p.SeekForSubtitleData();
     expect(p.m_messenger.target == (titleClock ? 1050000 : 18000),
            "subtitle reseek preserves the accepted title position only on time-seek inputs");
+    p.m_State.dts = DVD_NOPTS_VALUE;
+    p.SeekForSubtitleData();
+    expect(p.m_messenger.target == (titleClock ? 1050000 : 0),
+           "fast seek retains the title position before the first packet");
   }
   const auto regular = sub(0, "eng");
   const auto def = sub(1, "eng", FLAG_DEFAULT);

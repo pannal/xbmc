@@ -5826,19 +5826,15 @@ bool CVideoPlayer::ReopenSubtitleStream(int64_t demuxerId, int id, int source)
 void CVideoPlayer::SeekForSubtitleData()
 {
   CDVDMsgPlayerSeek::CMode mode;
-  // If A/V sync hasn't completed after a seek, the clock hasn't been
-  // updated via Discontinuity() yet, so GetUpdatedTime() returns a stale
-  // value (typically near 0). Use the seek target (m_State.dts) instead.
-  if ((m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_STARTING ||
-       m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_STARTING) &&
-      m_State.dts != DVD_NOPTS_VALUE)
-  {
-    if (m_videoRecoveryStartTime != DVD_NOPTS_VALUE && m_pInputStream &&
-        m_pInputStream->GetIPosTime())
-      mode.time = m_videoRecoveryStartTime;
-    else
-      mode.time = static_cast<double>(DVD_TIME_TO_MSEC(m_State.dts + m_State.time_offset));
-  }
+  // Fast seeks have a title target before there is a packet DTS. The
+  // presentation clock still points at the previous scene until A/V sync.
+  const bool starting = m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_STARTING ||
+                        m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_STARTING;
+  if (starting && m_videoRecoveryStartTime != DVD_NOPTS_VALUE && m_pInputStream &&
+      m_pInputStream->GetIPosTime())
+    mode.time = m_videoRecoveryStartTime;
+  else if (starting && m_State.dts != DVD_NOPTS_VALUE)
+    mode.time = static_cast<double>(DVD_TIME_TO_MSEC(m_State.dts + m_State.time_offset));
   else
   {
     mode.time = static_cast<double>(GetUpdatedTime());
@@ -8110,7 +8106,9 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     }
     else if (pDisplayTime && pDisplayTime->GetTotalTime() > 0)
     {
-      if (pDisplayTime->UsePlayerDisplayClock())
+      const bool playlistClock = pDisplayTime->UsePlayerDisplayClock();
+      const int previousAnchor = m_playlistAnchor;
+      if (playlistClock)
       {
         // A startpts is a preroll target, not a packet. Keep the previous
         // mapping until the renderer and the new packet clock agree.
@@ -8146,6 +8144,16 @@ void CVideoPlayer::UpdatePlayState(double timeout)
         }
       }
       state.time += state.time_offset * 1000 / DVD_TIME_BASE;
+      if (playlistClock)
+      {
+        // Decoder preroll can start before title zero. During forward playback
+        // a new read anchor can also fall just behind the last displayed mark.
+        // FlushBuffers clears the anchor for real jumps, including backward seeks.
+        state.time = std::max(state.time, state.timeMin);
+        if (previousAnchor >= 0 && m_playlistAnchor >= previousAnchor && m_playSpeed > 0 &&
+            !m_Edl.HasCuts())
+          state.time = std::max(state.time, m_State.time);
+      }
       state.timeMax = pDisplayTime->GetTotalTime();
     }
     else
