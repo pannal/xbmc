@@ -133,16 +133,25 @@ unsigned int ReadUint(const char* path)
 // The route is the one aml_dv_open() admitted, not the VS10 setting: software
 // decoding and SDR BT.2020 force Bypass whatever the setting, and a deferred
 // disc engage counts with the mode it will engage at this mode set.
+// The other way round, a native DV title mapped to SDR is no DV for the sink:
+// switched in while DV was out, it is the DV exit, and its stop is not.
 // SDR stays as is: here it cannot be told from no video at all.
 StreamHdrType SinkHdrType(StreamHdrType hdrType)
 {
-  if (hdrType != StreamHdrType::HDR_TYPE_HDR10 && hdrType != StreamHdrType::HDR_TYPE_HDR10PLUS &&
-      hdrType != StreamHdrType::HDR_TYPE_HLG)
-    return hdrType;
   const unsigned int mode = aml_dv_open_output_mode();
-  return (mode == DOLBY_VISION_OUTPUT_MODE_IPT || mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
-             ? StreamHdrType::HDR_TYPE_DOLBYVISION
-             : hdrType;
+  switch (hdrType)
+  {
+    case StreamHdrType::HDR_TYPE_DOLBYVISION:
+      return mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ? StreamHdrType::HDR_TYPE_NONE : hdrType;
+    case StreamHdrType::HDR_TYPE_HDR10:
+    case StreamHdrType::HDR_TYPE_HDR10PLUS:
+    case StreamHdrType::HDR_TYPE_HLG:
+      return (mode == DOLBY_VISION_OUTPUT_MODE_IPT || mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
+                 ? StreamHdrType::HDR_TYPE_DOLBYVISION
+                 : hdrType;
+    default:
+      return hdrType;
+  }
 }
 
 // Rendered frames must report no PQ menu graphics for this long before the

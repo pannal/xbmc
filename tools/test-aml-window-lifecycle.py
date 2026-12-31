@@ -103,6 +103,9 @@ def main():
             ('VS10 to DV keeps its source type',
              'SinkHdrType(CServiceBroker::GetWinSystem()->GetGfxContext().GetHDRType())',
              'CServiceBroker::GetWinSystem()->GetGfxContext().GetHDRType()'),
+            ('native DV mapped to SDR counts as DV',
+             'return mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ? StreamHdrType::HDR_TYPE_NONE : hdrType;',
+             'return hdrType;'),
             ('GUI resize suppresses required HDMI handshake',
              'if (((current_resolution.iScreenWidth == res.iScreenWidth',
              'if (((current_resolution.iWidth == res.iWidth && current_resolution.iScreenWidth == res.iScreenWidth'),
@@ -694,6 +697,20 @@ void Vs10ToDvCountsAsDv(){
       assert(!DvForcesSwitch(f,T::HDR_TYPE_NONE,DOLBY_VISION_OUTPUT_MODE_BYPASS));
     }
 }
+void DvMappedToSdrLeavesDv(){
+  using T=StreamHdrType;
+  for(unsigned dv:{DOLBY_VISION_OUTPUT_MODE_IPT,DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL}) for(bool bypass:{false,true}) {
+    Fixture f;settings.handshakeBypass=bypass;
+    // Deferred disc start mapped to DV: the graphics context still reports HDR10.
+    assert(!DvForcesSwitch(f,T::HDR_TYPE_HDR10,dv)&&has("native-set:1920")); // 60 -> 24 Hz
+    // Then a native DV segment mapped to SDR, without a stop: DV ends here, not at the stop.
+    assert(DvForcesSwitch(f,T::HDR_TYPE_DOLBYVISION,DOLBY_VISION_OUTPUT_MODE_SDR10)==!bypass);
+    assert(!DvForcesSwitch(f,T::HDR_TYPE_NONE,DOLBY_VISION_OUTPUT_MODE_BYPASS));
+    // Started from the GUI, it never enters DV.
+    assert(!DvForcesSwitch(f,T::HDR_TYPE_DOLBYVISION,DOLBY_VISION_OUTPUT_MODE_SDR10));
+    assert(!DvForcesSwitch(f,T::HDR_TYPE_NONE,DOLBY_VISION_OUTPUT_MODE_BYPASS));
+  }
+}
 void ShutdownOwnsPendingDisplay()
 {
   Fixture f;
@@ -756,7 +773,7 @@ void CloseHandoffPresentation(){
   owner=mute.Acquire();mute.Handoff(owner,std::chrono::steady_clock::now()-std::chrono::seconds(1));
   f.win.PresentRenderImpl(false);assert(!mute.HandoffGeneration()); // skipped renders still expire
 }
-int main(){HeadlessWindow();ExactWhitelistSizeWins();FramePackingTiming();CloseHandoffPresentation();ExactNativeParents();PendingAndLatestPayload();OwnCaptureAndDirectWindow();FailedRebind();FailedGeometry();DelayedResetAndSwap();RenderIntentAndEngage();NoModeAndForcedFrac();GuiResizeKeepsRequiredHandshake();Vs10ToDvCountsAsDv();ShutdownOwnsPendingDisplay();NoModeNeedsReadiness();OffMainDispatch();}
+int main(){HeadlessWindow();ExactWhitelistSizeWins();FramePackingTiming();CloseHandoffPresentation();ExactNativeParents();PendingAndLatestPayload();OwnCaptureAndDirectWindow();FailedRebind();FailedGeometry();DelayedResetAndSwap();RenderIntentAndEngage();NoModeAndForcedFrac();GuiResizeKeepsRequiredHandshake();Vs10ToDvCountsAsDv();DvMappedToSdrLeavesDv();ShutdownOwnsPendingDisplay();NoModeNeedsReadiness();OffMainDispatch();}
 '''
 
 if __name__ == '__main__':
