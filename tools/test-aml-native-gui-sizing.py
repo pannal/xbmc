@@ -42,7 +42,7 @@ def harness():
     replace('bool m_fullScreen=true;',
             'bool nativeGui=true,gui1080pFor4k=false,m_gui1080pForHighRefreshVideo=true;'
             'bool m_fullScreen=true;')
-    replace('bool GetBool(int){return false;}',
+    replace(function(source, 'bool GetBool(int setting)'),
             'bool GetBool(int key){return key==CSettings::SETTING_COREELEC_AMLOGIC_DISABLEGUISCALING?nativeGui:'
             'key==CSettings::SETTING_COREELEC_AMLOGIC_GUI1080PFOR4K&&gui1080pFor4k;}')
     replace('explicit CSysfsPath(const char*){}',

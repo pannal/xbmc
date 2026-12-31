@@ -38,6 +38,8 @@ std::vector<unsigned int> modes;
 int resets=0,dumps=0;
 bool enabled=true,vs10_conversion=false,vs10_conversion_reset_hdr10=false;
 unsigned int existingMode=DOLBY_VISION_OUTPUT_MODE_IPT;
+bool s_dvPlaybackActive=true;
+std::atomic<unsigned int> s_dvOpenOutputMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
 void aml_dv_dump_state(const char*){assert(session&&!session->AcquireDecoder());nativeOwner=std::this_thread::get_id();++dumps;if(nativeHook)nativeHook();}
 int aml_dv_output_mode_to_string(unsigned int v){return v;}
 struct CSysfsPath{explicit CSysfsPath(const char*){}template<class T>std::optional<T> Get(){return existingMode;}};
@@ -77,6 +79,7 @@ void original_owner_and_supersession(){
  p.Dispatch();p.ContinueVS10Action();assert(modes.empty()&&dumps==0&&!s.AcquireDecoder());
  assert(p.OnAction({ACTION_VS10_HDR10}));p.Dispatch();
  permit.reset();p.ContinueVS10Action();assert((modes==std::vector<unsigned>{DOLBY_VISION_OUTPUT_MODE_HDR10}));
+ assert(s_dvOpenOutputMode==DOLBY_VISION_OUTPUT_MODE_HDR10);
  assert(nativeOwner==std::this_thread::get_id()&&resets==1);p.ContinueVS10Action();assert(resets==1);
 }
 void stream_and_player_identity(){

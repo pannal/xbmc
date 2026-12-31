@@ -231,7 +231,7 @@ bool aml_display_support_12bit(int) { return true; }
 bool vs10_conversion=false,vs10_conversion_reset_hdr10=false,aml_linux_force_422=false;
 bool s_dvPlaybackActive=true,s_dvDiscHold=false,s_dvDiscDeferred=false;
 std::atomic<bool>s_pm4kActive{false};std::atomic<int64_t>s_dvDiscDeferredSinceMs{0};
-unsigned s_dvModeCached=5;std::atomic<unsigned>s_guiDvOutputMode{5};
+unsigned s_dvModeCached=5;std::atomic<unsigned>s_guiDvOutputMode{5},s_dvOpenOutputMode{5};
 std::shared_ptr<const void>s_dvPlaybackSession;
 struct AMLDVOutputTransition{};std::shared_ptr<AMLDVOutputTransition>s_dvOutputTransition;
 void aml_dv_dump_state(const char*){}
