@@ -147,6 +147,17 @@ static void Audio(Fixture& fx, bool lastHasDts = true) {
 
 int main() {
   {
+    Fixture fx;
+    auto first = V("valid", 1100000, 1000000);
+    first.dispTime = 18000;
+    fx.Deliver(first);
+    auto pending = V("unconfirmed", N, N);
+    pending.dispTime = 1033783;
+    fx.Deliver(pending);
+    check(fx.p.m_CurrentVideo.dts == 1000000 && fx.p.m_CurrentVideo.dispTime == 18000,
+          "unconfirmed seam retains both halves of the prior display anchor");
+  }
+  {
     std::puts("pannal: no video dts, reread must fall back to the synchronized seek");
     Fixture fx; Audio(fx);
     fx.Deliver(V("I0", 960000, N)); fx.Deliver(V("P3", 1080000, N)); fx.Deliver(V("B1", 1000000, N));

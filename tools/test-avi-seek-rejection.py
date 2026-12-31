@@ -120,7 +120,7 @@ struct Localize{std::string Get(int){return {};}} g_localizeStrings;
 struct CGUIDialogKaiToast{enum{Warning};static inline int notifications=0;
  template<class...T>static void QueueNotification(T...){++notifications;}};
 struct CDVDInputStream{
- struct IPosTime{bool works=false;int attempts=0;bool PosTime(int){++attempts;return works;}};
+ struct IPosTime{int64_t GetSeekTimestamp90kHz(int)const{return -1;}bool works=false;int attempts=0;bool PosTime(int){++attempts;return works;}};
  struct IMenus{virtual ~IMenus()=default;virtual bool IsTimeSearchAllowed(){return true;}};
  virtual ~CDVDInputStream()=default;
  IPosTime* posTime=nullptr;int type=0,queries=0;bool seekable=true,eof=false,realtime=false,closed=false;
@@ -139,6 +139,7 @@ struct CDVDDemux{
  @BASE_OUTCOME@
 };
 struct CDVDDemuxFFmpeg:CDVDDemux{
+ double ConvertTimestamp(int64_t,int,int){assert(false);return 0;}
  AVFormatContext* m_pFormatContext=nullptr;std::shared_ptr<CDVDInputStream> m_pInput;
  struct{AVPacket pkt;int result=0;}m_pkt;
  std::vector<int> m_probePackets{1,2};
@@ -198,6 +199,7 @@ struct CVideoPlayer{
  struct CacheInfo{bool valid;};bool cacheValid=true;
  ECacheState m_caching=CACHESTATE_DONE;
  std::chrono::milliseconds GetVideoRecoveryPosition() const {return 0ms;}
+ double m_videoRecoveryStartTime=DVD_NOPTS_VALUE;
  struct{bool canseek=true;double lastSeek=2000000,dts=17000,time_offset=0;}m_State;
  struct{int id=0,syncState=2;double starttime=17000;}m_CurrentVideo;
  Clock m_clock;StreamPlayer audio,video;StreamPlayer* m_VideoPlayerAudio=&audio,*m_VideoPlayerVideo=&video;
@@ -337,6 +339,11 @@ void adjacent(){
   if(kind==5)assert(pos.attempts==1);else assert(ffFlushes>0);
   if(kind==6)assert(ssif.flushes==1);
  }
+ // A delayed completion must retain title time even if the previous clock had a different origin.
+ {Fixture f;CDVDInputStream::IPosTime pos;pos.works=true;f.input->posTime=&pos;
+  CVideoPlayer p;p.m_pDemuxer=&f.demux;p.m_pInputStream=f.input;
+  p.m_State.time_offset=-1033741033.;Msg msg;msg.target=940000.;p.Handle(msg);
+  p.m_videoRecoveryStartTime=-93741.;p.Complete();assert(p.m_videoRecoveryStartTime==940000.);}
  // Type-IPosTime failure does not require a format context and remains unsafe.
  {Fixture f;CDVDInputStream::IPosTime pos;f.input->posTime=&pos;f.demux.m_pFormatContext=nullptr;
   assert(!f.demux.SeekTime(50,true,nullptr)&&!f.demux.WasSeekRejectedWithoutChange());}

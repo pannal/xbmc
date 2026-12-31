@@ -42,6 +42,8 @@ def harness(parent):
         'bool CDVDInputStreamBluray::SeekChapterWithResult(',
         'MenuType CDVDInputStreamBluray::GetSupportedMenuType(',
         'int CDVDInputStreamBluray::GetTotalTime(',
+        'bool CDVDInputStreamBluray::UsePlayerDisplayClock(',
+        'int64_t CDVDInputStreamBluray::GetSeekTimestamp90kHz(',
         'int CDVDInputStreamBluray::GetTime('))
     methods += '\n' + '\n'.join(extract(demux, n) for n in (
         'int CDVDDemuxFFmpeg::GetChapterCount(',
@@ -50,6 +52,10 @@ def harness(parent):
     to_ms = extract((VP / 'Interface/TimingConstants.h').read_text(), 'constexpr int64_t DVD_TIME_TO_MSEC(')
     start = demux.index('CDVDInputStream::IDisplayTime* inputStream = m_pInput->GetIDisplayTime();')
     display = demux[start:demux.index('// used to guess streamlength', start)]
+    seek_time = extract(demux, 'bool CDVDDemuxFFmpeg::SeekTime(')
+    target = seek_time[seek_time.index('if (startpts)'):seek_time.index('    Flush();')]
+    flush = extract(parent, 'void CVideoPlayer::FlushBuffers(')
+    project = flush[flush.index('const double startpts ='):flush.index('m_videoPrerollTarget = startpts;')]
     seek = extract(parent, 'void CVideoPlayer::Seek(bool bPlus,')
     methods += '\n' + seek[:seek.index('\n  int64_t seekTarget;')] + '\n  ++timedSeeks;\n}\n'
     methods += '\n' + '\n'.join(extract(parent, n) for n in (
@@ -61,11 +67,12 @@ def harness(parent):
     message = extract((VP / 'DVDMessage.h').read_text(), 'class CDVDMsgPlayerSeekChapter') + ';'
     return (PRELUDE.replace('@INTERFACES@', interfaces).replace('@BASE_GETTER@', base_getter)
             .replace('@BLURAY@', bluray).replace('@STATE@', state).replace('@MESSAGE@', message)
-            .replace('@DISPLAY_TIME@', display).replace('@TO_MS@', to_ms) + methods + TESTS)
+            .replace('@SEEK_TARGET@', target)
+            .replace('@DISPLAY_TIME@', display).replace('@TO_MS@', to_ms) + methods + TESTS.replace('@PROJECT@', project))
 
 
 BLURAY_BODY = r'''
-  std::mutex m_clipTableMutex; BLURAY native; BLURAY* m_bd=&native;
+  mutable std::mutex m_clipTableMutex; BLURAY native; BLURAY* m_bd=&native;
   BLURAY_TITLE_INFO title; BLURAY_TITLE_INFO* m_titleInfo=&title;
   std::vector<Chapter> marks;std::vector<Clip> clips;
   uint64_t m_titleGeneration=0;std::atomic_bool m_aborted{false};
@@ -75,7 +82,9 @@ BLURAY_BODY = r'''
   std::queue<int> m_clipQueue; int m_event=0, m_clipStartTime=0, m_dispTimeBeforeRead=1;
   CDVDInputStream::IDisplayTime* GetIDisplayTime() override {return this;}
   CDVDInputStream::IPosTime* GetIPosTime() override {return this;}
-  bool PosTime(int) override {return false;}
+  bool PosTime(int) override {return true;}
+  bool UsePlayerDisplayClock() const override;
+  int64_t GetSeekTimestamp90kHz(int) const override;
   bool CanSeek() override {return !menu || seekable;}
   bool IsBdjFeaturePopup() const {return featurePopup;}
   bool featurePopup=false;
@@ -176,6 +185,13 @@ struct CDVDDemuxFFmpeg {
   bool m_pSSIF=false;
   int m_displayTime=0;
   double m_dtsAtDisplayTime=DVD_NOPTS_VALUE;
+  double Target(double time) {
+    auto* ist=m_pInput->GetIPosTime();
+    double start=DVD_NOPTS_VALUE;
+    double* startpts=&start;
+    @SEEK_TARGET@
+    return start;
+  }
   int Display(double dts) {
     struct Packet { double dts; int dispTime; } packet{dts,0};
     auto* pPacket=&packet;
@@ -212,6 +228,7 @@ struct CVideoPlayer {
   std::shared_ptr<CDVDMsg> m_pendingLargeSkip,m_pendingSeek;
   struct SeekQueueState {bool queued=false;bool HasQueuedUserSeek() const{return queued;}} seekQueue;
   SeekQueueState GetVideoSeekQueueState(){return seekQueue;}void ClearSeekTarget(){m_pendingSeek.reset();}
+  int m_playlistAnchor=-1;
   double m_demuxSeekBasePts=DVD_NOPTS_VALUE;int m_caching=CACHESTATE_DONE,m_messageQueueTimeSize=10;
   struct {int state=0;std::chrono::steady_clock::time_point iDVDStillStartTime;std::chrono::milliseconds iDVDStillTime{0};}m_dvd;
   bool lifecycle=false,playerThread=true;int timedSeeks=0;
@@ -245,6 +262,10 @@ struct TimesInput : CDVDInputStream,CDVDInputStream::ITimes {
   bool valid=true;CDVDInputStream::ITimes* GetITimes() override{return this;}
   bool GetTimes(Times& t) override {t={0,4000*DVD_TIME_BASE,4000*DVD_TIME_BASE,5000*DVD_TIME_BASE};return valid;}
 };
+double Preroll(double pts, double m_offset_pts, bool accurate=true) {
+  @PROJECT@
+  return startpts;
+}
 int main(){
   // Measured first-key raw clock4211.377s and initial raw origin~4199s.
   // This explicit synthetic table models a valid long title; its marks are
@@ -408,7 +429,7 @@ int main(){
    r.bd->m_dispTimeBeforeRead=1050000;
    assert(d.Display(95443617688.889)==1050000);
    assert(std::abs(d.Display(100000.)-1050200)<=1);}
-  // File, playlist-only and MVC playback keep their original clock mapping.
+  // Without a direct multi-clip clock the demux interpolation stays unchanged.
   for(bool mvc:{false,true}){
     Rig r;
     if(mvc){r.demux.m_pSSIF=true;r.demux.m_seamReadOffsets.push_back(1);}
@@ -424,6 +445,53 @@ int main(){
    assert(!r.demux.SeekChapter(2,&start) && r.bd->native.requests.empty());
    r.bd->m_uoMask=0;assert(!r.demux.SeekChapter(99,&start) && r.bd->native.requests.empty());
    r.bd->native.fail=true;assert(!r.demux.SeekChapter(2,&start) && r.demux.flushes==0 && r.bd->m_session->resets==0);}
+  {Rig r;
+   r.bd->SetMarks({0,410,820,1126});r.bd->m_navmode=false;
+   auto& d=r.demux;Format format;d.m_pFormatContext=&format;
+   assert(!r.bd->UsePlayerDisplayClock() && d.Target(940000)==DVD_NOPTS_VALUE);
+   const uint64_t seam=1033783*90ULL;
+   r.bd->clips={{0,0,seam},{seam,90000,90000+r.bd->title.duration-seam}};
+   r.bd->title.clips=r.bd->clips.data();r.bd->title.clip_count=2;
+   assert(r.bd->UsePlayerDisplayClock());
+   r.bd->m_dispTimeBeforeRead=1033783;
+   r.At(1017800,1033699.333,d.Display(1033699333.));
+   const double offset=r.p.m_State.time_offset;
+   r.At(1017842,1033741.033,d.Display(0.));
+   assert(r.p.GetChapter()==3 && std::abs(r.p.GetTime()-1017842)<150 && "continuous_title_at_clip_reset");
+   assert(r.p.m_State.time_offset==offset);
+   r.bd->m_dispTimeBeforeRead=1033867;
+   r.At(1017900,1033824.366,d.Display(83333.));
+   assert(r.p.GetChapter()==3 && std::abs(r.p.GetTime()-1017900)<150);
+   auto& v=r.p.m_CurrentVideo;auto& a=r.p.m_CurrentAudio;
+   r.At(4000,18000,18000);
+   r.p.m_playlistAnchor=-1;
+   v.dts=DVD_NOPTS_VALUE;v.startpts=940000000.;v.syncState=IDVDStreamPlayer::SYNC_STARTING;
+   r.p.Publish();
+   assert(r.p.GetTime()==4000 && r.p.GetChapter()==1 && "seek_target_is_not_a_packet");
+   a.id=1;a.dts=939000000.;a.dispTime=939000;
+   r.p.Publish();assert(r.p.GetTime()==4000);
+   v.syncState=IDVDStreamPlayer::SYNC_INSYNC;
+   r.p.m_clock.pts=939000000.;r.p.Publish();assert(r.p.GetTime()==939000);
+   v.syncState=IDVDStreamPlayer::SYNC_STARTING;
+   r.p.m_clock.pts=4000000.;r.p.m_State.time=4000;r.p.m_State.chapter=1;r.p.m_playlistAnchor=-1;
+   v.dts=939000000.;v.dispTime=939000;
+   r.p.Publish();assert(r.p.GetTime()==4000);
+   v.syncState=IDVDStreamPlayer::SYNC_INSYNC;
+   r.At(940000,940000,940000);assert(r.p.GetChapter()==3 && r.p.GetTime()==940000);
+   r.At(2000,2000,0);assert(r.p.GetTime()==0);
+   for(int n=0;n<5;++n){
+     const double off=-1033741033.*n;
+     assert(Preroll(d.Target(940000),off)==940000000.-off && "project_direct_target_once");
+     assert(Preroll(d.Target(1033783),off)==1000000.-off);
+     assert(Preroll(d.Target(1050000),off)==17217000.-off);
+     assert(Preroll(d.Target(940000),off,false)==DVD_NOPTS_VALUE);
+   }
+   format.start_time=1000000;
+   assert(d.Target(940000)==939000000.);
+   assert(d.Target(-1)==DVD_NOPTS_VALUE && d.Target(13000000)==DVD_NOPTS_VALUE);
+   r.bd->m_bMVCPlayback=true;assert(d.Target(940000)==DVD_NOPTS_VALUE);
+   r.bd->m_bMVCPlayback=false;r.bd->m_navmode=true;assert(d.Target(940000)==DVD_NOPTS_VALUE);
+  }
 }
 '''
 
@@ -463,6 +531,12 @@ def main():
                        'title_clock_not_raw_clip_clock' if args.expect_original_failure else None)]
         if args.negative_controls:
             controls = [
+                ('raw-interpolation', 'inputStream && !m_pSSIF && inputStream->UsePlayerDisplayClock()',
+                 'false', 'continuous_title_at_clip_reset'),
+                ('publish-preroll-target', 'if (pDisplayTime->UsePlayerDisplayClock())',
+                 'if (pDisplayTime->UsePlayerDisplayClock() && m_CurrentVideo.startpts == DVD_NOPTS_VALUE)', 'seek_target_is_not_a_packet'),
+                ('reuse-title-target', 'clip.in_time + relative);\n  }\n  return -1;',
+                 'target);\n  }\n  return -1;', 'Preroll(d.Target(1033783)'),
                 ('mixed-scene-clocks', 'state.time = m_State.time;',
                  'state.time = chapterTime;', 'no_mixed_clip_clocks'),
                 ('carry-wrap-into-title', 'delta = std::remainder(delta, wrap);',

@@ -183,9 +183,14 @@ int main(){
   // Native MVC uses the same raw source clock; preserve its separate seek calls.
   {Connected c;c.r.bd->m_bMVCPlayback=true;c.Seek(2,4300254000.);
    assert(c.r.bd->GetChapterPos(2)==100 && "ui_marker_stays_title_seconds");}
-  // Non-native BD, exposed providers (DVD/addon style), and the default API
-  // retain legacy chapter-position meaning; no raw target is invented.
-  {Connected c;c.r.bd->m_navmode=false;double start=0;assert(c.r.demux.SeekChapter(2,&start));assert(start==100000000.);}
+  // Direct multi-clip jumps keep the source clock and title position separate.
+  {Connected c;c.r.bd->m_navmode=false;c.Seek(3,100125000.);
+   assert(c.start==100125000. && c.titleTime==300125.);}
+  // Single-clip direct playback and MVC retain the chapter-position fallback.
+  for(bool mvc:{true,false}){
+    Connected c;c.r.bd->m_navmode=false;c.r.bd->m_bMVCPlayback=mvc;
+    if(!mvc)c.r.bd->title.clip_count=1;
+    double start=0;assert(c.r.demux.SeekChapter(2,&start));assert(start==100000000.);}
   {BD::CDVDDemuxFFmpeg d;d.m_pInput=std::make_shared<BD::Exposed>();double start=0;
    assert(d.SeekChapter(3,&start) && start==200000000. && "generic_provider_target_unchanged");}
   // Source invalidation after acceptance still flushes, without stale timing

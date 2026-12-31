@@ -1309,7 +1309,13 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
           CDVDDemuxUtils::StoreSideData(pPacket, &m_pkt.pkt);
 
           CDVDInputStream::IDisplayTime* inputStream = m_pInput->GetIDisplayTime();
-          if (inputStream)
+          if (inputStream && !m_pSSIF && inputStream->UsePlayerDisplayClock())
+          {
+            // These packets still have clip-local DTS. Carry the title anchor
+            // unchanged until CheckContinuity has put them on one timeline.
+            pPacket->dispTime = inputStream->GetTime();
+          }
+          else if (inputStream)
           {
             int dispTime = inputStream->GetTime();
             if (m_displayTime != dispTime)
@@ -1484,7 +1490,12 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
       return false;
 
     if (startpts)
-      *startpts = DVD_NOPTS_VALUE;
+    {
+      // FlushBuffers projects raw demux targets onto the corrected clock.
+      // A synthesized target from the old clip may already include that offset.
+      const int64_t timestamp = m_pSSIF ? -1 : ist->GetSeekTimestamp90kHz(static_cast<int>(time));
+      *startpts = timestamp < 0 ? DVD_NOPTS_VALUE : ConvertTimestamp(timestamp, 90000, 1);
+    }
 
     Flush();
     return true;

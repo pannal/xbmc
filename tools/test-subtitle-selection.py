@@ -194,6 +194,8 @@ struct ProcessInfo {
 };
 constexpr int DVDSTREAM_TYPE_DVD = 1, DVDSTREAM_TYPE_PVRMANAGER = 2;
 struct InputStream {
+  bool titleClock = false;
+  const void* GetIPosTime() const { return titleClock ? this : nullptr; }
   virtual ~InputStream() = default;
   bool IsStreamType(int) const { return false; }
 };
@@ -230,15 +232,17 @@ template<typename T> struct CDVDMsgType : CDVDMsg {
 struct CDVDMsgBool : CDVDMsg { bool m_value; };
 struct CDVDMsgPlayerSeek {
   struct CMode { double time; bool backward, accurate, trickplay, sync; };
-  explicit CDVDMsgPlayerSeek(CMode) {}
+  double time;
+  explicit CDVDMsgPlayerSeek(CMode mode) : time(mode.time) {}
 };
 struct Queue {
   CDVDMsg::Type pending = CDVDMsg::NONE;
   int seeks = 0;
   std::deque<std::shared_ptr<CDVDMsg>> messages;
   void Put(std::shared_ptr<CDVDMsg> message) { messages.push_back(message); }
-  void PutIfNoMessages(std::shared_ptr<CDVDMsgPlayerSeek>, std::initializer_list<CDVDMsg::Type> types) {
-    if (std::find(types.begin(), types.end(), pending) == types.end()) ++seeks;
+  double target = 0;
+  void PutIfNoMessages(std::shared_ptr<CDVDMsgPlayerSeek> msg, std::initializer_list<CDVDMsg::Type> types) {
+    if (std::find(types.begin(), types.end(), pending) == types.end()) { ++seeks; target = msg->time; }
   }
   int GetPacketCount(CDVDMsg::Type type) const { return pending == type ? 1 : 0; }
 };
@@ -267,6 +271,7 @@ struct Player {
   bool rereadable = false;
   int rereads = 0;
   bool RereadSubtitleData() { ++rereads; return rereadable; }
+  double m_videoRecoveryStartTime = DVD_NOPTS_VALUE;
   struct { double dts = DVD_NOPTS_VALUE, time_offset = 0; } m_State;
   struct { int iSelectedSPUStream = -1, iSelectedAudioStream = -1; } m_dvd;
   int opens = 0;
@@ -863,6 +868,17 @@ void checkTwoDownloads() {
 }
 
 int main() {
+  for (bool titleClock : {false, true}) {
+    Player p;
+    p.m_pInputStream->titleClock = titleClock;
+    p.m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_STARTING;
+    p.m_State.dts = 17000000;
+    p.m_State.time_offset = 1000000;
+    p.m_videoRecoveryStartTime = 1050000;
+    p.SeekForSubtitleData();
+    expect(p.m_messenger.target == (titleClock ? 1050000 : 18000),
+           "subtitle reseek preserves the accepted title position only on time-seek inputs");
+  }
   const auto regular = sub(0, "eng");
   const auto def = sub(1, "eng", FLAG_DEFAULT);
   const auto forced = sub(2, "eng", FLAG_FORCED);

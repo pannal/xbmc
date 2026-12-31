@@ -903,6 +903,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   m_bAbortRequest = false;
   m_offset_pts = 0.0;
   m_demuxSeekBasePts = DVD_NOPTS_VALUE;
+  m_playlistAnchor = -1;
   m_playSpeed = DVD_PLAYSPEED_NORMAL;
   m_streamPlayerSpeed = DVD_PLAYSPEED_NORMAL;
   m_caching = CACHESTATE_DONE;
@@ -1948,6 +1949,7 @@ void CVideoPlayer::Prepare()
   m_SpeedState.Reset(DVD_NOPTS_VALUE);
   m_offset_pts = 0;
   m_demuxSeekBasePts = DVD_NOPTS_VALUE;
+  m_playlistAnchor = -1;
   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
 
@@ -3905,7 +3907,10 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
 
   current.dts = dts;
 
-  current.dispTime = pPacket->dispTime;
+  // CheckContinuity can withhold both timestamps while confirming a seam.
+  // In that case dts still belongs to the previous packet.
+  if (pPacket->dts != DVD_NOPTS_VALUE || pPacket->pts != DVD_NOPTS_VALUE)
+    current.dispTime = pPacket->dispTime;
 }
 
 static void UpdateLimits(double& minimum, double& maximum, double dts)
@@ -4702,6 +4707,12 @@ void CVideoPlayer::HandleMessages()
         FlushBuffers(start, msg.GetAccurate(), msg.GetSync(),
                      [this, start, time, trickplay = msg.GetTrickPlay()] {
           CLog::Log(LOGDEBUG, LOGVIDEO, "CVideoPlayer::HandleMessages: flush buffers: dts:{:.3f} lastSeek:{:.3f} clock:{:.3f}", start / 1000000., m_State.lastSeek / 1000000.0, m_clock.GetClock() / 1000000.0);
+
+          // A raw clip target plus the previous clip's display offset cannot
+          // reconstruct the requested title position during decoder startup.
+          if (m_videoRecoveryStartTime != DVD_NOPTS_VALUE && m_pInputStream &&
+              m_pInputStream->GetIPosTime())
+            m_videoRecoveryStartTime = time;
 
           // The flush emptied the subtitle player; re-emit the event active at the
           // target so an embedded text subtitle that began before the seek lands
@@ -5822,7 +5833,11 @@ void CVideoPlayer::SeekForSubtitleData()
        m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_STARTING) &&
       m_State.dts != DVD_NOPTS_VALUE)
   {
-    mode.time = static_cast<double>(DVD_TIME_TO_MSEC(m_State.dts + m_State.time_offset));
+    if (m_videoRecoveryStartTime != DVD_NOPTS_VALUE && m_pInputStream &&
+        m_pInputStream->GetIPosTime())
+      mode.time = m_videoRecoveryStartTime;
+    else
+      mode.time = static_cast<double>(DVD_TIME_TO_MSEC(m_State.dts + m_State.time_offset));
   }
   else
   {
@@ -6723,6 +6738,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, std::funct
   // accurate input targets after deciding whether external subtitles reset it.
   const double startpts = accurate && pts != DVD_NOPTS_VALUE ? pts - m_offset_pts : DVD_NOPTS_VALUE;
   m_videoPrerollTarget = startpts;
+  m_playlistAnchor = -1;
 
   m_CurrentAudio.dts         = DVD_NOPTS_VALUE;
   m_CurrentAudio.ResetReplayHistory();
@@ -8027,6 +8043,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
 
   std::shared_ptr<CDVDInputStream::IMenus> pMenu = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
 
+  bool waitingForPlaylistClock = false;
   bool chaptersFromClock = false;
   if (m_pDemuxer)
   {
@@ -8093,7 +8110,24 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     }
     else if (pDisplayTime && pDisplayTime->GetTotalTime() > 0)
     {
-      if (state.dts != DVD_NOPTS_VALUE)
+      if (pDisplayTime->UsePlayerDisplayClock())
+      {
+        // A startpts is a preroll target, not a packet. Keep the previous
+        // mapping until the renderer and the new packet clock agree.
+        const auto& stream = m_CurrentVideo.id >= 0 && m_CurrentVideo.dts != DVD_NOPTS_VALUE
+                                 ? m_CurrentVideo
+                                 : m_CurrentAudio;
+        if (stream.id >= 0 && stream.dts != DVD_NOPTS_VALUE &&
+            stream.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+            (m_CurrentVideo.id < 0 || m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC) &&
+            stream.dispTime != m_playlistAnchor)
+        {
+          m_playlistAnchor = stream.dispTime;
+          state.time_offset = DVD_MSEC_TO_TIME(stream.dispTime) - stream.dts;
+        }
+        waitingForPlaylistClock = m_playlistAnchor < 0;
+      }
+      else if (state.dts != DVD_NOPTS_VALUE)
       {
         int dispTime = 0;
         if (m_CurrentVideo.id >= 0 && m_CurrentVideo.dispTime)
@@ -8259,6 +8293,14 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     }
   }
 #endif
+
+  // The saved position already includes any EDL cuts.
+  if (waitingForPlaylistClock && state.timeMax == m_State.timeMax &&
+      state.chapters == m_State.chapters)
+  {
+    state.time = m_State.time;
+    state.chapter = m_State.chapter;
+  }
 
   m_processInfo->SetPlayTimes(state.startTime, state.time, state.timeMin, state.timeMax);
 

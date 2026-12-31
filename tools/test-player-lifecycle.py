@@ -335,6 +335,7 @@ struct Parent {
     void Discontinuity(double v) {value=v;++anchors;}
   } m_clock;
   struct Timer {void Set(std::chrono::milliseconds) {} } m_syncTimer;
+  int m_playlistAnchor=-1;
   struct {bool streamsReady=false; double time_offset=0;} m_State;
   struct {bool fullscreen=false;} m_playerOptions;
   IPlayerCallback m_callback; int m_item=0;

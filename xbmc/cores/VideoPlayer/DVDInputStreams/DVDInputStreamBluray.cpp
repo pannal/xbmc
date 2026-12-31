@@ -2159,6 +2159,38 @@ int CDVDInputStreamBluray::GetTime()
   return m_dispTimeBeforeRead;
 }
 
+bool CDVDInputStreamBluray::UsePlayerDisplayClock() const
+{
+  if (m_navmode || m_bMVCPlayback)
+    return false;
+  std::lock_guard lock(m_clipTableMutex);
+  return m_titleInfo && m_titleInfo->clips && m_titleInfo->clip_count > 1;
+}
+
+int64_t CDVDInputStreamBluray::GetSeekTimestamp90kHz(int ms) const
+{
+  if (ms < 0 || !UsePlayerDisplayClock())
+    return -1;
+
+  // The reader can already be in the next playitem. Resolve the requested
+  // title position against the destination clip, never the reader's clock.
+  const uint64_t target = static_cast<uint64_t>(ms) * 90;
+  std::lock_guard lock(m_clipTableMutex);
+  if (!m_titleInfo || !m_titleInfo->clips || target >= m_titleInfo->duration)
+    return -1;
+  for (uint32_t i = 0; i < m_titleInfo->clip_count; ++i)
+  {
+    const auto& clip = m_titleInfo->clips[i];
+    if (target < clip.start_time || clip.out_time <= clip.in_time)
+      continue;
+    const uint64_t relative = target - clip.start_time;
+    if (relative < clip.out_time - clip.in_time &&
+        clip.out_time <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+      return static_cast<int64_t>(clip.in_time + relative);
+  }
+  return -1;
+}
+
 bool CDVDInputStreamBluray::PosTime(int ms)
 {
   if (m_navmode && (m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK))
@@ -2237,7 +2269,8 @@ bool CDVDInputStreamBluray::SeekChapterWithResult(
     int ch, CDVDInputStream::IChapter::SeekResult& result)
 {
   result = {};
-  if (!m_navmode)
+  const bool navigation = m_navmode;
+  if (!navigation && !UsePlayerDisplayClock())
     return CDVDInputStream::IChapter::SeekChapterWithResult(ch, result);
 
   result.domain = CDVDInputStream::IChapter::SeekResult::Domain::UNAVAILABLE;
@@ -2280,7 +2313,7 @@ bool CDVDInputStreamBluray::SeekChapterWithResult(
   // Navigation was accepted, so preserve the caller's flush, but never attach
   // the old target to the replacement (or borrow its chapter-position fallback).
   std::lock_guard lock(m_clipTableMutex);
-  if (!m_aborted && m_bd == native && m_navmode && m_titleGeneration == generation &&
+  if (!m_aborted && m_bd == native && m_navmode == navigation && m_titleGeneration == generation &&
       std::atomic_load(&m_session) == session)
   {
     result.domain = CDVDInputStream::IChapter::SeekResult::Domain::SOURCE_90KHZ;

@@ -171,11 +171,13 @@ public:
   bool SeekChapterWithResult(int ch, CDVDInputStream::IChapter::SeekResult& result) override;
 
   CDVDInputStream::IDisplayTime* GetIDisplayTime() override { return this; }
+  bool UsePlayerDisplayClock() const override;
   int GetTotalTime() override;
   int GetTime() override;
 
   CDVDInputStream::IPosTime* GetIPosTime() override { return this; }
   bool PosTime(int ms) override;
+  int64_t GetSeekTimestamp90kHz(int ms) const override;
 
   void GetStreamInfo(int pid, std::string& language) const;
 

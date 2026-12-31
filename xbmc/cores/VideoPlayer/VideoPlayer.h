@@ -700,6 +700,7 @@ protected:
   double m_offset_pts;
   // Corrected seek timeline; later continuity corrections normalize new packets
   // into this domain and must not move the floor beneath queued decoded frames.
+  int m_playlistAnchor{-1}; // last direct playlist read time paired with a corrected packet
   double m_videoPrerollTarget{DVD_NOPTS_VALUE};
   double m_demuxSeekBasePts{DVD_NOPTS_VALUE};
 
