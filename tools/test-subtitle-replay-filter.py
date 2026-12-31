@@ -32,6 +32,8 @@ PREFIX = r'''
 #include <cstdio>
 #include <functional>
 #include <initializer_list>
+#include <limits>
+#include <map>
 #include <string>
 #include <vector>
 #define DVD_NOPTS_VALUE 0xFFF0000000000000
@@ -44,15 +46,16 @@ constexpr int DVD_PLAYSPEED_NORMAL = 1000, DVD_PLAYSPEED_PAUSE = 0;
 enum StreamType { STREAM_NONE, STREAM_AUDIO, STREAM_VIDEO };
 struct CLog { template<typename... A> static void LogF(int, const char*, A&&...) {} };
 struct IDVDStreamPlayer { enum ESyncState { SYNC_STARTING, SYNC_WAITSYNC, SYNC_INSYNC }; };
-struct DemuxPacket { int iStreamId; double pts, dts, duration; int dispTime; std::string name; int iSize = 0; int64_t filePosition = -1; };
+struct DemuxPacket { int iStreamId; double pts, dts, duration; int dispTime; std::string name; int iSize = 0; int64_t filePosition = -1; int64_t filePositionOrdinal = -1; };
 struct CDemuxStream { int64_t demuxerId = 0; int source = 0; StreamType type; };
 struct Hint { bool is_dual_track = false; };
 struct CCurrentStream {
   int id = -1; int64_t demuxerId = 0; int source = 0; StreamType type;
   double dts = DVD_NOPTS_VALUE, dur = DVD_NOPTS_VALUE; int dispTime = 0;
   bool replaying = false, dtsFromPts = false; double replayDts = DVD_NOPTS_VALUE; bool replayPasses = false;
+  bool positionOrdinalSafe = false, replayPositionOrdinal = false;
   bool evictedMissingPts = false;
-  struct RecentPacket { double pts; int size; int64_t position = -1; };
+  struct RecentPacket { double pts; int size; int64_t position = -1; int64_t ordinal = -1; };
   std::array<RecentPacket, 64> recentPackets = Unused(); size_t recentPacketsNext = 0; double recentPacketsEvictedPts = DVD_NOPTS_VALUE;
   RecentPacket lastPacket{DVD_NOPTS_VALUE, 0}, replayEnd{DVD_NOPTS_VALUE, 0}; size_t replayEndCount = 0, lastPacketRun = 0;
   // Fields of earlier revisions, so --source-root runs them as negative controls
@@ -63,6 +66,7 @@ struct CCurrentStream {
   @RESET@
   explicit CCurrentStream(StreamType t) : type(t) { ResetReplayHistory(); }
 };
+@ORDINAL_TRACKER@
 struct ProcessInfo { bool IsTempoAllowed(float) { return false; } };
 struct Demuxer { int seeks = 0; bool SeekTime(double, bool) { ++seeks; return true; } };
 struct Input { bool IsStreamType(int t) { return t == DVDSTREAM_TYPE_FILE; } bool IsEOF() { return false; } };
@@ -104,6 +108,11 @@ static CDemuxStream videoStream{0, 0, STREAM_VIDEO}, audioStream{0, 0, STREAM_AU
 static int SizeOf(const char* n) { return 100 + static_cast<int>(std::hash<std::string>{}(n) % 100000); }
 static DemuxPacket V(const char* n, double pts, double dts, int size = 0) { return {0, pts, dts, N, 0, n, size ? size : SizeOf(n)}; }
 static DemuxPacket A(const char* n, double ts, bool hasDts = true) { return {1, ts, hasDts ? ts : N, 21333, 0, n, SizeOf(n)}; }
+static DemuxPacket L(const char* n, double ts, int64_t position, int64_t ordinal) {
+  auto packet = A(n, ts); packet.iSize = 512; packet.filePosition = position;
+  packet.filePositionOrdinal = ordinal;
+  return packet;
+}
 static CDemuxStream* StreamOf(const DemuxPacket& p) { return p.iStreamId == 0 ? &videoStream : &audioStream; }
 
 struct Fixture {
@@ -146,6 +155,17 @@ static void Audio(Fixture& fx, bool lastHasDts = true) {
 }
 
 int main() {
+  {
+    CMatroskaPacketPosition positions;
+    check(positions.Next(1, 100) == 0 && positions.Next(1, 100) == 1 &&
+          positions.Next(2, 100) == 0 && positions.Next(1, 100) == 2,
+          "packet ordinals count independently per stream and position");
+    check(positions.Next(1, -1) == -1 && positions.Next(1, 100) == 0 &&
+          positions.Next(1, 200) == 0, "unknown or changed positions reset the run");
+    positions.Reset();
+    check(positions.Next(1, 200) == 0 && positions.Next(1, 200) == 1,
+          "a seek resets ordinals and counts packets discarded during seek probing");
+  }
   {
     Fixture fx;
     auto first = V("valid", 1100000, 1000000);
@@ -364,6 +384,109 @@ int main() {
     }
     check(!fx.p.RereadSubtitleData() && fx.p.demuxer.seeks == 0,
           "same-sized audio at a shared position could acquire the marker PTS");
+  }
+  for (int marker : {0, 1, 2}) {
+    Fixture fx;
+    fx.Deliver(V("video", 1100000, 1100000));
+    fx.Deliver(L("prior", 1020000, 100, 0));
+    std::vector<DemuxPacket> laces{L("lace0", 1040000, 200, 0),
+                                   L("lace1", 1060000, 200, 1),
+                                   L("lace2", 1060000, 200, 2),
+                                   L("new", 1100000, 200, 3)};
+    for (int i = 0; i <= marker; ++i)
+      fx.Deliver(laces[i]);
+    const bool started = fx.p.RereadSubtitleData();
+    check(started, "a complete laced audio run allows rereading");
+    if (started) {
+      std::string decisions;
+      auto again = fx.Replay(laces, decisions);
+      bool ordered = true;
+      for (size_t i = 0; i < laces.size(); ++i)
+        ordered &= decisions.find(laces[i].name + (i <= static_cast<size_t>(marker)
+                                                      ? ":drop" : ":deliver")) != std::string::npos;
+      check(again.empty() && fx.p.syncSeeks == 0 && ordered,
+            "first, middle and last markers drop only previously delivered laces");
+    }
+  }
+  {
+    Fixture fx;
+    fx.Deliver(V("video", 1100000, 1100000));
+    fx.Deliver(L("prior", 1020000, 100, 0));
+    auto one = L("lace0", 1040000, 200, 0);
+    auto two = L("lace1", 1060000, 200, 1);
+    auto three = L("lace2", 1080000, 200, 2);
+    fx.Deliver(one); fx.Deliver(two); fx.Deliver(three);
+    check(fx.p.RereadSubtitleData(), "valid laced audio starts a reread");
+    std::string decisions;
+    auto again = fx.Replay({two, three, L("new", 1100000, 200, 3)}, decisions);
+    check(again.empty() && fx.p.syncSeeks == 0 &&
+          decisions.find("new:deliver") != std::string::npos,
+          "seek probing can discard a lace without renumbering the retained packet");
+  }
+  for (int failure : {0, 1, 2, 3, 4}) {
+    Fixture fx;
+    fx.Deliver(V("video", 1100000, 1100000));
+    fx.Deliver(L("prior", 1020000, 100, 0));
+    auto one = L("lace0", 1040000, 200, 0);
+    auto two = L("lace1", 1060000, 200, 1);
+    auto three = L("lace2", 1080000, 200, 2);
+    fx.Deliver(one); fx.Deliver(two); fx.Deliver(three);
+    check(fx.p.RereadSubtitleData(), "valid marker starts before loss detection");
+    auto missing = L("later", 1100000, 300, 2);
+    if (failure == 1) missing = L("after-marker", 1100000, 200, 3);
+    if (failure == 2) { missing = two; missing.filePositionOrdinal = -1; }
+    if (failure == 3) { missing = two; missing.dts = 1100000; }
+    if (failure == 4) { missing = three; missing.pts = 1070000; }
+    std::string decisions;
+    fx.Replay({missing}, decisions);
+    check(fx.p.syncSeeks == 1,
+          "missing, late, unknown or changed ordinal marker queues a synchronized seek");
+  }
+  for (int ambiguity : {0, 1, 2, 3}) {
+    Fixture fx;
+    fx.Deliver(V("video", 1100000, 1100000));
+    fx.Deliver(L("prior", 1020000, 100, 0));
+    auto one = L("lace0", 1040000, 200, 0);
+    auto two = L("lace1", 1060000, 200, 1);
+    auto three = L("lace2", 1080000, 200, 2);
+    if (ambiguity == 0) one.filePositionOrdinal = -1;
+    if (ambiguity == 1) two.pts = N;
+    if (ambiguity == 2) two.dts = N;
+    if (ambiguity == 3) two.filePositionOrdinal = 2;
+    fx.Deliver(one); fx.Deliver(two); fx.Deliver(three);
+    check(!fx.p.RereadSubtitleData() && fx.p.demuxer.seeks == 0,
+          "unknown ordinal, incomplete run or missing timestamp preserves the fallback");
+  }
+  {
+    Fixture fx;
+    fx.Deliver(V("video", 1100000, 1100000));
+    fx.Deliver(L("lace0", 1040000, 200, 0));
+    fx.Deliver(L("lace1", 1060000, 200, 1));
+    check(!fx.p.RereadSubtitleData(), "the first observed position is not a proven run start");
+  }
+  {
+    Fixture fx;
+    fx.Deliver(V("video", 1100000, 1100000));
+    fx.Deliver(L("prior", 1020000, 300, 0));
+    fx.Deliver(L("lace0", 1040000, 200, 0));
+    fx.Deliver(L("lace1", 1060000, 200, 1));
+    check(!fx.p.RereadSubtitleData(), "a backward position change does not establish a safe run");
+  }
+  {
+    Fixture fx;
+    fx.Deliver(V("video", 1100000, 1100000));
+    fx.Deliver(L("prior", 1020000, 100, 0));
+    auto one = L("lace0", 1040000, 200, 0);
+    auto two = L("lace1", 1060000, 200, 1);
+    auto three = L("lace2", 1080000, 200, 2);
+    fx.Deliver(one); fx.Deliver(two); fx.Deliver(three);
+    check(fx.p.RereadSubtitleData(), "ordinal replay starts before a rejected seek");
+    auto unknown = one; unknown.filePositionOrdinal = -1;
+    std::string decisions;
+    auto again = fx.Replay({unknown, two, three, L("new", 1100000, 200, 3)}, decisions, false);
+    check(fx.p.syncSeeks == 1 && Join(again) == "lace0" &&
+          decisions.find("new:deliver") != std::string::npos,
+          "a skipped fallback seek keeps filtering and admits later new audio");
   }
   for (int split : {0, 144}) {
     // Astra: 192 kHz PCM, one sample per packet: more packets with the last one's pts than
@@ -606,7 +729,10 @@ def harness(root):
         'void CVideoPlayer::UpdateTimestamps(', 'bool CVideoPlayer::RereadSubtitleData()')]
     header = (ROOT / 'xbmc/cores/VideoPlayer/VideoPlayer.h').read_text()
     reset = f.block(header, 'void ResetReplayHistory()')
-    return PREFIX.replace('@RESET@', reset) + '\n'.join(parts) + MAIN
+    tracker = (ROOT / 'xbmc/cores/VideoPlayer/DVDDemuxers/MatroskaPacketPosition.h').read_text()
+    prefix = PREFIX.replace('@RESET@', reset).replace(
+        '@ORDINAL_TRACKER@', f.block(tracker, 'class CMatroskaPacketPosition') + ';')
+    return prefix + '\n'.join(parts) + MAIN
 
 
 def main():

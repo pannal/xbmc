@@ -730,6 +730,7 @@ void CDVDDemuxFFmpeg::Dispose()
 {
   m_probedDv = {};
   m_probePackets.clear();
+  m_matroskaPacketPosition.Reset();
   m_seekRejectedWithoutChange = false;
   m_seamReadOffsets.clear();
   m_seamReadEnd = 0;
@@ -774,6 +775,7 @@ bool CDVDDemuxFFmpeg::Reset()
 void CDVDDemuxFFmpeg::Flush()
 {
   m_probePackets.clear();
+  m_matroskaPacketPosition.Reset();
   m_seekRejectedWithoutChange = false;
   m_seamReadOffsets.clear();
   m_seamReadEnd = 0;
@@ -1201,6 +1203,16 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
           m_pkt.result = av_read_frame(m_pFormatContext, &m_pkt.pkt);
           m_timeout.SetInfinite();
         }
+        m_pkt.positionOrdinal = -1;
+        if (m_pkt.result >= 0 && m_bMatroska && m_pkt.pkt.stream_index >= 0)
+        {
+          const AVStream* packetStream = GetAVStream(m_pkt.pkt.stream_index);
+          if (packetStream && packetStream->codecpar &&
+              (packetStream->codecpar->codec_id == AV_CODEC_ID_AC3 ||
+               packetStream->codecpar->codec_id == AV_CODEC_ID_EAC3))
+            m_pkt.positionOrdinal =
+                m_matroskaPacketPosition.Next(m_pkt.pkt.stream_index, m_pkt.pkt.pos);
+        }
       }
 
       if (m_pkt.result == AVERROR(EINTR) || m_pkt.result == AVERROR(EAGAIN))
@@ -1292,6 +1304,7 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
           // copy contents into our own packet
           pPacket->iSize = m_pkt.pkt.size;
           pPacket->filePosition = m_pkt.pkt.pos;
+          pPacket->filePositionOrdinal = m_pkt.positionOrdinal;
 
           // maybe we can avoid a memcpy here by detecting where pkt.destruct is pointing too?
           if (m_pkt.pkt.data)
@@ -1651,6 +1664,7 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
     if (ret >= 0)
     {
       m_probePackets.clear();
+      m_matroskaPacketPosition.Reset();
       if (!(m_pFormatContext->iformat->flags & AVFMT_NOTIMESTAMPS))
         m_seekToKeyFrame = true;
       m_currentPts = DVD_NOPTS_VALUE;
@@ -1708,6 +1722,7 @@ bool CDVDDemuxFFmpeg::SeekByte(int64_t pos)
   if (ret >= 0)
   {
     m_probePackets.clear();
+    m_matroskaPacketPosition.Reset();
     m_currentPts = DVD_NOPTS_VALUE;
   }
 
