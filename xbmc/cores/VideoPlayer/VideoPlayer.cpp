@@ -5864,13 +5864,20 @@ bool CVideoPlayer::RereadSubtitleData()
   if (ffrw || m_offset_pts != 0.0 || !m_State.canseek || !m_pDemuxer || !m_pInputStream ||
       !m_pInputStream->IsStreamType(DVDSTREAM_TYPE_FILE) || m_pInputStream->IsEOF() ||
       m_CurrentVideo.hint.is_dual_track)
+  {
+    CLog::LogF(LOGDEBUG, "subtitle reread refused: playback or input state");
     return false;
+  }
 
   // After a seek the clock keeps the old time until A/V are in sync
   for (const CCurrentStream* current : {&m_CurrentAudio, &m_CurrentVideo})
   {
     if (current->id >= 0 && current->syncState != IDVDStreamPlayer::SYNC_INSYNC)
+    {
+      CLog::LogF(LOGDEBUG, "subtitle reread refused: {} is not in sync",
+                 current == &m_CurrentAudio ? "audio" : "video");
       return false;
+    }
   }
 
   // Replayed packets are found by dts, the demuxer has to be ahead of the clock. Keep a
@@ -5884,7 +5891,11 @@ bool CVideoPlayer::RereadSubtitleData()
     if (current->id >= 0 &&
         (current->dts == DVD_NOPTS_VALUE || current->dtsFromPts ||
          current->dts < clock + DVD_MSEC_TO_TIME(1000)))
+    {
+      CLog::LogF(LOGDEBUG, "subtitle reread refused: {} timestamp or buffer margin",
+                 current == &m_CurrentAudio ? "audio" : "video");
       return false;
+    }
     // A formerly untimed packet of the same size could acquire the end
     // marker's PTS and consume its count early, even with a valid DTS.
     // Once such a packet leaves the ring we no longer know its size. Use
@@ -5908,21 +5919,32 @@ bool CVideoPlayer::RereadSubtitleData()
                        // audio can legitimately mix sizes at one PTS.
                        return current == &m_CurrentVideo && recent.pts == end.pts;
                      })))
+    {
+      CLog::LogF(LOGDEBUG, "subtitle reread refused: ambiguous {} packet marker",
+                 current == &m_CurrentAudio ? "audio" : "video");
       return false;
+    }
     // The replay ends after as many packets with the pts and size of the last one as were
     // delivered. If one with a pts as high was forgotten, the count may be short (hundreds of
     // PCM packets can share a pts, reordered video can interleave older ones).
     if (current->id >= 0 && current->lastPacket.pts != DVD_NOPTS_VALUE &&
         current->recentPacketsEvictedPts != DVD_NOPTS_VALUE &&
         current->recentPacketsEvictedPts >= current->lastPacket.pts)
+    {
+      CLog::LogF(LOGDEBUG, "subtitle reread refused: {} marker history evicted",
+                 current == &m_CurrentAudio ? "audio" : "video");
       return false;
+    }
   }
 
   // The clock is in demuxer time
   const double time{static_cast<double>(DVD_TIME_TO_MSEC(clock))};
 
   if (!m_pDemuxer->SeekTime(time, true))
+  {
+    CLog::LogF(LOGDEBUG, "subtitle reread refused: demuxer seek failed");
     return false;
+  }
 
   for (CCurrentStream* current : {&m_CurrentAudio, &m_CurrentVideo})
   {
