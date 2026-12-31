@@ -3,7 +3,7 @@
 
 Compile the production predicates, stream sort and OpenDefaultStreams subtitle
 block, runtime selection/visibility handlers and subtitle resync logic with
-settings, demux, stream-opening and queue stubs. Actual playback, language
+settings, demux, stream-player and queue stubs. Actual playback, language
 conversion and forced bitmap cues are outside this fixture.
 Requires Python 3 and g++; temporary build files are removed automatically.
 """
@@ -76,10 +76,19 @@ def main():
     handlers = " else ".join(declaration(player, f"if (pMsg->IsType(CDVDMsg::{message}))")
                              for message in ("PLAYER_SET_AUDIOSTREAM", "PLAYER_SET_SUBTITLESTREAM",
                                              "PLAYER_SET_SUBTITLESTREAM_VISIBLE", "SUBTITLE_ADDFILE"))
+    shown_directly = player[player.index("    if (m_CurrentSubtitle.deferredOpen && m_VideoPlayerVideo"):
+                            player.index("    // make sure we run subtitle process here")]
     runtime = "\n".join(declaration(player, f"CVideoPlayer::{name}(", include_return_type=True)
                         .replace("CVideoPlayer::", "")
-                        for name in ("SetEnableStream", "ReopenSubtitleStream", "SeekForSubtitleData",
+                        for name in ("SetEnableStream", "ReopenSubtitleStream", "OpenDeferredSubtitleStream",
+                                     "ResolveSavedSubtitleIndex", "OpenSubtitleStream", "SeekForSubtitleData",
                                      "SetSubtitle", "AdaptForcedSubtitles", "OrderDownloadedSubtitle"))
+    open_stream = declaration(player, "bool CVideoPlayer::OpenStream(")
+    open_demux_sub = declaration(open_stream, "if(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX_SUB)")
+    opened_subtitle = declaration(open_stream, "if (current.type == STREAM_SUBTITLE)")
+    close_stream = declaration(player, "bool CVideoPlayer::CloseStream(")
+    closed_subtitle = close_stream[close_stream.index("  if (current.type == STREAM_SUBTITLE"):
+                                   close_stream.index("  current.Clear();")]
 
     source = r'''
 #include <algorithm>
@@ -92,7 +101,9 @@ def main():
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 ''' + flags + sources + types + source_mask + '\n' + identity + r''';
 
@@ -203,8 +214,32 @@ struct CDVDInputStreamNavigator : InputStream {
   bool SetActiveSubtitleStream(int) { return false; }
   bool SetActiveAudioStream(int) { return false; }
 };
-struct CCurrentStream : SelectionStream { bool demuxDisabled = false; int syncState = 0; };
+struct CDemuxStream {
+  int uniqueId = 0;
+  bool disabled = false;
+};
+// Like production, the comparison ignores the filename.
+struct CDVDStreamInfo {
+  int uniqueId = -1;
+  int colorPrimaries = 0, colorTransferCharacteristic = 0, dovi = 0;
+  std::string filename;
+  void Assign(const CDemuxStream& stream, bool) { uniqueId = stream.uniqueId; }
+  void Clear() { *this = {}; }
+  bool operator!=(const CDVDStreamInfo& other) const { return uniqueId != other.uniqueId; }
+};
+struct CCurrentStream : SelectionStream {
+  CCurrentStream(StreamType streamType = STREAM_SUBTITLE, int streamId = -1) {
+    type = streamType; id = streamId; source = STREAM_SOURCE_NONE;
+  }
+  bool demuxDisabled = false, deferredOpen = false;
+  int syncState = 0, player = 0;
+  double dts = -1;
+  CDVDStreamInfo hint;
+};
 struct Demux {
+  std::map<int, CDemuxStream> streams;
+  CDemuxStream* GetStream(int64_t, int id) { return streams.count(id) ? &streams[id] : nullptr; }
+  bool SeekTime(int) { return true; }
   std::string GetFileName() const { return {}; }
   bool supportsDisable = true, delivering = false;
   bool EnableStream(int64_t, int, bool enable) {
@@ -247,8 +282,27 @@ struct Queue {
   int GetPacketCount(CDVDMsg::Type type) const { return pending == type ? 1 : 0; }
 };
 constexpr double DVD_NOPTS_VALUE = -1;
+constexpr int DVD_TIME_BASE = 1000000;
+constexpr int LOGDEBUG = 0, LOGINFO = 1;
+struct CLog { template<typename... Args> static void Log(Args&&...) {} };
+struct CURL { static std::string GetRedacted(const std::string& path) { return path; } };
+using CDVDDemux = Demux;
 double DVD_TIME_TO_MSEC(double pts) { return pts / 1000; }
-struct IDVDStreamPlayer { enum { SYNC_STARTING = 1 }; };
+struct IDVDStreamPlayer {
+  enum { SYNC_STARTING = 1 };
+  bool fail = false;
+  int attempts = 0;
+  int opens = 0;
+  std::string rendered;
+  bool OpenStream(const CDVDStreamInfo& hint) {
+    ++attempts;
+    rendered.clear();
+    if (fail) return false;
+    ++opens;
+    rendered = hint.filename;
+    return true;
+  }
+};
 struct Player {
   std::shared_ptr<ProcessInfo> m_processInfo = std::make_shared<ProcessInfo>();
   std::shared_ptr<InputStream> m_pInputStream = std::make_shared<InputStream>();
@@ -263,10 +317,15 @@ struct Player {
   std::vector<std::string> sidecars;
   struct { std::string GetDynPath() const { return "episode.mkv"; } } m_item;
   std::map<int64_t, std::shared_ptr<Demux>> m_subtitleDemuxerMap;
+  std::shared_ptr<Demux> m_pSubtitleDemuxer;
+  std::set<std::tuple<int, int64_t, int>> m_failedDeferredSubtitles;
+  double m_offset_pts = 0;
+  IDVDStreamPlayer subtitlePlayer;
+  IDVDStreamPlayer* GetStreamPlayer(int) { return &subtitlePlayer; }
   CCurrentStream m_CurrentSubtitle;
   std::shared_ptr<Demux> m_pDemuxer = std::make_shared<Demux>();
   Queue m_messenger;
-  CCurrentStream m_CurrentVideo, m_CurrentAudio;
+  CCurrentStream m_CurrentVideo{STREAM_VIDEO, 0}, m_CurrentAudio{STREAM_AUDIO, 0};
   bool m_audioRecoveryPending = false;
   bool rereadable = false;
   int rereads = 0;
@@ -274,7 +333,7 @@ struct Player {
   double m_videoRecoveryStartTime = DVD_NOPTS_VALUE;
   struct { double dts = DVD_NOPTS_VALUE, time_offset = 0; } m_State;
   struct { int iSelectedSPUStream = -1, iSelectedAudioStream = -1; } m_dvd;
-  int opens = 0;
+  int openAttempts = 0, opens = 0;
   int publishedSubtitle = -1;
   void UpdateContentState() {
     publishedSubtitle = m_content.m_subtitleIndex = m_SelectionStreams.TypeIndexOf(
@@ -311,23 +370,44 @@ struct Player {
       Handle(message);
     }
   }
-  bool OpenStream(CCurrentStream& current, int64_t demuxerId, int id, int source) {
-    if (std::find(failedStreams.begin(), failedStreams.end(), id) != failedStreams.end())
+  bool OpenStream(CCurrentStream& current, int64_t demuxerId, int iStream, int source) {
+    ++openAttempts;
+    CDemuxStream* stream = nullptr;
+    CDVDStreamInfo hint;
+    std::shared_ptr<CDVDDemux> subtitleDemuxer;
+''' + open_demux_sub + r'''
+    else if (STREAM_SOURCE_MASK(source) == STREAM_SOURCE_TEXT) {
+      const int index = m_SelectionStreams.TypeIndexOf(current.type, source, demuxerId, iStream);
+      hint.filename = m_SelectionStreams.Get(current.type, index).filename;
+    } else
+      hint.uniqueId = iStream;
+    subtitlePlayer.fail =
+        std::find(failedStreams.begin(), failedStreams.end(), iStream) != failedStreams.end();
+    if (current.type == STREAM_SUBTITLE && !OpenSubtitleStream(hint))
       return false;
     ++opens;
-    current.id = id; current.demuxerId = demuxerId; current.source = source;
+    current.id = iStream; current.demuxerId = demuxerId; current.source = source;
     current.demuxDisabled = false;
+    current.deferredOpen = false;
+    current.hint = hint;
+''' + opened_subtitle + r'''
     m_pDemuxer->delivering = true;
     UpdateContentState();
     return true;
   }
   void CloseStream(CCurrentStream& current, bool) {
-    current = {};
-    current.source = STREAM_SOURCE_NONE;
-    current.id = -1;
+    {
+''' + closed_subtitle + r'''
+    }
+    current = CCurrentStream(current.type);
     m_pDemuxer->delivering = false;
   }
   void SetSubtitleVisibleInternal(bool value) { visible = value; }
+  struct VideoPlayerVideo {
+    bool& visible;
+    bool IsSubtitleEnabled() const { return visible; }
+    double GetCurrentPts() const { return DVD_NOPTS_VALUE; }
+  } videoPlayer{visible}, *m_VideoPlayerVideo = &videoPlayer;
 ''' + runtime + r'''
   void Handle(const std::shared_ptr<CDVDMsg>& pMsg) {
     do {
@@ -345,6 +425,9 @@ struct Player {
   void Show(bool value) {
     QueueVisibility(value);
     Drain();
+  }
+  void ProcessIteration() {
+''' + shown_directly + r'''
   }
   void Select(int index) {
     SetSubtitle(index);
@@ -541,6 +624,326 @@ void checkRuntimeVisibility() {
          "failed reopen clears the published track without seeking");
 }
 
+void checkDeferredText() {
+  const int text = STREAM_SOURCE_TEXT + 3; // AddSubtitleFile uses the sources +1 and +2.
+  auto external = sub(0, "eng", FLAG_NONE, text);
+  external.filename = "http://host/episode.srt";
+  auto embedded = sub(1, "eng");
+  embedded.id = 7;
+  const auto start = [](Player& p, const std::string& preference, bool on,
+                        std::vector<SelectionStream> streams, const std::string& played = "eng") {
+    configure(preference, "", false);
+    p.m_processInfo->settings.m_SubtitleOn = on;
+    p.m_SelectionStreams.audio.language = played;
+    p.m_SelectionStreams.streams = std::move(streams);
+    p.UpdateContent();
+    p.Start();
+  };
+  const auto deferred = [](Player& p, int index) {
+    return p.opens == 0 && p.m_CurrentSubtitle.deferredOpen && p.GetSubtitle() == index && !p.visible;
+  };
+
+  struct { std::string preference; bool on; std::string played; } hidden[] = {
+      {"forced_only", true, "eng"}, {"none", true, "eng"}, {"eng", false, "eng"},
+      {"original", true, "jpn"}};
+  for (const auto& test : hidden) {
+    const std::string label = test.preference + ": ";
+    Player p;
+    start(p, test.preference, test.on, {external}, test.played);
+    expect(deferred(p, 0), label + "hidden external text is published without opening");
+    p.ProcessIteration();
+    p.Show(false);
+    p.Start();
+    expect(deferred(p, 0), label + "hidden external text stays deferred");
+    p.Show(true);
+    expect(p.opens == 1 && !p.m_CurrentSubtitle.deferredOpen && p.visible && p.GetSubtitle() == 0 &&
+           p.m_CurrentSubtitle.source == text && p.m_messenger.seeks == 0 && p.rereads == 0,
+           label + "showing deferred text opens once without seeking");
+    p.Show(false);
+    p.Show(true);
+    p.ProcessIteration();
+    expect(p.opens == 1 && p.visible && p.m_messenger.seeks == 0,
+           label + "hiding and showing opened text does not reopen");
+  }
+
+  auto forced = external;
+  forced.flags = FLAG_FORCED;
+  struct { std::string preference; bool on; SelectionStream stream; } shown[] = {
+      {"eng", true, external}, {"eng", false, forced}, {"forced_only", true, forced},
+      {"forced_only", false, forced}};
+  for (const auto& test : shown) {
+    Player p;
+    start(p, test.preference, test.on, {test.stream});
+    expect(p.opens == 1 && !p.m_CurrentSubtitle.deferredOpen && p.visible && p.GetSubtitle() == 0,
+           test.preference + ": visible external text opens at startup");
+  }
+
+  Player demux;
+  auto hiddenEmbedded = sub(0, "eng");
+  hiddenEmbedded.id = 7; // Differs from the initial stream of the fixture.
+  start(demux, "forced_only", true, {hiddenEmbedded});
+  expect(demux.opens == 1 && !demux.m_CurrentSubtitle.deferredOpen &&
+         demux.m_CurrentSubtitle.demuxDisabled && !demux.m_pDemuxer->delivering && !demux.visible,
+         "a hidden embedded track opens and is disabled in the demuxer");
+
+  Player manual;
+  start(manual, "none", true, {external, embedded});
+  expect(deferred(manual, 0), "external text is deferred ahead of an embedded track");
+  manual.Select(1);
+  expect(manual.opens == 1 && !manual.m_CurrentSubtitle.deferredOpen && manual.visible &&
+         manual.GetSubtitle() == 1 && manual.m_CurrentSubtitle.source == STREAM_SOURCE_DEMUX,
+         "a manual selection replaces deferred text");
+
+  Player same;
+  start(same, "none", true, {external});
+  same.Select(0);
+  expect(same.opens == 1 && !same.m_CurrentSubtitle.deferredOpen && same.visible,
+         "selecting the deferred track opens the track once");
+
+  Player added;
+  start(added, "none", true, {external});
+  added.QueueExternalSrt("episode.nl.srt");
+  added.Drain();
+  expect(added.opens == 1 && !added.m_CurrentSubtitle.deferredOpen && added.visible &&
+         added.GetSubtitle() == 1 && added.m_CurrentSubtitle.source == STREAM_SOURCE_TEXT + 1 &&
+         added.m_SelectionStreams.Get(STREAM_SUBTITLE, 1).language == "dut",
+         "an added subtitle file replaces deferred text");
+
+  Player failed;
+  start(failed, "none", true, {external});
+  failed.failedStreams = {0};
+  failed.Show(true);
+  expect(failed.publishedSubtitle == -1 && !failed.m_CurrentSubtitle.deferredOpen &&
+         failed.m_CurrentSubtitle.id == -1 && failed.openAttempts == 1 && failed.opens == 0 && failed.m_messenger.seeks == 0,
+         "a failed deferred open clears the published track without seeking");
+  failed.failedStreams.clear();
+  failed.Show(true);
+  failed.ProcessIteration();
+  expect(failed.openAttempts == 1 && failed.publishedSubtitle == -1 && failed.m_messenger.seeks == 0,
+         "showing again does not retry a failed deferred open");
+  failed.Select(0);
+  expect(failed.openAttempts == 2 && failed.opens == 1 && failed.visible && failed.GetSubtitle() == 0 &&
+         failed.m_failedDeferredSubtitles.empty(),
+         "a manual selection retries a failed deferred track and forgets the failure");
+
+  for (bool message : {true, false}) {
+    Player fallback;
+    start(fallback, "none", true, {external, embedded});
+    fallback.failedStreams = {external.id};
+    if (message)
+      fallback.Show(true);
+    else {
+      fallback.SetSubtitleVisibleInternal(true);
+      fallback.ProcessIteration();
+    }
+    expect(fallback.openAttempts == 2 && fallback.opens == 1 && fallback.visible &&
+           fallback.GetSubtitle() == 1 && fallback.m_CurrentSubtitle.source == STREAM_SOURCE_DEMUX &&
+           fallback.rereads == 1 && fallback.m_messenger.seeks == 1,
+           "a failed deferred open falls back to the embedded track and resyncs");
+    fallback.Start();
+    expect(!fallback.m_CurrentSubtitle.deferredOpen && !fallback.visible && fallback.GetSubtitle() == 1 &&
+           fallback.m_CurrentSubtitle.source == STREAM_SOURCE_DEMUX,
+           "a hidden startup rerun does not defer the failed text again");
+    fallback.failedStreams.clear();
+    fallback.Select(0);
+    expect(fallback.visible && fallback.GetSubtitle() == 0 && fallback.subtitlePlayer.rendered == external.filename,
+           "a manual selection recovers the failed text after a fallback");
+    fallback.Select(-1);
+    fallback.Show(false);
+    fallback.Start();
+    expect(fallback.m_CurrentSubtitle.id == external.id && fallback.m_CurrentSubtitle.source == text,
+           "a recovered text track is a startup candidate again");
+  }
+
+  auto second = sub(1, "eng", FLAG_NONE, text + 1);
+  second.filename = "http://host/episode.2.srt";
+  Player secondText;
+  start(secondText, "none", true, {external, second});
+  secondText.failedStreams = {external.id};
+  secondText.Show(true);
+  expect(secondText.openAttempts == 2 && secondText.opens == 1 && secondText.visible &&
+         secondText.GetSubtitle() == 1 && secondText.subtitlePlayer.rendered == second.filename &&
+         secondText.rereads == 0 && secondText.m_messenger.seeks == 0,
+         "a failed deferred open falls back to the second external text without seeking");
+
+  Player allFailed;
+  start(allFailed, "none", true, {external, second});
+  allFailed.failedStreams = {external.id, second.id};
+  allFailed.Show(true);
+  allFailed.Show(true);
+  allFailed.ProcessIteration();
+  allFailed.Start();
+  expect(allFailed.openAttempts == 2 && allFailed.opens == 0 && allFailed.GetSubtitle() == -1 &&
+         allFailed.m_CurrentSubtitle.id == -1 && !allFailed.m_CurrentSubtitle.deferredOpen,
+         "each failed text track is tried once");
+
+  Player opened;
+  start(opened, "eng", true, {external});
+  opened.Show(false);
+  opened.m_processInfo->settings.m_SubtitleOn = false;
+  // A second open of the same stream is a no-op in OpenSubtitleStream, because the hints match.
+  opened.Start();
+  expect(!opened.m_CurrentSubtitle.deferredOpen && opened.GetSubtitle() == 0 && !opened.visible,
+         "rerunning startup selection keeps opened hidden text open");
+  opened.opens = 0;
+  opened.Show(true);
+  expect(opened.opens == 0 && opened.visible, "showing the kept text does not open again");
+
+  Player enabled;
+  start(enabled, "eng", false, {external});
+  enabled.m_processInfo->settings.m_SubtitleOn = true;
+  enabled.Start();
+  expect(enabled.opens == 1 && !enabled.m_CurrentSubtitle.deferredOpen && enabled.visible,
+         "rerunning startup selection with subtitles on opens deferred text");
+
+  Player failedRerun;
+  start(failedRerun, "eng", false, {external});
+  failedRerun.failedStreams = {external.id};
+  failedRerun.m_processInfo->settings.m_SubtitleOn = true;
+  failedRerun.Start();
+  expect(failedRerun.publishedSubtitle == -1 && !failedRerun.m_CurrentSubtitle.deferredOpen &&
+         failedRerun.opens == 0,
+         "a failed startup rerun clears the previously published deferred track");
+
+  Player audio;
+  start(audio, "original", true, {forced}, "jpn");
+  expect(deferred(audio, 0), "a forced track in a foreign language is deferred");
+  audio.m_SelectionStreams.audioTracks = {sub(0, "jpn"), sub(1, "eng")};
+  audio.m_messenger.Put(std::make_shared<CDVDMsgPlayerSetAudioStream>(
+      CDVDMsgPlayerSetAudioStream{{CDVDMsg::PLAYER_SET_AUDIOSTREAM}, 1}));
+  audio.Drain();
+  // The audio track also goes through the OpenStream stub.
+  expect(audio.opens == 2 && !audio.m_CurrentSubtitle.deferredOpen && audio.visible,
+         "an audio change opens the matching deferred forced track");
+
+  Player direct;
+  start(direct, "none", true, {external});
+  direct.SetSubtitleVisibleInternal(true); // Disc navigation and SetVideoSettings queue no message.
+  direct.ProcessIteration();
+  direct.ProcessIteration();
+  expect(direct.opens == 1 && !direct.m_CurrentSubtitle.deferredOpen && direct.GetSubtitle() == 0,
+         "visibility enabled without a message opens deferred text once");
+
+  Player navigator;
+  navigator.m_pInputStream = std::make_shared<CDVDInputStreamNavigator>();
+  navigator.m_playerOptions.state = "saved";
+  start(navigator, "none", true, {external});
+  expect(navigator.opens == 1 && !navigator.m_CurrentSubtitle.deferredOpen,
+         "text opens at startup when the dvd navigator restores visibility");
+}
+
+void checkForcedTextSwitch() {
+  auto english = sub(0, "eng", FLAG_FORCED, STREAM_SOURCE_TEXT + 1);
+  english.filename = "episode.en.forced.srt";
+  auto french = sub(1, "fre", FLAG_FORCED, STREAM_SOURCE_TEXT + 2);
+  french.filename = "episode.fr.forced.srt";
+  configure("original", "", false);
+  Player p;
+  p.m_SelectionStreams.audioTracks = {sub(0, "eng"), sub(1, "fre")};
+  p.m_SelectionStreams.streams = {english, french};
+  p.UpdateContent();
+  p.Start();
+  expect(p.visible && p.subtitlePlayer.rendered == english.filename, "English forced text opens at startup");
+  p.Start();
+  expect(p.subtitlePlayer.opens == 1, "reopening the same text file keeps the parser");
+  p.m_messenger.Put(std::make_shared<CDVDMsgPlayerSetAudioStream>(
+      CDVDMsgPlayerSetAudioStream{{CDVDMsg::PLAYER_SET_AUDIOSTREAM}, 1}));
+  p.Drain();
+  expect(p.visible && p.GetSubtitle() == 1 && p.subtitlePlayer.opens == 2 &&
+         p.subtitlePlayer.rendered == french.filename,
+         "an audio change replaces the English forced text with the French forced text");
+
+  p.failedStreams = {english.id};
+  expect(!p.OpenStream(p.m_CurrentSubtitle, english.demuxerId, english.id, english.source) &&
+         p.OpenStream(p.m_CurrentSubtitle, french.demuxerId, french.id, french.source) &&
+         p.subtitlePlayer.rendered == french.filename,
+         "a failed switch does not leave the previous text without a parser");
+
+  Player failedForced;
+  failedForced.m_SelectionStreams.audioTracks = {sub(0, "eng"), sub(1, "fre")};
+  failedForced.m_SelectionStreams.streams = {english, french};
+  failedForced.UpdateContent();
+  failedForced.Start();
+  failedForced.failedStreams = {french.id};
+  failedForced.m_messenger.Put(std::make_shared<CDVDMsgPlayerSetAudioStream>(
+      CDVDMsgPlayerSetAudioStream{{CDVDMsg::PLAYER_SET_AUDIOSTREAM}, 1}));
+  failedForced.Drain();
+  expect(!failedForced.visible && failedForced.GetSubtitle() == 0 &&
+         failedForced.m_CurrentSubtitle.deferredOpen && failedForced.subtitlePlayer.rendered.empty(),
+         "a failed forced switch hides subtitles and marks the surviving track deferred");
+  failedForced.Show(true);
+  expect(failedForced.visible && !failedForced.m_CurrentSubtitle.deferredOpen &&
+         failedForced.GetSubtitle() == 0 && failedForced.subtitlePlayer.rendered == english.filename,
+         "showing subtitles after a failed forced switch reopens the surviving parser");
+
+  const int subAttemptsBefore = failedForced.subtitlePlayer.attempts;
+  failedForced.m_messenger.Put(std::make_shared<CDVDMsgPlayerSetAudioStream>(
+      CDVDMsgPlayerSetAudioStream{{CDVDMsg::PLAYER_SET_AUDIOSTREAM}, 0}));
+  failedForced.m_messenger.Put(std::make_shared<CDVDMsgPlayerSetAudioStream>(
+      CDVDMsgPlayerSetAudioStream{{CDVDMsg::PLAYER_SET_AUDIOSTREAM}, 1}));
+  failedForced.Drain();
+  expect(failedForced.subtitlePlayer.attempts == subAttemptsBefore &&
+         failedForced.subtitlePlayer.rendered == english.filename && !failedForced.visible,
+         "automatic forced selection skips a previously failed text track");
+
+  failedForced.failedStreams.clear();
+  failedForced.Select(1);
+  expect(failedForced.visible && failedForced.GetSubtitle() == 1 &&
+         failedForced.subtitlePlayer.rendered == french.filename,
+         "explicit selection still retries a failed forced text track");
+}
+
+void checkSubtitleDemuxer() {
+  auto vobsub = sub(0, "eng", FLAG_NONE, STREAM_SOURCE_DEMUX_SUB + 1);
+  vobsub.demuxerId = 17;
+  auto text = sub(1, "eng", FLAG_NONE, STREAM_SOURCE_TEXT + 1);
+  text.filename = "episode.srt";
+  auto embedded = sub(2, "eng");
+  auto broken = vobsub;
+  broken.id = broken.type_index = 3;
+  const auto demuxer = std::make_shared<Demux>();
+  demuxer->streams[0];
+  demuxer->streams[3] = {3, true};
+  const auto opened = [&](Player& p) {
+    configure("none", "", false);
+    p.m_SelectionStreams.streams = {vobsub, text, embedded, broken};
+    p.m_subtitleDemuxerMap[vobsub.demuxerId] = demuxer;
+    p.UpdateContent();
+    p.Select(0);
+    return p.GetSubtitle() == 0 && p.m_pSubtitleDemuxer == demuxer;
+  };
+
+  for (int index : {1, 2}) {
+    Player selected;
+    expect(opened(selected), "an external bitmap track attaches the demuxer");
+    selected.Select(index);
+    expect(selected.GetSubtitle() == index && !selected.m_pSubtitleDemuxer,
+           "selecting text or embedded subtitles detaches the external demuxer");
+    selected.Select(0);
+    expect(selected.m_pSubtitleDemuxer == demuxer, "the external track can be selected again");
+    const auto& next = selected.m_SelectionStreams.streams[index];
+    selected.OpenStream(selected.m_CurrentSubtitle, next.demuxerId, next.id, next.source);
+    expect(!selected.m_pSubtitleDemuxer, "a direct switch detaches the external demuxer");
+  }
+
+  Player deferred;
+  expect(opened(deferred), "an external bitmap track opens before the deferral");
+  deferred.m_processInfo->settings = {true, 1};
+  deferred.m_processInfo->settings.m_SubtitleOn = false;
+  deferred.Start();
+  expect(deferred.m_CurrentSubtitle.deferredOpen && deferred.GetSubtitle() == 1 &&
+         !deferred.m_pSubtitleDemuxer, "deferring hidden text detaches the external demuxer");
+
+  Player failed;
+  expect(opened(failed), "an external bitmap track opens before the failure");
+  expect(!failed.OpenStream(failed.m_CurrentSubtitle, broken.demuxerId, broken.id, broken.source) &&
+         failed.m_CurrentSubtitle.id == vobsub.id && failed.m_pSubtitleDemuxer == demuxer,
+         "a failed direct switch keeps the demuxer of the track that stays selected");
+  failed.Select(3);
+  expect(failed.GetSubtitle() == -1 && !failed.m_pSubtitleDemuxer,
+         "a disabled external track does not attach the demuxer");
+}
+
 void checkParadiseAutoplay() {
   Player p;
   p.m_pDemuxer->supportsDisable = false; // FFmpeg continues to deliver hidden streams.
@@ -644,6 +1047,8 @@ void checkNativeDownloadReplay() {
   english.type_index = 1;
   Player redownload;
   redownload.m_SelectionStreams.streams = {oldBitmap, english, replacement};
+  redownload.m_subtitleDemuxerMap[replacement.demuxerId] = std::make_shared<Demux>();
+  redownload.m_subtitleDemuxerMap[replacement.demuxerId]->streams[replacement.id];
   redownload.OpenStream(redownload.m_CurrentSubtitle, replacement.demuxerId,
                         replacement.id, replacement.source);
   expect(redownload.OrderDownloadedSubtitle(2, {replacement.filename}) == 0 &&
@@ -962,6 +1367,9 @@ int main() {
   }
   component.settings->preferForced = false;
   checkRuntimeVisibility();
+  checkDeferredText();
+  checkForcedTextSwitch();
+  checkSubtitleDemuxer();
   checkParadiseAutoplay();
   checkNativeDownloadReplay();
   checkSubtitleIdentity();
