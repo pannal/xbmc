@@ -508,9 +508,11 @@ void CVideoPlayerVideo::Process()
     }
     else
     {
-      // The next drain step waits only for the messages that are already queued
+      // Poll immediately after a picture. If the decoder is still working,
+      // wait briefly on the queue so a control message can wake us early.
       const bool drainStep =
           !lifecyclePending && m_drain.kind != DrainKind::NONE && CanOutputPicture();
+      const auto drainWait = m_drain.decoderPending ? 1ms : 0ms;
       const auto inputStart = diagnostics ? PLAYBACK_DIAGNOSTICS::NowUs() : 0;
       // Even priority replay packets must not replace a retained picture.
       const int filter =
@@ -518,7 +520,7 @@ void CVideoPlayerVideo::Process()
       // A packet arriving during the wait invalidates this timeout, even if the
       // worker has already taken it out of the queue when the parent checks.
       const auto inputSerial = m_inputSerial.load();
-      ret = m_messageQueue.Get(pMsg, filter ? 10ms : drainStep ? 0ms : timeout, iPriority, filter);
+      ret = m_messageQueue.Get(pMsg, filter ? 10ms : drainStep ? drainWait : timeout, iPriority, filter);
       if (ret == MSGQ_TIMEOUT && !iPriority && !filter && !drainStep)
         m_exhaustedSerial = inputSerial;
       if (diagnostics)
@@ -1073,6 +1075,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   const bool diagnostics = PLAYBACK_DIAGNOSTICS::Enabled();
   const auto decodeStart = diagnostics ? PLAYBACK_DIAGNOSTICS::NowUs() : 0;
   CDVDVideoCodec::VCReturn decoderState = m_pVideoCodec->GetPicture(&m_picture);
+  m_drain.decoderPending = decoderState == CDVDVideoCodec::VC_NONE;
   // Sampled here, on the video thread that owns the codec. VC_EOF means the
   // drain is over: never let a leftover in the buffer keep the player waiting.
   m_hwDataLevel = (decoderState != CDVDVideoCodec::VC_EOF && m_processInfo.IsVideoHwDecoder())

@@ -26,6 +26,7 @@ def function(source, signature):
 def main():
     player = (ROOT / 'xbmc/cores/VideoPlayer/VideoPlayer.cpp').read_text()
     video = (ROOT / 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
+    video_header = (ROOT / 'xbmc/cores/VideoPlayer/VideoPlayerVideo.h').read_text()
     queue = (ROOT / 'xbmc/cores/VideoPlayer/DVDMessageQueue.h').read_text()
     constants = player[player.index('constexpr double MENU_DOMAIN_RAMP_RATE'):
                        player.index('\n}', player.index('constexpr double MENU_DOMAIN_RAMP_RATE'))]
@@ -86,7 +87,12 @@ def main():
                 + function(queue, 'bool IsFull() const') + '\n};\n')
     header = (ROOT / 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h').read_text()
     prelude = PRELUDE.replace('@ELEMENT@', function(header, 'struct SElement') + ';')
-    source = prelude + constants + '\n' + methods + TESTS
+    drain = video[video.index('      const bool drainStep ='):video.index('      if (ret == MSGQ_TIMEOUT && !iPriority')]
+    decode = video[video.index('  CDVDVideoCodec::VCReturn decoderState ='):video.index('  // Sampled here, on the video thread')]
+    poll = (POLL.replace('@KIND@', function(video_header, 'enum class DrainKind'))
+            .replace('@DRAIN@', function(video_header, 'struct SDrain'))
+            .replace('@DECODE@', decode).replace('@WAIT@', drain))
+    source = prelude + constants + '\n' + methods + poll + TESTS
     with tempfile.TemporaryDirectory(prefix='bd-menu-player-') as temporary:
         cpp = pathlib.Path(temporary) / 'test.cpp'
         binary = pathlib.Path(temporary) / 'test'
@@ -340,8 +346,59 @@ struct CVideoPlayerVideo {
 };
 '''
 
+POLL = r'''
+namespace PLAYBACK_DIAGNOSTICS { int NowUs(){return 0;} }
+struct DrainPoll {
+  struct CDVDVideoCodec {
+    enum VCReturn {VC_NONE, VC_PICTURE, VC_EOF};
+    VCReturn next=VC_NONE;
+    VCReturn GetPicture(int*){return next;}
+  } codec;
+  CDVDVideoCodec* m_pVideoCodec=&codec;
+  int m_picture=0;
+  @KIND@;
+  @DRAIN@;
+  SDrain m_drain;
+  bool m_retryOutput=false, ready=true;
+  bool CanOutputPicture() const {return ready;}
+  struct Serial {int load(){return 0;}} m_inputSerial;
+  struct CDVDMessageQueue {
+    static constexpr int PRIORITY_CONTROLS=3;
+    std::chrono::milliseconds Get(int, std::chrono::milliseconds wait, int priority, int) {
+      assert(priority==1);return wait;
+    }
+  } m_messageQueue;
+  void Decode(CDVDVideoCodec::VCReturn result){
+    codec.next=result;
+    @DECODE@
+    assert(decoderState==result);
+  }
+  auto Wait(bool lifecyclePending=false){
+    bool diagnostics=false;int pMsg=0,iPriority=1;
+    auto timeout=400ms,ret=0ms;
+    @WAIT@
+    (void)inputStart;(void)inputSerial;
+    return ret;
+  }
+};
+'''
+
 TESTS = r'''
 int main() {
+  for(auto kind:{DrainPoll::DrainKind::INPUT,DrainPoll::DrainKind::STREAM_CHANGE,DrainPoll::DrainKind::STILL}){
+    DrainPoll p;p.m_drain.kind=kind;
+    assert(p.Wait()==0ms);
+    for(int i=0;i<1000;++i){
+      p.Decode(DrainPoll::CDVDVideoCodec::VC_NONE);
+      assert(p.Wait()==1ms && "pending_decoder_yields_to_controls");
+    }
+    assert(p.Wait(true)==10ms);
+    p.m_retryOutput=true;assert(p.Wait()==10ms);p.m_retryOutput=false;
+    p.ready=false;assert(p.Wait()==400ms);p.ready=true;
+    p.Decode(DrainPoll::CDVDVideoCodec::VC_PICTURE);assert(p.Wait()==0ms);
+    p.Decode(DrainPoll::CDVDVideoCodec::VC_NONE);
+    p.m_drain={};p.m_drain.kind=kind;assert(p.Wait()==0ms);
+  }
   // Avatar can resume mid-playlist with EL arriving before its base picture.
   for(bool retained:{false,true}) {
     CVideoPlayer p;CDemuxStreamVideo el;DemuxPacket packet{true};

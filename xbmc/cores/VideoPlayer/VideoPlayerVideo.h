@@ -232,6 +232,7 @@ protected:
     int control{0}; // DVD_CODEC_CTRL_DRAIN and DVD_CODEC_CTRL_END_OF_INPUT
     bool started{false};
     std::shared_ptr<CDVDMsg> streamChange;
+    bool decoderPending{false};
   };
   SDrain m_drain;
   // The parent reads HasData() while the video thread drains

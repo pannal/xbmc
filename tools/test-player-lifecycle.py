@@ -251,7 +251,7 @@ struct CVideoPlayerVideo {
   std::shared_ptr<CDVDMsg> m_pendingResetMessage;
   // The drain steps have their own suite; a flush or a reset only ends the drain here.
   enum class DrainKind {NONE,STILL,INPUT,STREAM_CHANGE};
-  struct {DrainKind kind=DrainKind::NONE;} m_drain; std::atomic_bool m_draining{false};
+  struct {DrainKind kind=DrainKind::NONE;bool decoderPending=false;} m_drain; std::atomic_bool m_draining{false};
   void AbortDrain() { m_drain={}; m_draining=false; }
   bool CanOutputPicture() const {@CAN_OUTPUT@}
   bool m_pendingRecoveryDiscard=false,m_isEOS=false,m_inputEnded=false,m_rewindStalled=true,m_stalled=false,m_bAbortOutput=false;
