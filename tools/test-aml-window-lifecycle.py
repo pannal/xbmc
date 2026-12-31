@@ -439,8 +439,8 @@ public:
   void ManageCaptures(){}
   void UpdateActivePicture(){}
   void FrameMove();
-  StreamHdrType m_hdrType_override{StreamHdrType::HDR_TYPE_HDR10};float m_fps{24};
-  struct{StreamHdrType hdrType{StreamHdrType::HDR_TYPE_NONE};unsigned iWidth{1920},iHeight{1080};std::string stereoMode;}m_picture;
+  StreamHdrType m_hdrType_override{StreamHdrType::HDR_TYPE_HDR10};bool m_hdrOverrideApplied{false};std::shared_ptr<const void> m_hdrOverrideSession;float m_fps{24};
+  struct{StreamHdrType hdrType{StreamHdrType::HDR_TYPE_NONE};unsigned iWidth{1920},iHeight{1080};std::string stereoMode;std::shared_ptr<const void> amlDVSession;}m_picture;
   CRendererAML renderer;CRendererAML* m_pRenderer{&renderer};
   struct Port{void VideoParamsChange(){event("params");}}port;Port* m_playerPort{&port};
   void UpdateLatencyTweak(){event("latency");}void UpdateResolution(bool force=false);

@@ -355,6 +355,8 @@ protected:
   unsigned int m_orientation = 0;
   StreamHdrType m_hdrType = StreamHdrType::HDR_TYPE_NONE;
   StreamHdrType m_hdrType_override = StreamHdrType::HDR_TYPE_NONE;
+  bool m_hdrOverrideApplied{false};
+  std::shared_ptr<const void> m_hdrOverrideSession; // main thread only
   int m_NumberBuffers = 0;
   int m_lateframes = -1;
   double m_presentpts = 0.0;
