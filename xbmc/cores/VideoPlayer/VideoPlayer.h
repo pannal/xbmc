@@ -69,6 +69,7 @@ struct SPlayerState
     cache_offset = 0.0;
     lastSeek = 0;
     streamsReady = false;
+    discClockPending = false;
   }
 
   double timestamp;         // last time of update
@@ -85,6 +86,7 @@ struct SPlayerState
   bool isInMenu;
   MenuType menuType;
   bool streamsReady;
+  bool discClockPending;
 
   int chapter;              // current chapter
   std::vector<std::pair<std::string, int64_t>> chapters; // name and position for chapters

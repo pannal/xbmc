@@ -8040,6 +8040,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
   std::shared_ptr<CDVDInputStream::IMenus> pMenu = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
 
   bool waitingForPlaylistClock = false;
+  state.discClockPending = false;
   bool chaptersFromClock = false;
   if (m_pDemuxer)
   {
@@ -8104,8 +8105,30 @@ void CVideoPlayer::UpdatePlayState(double timeout)
       state.timeMin = (times.ptsBegin - times.ptsStart) * 1000 / DVD_TIME_BASE;
       state.time_offset = -times.ptsStart;
     }
+#if defined(HAVE_LIBBLURAY)
+    else if (!m_pDemuxer && pDisplayTime && pMenu &&
+             pMenu->GetSupportedMenuType() == MenuType::NATIVE &&
+             std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream))
+    {
+      // Flush completion can publish between closing and reopening the demuxer.
+      // The copied time already includes the clip offset and any EDL cuts.
+      state.discClockPending = m_dvd.state != DVDSTATE_STILL;
+      state.timeMax = pDisplayTime->GetTotalTime();
+    }
+#endif
     else if (pDisplayTime && pDisplayTime->GetTotalTime() > 0)
     {
+#if defined(HAVE_LIBBLURAY)
+      // Reopening publishes before the first packet, then potentially with a
+      // new DTS but the old clock. Learn the new offset while awaiting sync.
+      if (m_State.discClockPending && m_dvd.state != DVDSTATE_STILL && pMenu &&
+          pMenu->GetSupportedMenuType() == MenuType::NATIVE)
+      {
+        const auto& stream = m_CurrentVideo.id >= 0 ? m_CurrentVideo : m_CurrentAudio;
+        state.discClockPending = state.dts == DVD_NOPTS_VALUE ||
+                                 stream.syncState != IDVDStreamPlayer::SYNC_INSYNC;
+      }
+#endif
       const bool playlistClock = pDisplayTime->UsePlayerDisplayClock();
       const int previousAnchor = m_playlistAnchor;
       if (playlistClock)
@@ -8190,7 +8213,10 @@ void CVideoPlayer::UpdatePlayState(double timeout)
           useMenuTime = !disc->IsBdjFeaturePopup();
 #endif
         if (useMenuTime && pDisplayTime)
+        {
           state.time = pDisplayTime->GetTime();
+          state.discClockPending = false;
+        }
         state.isInMenu = true;
         if (!pMenu->CanSeek())
           state.time_offset = 0;
@@ -8231,7 +8257,8 @@ void CVideoPlayer::UpdatePlayState(double timeout)
 
   if (m_Edl.HasCuts())
   {
-    state.time = static_cast<double>(m_Edl.GetTimeWithoutCuts(state.time));
+    if (!state.discClockPending)
+      state.time = static_cast<double>(m_Edl.GetTimeWithoutCuts(state.time));
     state.timeMax = state.timeMax - static_cast<double>(m_Edl.GetTotalCutTime());
   }
 
@@ -8285,6 +8312,13 @@ void CVideoPlayer::UpdatePlayState(double timeout)
   }
 
 #if defined(HAVE_LIBBLURAY)
+  if (state.discClockPending)
+  {
+    const bool sameTitle = state.timeMax == m_State.timeMax && state.chapters == m_State.chapters;
+    state.time = sameTitle ? m_State.time : 0;
+    state.chapter = sameTitle ? m_State.chapter : 0;
+  }
+
   // A scene jump can give us the new clip's display offset while the clock
   // still belongs to the old clip. Keep the last published title position
   // until HandlePlaySpeed anchors the clock and calls UpdatePlayState again.

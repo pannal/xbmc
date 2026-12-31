@@ -509,6 +509,39 @@ int main(){
    r.bd->m_bMVCPlayback=true;assert(d.Target(940000)==DVD_NOPTS_VALUE);
    r.bd->m_bMVCPlayback=false;r.bd->m_navmode=true;assert(d.Target(940000)==DVD_NOPTS_VALUE);
   }
+  // BD-J may publish several times between CloseDemuxer and the new title's
+  // first packet. The cached time already includes the clip offset and cuts.
+  for(bool changed:{false,true})for(bool cuts:{false,true})for(bool popup:{false,true}){
+    Rig r;r.p.m_State.streamsReady=true;
+    r.p.m_Edl.cuts=cuts;r.p.m_Edl.cut=cuts?1000:0;
+    r.At(721000,721500,121500);
+    const auto offset=r.p.m_State.time_offset;
+    assert(r.p.GetChapter()==2 && r.p.GetTime()==121000-r.p.m_Edl.cut);
+    r.p.m_pDemuxer=nullptr;r.p.m_CurrentVideo.dts=DVD_NOPTS_VALUE;
+    r.p.m_CurrentVideo.syncState=IDVDStreamPlayer::SYNC_STARTING;
+    if(changed)r.bd->title.duration+=90000;
+    for(int i=0;i<3;++i){
+      r.p.Publish();
+      assert(r.p.GetTime()==(changed?0:121000-r.p.m_Edl.cut) && "disc_reopen_applies_offset_once");
+      assert(r.p.process.publishedTime==r.p.GetTime() && r.p.m_State.time_offset==offset);
+      assert(r.p.GetChapter()==(changed?0:2));
+    }
+    r.p.m_pDemuxer=&r.demux;
+    r.bd->menu=r.bd->featurePopup=popup;
+    r.p.Publish(); // OpenDemuxStream publishes before the first packet.
+    assert(r.p.GetTime()==(changed?0:121000-r.p.m_Edl.cut) && "disc_reopen_without_packet");
+    for(int packet:{4212000,620000}){
+      r.At(721000,packet,13000);
+      assert(r.p.GetTime()==(changed?0:121000-r.p.m_Edl.cut) && "disc_reopen_waits_for_sync");
+      assert(r.p.m_State.time_offset==DVD_MSEC_TO_TIME(13000-packet));
+    }
+    r.p.m_CurrentVideo.syncState=IDVDStreamPlayer::SYNC_INSYNC;
+    r.At(4211377,4212000,13000);
+    assert(r.p.GetTime()==12377-r.p.m_Edl.cut && r.p.GetChapter()==1);
+  }
+  {Rig r;r.At(621000,621500,21500);r.p.m_pDemuxer=nullptr;
+   r.bd->menu=true;r.bd->seekable=false;r.bd->m_dispTimeBeforeRead=12500;
+   r.p.Publish();assert(r.p.GetTime()==12500 && r.p.m_State.time_offset==0);}
 }
 '''
 
