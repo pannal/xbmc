@@ -30,9 +30,11 @@ def harness():
     assert 'SetAudioChannels(' in frame.split('if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)')[0]
     util = (ROOT / 'cores/AudioEngine/Utils/AEUtil.cpp').read_text()
     names = (ROOT / 'utils/StreamUtils.cpp').read_text()
+    probe = (PLAYER / 'DVDFileInfo.cpp').read_text()
     gui = (ROOT / 'guilib/guiinfo/VideoGUIInfo.cpp').read_text()
-    assert re.search(r'"audiolayout",\s+VIDEOPLAYER_AUDIO_LAYOUT\b',
-                     (ROOT / 'GUIInfoManager.cpp').read_text())
+    manager = (ROOT / 'GUIInfoManager.cpp').read_text()
+    assert re.search(r'"audiolayout",\s+VIDEOPLAYER_AUDIO_LAYOUT\b', manager)
+    assert re.search(r'"audiolayout",\s+LISTITEM_AUDIO_LAYOUT\b', manager)
     return r"""
 #include <algorithm>
 #include <cassert>
@@ -67,6 +69,15 @@ struct Demux {
   std::string m_channelLayoutName; // for the codec description, not for the label
 };
 struct Info { int channels = 0; std::string channelLayout; };
+// What the scanner stores in the library.
+struct Detail { int m_iChannels = -1; std::string m_strLayout; };
+Detail stored(Demux* stream) {
+  using CDemuxStreamAudio = Demux;
+  Detail detail;
+  auto* p = &detail;
+@probe@
+  return detail;
+}
 std::string label(const Info& m_audioInfo, int id) {
   std::string value;
   auto get = [&]() {
@@ -93,6 +104,7 @@ int main() {
 @publish@
     assert(label(info, VIDEOPLAYER_AUDIO_CHANNELS) == std::to_string(ch_layout.nb_channels));
     assert(label(info, VIDEOPLAYER_AUDIO_LAYOUT) == name);
+    assert(stored(st).m_iChannels == ch_layout.nb_channels && stored(st).m_strLayout == name);
   };
   check(AV_CHANNEL_LAYOUT_STEREO, 0x3, "2.0");
   check(AV_CHANNEL_LAYOUT_SURROUND, 0x7, "3.0");
@@ -149,6 +161,8 @@ int main() {
         '@select@', section(player, 's.channels = audio->iChannels;', 's.samplerate =')).replace(
         '@publish@', section(player, 'info.channels = s.channels;', 'info.samplerate =')).replace(
         '@labels@', section(gui, 'case VIDEOPLAYER_AUDIO_LAYOUT:', 'case VIDEOPLAYER_AUDIO_BITRATE:')).replace(
+        '@probe@', section(probe, 'p->m_iChannels = static_cast<CDemuxStreamAudio*>(stream)',
+                           'p->m_strLanguage = stream->language;')).replace(
         '@names@', section(names, 'constexpr uint64_t CHANNEL_MASK_LFE', '\n/*') +
         section(names, 'std::string StreamUtils::GetAudioLayoutName(uint64_t channelMask)', '\n}') + '\n}').replace(
         '@util@', section(util, 'CAEChannelInfo CAEUtil::GetAEChannelLayout(uint64_t layout)', '\n}') + '\n}').replace(
@@ -192,6 +206,8 @@ def check_skin(skin):
         file = {'player.hasvideo': '1', 'videoplayer.audiochannels': channels,
                 'videoplayer.audiolayout': layout, 'player.process(audiochannels)': speakers}
         assert show('AudioChannelsPlayVar', file) == layout, speakers
+        assert show('AudioChannelsVar', {'listitem.audiochannels': channels,
+                                         'listitem.audiolayout': layout}) == layout, speakers
         assert show('AudioLayoutVar', file) == speakers, speakers
 
     # By the number of channels: a file that names no speakers, an older Kodi, the moment before the
@@ -206,6 +222,7 @@ def check_skin(skin):
             labels = {'videoplayer.audiochannels': str(channels), **other}
             assert show('AudioChannelsPlayVar', labels) == badge, labels
             assert show('AudioLayoutVar', labels) == speakers, labels
+        assert show('AudioChannelsVar', {'listitem.audiochannels': str(channels)}) == badge
     rules = variables.findall(".//variable[@name='AudioLayoutVar']/value")
     assert 'omniphony.input' in rules[0].get('condition')
     assert 'audio.object.layout' in rules[1].get('condition')
@@ -228,7 +245,7 @@ def main():
         print('Source audio layout, numeric channel count and speaker list passed')
     if args.skin:
         check_skin(args.skin)
-        print('p3i.Estuary channel badge and speaker list passed')
+        print('p3i.Estuary media flags, channel badge and speaker list passed')
 
 
 if __name__ == '__main__':

@@ -2085,6 +2085,9 @@
             },
             "channels": {
               "type": "integer"
+            },
+            "layout": {
+              "type": "string"
             }
           },
           "additionalProperties": false

@@ -64,6 +64,31 @@ TEST(TestStreamDetails, General)
   EXPECT_STREQ("left_right", a.GetStereoMode().c_str());
 }
 
+TEST(TestStreamDetails, AudioLayout)
+{
+  AudioStreamInfo info;
+  info.channels = 6;
+  info.codecName = "dtshd_ma";
+  info.channelLayout = "6.0";
+  CStreamDetails details;
+  auto* stereo = new CStreamDetailAudio();
+  stereo->m_iChannels = 2;
+  stereo->m_strLayout = "2.0";
+  details.AddStream(stereo);
+  details.AddStream(new CStreamDetailAudio(info));
+  details.DetermineBestStreams();
+  EXPECT_EQ("6.0", details.GetAudioLayout());
+  EXPECT_EQ("2.0", details.GetAudioLayout(1));
+  EXPECT_EQ("6.0", details.GetAudioLayout(2));
+  EXPECT_EQ("", details.GetAudioLayout(3));
+
+  // Details stored before the layout was known differ, so that they are written again.
+  CStreamDetails stored = details;
+  EXPECT_TRUE(stored == details);
+  stereo->m_strLayout.clear();
+  EXPECT_FALSE(stored == details);
+}
+
 namespace
 {
 class TestDiscHdrType : public testing::Test

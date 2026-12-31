@@ -6448,6 +6448,14 @@ const infomap container_str[]  = {{ "property",         CONTAINER_PROPERTY },
 ///     (they used to return 0)
 ///     <p>
 ///   }
+///   \table_row3{   <b>`ListItem.AudioLayout`</b>,
+///                  \anchor ListItem_AudioLayout
+///                  _string_,
+///     @return The speaker layout of the audio of the currently selected video (see
+///     \ref VideoPlayer_AudioLayout "VideoPlayer.AudioLayout"). Empty if the file does not say
+///     where its speakers are\, or if it was added to the library before Kodi stored the layout.
+///     <p>
+///   }
 ///   \table_row3{   <b>`ListItem.AudioLanguage`</b>,
 ///                  \anchor ListItem_AudioLanguage
 ///                  _string_,
@@ -7446,6 +7454,7 @@ const infomap listitem_labels[]= {{ "thumb",            LISTITEM_THUMB },
                                   { "videoaspect",      LISTITEM_VIDEO_ASPECT },
                                   { "audiocodec",       LISTITEM_AUDIO_CODEC },
                                   { "audiochannels",    LISTITEM_AUDIO_CHANNELS },
+                                  { "audiolayout",      LISTITEM_AUDIO_LAYOUT },
                                   { "audiolanguage",    LISTITEM_AUDIO_LANGUAGE },
                                   { "subtitlelanguage", LISTITEM_SUBTITLE_LANGUAGE },
                                   { "isresumable",      LISTITEM_IS_RESUMABLE},

@@ -29,7 +29,7 @@ AudioStreamRow Audio(const std::string& codec,
                      const std::string& language,
                      const OtherColumns& otherColumns = {})
 {
-  return {codec, channels, language, otherColumns};
+  return {codec, channels, language, "", otherColumns};
 }
 
 void ExpectRow(const AudioStreamRow& row,
@@ -192,6 +192,27 @@ TEST(TestStoredStreamDetails, ChangedLayoutKeepsNoOtherColumns)
     ASSERT_EQ(streams.size(), rows.size());
     for (size_t i = 0; i < streams.size(); ++i)
       ExpectRow(rows[i], streams[i].codec, streams[i].channels, streams[i].language, {});
+  }
+}
+
+TEST(TestStoredStreamDetails, LayoutIsWrittenAsNowDescribed)
+{
+  // A row from before the layout was stored has none. Naming it, or naming another one, does not
+  // make it another track, so the columns another build keeps stay with it.
+  for (const char* before : {"", "5.1", "6.0"})
+  {
+    for (const char* now : {"", "5.1", "6.0"})
+    {
+      SCOPED_TRACE(std::string(before) + " -> " + now);
+      AudioStreamRow stored = Audio("dtshd_ma", 6, "eng", objectColumns);
+      stored.layout = before;
+      AudioStreamRow stream = Audio("dtshd_ma", 6, "eng");
+      stream.layout = now;
+      const auto rows = PlanAudioRows({stored}, {stream});
+      ASSERT_EQ(1u, rows.size());
+      ExpectRow(rows[0], "dtshd_ma", 6, "eng", objectColumns);
+      EXPECT_EQ(now, rows[0].layout);
+    }
   }
 }
 
