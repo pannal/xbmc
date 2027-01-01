@@ -296,7 +296,8 @@ void CPowerManager::StorePlayerState()
 
 void CPowerManager::RestorePlayerState()
 {
-  if (!m_lastPlayedFileItem)
+  if (!m_lastPlayedFileItem ||
+      !m_settings->GetBool(CSettings::SETTING_POWERMANAGEMENT_RESTARTPLAYER))
     return;
 
   CLog::Log(LOGDEBUG,
