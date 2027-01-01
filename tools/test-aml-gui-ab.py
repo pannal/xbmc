@@ -63,6 +63,7 @@ COMMON = r'''
 #include "utils/AMLVideoMute.h"
 #include "utils/GUIFrameTiming.h"
 void aml_native_gui_osd_present(bool){}
+void aml_refresh_preblack_expire(){}
 CAMLVideoMute& aml_video_mute_controller(){static CAMLVideoMute c([](bool){});return c;}
 #include "utils/Variant.h"
 #include "utils/DVBackendState.h"
@@ -221,6 +222,7 @@ class CWinSystemAmlogicGLESContext:public CWinSystemAmlogic,public CRenderSystem
  struct PendingSwitch {const char*path=nullptr;};std::array<PendingSwitch,2>m_pendingSwitches;
  bool m_menuShown=false,m_shutdownRequested=false,m_guiFboBound=false,m_delayDispReset=false,m_displayGeometryReady=true;
  Lifecycle m_displayLifecycle;Context m_pGLContext;Timer m_dispResetTimer;
+ void SetDelayDispReset(bool active){m_delayDispReset=active;}
  CCriticalSection m_resourceSection;std::vector<IDispResource*>m_resources;
  bool limited=false,suppressFlip=false;
  bool IsDisplayReadyForVideo(){return m_displayLifecycle.Ready()&&m_displayGeometryReady&&!m_delayDispReset&&CanRender();}
