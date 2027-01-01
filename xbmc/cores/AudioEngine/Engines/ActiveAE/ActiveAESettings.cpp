@@ -17,6 +17,7 @@
 #include "cores/AudioEngine/Omniphony/OmniphonyHrtf.h"
 #include "cores/AudioEngine/Omniphony/OmniphonyRoom.h"
 #include "cores/AudioEngine/Utils/AEBluetooth.h"
+#include "cores/AudioEngine/Utils/AEStartupPrime.h"
 #include "dialogs/GUIDialogFileBrowser.h"
 #include "dialogs/GUIDialogOK.h"
 #include "dialogs/GUIDialogTextViewer.h"
@@ -35,6 +36,7 @@
 #include "utils/URIUtils.h"
 
 #include <mutex>
+#include <utility>
 
 namespace
 {
@@ -139,6 +141,8 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiodevicespassthrough", SettingOptionsAudioDevicesPassthroughFiller);
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiostreamsilence", SettingOptionsAudioStreamsilenceFiller);
   settings->GetSettingsManager()->RegisterSettingOptionsFiller("bluetoothcodecs", SettingOptionsBluetoothCodecsFiller);
+
+  MigrateStartupPrimeLengths(*settings);
 }
 
 CActiveAESettings::~CActiveAESettings()
@@ -397,6 +401,64 @@ void CActiveAESettings::SettingOptionsAudioQualityLevelsFiller(
     list.emplace_back(g_localizeStrings.Get(13509), AE_QUALITY_REALLYHIGH);
   if (m_instance->m_audioEngine.SupportsQualityLevel(AE_QUALITY_GPU))
     list.emplace_back(g_localizeStrings.Get(38010), AE_QUALITY_GPU);
+}
+
+void CActiveAESettings::MigrateStartupPrimeLengths(CSettings& settings)
+{
+  // Before receiver profiles there was one receiver length plus per-format overrides, where 0
+  // meant "use the receiver length". Carry changed values over to the Custom profile once, then
+  // put the old settings back to their defaults so this never runs again.
+  // PCM had no old setting, so it keeps its Custom default.
+  using F = AEStartupPrime::PrimeFamily;
+  struct Length
+  {
+    const char* oldSetting;
+    const char* customSetting;
+    F family;
+  };
+  static constexpr Length lengths[] = {
+      {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_AC3,
+       CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_AC3, F::AC3},
+      {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_EAC3,
+       CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_EAC3, F::EAC3},
+      {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTS,
+       CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTS, F::DTS},
+      {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSHD,
+       CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTSHD, F::DTSHD},
+      {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_DTSX,
+       CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTSX, F::DTSX},
+      {CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS_TRUEHD,
+       CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_TRUEHD, F::TRUEHD},
+  };
+  const int oldMain = settings.GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS);
+  bool changed = oldMain != static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS);
+  for (const Length& length : lengths)
+    changed |= settings.GetInt(length.oldSetting) != 0;
+  if (!changed)
+    return;
+
+  const int profile = settings.GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE);
+  bool customAtDefaults = true;
+  for (const Length& length : lengths)
+    customAtDefaults &= settings.GetInt(length.customSetting) ==
+                        static_cast<int>(AEStartupPrime::DefaultCustomMs(length.family));
+  const bool carryOver = AEStartupPrime::AdoptsOldLengths(profile, customAtDefaults);
+  for (const Length& length : lengths)
+  {
+    if (carryOver)
+      settings.SetInt(length.customSetting,
+                      static_cast<int>(AEStartupPrime::EffectivePrimeMs(
+                          oldMain, settings.GetInt(length.oldSetting))));
+    settings.SetInt(length.oldSetting, 0);
+  }
+  settings.SetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_MS,
+                  static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS));
+  if (carryOver)
+  {
+    settings.SetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE,
+                    AEStartupPrime::PRIME_PROFILE_CUSTOM);
+    CLog::Log(LOGINFO, "ActiveAESettings - startup prime lengths moved to the Custom profile");
+  }
 }
 
 void CActiveAESettings::SettingOptionsAudioStreamsilenceFiller(

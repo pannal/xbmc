@@ -31,6 +31,10 @@ def harness(engine, sink):
                      r"case CActiveAEDataProtocol::FREESOUND:", engine, re.S).group()
     free = free[:free.index("case CActiveAEDataProtocol::FREESOUND:")]
     machine = block(engine, "void CActiveAE::StateMachine(")
+    # Sink STARTUPCOMMIT/FAILED replies need the startup prime (off here) and are never sent.
+    startup = machine.find("  if (port == &m_sink.m_controlPort &&")
+    if startup >= 0:
+        machine = machine[:startup] + machine[machine.index("  for (int state = m_state;", startup):]
     # Keep the production dispatch loop and selected state bodies verbatim.
     prefix = machine[:machine.index("    case AE_TOP:")]
     error = machine[machine.index("    case AE_TOP_ERROR:"):

@@ -17,6 +17,7 @@
 #include <vector>
 
 class CSetting;
+class CSettings;
 class CAEStreamInfo;
 struct IntegerSettingOption;
 struct StringSettingOption;
@@ -61,6 +62,7 @@ public:
                                void* data);
 
 protected:
+  static void MigrateStartupPrimeLengths(CSettings& settings);
   static void SettingOptionsAudioDevicesFillerGeneral(
       const std::shared_ptr<const CSetting>& setting,
       std::vector<StringSettingOption>& list,

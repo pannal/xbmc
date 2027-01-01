@@ -22,7 +22,8 @@ def main():
     parser.add_argument("--negative-controls", action="store_true")
     args = parser.parse_args()
     sink = (ROOT / "xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp").read_text()
-    output = delivery.block(sink, "unsigned int CActiveAESink::OutputSamples(")
+    output = delivery.without_startup_prime(
+        delivery.block(sink, "unsigned int CActiveAESink::OutputSamples("))
     original = delivery.HARNESS
     with tempfile.TemporaryDirectory(prefix="ae-dropped-raw-") as temp:
         for label in ["production"] + (["lost-physical-sink-delay"] if args.negative_controls else []):

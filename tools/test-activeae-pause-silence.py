@@ -154,6 +154,14 @@ def build(files, directory, sanitize):
     write("AEStreamInfo.h",
           STREAM_INFO_H + block(files["AEStreamInfo.h"], "class CAEStreamInfo\n{") + ";\n")
     sink = "\n\n".join(block(files["ActiveAESink.cpp"], marker) for marker in SINK_FUNCTIONS)
+    # Startup prime is off (default): its codec-silence block never runs and needs libav encoders.
+    prime = "  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_startupHold &&"
+    if prime in sink:
+        sink = sink.replace(block(sink, prime), "", 1)
+    # No startup is held here, so the PCM prime never runs either; it needs the prime's globals.
+    pcm_prime = "  if (m_requestedFormat.m_dataFormat != AE_FMT_RAW && m_startupHold && g_startupPrimePending &&"
+    if pcm_prime in sink:
+        sink = sink.replace(block(sink, pcm_prime), "", 1)
     duration = block(files["AEStreamInfo.cpp"], "double CAEStreamInfo::GetDuration() const")
     fixtures = (UTILS / "test" / "TestAEBitstreamSilence.cpp").read_text(encoding="utf-8")
     extensions = "\n".join(block(fixtures, "const std::vector<uint8_t> " + name + "{") + ";"
@@ -182,6 +190,7 @@ def run(files, sanitize, after=None):
 
 DRIVER = r"""
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -226,7 +235,30 @@ struct FakeSink
     return frames;
   }
   void GetDelay(AEDelayStatus& status) { status.SetDelay(0.125); }
+  bool GetStartupDelay(AEDelayStatus&)
+  {
+    assert(false);
+    return false;
+  }
   void AddPause(int) {}
+};
+struct StartupRequest
+{
+  uint64_t epoch;
+  unsigned int streamId;
+  double pts;
+};
+struct StartupCommit
+{
+  StartupRequest request;
+  AEDelayStatus status;
+};
+struct CSinkControlProtocol
+{
+  enum
+  {
+    STARTUPCOMMIT
+  };
 };
 struct Stats
 {
@@ -266,6 +298,18 @@ struct CActiveAESink
   unsigned int OutputSamples(CSampleBuffer* samples);
   void SwapInit(CSampleBuffer* samples);
   void SetPaused(bool paused);
+  // Startup prime is off: no hold is armed. TrueHD pause silence has its own host tests;
+  // here it never applies (as with a stream it can't silence), so TrueHD pauses send pause
+  // bursts.
+  bool m_startupHold = false;
+  StartupRequest m_startupRequest{};
+  struct
+  {
+    void SendInMessage(int, void*, size_t) { assert(false); }
+  } m_controlPort;
+  void FailStartupHandoff() { assert(!m_startupHold); }
+  void TrackPausePacket(const uint8_t*, unsigned int) {}
+  bool PackTrueHDPauseSilence() { return false; }
 };
 
 @SINK@
@@ -975,7 +1019,9 @@ MUTANTS = [
      "  if (!paused && m_packer)\n    m_packer->ResetSilence();\n", "", 1),
     ("truehd-keeps-silence-source", "AEBitstreamPacker.cpp",
      "  else\n    ResetSilence();\n", "", 1),
-    ("stale-silent-frame", "AEBitstreamPacker.cpp", "    m_silence.clear();\n", "", 1),
+    ("stale-silent-frame", "AEBitstreamPacker.cpp",
+     "    m_lastPacket.assign(data, data + size);\n    m_silence.clear();\n",
+     "    m_lastPacket.assign(data, data + size);\n", 1),
     ("pause-cache-ignores-bursts", "AEBitstreamPacker.cpp",
      " && m_pauseIecBursts == iecBursts", "", 1),
     ("failed-packet-retried", "AEBitstreamPacker.cpp",

@@ -183,7 +183,7 @@ def run(source, header, cases, must_pass):
             "threads/CriticalSection.h": LOCK,
             "utils/MathUtils.h": "#include <cmath>\nnamespace MathUtils { inline int round_int(double v) { return std::lround(v); } }\n",
             "utils/TimeUtils.h": "#include <cstdint>\ninline int64_t CurrentHostFrequency() { return 1000000; }\n",
-            "utils/log.h": "constexpr int LOGDEBUG=0; struct CLog { template<class... T> static void Log(int, const char*, T...) {} };\n",
+            "utils/log.h": "constexpr int LOGDEBUG=0, LOGINFO=1, LOGWARNING=2; struct CLog { template<class... T> static void Log(int, const char*, T...) {} };\n",
             "test.cpp": HARNESS,
         }
         for name, content in files.items():

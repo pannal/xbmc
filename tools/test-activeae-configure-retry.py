@@ -45,6 +45,7 @@ void CActiveAE::RetryAfterError(){
 
 PREFIX = r'''
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstring>
@@ -57,6 +58,8 @@ PREFIX = r'''
 #include <vector>
 using namespace std::chrono_literals;
 using CCriticalSection=std::mutex;
+// Production bumps this before synchronous sink commands to stop a running startup prime.
+std::atomic<unsigned int> g_startupPrimeCancel{0};
 constexpr int AE_FMT_FLOAT=1,AE_FMT_FLOATP=2,AE_FMT_RAW=3;
 constexpr int AE_CH_LAYOUT_2_0=2,AE_CH_FC=1,AV_CODEC_ID_AC3=1,AV_CODEC_ID_EAC3=2;
 constexpr int LOGERROR=1,LOGWARNING=2,AE_SOUND_ALWAYS=1,AE_SOUND_IDLE=2;
@@ -95,7 +98,7 @@ struct CAESinkFactory {
 };
 struct Packet {int nb_samples=0;};
 struct CSampleBuffer {int returns=0;Packet packet;Packet* pkt=&packet;void Return(){++returns;}};
-struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC};};
+struct CAESyncInfo {enum AESyncState {SYNC_START,SYNC_INSYNC,SYNC_STARTUP};};
 struct CActiveAEBufferPool {
   AEAudioFormat m_format;
   explicit CActiveAEBufferPool(AEAudioFormat f={}):m_format(f){}
@@ -164,6 +167,7 @@ struct CActiveAE {
   bool m_sinkFlushPending=false,m_extError=false,m_extDrain=false,m_vizInitialized=false;
   bool m_aeGUISoundForce=false;
   int initCalls=0,lowLatencyCalls=0,failedInits=0,negotiatedRate=0;
+  bool sinkReportsPcm=false;
   int m_state=AE_TOP_ERROR;
   std::chrono::milliseconds m_extTimeout{0};
   AEAudioFormat m_sinkRequestFormat,m_sinkFormat,m_inputFormat,m_internalFormat,m_encoderFormat;
@@ -195,8 +199,12 @@ struct CActiveAE {
   AEAudioFormat GetInputFormat(AEAudioFormat*);
   bool CompareFormat(const AEAudioFormat&,const AEAudioFormat&);
   bool FlushEngine();
+  // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
+  void CancelStartupSync(CActiveAEStream* s, bool = true){assert(s->m_syncState!=CAESyncInfo::SYNC_STARTUP);}
+  uint64_t m_earlyForwardedGen=0; // no early prime is forwarded with the prime off
   std::deque<CSampleBuffer*> m_pausedSinkSamples;
   bool m_pausePreserved=false,m_resumeEpoch=false,m_trueHDPauseHeld=false;
+  bool m_startupFormatChanged=false;
   void ReleasePausedSinkSamples();
   void ApplySettingsToFormat(AEAudioFormat&,Settings&,int*){}
   bool InitSink(){
@@ -204,6 +212,8 @@ struct CActiveAE {
     if(failedInits){--failedInits;m_extError=true;return false;}
     configuredSink=m_sinkRequestFormat;
     if(negotiatedRate)configuredSink.m_sampleRate=negotiatedRate;
+    // ALSA opens a bitstream as S16 frames; a float stands in for any PCM report.
+    if(sinkReportsPcm)configuredSink.m_dataFormat=AE_FMT_FLOAT;
     m_sinkFormat=configuredSink;return true;
   }
   CCriticalSection m_vizLock;
@@ -329,6 +339,20 @@ int main(){
   }
   std::cout<<"PASS full Configure retry, repeated failure, canceled/replaced format, "
               "device/driver, negotiated format and replaced-stream controls\n";
+  // A bitstream codec change at the same rate reopens the sink, and the next start must prime,
+  // even when the sink reports the open as PCM frames (so the sink formats compare equal).
+  for(bool pcmReport:{false,true}){
+    CActiveAE engine;CActiveAEStream stream;engine.m_streams.push_back(&stream);
+    engine.sinkReportsPcm=pcmReport;stream.m_format.m_sampleRate=96000;
+    engine.Configure();assert(engine.initCalls==1&&engine.m_startupFormatChanged);
+    engine.m_startupFormatChanged=false; // the first start took it
+    engine.Configure();assert(engine.initCalls==1&&!engine.m_startupFormatChanged);
+    stream.m_format.m_streamInfo.m_type=CAEStreamInfo::STREAM_TYPE_AC3;
+    engine.Configure();
+    assert(engine.initCalls==2);
+    assert(engine.m_startupFormatChanged&&"codec change must prime the next start");
+  }
+  std::cout<<"PASS codec change at the same rate marks the next start as a new format\n";
 }
 '''
 
@@ -338,13 +362,19 @@ def main():
     parser.add_argument("--negative-controls", action="store_true")
     args = parser.parse_args()
     source = harness((AE / "ActiveAE.cpp").read_text())
-    variants = [("production", source)]
+    variants = [("production", source, None)]
     if args.negative_controls:
         old = '    m_currDevice = "";\n'
         assert source.count(old) == 1
-        variants.append(("original-configure-retry", source.replace(old, "")))
+        variants.append(("original-configure-retry", source.replace(old, ""),
+                         "requested=96000 actualConfigured=48000 InitSinkCalls=0"))
+        old = ("oldSinkRequestFormat.m_streamInfo.m_type != "
+               "m_sinkRequestFormat.m_streamInfo.m_type;")
+        assert source.count(old) == 1
+        variants.append(("no-raw-codec-change", source.replace(old, "false;"),
+                         "codec change must prime the next start"))
     with tempfile.TemporaryDirectory(prefix="ae-configure-retry-") as temp:
-        for label, text in variants:
+        for label, text, expected in variants:
             cpp, exe = Path(temp) / (label + ".cpp"), Path(temp) / label
             cpp.write_text(text)
             subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
@@ -357,7 +387,7 @@ def main():
                 result.check_returncode()
             else:
                 assert result.returncode and "Assertion" in result.stderr, result.stderr
-                assert "requested=96000 actualConfigured=48000 InitSinkCalls=0" in result.stdout
+                assert expected in result.stdout + result.stderr, (label, result.stdout, result.stderr)
                 print("REJECTED:", label)
 
 

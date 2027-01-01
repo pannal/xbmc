@@ -473,7 +473,7 @@ inline bool PAPlayer::PrepareStream(StreamInfo *si)
   AEAudioFormat format = si->m_audioFormat;
   si->m_stream = CServiceBroker::GetActiveAE()->MakeStream(
     format,
-    AESTREAM_PAUSED
+    AESTREAM_PAUSED | AESTREAM_STARTUP_PRIME
   );
 
   if (!si->m_stream)

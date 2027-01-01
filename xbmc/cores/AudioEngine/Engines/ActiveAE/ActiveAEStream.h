@@ -191,6 +191,7 @@ protected:
 
   CActiveAE *m_activeAE;
   unsigned int m_id;
+  uint64_t m_earlyGen{0}; //!< early prime key generation when the stream was created
   AEAudioFormat m_format;
   float m_streamVolume;
   float m_streamRgain;
@@ -224,6 +225,8 @@ protected:
   bool m_drain;
   bool m_paused;
   bool m_started;
+  //! Clockless stream (music) that still has its one startup prime offer to make.
+  bool m_startupPrimeOffer{false};
   CAELimiter m_limiter;
   float m_volume;
   float m_rgain;

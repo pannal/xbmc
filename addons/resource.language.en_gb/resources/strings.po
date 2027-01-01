@@ -26065,6 +26065,102 @@ msgctxt "#55014"
 msgid "When two resolutions match the video equally well, prefer the original frame rate over double the rate. For example, use 25 Hz instead of 50 Hz for 25 fps video."
 msgstr ""
 
+#. Setting label for the passthrough startup prime
+#: system/settings/settings.xml
+msgctxt "#55015"
+msgid "Prime receiver before playback"
+msgstr ""
+
+#. Setting help for the passthrough startup prime
+#: system/settings/settings.xml
+msgctxt "#55016"
+msgid "Some receivers mute the first second of a new audio format while they lock on. When the audio of a video or music track changes what is sent to the receiver - the sample rate, the number of channels, or PCM versus AC3, EAC3, DTS or TrueHD passthrough - or the audio output was asleep, send silence in the new format first (by default 0.75 seconds, or 1 second for DTS-HD MA, DTS-HD HRA, DTS:X and TrueHD; see Receiver profile), so the start of the soundtrack is heard. When the output does not change, playback starts as usual. DTS-HD MA (including DTS:X) and DTS-HD HRA are primed with silent frames of the same type; DTS-HD HRA with DTS:X and other DTS-HD streams are primed with silent DTS core frames. 48 kHz TrueHD and Dolby Atmos are primed with silent TrueHD frames in the layout of the content. Playback may start slightly later. Tested with only a few receivers; turn off if audio starts late or drops out."
+msgstr ""
+
+#. Setting label for the passthrough startup prime receiver profile
+#: system/settings/settings.xml
+msgctxt "#55017"
+msgid "Receiver profile"
+msgstr ""
+
+#. Setting help for the passthrough startup prime receiver profile
+#: system/settings/settings.xml
+msgctxt "#55018"
+msgid "How much silence to send before each format starts, depending on how long your receiver takes to lock on to a new bitstream. Fast Lock sends half a second, Medium Lock 1.5 seconds and Slow Lock 2.5 seconds for every format. If the start of the soundtrack is still cut off, choose a slower profile; if it is not, a faster one starts playback sooner. Custom, the default, lets you set each format yourself. Playback starts later by the same amount."
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55019"
+msgid "AC3 prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55020"
+msgid "E-AC3 prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55021"
+msgid "DTS prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55022"
+msgid "DTS-HD MA / HRA prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55023"
+msgid "DTS:X prime length"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55024"
+msgid "TrueHD / Atmos prime length"
+msgstr ""
+
+#. Help text of the per-format startup prime lengths
+#: system/settings/settings.xml
+msgctxt "#55025"
+msgid "How much silence to send before this format starts, for the Custom receiver profile. Receivers can take longer to lock onto some formats than others: give those more silence and the rest less. Playback starts later by the same amount."
+msgstr ""
+
+#. Startup prime receiver profile: 1.5 seconds for every format
+#: system/settings/settings.xml
+msgctxt "#55026"
+msgid "Medium Lock"
+msgstr ""
+
+#. Startup prime receiver profile: 2.5 seconds for every format
+#: system/settings/settings.xml
+msgctxt "#55027"
+msgid "Slow Lock"
+msgstr ""
+
+#. Startup prime receiver profile: half a second for every format
+#: system/settings/settings.xml
+msgctxt "#55028"
+msgid "Fast Lock"
+msgstr ""
+
+#. Startup prime receiver profile: set each format's length yourself
+#: system/settings/settings.xml
+msgctxt "#55029"
+msgid "Custom"
+msgstr ""
+
+#. Label of a per-format startup prime length
+#: system/settings/settings.xml
+msgctxt "#55030"
+msgid "PCM prime length"
+msgstr ""
+
 #. "Dolby Vision"
 #: system/settings/settings.xml
 msgctxt "#60001"

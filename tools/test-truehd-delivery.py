@@ -9,6 +9,7 @@ is removed. Does not establish real ALSA or HDMI delivery.
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import os
 import shutil
 import hashlib
@@ -39,6 +40,7 @@ HARNESS = r'''
 #include <iterator>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -71,7 +73,7 @@ int snd_pcm_prepare(PCM*p){recordText("prepare");record(p->prepareResult);p->sta
 int snd_pcm_resume(PCM*p){int r=p->resume.empty()?0:p->resume.front();if(!p->resume.empty())p->resume.pop_front();recordText("resume");record(r);return r;}
 struct CThread {static void Sleep(std::chrono::milliseconds n){recordText("sleep");record(n.count());}};
 namespace KODI::TIME {void Sleep(std::chrono::milliseconds n){CThread::Sleep(n);}}
-struct CAESinkALSA {PCM*m_pcm=nullptr;Format m_format;bool m_passthrough=true,m_fragmented=false;unsigned m_originalPeriodSize=233;unsigned AddPackets(uint8_t**,unsigned,unsigned);void HandleError(const char*,int);};
+struct CAESinkALSA {PCM*m_pcm=nullptr;Format m_format;bool m_passthrough=true,m_fragmented=false;unsigned m_originalPeriodSize=233;std::optional<std::chrono::steady_clock::time_point> m_runningSince;void TrackRunning(){}unsigned AddPackets(uint8_t**,unsigned,unsigned);void HandleError(const char*,int);};
 @ALSA@
 @HANDLE_ERROR@
 size_t cases=0,traceRecords=0;
@@ -80,7 +82,9 @@ void require(bool pass,const char*why){if(!pass){std::cerr<<"ASSERT case "<<case
 std::vector<LogRecord> logsSince(size_t at,const char*prefix){std::vector<LogRecord>v;for(;at<CLog::records.size();at++)if(CLog::records[at].message.rfind(prefix,0)==0)v.push_back(CLog::records[at]);return v;}
 uint64_t number(const LogRecord&r,size_t at){return std::stoull(r.args.at(at));}
 unsigned checkedAdd(CAESinkALSA&alsa,uint8_t**data,unsigned frames,unsigned offset){auto begin=CLog::records.size();auto accepted=alsa.m_pcm?alsa.m_pcm->accepted.size():0;auto ret=alsa.AddPackets(data,frames,offset);auto logs=logsSince(begin,"TrueHD delivery ALSA:");bool expect=traceAvailable&&CServiceBroker::log.enabled&&alsa.m_pcm&&alsa.m_passthrough&&alsa.m_format.m_streamInfo.m_type==CAEStreamInfo::STREAM_TYPE_TRUEHD;require(logs.size()==size_t(expect),"ALSA trace gating");if(expect){auto&r=logs.front();auto&p=*alsa.m_pcm;require(number(r,0)==offset&&number(r,1)==frames&&number(r,2)==ret&&number(r,3)==alsa.m_format.m_frameSize,"ALSA trace accounting");require(p.accepted.size()-accepted==ret*alsa.m_format.m_frameSize,"API acceptance frame accounting");auto expected=oracle(p.accepted.data()+accepted,p.accepted.size()-accepted);require(number(r,4)==expected,"ALSA CRC differs from accepted fragments");traceRecords++;}return ret;}
-struct FakeSink {CAESinkALSA alsa;unsigned AddPackets(uint8_t**data,unsigned frames,unsigned offset){if(alsa.m_pcm){alsa.m_pcm->root=data[0];alsa.m_pcm->size=65536;}recordText("add");record(frames);record(offset);auto r=checkedAdd(alsa,data,frames,offset);recordText("add-return");record(r);return r;}void GetDelay(AEDelayStatus&s){recordText("delay");s.delay=.125;}void AddPause(int ms){recordText("pause");record(ms);}};
+struct StartupRequest{uint64_t epoch;unsigned streamId;double pts;};struct StartupCommit{StartupRequest request;AEDelayStatus status;};
+struct CSinkControlProtocol{enum{STARTUPCOMMIT};};
+struct FakeSink {CAESinkALSA alsa;bool GetStartupDelay(AEDelayStatus&){assert(false);return false;}unsigned AddPackets(uint8_t**data,unsigned frames,unsigned offset){if(alsa.m_pcm){alsa.m_pcm->root=data[0];alsa.m_pcm->size=65536;}recordText("add");record(frames);record(offset);auto r=checkedAdd(alsa,data,frames,offset);recordText("add-return");record(r);return r;}void GetDelay(AEDelayStatus&s){recordText("delay");s.delay=.125;}void AddPause(int ms){recordText("pause");record(ms);}};
 struct Stats {
   double delay = 0;
   int packets = 0;
@@ -95,7 +99,11 @@ struct Stats {
 struct Packet {uint8_t*data[1]{};unsigned nb_samples=61440;int pause_burst_ms=0;};
 struct CSampleBuffer {Packet*pkt=nullptr;void*pool=nullptr;};
 struct CAEUtil {static bool S16NeedsByteSwap(int,int output){return output==AE_FMT_S16BE;}};
-struct CActiveAESink {enum SwapState{SKIP_SWAP,NEED_BYTESWAP,CHECK_SWAP};Format m_requestedFormat,m_sinkFormat;bool m_needIecPack=true,m_extStreaming=false,m_extError=false,m_extPaused=false,m_pauseBridge=false,m_keepDtsXOnPause=false;SwapState m_swapState=SKIP_SWAP;CAEBitstreamPacker*m_packer=nullptr;FakeSink*m_sink=nullptr;Stats*m_stats=nullptr;unsigned OutputSamples(CSampleBuffer*);void SwapInit(CSampleBuffer*);};
+struct CActiveAESink {enum SwapState{SKIP_SWAP,NEED_BYTESWAP,CHECK_SWAP};Format m_requestedFormat,m_sinkFormat;bool m_needIecPack=true,m_extStreaming=false,m_extError=false,m_extPaused=false,m_pauseBridge=false,m_keepDtsXOnPause=false;SwapState m_swapState=SKIP_SWAP;CAEBitstreamPacker*m_packer=nullptr;FakeSink*m_sink=nullptr;Stats*m_stats=nullptr;unsigned OutputSamples(CSampleBuffer*);void SwapInit(CSampleBuffer*);
+  // Startup prime is off: no hold is armed. TrueHD pause silence is tested elsewhere; here it
+  // never applies, as with a stream it can't silence.
+  bool m_startupHold=false;StartupRequest m_startupRequest{};struct {void SendInMessage(int,void*,size_t){assert(false);}} m_controlPort;
+  void FailStartupHandoff(){assert(!m_startupHold);}void TrackPausePacket(const uint8_t*,unsigned){}bool PackTrueHDPauseSilence(){return false;}};
 @OUTPUT@
 @SWAP@
 struct FakeMat {std::vector<uint8_t>v;bool PackTrueHD(const uint8_t*,int){return true;}std::vector<uint8_t>GetOutputFrame(){return v;}uint64_t GetOutputFrameNumber(){return 17;}bool HadDiscontinuity(){return false;}};
@@ -152,11 +160,21 @@ def source(root,path,ref):
     return subprocess.check_output(['git','show',f'{ref}:{path}'],cwd=root,text=True) if ref else (root/path).read_text()
 
 
+def without_startup_prime(output):
+    # No startup is held in this harness, so neither prime block runs; they need libav encoders
+    # and the prime's globals.
+    for prime in ('  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_startupHold &&',
+                  '  if (m_requestedFormat.m_dataFormat != AE_FMT_RAW && m_startupHold && g_startupPrimePending &&'):
+        if prime in output:
+            output=output.replace(block(output,prime),'',1)
+    return output
+
+
 def build(root,directory,ref=None,mutation=None,sanitize=False,require_diagnostics=False):
     directory.mkdir(parents=True,exist_ok=True)
     read=lambda p:source(root,p,ref)
     ae='xbmc/cores/AudioEngine/'
-    output=block(read(ae+'Engines/ActiveAE/ActiveAESink.cpp'),'unsigned int CActiveAESink::OutputSamples(')
+    output=without_startup_prime(block(read(ae+'Engines/ActiveAE/ActiveAESink.cpp'),'unsigned int CActiveAESink::OutputSamples('))
     alsa=block(read(ae+'Sinks/AESinkALSA.cpp'),'unsigned int CAESinkALSA::AddPackets(')
     codec=block(read('xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp'),'if (m_packerMAT->PackTrueHD(')
     if require_diagnostics:
@@ -219,7 +237,10 @@ double GetDuration()const{double samples=m_type==STREAM_TYPE_TRUEHD?3840:m_type=
     cmd=['g++','-std=c++17','-O1','-g','-DTARGET_POSIX','-I'+str(directory),str(directory/'main.cpp'),str(directory/'AEBitstreamPacker.cpp'),str(directory/'AEPackIEC61937.cpp'),str(directory/'Crc32.cpp'),str(directory/'EndianSwap.cpp'),'-o',str(directory/'run')]
     if silence:cmd[-2:-2]=[str(directory/'AEBitstreamSilence.cpp')]
     if sanitize:cmd[1:1]=['-fsanitize=address,undefined','-fno-omit-frame-pointer']
-    subprocess.run(cmd,check=True,capture_output=True,text=True)
+    compiled=subprocess.run(cmd,capture_output=True,text=True)
+    if compiled.returncode:
+        sys.stderr.write(compiled.stdout+compiled.stderr)
+        compiled.check_returncode()
     result=directory/'behavior.bin'
     r=subprocess.run([str(directory/'run'),str(result)],capture_output=True,text=True,env=os.environ.copy())
     (directory/'stdout.txt').write_text(r.stdout);(directory/'stderr.txt').write_text(r.stderr)

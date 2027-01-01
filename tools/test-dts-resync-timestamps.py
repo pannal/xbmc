@@ -91,6 +91,7 @@ struct Sink {
     starts+=reason==AEStreamResume::TRUEHD_START;
   }
   void Resume(bool seek) {++resumes; seekResumes+=seek;} // historical --baseline
+  bool ConsumeStartupResync() {return false;} // Startup prime is off.
 };
 struct CDVDMsgDouble {double m_value; explicit CDVDMsgDouble(double pts):m_value(pts){}};
 struct CDVDMsgBool {bool m_value;};

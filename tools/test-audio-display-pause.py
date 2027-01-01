@@ -13,6 +13,10 @@ audio = (VIDEO / "AudioSinkAE.cpp").read_text()
 methods = "\n".join(extract(audio, name) for name in (
     "unsigned int CAudioSinkAE::AddPackets(", "double CAudioSinkAE::GetDelay(",
     "void CAudioSinkAE::AbortAddPackets("))
+if "bool CAudioSinkAE::WantsStartupSync(" in audio:
+    # Startup prime is off, so the real startup-sync query stays false.
+    methods += "\n" + "\n".join(extract(audio, name) for name in (
+        "bool CAudioSinkAE::IsStartupSyncPending(", "bool CAudioSinkAE::WantsStartupSync("))
 sender = extract((VIDEO / "VideoPlayerAudio.h").read_text(), "void SendMessage(")
 # Drive a three-second modeset deterministically without sleeping in the test.
 methods = methods.replace("std::chrono::steady_clock::now()", "wallTime")
@@ -29,9 +33,11 @@ using namespace std::chrono_literals;
 using CCriticalSection = std::recursive_mutex;
 std::chrono::steady_clock::time_point wallTime;
 constexpr double DVD_TIME_BASE=1000000.;
+constexpr double DVD_NOPTS_VALUE=-4503599627370496.0;
 struct DVDAudioFrame {
   unsigned nb_frames=100, framesOut=0;
   double pts=1000000, duration=40000;
+  bool hasTimestamp=true;
   bool hasDownmix=false;
   float centerMixLevel=0,surroundMixLevel=0;
   const unsigned char* const* data=nullptr;
@@ -45,7 +51,7 @@ struct CAESyncInfo {
 struct IAEStream {
   struct ExtData {double pts=-1; bool hasDownmix=false; float centerMixLevel=0,surroundMixLevel=0;};
 };
-struct Clock {double GetAbsoluteClock(){return 42;}};
+struct Clock {double GetAbsoluteClock(){return 42;} bool IsStartupHeld(uint64_t){return false;}};
 int errors=0;
 constexpr int LOGERROR=1;
 struct CLog {static void Log(int,const char*){++errors;}};
@@ -71,6 +77,12 @@ struct CAudioSinkAE {
   Clock clock, *m_pClock=&clock;
   double m_timeOfPts=-1, m_syncError=0, m_resampleRatio=0, m_playingPts=-2, m_playingFramePts=-3;
   unsigned m_syncErrorTime=0,m_addPacketUnlockTime=0;
+  mutable std::atomic_bool m_startupSync{false}, m_startupResync{false};
+  mutable std::mutex m_startupMutex;
+  uint64_t m_startupHoldGeneration{0};
+  std::atomic<double> m_firstSourcePts{DVD_NOPTS_VALUE};
+  bool IsStartupSyncPending() const;
+  bool WantsStartupSync() const;
   double GetDelay();
   void AbortAddPackets();
   unsigned int AddPackets(const DVDAudioFrame&);
