@@ -41,6 +41,7 @@ namespace ANNOUNCEMENT {
  };
 }
 struct CSetting {std::string id;const std::string& GetId()const{return id;}};
+struct CSettingInt:CSetting {int GetValue()const;};
 enum DV_TYPE {DV_TYPE_DISPLAY_LED=0,DV_TYPE_PLAYER_LED_LLDV=1,DV_TYPE_PLAYER_LED_HDR=2,DV_TYPE_VS10_ONLY=3,DV_TYPE_PLAYER_LED_HDR2=4};
 enum DV_MODE {DV_MODE_OFF,DV_MODE_ON,DV_MODE_ON_DEMAND};
 enum TV_PRESET{TV_PRESET_MANUAL,TV_PRESET_AUTO,TV_PRESET_LG,TV_PRESET_SONY,TV_PRESET_SAMSUNG,TV_PRESET_PANASONIC,TV_PRESET_PHILIPS,TV_PRESET_TCL};
@@ -68,6 +69,7 @@ struct Settings {
  void SetBool(const std::string& key,bool value){SetInt(key,value);}
 } storage;
 Settings* settings(){return &storage;}
+int CSettingInt::GetValue()const{return storage.GetInt(id);}
 struct DOVIStreamMetadata {int source_max_pq=123;};
 struct CServiceBroker {
  static CServiceBroker& GetDataCacheCore(){static CServiceBroker cache;return cache;}
@@ -111,6 +113,7 @@ void aml_dv_set_hdr10_osd_brightness(int v){effect("hdr",v);}
 void aml_dv_set_sdr_source_max_nits(int v){effect("sdr",v);}
 void aml_dv_set_sdr_keep_ext(bool v){effect("keep",v);}
 void aml_dv_set_target_min_lum(int v){effect("min",v);}
+void aml_dv_set_ll_hdr10_drm_mode(int v){effect("drm",v);}
 void aml_dv_apply_l5_override_sysfs(){effect("override");}
 void aml_dv_apply_l5_sysfs(){effect("l5");}
 void aml_dv_detect_active_area_stop(){effect("stop");}

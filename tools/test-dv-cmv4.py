@@ -474,6 +474,7 @@ std::map<std::string,unsigned int> CSysfsPath::nodes;
 int CSysfsPath::reads=0;
 static std::atomic<bool> s_dvNewBackendAvailable{false};
 static std::atomic<bool> s_dvNewSdrRouteSupported{false};
+static std::atomic<bool> s_dvLlHdr10DrmModeSupported{false};
 static std::atomic<int> s_dvNewBackendAvailability{-1};
 ''' + cached_availability + availability + condition + r'''
 enum class StreamHdrType {HDR_TYPE_NONE,HDR_TYPE_DOLBYVISION,HDR_TYPE_HDR10PLUS};
