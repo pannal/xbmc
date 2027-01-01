@@ -3846,6 +3846,11 @@ msgctxt "#1450"
 msgid "Put display to sleep when idle"
 msgstr "Bildschirm während Leerlauf in den Ruhezustand versetzen"
 
+#: system/settings/settings.xml
+msgctxt "#1451"
+msgid "Restart playback after waking up"
+msgstr "Wiedergabe nach dem Aufwachen neu starten"
+
 msgctxt "#2050"
 msgid "Runtime"
 msgstr "Laufzeit"
@@ -16047,6 +16052,12 @@ msgstr "Auswählen, um 3:2-Pulldown-Bildwiederholraten zu erlauben (Wiedergabe v
 msgctxt "#36445"
 msgid "Select this option to allow using double refresh rates (playing 29.97 FPS video on a 59.94 Hz monitor or playing 30 FPS video on a 60 Hz monitor). You may want to use this option if your monitor doesn't have a 29.97 Hz or 30 Hz mode."
 msgstr "Auswählen, um verdoppelte Bildwiederholraten zu erlauben (Wiedergabe von 29,97-FPS-Videos auf einem 59,94-Hz-Bildschirm oder 30-FPS-Videos auf einem 60-Hz-Bildschirm). Einstellung kann hilfreich sein, wenn der Bildschirm keine 29,97-Hz- oder 30-Hz-Modi unterstützt."
+
+#. Description of setting with label #1451 "Restart playback after waking up"
+#: system/settings/settings.xml
+msgctxt "#36446"
+msgid "Restarts playback of the last played file when woken up."
+msgstr "Startet die Wiedergabe der zuletzt abgespielten Datei nach dem Aufwachen neu."
 
 msgctxt "#36457"
 msgid "Include LFE in stereo downmix"

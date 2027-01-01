@@ -296,15 +296,14 @@ void CPowerManager::StorePlayerState()
 
 void CPowerManager::RestorePlayerState()
 {
-  if (!m_lastPlayedFileItem)
+  if (!m_lastPlayedFileItem ||
+      !m_settings->GetBool(CSettings::SETTING_POWERMANAGEMENT_RESTARTPLAYER))
     return;
 
   CLog::Log(LOGDEBUG,
             "CPowerManager::RestorePlayerState - resume last played item (startOffset: {} ms)",
             m_lastPlayedFileItem->GetStartOffset());
-  bool restartPlayer = m_settings->GetBool(CSettings::SETTING_POWERMANAGEMENT_RESTARTPLAYER);
-  if (restartPlayer)
-    g_application.PlayFile(*m_lastPlayedFileItem, m_lastUsedPlayer);
+  g_application.PlayFile(*m_lastPlayedFileItem, m_lastUsedPlayer);
 }
 
 void CPowerManager::SettingOptionsShutdownStatesFiller(const SettingConstPtr& setting,
