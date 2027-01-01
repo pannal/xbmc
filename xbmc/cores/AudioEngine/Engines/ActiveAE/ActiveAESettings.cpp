@@ -430,7 +430,7 @@ void CActiveAESettings::MigrateStartupPrimeLengths(CSettings& settings)
     return;
 
   const bool carryOver = settings.GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE) ==
-                         AEStartupPrime::PRIME_PROFILE_GENERIC;
+                         AEStartupPrime::PRIME_PROFILE_MEDIUM_LOCK;
   for (const auto& [oldSetting, customSetting] : lengths)
   {
     if (carryOver)

@@ -57,7 +57,7 @@ TEST(TestAEStartupPrime, SettingIsVisibleAndDefaultsOff)
   EXPECT_NE(nullptr, setting->FirstChildElement("control"));
 }
 
-TEST(TestAEStartupPrime, ReceiverProfileOffersEveryProfileAndDefaultsToGeneric)
+TEST(TestAEStartupPrime, ReceiverProfileOffersEveryProfileAndDefaultsToMediumLock)
 {
   CXBMCTinyXML2 doc;
   ASSERT_TRUE(doc.LoadFile(XBMC_REF_FILE_PATH("system/settings/settings.xml")));
@@ -68,16 +68,16 @@ TEST(TestAEStartupPrime, ReceiverProfileOffersEveryProfileAndDefaultsToGeneric)
   EXPECT_STREQ(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME, setting->Attribute("parent"));
   const auto* def = setting->FirstChildElement("default");
   ASSERT_NE(nullptr, def);
-  EXPECT_EQ(std::to_string(AEStartupPrime::PRIME_PROFILE_GENERIC), def->GetText());
+  EXPECT_EQ(std::to_string(AEStartupPrime::PRIME_PROFILE_MEDIUM_LOCK), def->GetText());
   const auto* options = setting->FirstChildElement("constraints")->FirstChildElement("options");
   ASSERT_NE(nullptr, options);
   std::vector<std::string> values;
   for (const auto* option = options->FirstChildElement("option"); option;
        option = option->NextSiblingElement("option"))
     values.emplace_back(option->GetText());
-  EXPECT_EQ((std::vector<std::string>{std::to_string(AEStartupPrime::PRIME_PROFILE_GENERIC),
-                                      std::to_string(AEStartupPrime::PRIME_PROFILE_DENON_MARANTZ),
-                                      std::to_string(AEStartupPrime::PRIME_PROFILE_PIONEER_ONKYO),
+  EXPECT_EQ((std::vector<std::string>{std::to_string(AEStartupPrime::PRIME_PROFILE_FAST_LOCK),
+                                      std::to_string(AEStartupPrime::PRIME_PROFILE_MEDIUM_LOCK),
+                                      std::to_string(AEStartupPrime::PRIME_PROFILE_SLOW_LOCK),
                                       std::to_string(AEStartupPrime::PRIME_PROFILE_CUSTOM)}),
             values);
 }
@@ -1263,11 +1263,10 @@ TEST(TestAEStartupPrime, ReceiverProfilesPickEachFormatsLength)
   for (const F family : families)
   {
     EXPECT_EQ(AEStartupPrime::DEFAULT_PRIME_MS,
-              AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_GENERIC, family, 3000));
-    EXPECT_EQ(family == F::TRUEHD ? 2500u : 1500u,
-              AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_DENON_MARANTZ, family,
-                                             3000));
-    EXPECT_EQ(1000u, AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_PIONEER_ONKYO,
+              AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_MEDIUM_LOCK, family, 3000));
+    EXPECT_EQ(2500u,
+              AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_SLOW_LOCK, family, 0));
+    EXPECT_EQ(1000u, AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_FAST_LOCK,
                                                     family, 3000));
     EXPECT_EQ(1750u,
               AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_CUSTOM, family, 1750));
@@ -1275,9 +1274,9 @@ TEST(TestAEStartupPrime, ReceiverProfilesPickEachFormatsLength)
   EXPECT_EQ(AEStartupPrime::MAX_PRIME_MS,
             AEStartupPrime::ProfilePrimeMs(AEStartupPrime::PRIME_PROFILE_CUSTOM, F::AC3, 9000));
   EXPECT_EQ(AEStartupPrime::DEFAULT_PRIME_MS, AEStartupPrime::ProfilePrimeMs(42, F::AC3, 3000));
-  for (const int profile : {AEStartupPrime::PRIME_PROFILE_GENERIC,
-                            AEStartupPrime::PRIME_PROFILE_DENON_MARANTZ,
-                            AEStartupPrime::PRIME_PROFILE_PIONEER_ONKYO})
+  for (const int profile : {AEStartupPrime::PRIME_PROFILE_MEDIUM_LOCK,
+                            AEStartupPrime::PRIME_PROFILE_SLOW_LOCK,
+                            AEStartupPrime::PRIME_PROFILE_FAST_LOCK})
     for (const F family : families)
     {
       const unsigned int ms = AEStartupPrime::ProfilePrimeMs(profile, family, 0);

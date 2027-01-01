@@ -26086,7 +26086,7 @@ msgstr ""
 #. Setting help for the passthrough startup prime receiver profile
 #: system/settings/settings.xml
 msgctxt "#55018"
-msgid "How much encoded silence to send before each format starts. Generic sends 1.5 seconds for every format. The receiver profiles are starting points based on one receiver of each brand and may need adjusting: Denon / Marantz sends 2.5 seconds for TrueHD and 1.5 seconds for the rest, Pioneer / Onkyo sends 1 second. Custom lets you set each format yourself. Receivers that take longer to lock on need more; playback starts later by the same amount."
+msgid "How much encoded silence to send before each format starts, depending on how long your receiver takes to lock on to a new bitstream. Fast Lock sends 1 second, Medium Lock 1.5 seconds and Slow Lock 2.5 seconds for every format. If the start of the soundtrack is still cut off, choose a slower profile; if it is not, a faster one starts playback sooner. Custom lets you set each format yourself. Playback starts later by the same amount."
 msgstr ""
 
 #. Label of a per-format startup prime length
@@ -26134,19 +26134,19 @@ msgstr ""
 #. Startup prime receiver profile: 1.5 seconds for every format
 #: system/settings/settings.xml
 msgctxt "#55026"
-msgid "Generic"
+msgid "Medium Lock"
 msgstr ""
 
-#. Startup prime receiver profile for Denon and Marantz receivers
+#. Startup prime receiver profile: 2.5 seconds for every format
 #: system/settings/settings.xml
 msgctxt "#55027"
-msgid "Denon / Marantz"
+msgid "Slow Lock"
 msgstr ""
 
-#. Startup prime receiver profile for Pioneer and Onkyo receivers
+#. Startup prime receiver profile: 1 second for every format
 #: system/settings/settings.xml
 msgctxt "#55028"
-msgid "Pioneer / Onkyo"
+msgid "Fast Lock"
 msgstr ""
 
 #. Startup prime receiver profile: set each format's length yourself

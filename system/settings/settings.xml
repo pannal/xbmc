@@ -4138,9 +4138,9 @@
           <default>0</default>
           <constraints>
             <options>
-              <option label="55026">0</option> <!-- AEStartupPrime::PRIME_PROFILE_GENERIC -->
-              <option label="55027">1</option> <!-- AEStartupPrime::PRIME_PROFILE_DENON_MARANTZ -->
-              <option label="55028">2</option> <!-- AEStartupPrime::PRIME_PROFILE_PIONEER_ONKYO -->
+              <option label="55028">2</option> <!-- AEStartupPrime::PRIME_PROFILE_FAST_LOCK -->
+              <option label="55026">0</option> <!-- AEStartupPrime::PRIME_PROFILE_MEDIUM_LOCK -->
+              <option label="55027">1</option> <!-- AEStartupPrime::PRIME_PROFILE_SLOW_LOCK -->
               <option label="55029">99</option> <!-- AEStartupPrime::PRIME_PROFILE_CUSTOM -->
             </options>
           </constraints>

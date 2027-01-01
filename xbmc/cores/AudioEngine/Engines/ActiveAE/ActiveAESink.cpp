@@ -2751,7 +2751,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
       const char* customSetting = PrimeCustomSetting(family);
       const int profile =
           settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE)
-                   : AEStartupPrime::PRIME_PROFILE_GENERIC;
+                   : AEStartupPrime::PRIME_PROFILE_MEDIUM_LOCK;
       codecMs = AEStartupPrime::ProfilePrimeMs(
           profile, family,
           settings && customSetting ? settings->GetInt(customSetting)
