@@ -664,7 +664,8 @@ bool CActiveAESink::PackTrueHDPauseSilence()
   if (!t.active && !t.valid)
     return false;
   // Silence after a split unit would cut it in two, so that pause keeps the pause bursts.
-  // MAT frames hold units on a fixed grid, so this is rare (oversized units, branches).
+  // Units are placed by their timing, so a large one near the end of a frame can spill into
+  // the next: this happens fairly often with high-bitrate 5.1.
   if (!t.active && t.MidUnit())
   {
     if (!t.splitLogged)
