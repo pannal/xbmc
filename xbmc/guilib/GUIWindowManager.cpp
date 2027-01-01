@@ -818,6 +818,24 @@ void CGUIWindowManager::ActivateWindow(int iWindowID, const std::vector<std::str
   }
 }
 
+namespace
+{
+bool IsDismissibleOnHomeActivate(int dialogID)
+{
+  switch (dialogID)
+  {
+    case WINDOW_DIALOG_VIDEO_INFO:
+    case WINDOW_DIALOG_MUSIC_INFO:
+    case WINDOW_DIALOG_SONG_INFO:
+    case WINDOW_DIALOG_PICTURE_INFO:
+    case WINDOW_DIALOG_VIDEO_OSD:
+      return true;
+    default:
+      return false;
+  }
+}
+} // namespace
+
 void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector<std::string>& params, bool swappingWindows, bool force /* = false */)
 {
   // translate virtual windows
@@ -878,8 +896,34 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
     return;
   }
 
-  // if leaving the video from its OSD, close it first!
-  if (!force && IsModalDialogTopmost(WINDOW_DIALOG_VIDEO_OSD))
+  bool dismissedHomeDialogs = false;
+  if (!force && iWindowID == WINDOW_HOME && GetActiveWindow() != WINDOW_LOGIN_SCREEN)
+  {
+    std::vector<std::shared_ptr<CGUIWindow>> dialogsToClose;
+    bool allDismissible = true;
+    for (auto rit = m_activeDialogs.rbegin(); rit != m_activeDialogs.rend(); ++rit)
+    {
+      const auto& window = *rit;
+      if (!window->IsDialog() || !window->IsModalDialog() ||
+          window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+        continue;
+      if (!IsDismissibleOnHomeActivate(window->GetID() & WINDOW_ID_MASK))
+      {
+        allDismissible = false;
+        break;
+      }
+      dialogsToClose.emplace_back(window);
+    }
+    if (allDismissible && !dialogsToClose.empty())
+    {
+      for (const auto& dialog : dialogsToClose)
+        dialog->Close(true);
+      dismissedHomeDialogs = true;
+    }
+  }
+
+  // if leaving the video from its OSD to another window, close it first!
+  if (!force && iWindowID != WINDOW_HOME && IsModalDialogTopmost(WINDOW_DIALOG_VIDEO_OSD))
     GetDialog(WINDOW_DIALOG_VIDEO_OSD)->Close(true);
 
   // don't activate a window if there are active modal dialogs of type MODAL
@@ -888,6 +932,12 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
     CLog::Log(LOGINFO, "Activate of window '{}' refused because there are active modal dialogs",
               iWindowID);
     CServiceBroker::GetGUI()->GetAudioManager().PlayActionSound(CAction(ACTION_ERROR));
+    return;
+  }
+
+  if (dismissedHomeDialogs && GetActiveWindow() == WINDOW_HOME && params.empty())
+  {
+    MarkDirty();
     return;
   }
 
