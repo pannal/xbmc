@@ -159,7 +159,7 @@ struct CActiveAESink {
   bool StartEarlyPrime(){assert(false);return false;}
   bool WriteEarlyBurst(){assert(false);return false;}
   bool NeedIECPacking(){assert(false);return true;}
-  // Without startup prime no TrueHD pause tracker exists to reset.
+  // TrueHD pause state is reset per stream; that is tested in test-activeae-prime-off-pause.
   void ResetStreamState(){}
   // Startup prime is off, so no display-switch bridge starts, is kept or credits a prime.
   bool m_sinkFallback=false,m_bridgeActive=false,m_bridgeKept=false;

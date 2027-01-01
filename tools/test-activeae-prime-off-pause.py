@@ -124,7 +124,7 @@ def structural(source):
     """Pause silence must not depend on the startup prime option."""
     problems = []
     open_sink = block(source, "void CActiveAESink::OpenSink(")
-    if "make_unique<CAEBitstreamPacker>();\n      InitPauseSilence();\n" not in open_sink:
+    if not re.search(r"make_unique<CAEBitstreamPacker>\(\);\s*InitPauseSilence\(\);", open_sink):
         problems.append("OpenSink does not set pause silence up unconditionally")
     option = "SETTING_COREELEC_AUDIO_STARTUP_PRIME"
     for marker in FUNCTIONS + ["bool CActiveAESink::PackTrueHDPauseSilence()",

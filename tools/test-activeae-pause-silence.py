@@ -298,8 +298,9 @@ struct CActiveAESink
   unsigned int OutputSamples(CSampleBuffer* samples);
   void SwapInit(CSampleBuffer* samples);
   void SetPaused(bool paused);
-  // Startup prime is off (default): no hold is armed and no TrueHD pause tracker or DTS-HD
-  // low-bit detector exists, so tracking is a no-op and TrueHD pauses send pause bursts.
+  // Startup prime is off: no hold is armed. TrueHD pause silence has its own host tests;
+  // here it never applies (as with a stream it can't silence), so TrueHD pauses send pause
+  // bursts.
   bool m_startupHold = false;
   StartupRequest m_startupRequest{};
   struct
