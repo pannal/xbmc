@@ -93,20 +93,23 @@ static int ActivateWindow(const std::vector<std::string>& params2)
         bIsSameStartFolder = static_cast<CGUIMediaWindow*>(activeWindow)->IsSameStartFolder(params[0]);
     }
 
-    // activate window only if window and path differ from the current active window
-    if (iWindow != CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() || !bIsSameStartFolder)
+    auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+    // activate window only if window and path differ from the current active window,
+    // or when activating Home to dismiss active modal dialogs on top of Home
+    if (iWindow != windowManager.GetActiveWindow() || !bIsSameStartFolder ||
+        (iWindow == WINDOW_HOME && windowManager.HasModalDialog(true)))
     {
       // if the window doesn't change, make sure it knows it's gonna be replaced
       // this ensures setting the start directory if we switch paths
       // if we change windows, that's done anyway
       if (Replace && !params.empty() &&
-          iWindow == CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow())
+          iWindow == windowManager.GetActiveWindow())
         params.emplace_back("replace");
 
       auto& components = CServiceBroker::GetAppComponents();
       const auto appPower = components.GetComponent<CApplicationPowerHandling>();
       appPower->WakeUpScreenSaverAndDPMS();
-      CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(iWindow, params, Replace);
+      windowManager.ActivateWindow(iWindow, params, Replace);
       return 0;
     }
   }
