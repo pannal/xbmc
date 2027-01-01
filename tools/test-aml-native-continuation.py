@@ -50,6 +50,8 @@ bool limitsSupported=true;
 int limitApplies=0;
 bool aml_hdr10_metadata_limits_supported(){return limitsSupported;}
 void aml_apply_hdr10_metadata_limits(){++limitApplies;}
+bool aml_lldv_vsif_suppress_supported(){return false;}
+void aml_apply_lldv_vsif_suppress(bool){}
 bool supported=true;
 bool aml_support_dolby_vision(){return supported;}
 void aml_dv_enable_new_backend(){}
