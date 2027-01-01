@@ -25,6 +25,7 @@ PREFIX = r'''
 #include <future>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -89,6 +90,13 @@ bool aml_display_support_dv_ll(){return true;}
 bool aml_dv_new_backend_available(){return true;}
 bool aml_support_dolby_vision(){return true;}
 bool force_modes(){return false;}
+struct CSettingInt:CSetting{int GetValue()const{return storage.GetInt(id);}};
+struct CSettingBool:CSetting{};
+// Production reads with try_to_lock and never waits for another setting writer.
+template<class TSetting,class TValue>bool try_read_setting(const char* id,TValue& value){
+ std::unique_lock<std::recursive_mutex> lock(storage.mutex,std::try_to_lock);if(!lock.owns_lock())return false;
+ value=static_cast<TValue>(storage.values[id]);return true;
+}
 void set_vsvdb_children_visible(bool){}
 void set_visible(const std::string&,bool){} void set_dv_settings_visible(bool){}
 CAMLSession* session=nullptr;
@@ -265,7 +273,10 @@ def source():
       'void CDolbyVisionAML::schedule_tv_preset_apply(', 'void CDolbyVisionAML::apply_tv_preset(',
       'void CDolbyVisionAML::schedule_native_setting_apply(', 'void CDolbyVisionAML::apply_native_setting(',
       'void CDolbyVisionAML::OnSettingChanged(', 'void CDolbyVisionAML::schedule_vsvdb_payload_apply(',
-      'bool CDolbyVisionAML::Retire()', 'CDolbyVisionAML::~CDolbyVisionAML()'))
+      'bool CDolbyVisionAML::Retire()', 'CDolbyVisionAML::~CDolbyVisionAML()',
+      'static std::optional<unsigned int>& manual_flip_generation()',
+      'void CDolbyVisionAML::schedule_tv_preset_manual(', 'bool CDolbyVisionAML::stale_manual_flip(',
+      'bool CDolbyVisionAML::OnSettingChanging('))
     boost=function((ROOT/'xbmc/utils/AMLUtils.cpp').read_text(),'int aml_dv_sdr_boost_param()')
     declaration=function((ROOT/'xbmc/windowing/amlogic/DolbyVisionAML.h').read_text(),'class CDolbyVisionAML')
     ids=sorted(set(re.findall(r'CSettings::(SETTING_\w+)',methods+boost)))
