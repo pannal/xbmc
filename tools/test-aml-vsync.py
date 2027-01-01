@@ -28,7 +28,10 @@ using namespace PLAYBACK_DIAGNOSTICS;
 constexpr int LOGINFO=1,LOGERROR=2,LOGDEBUG=3;
 struct CLog {static inline int infos=0,errors=0;template<class... T>static void Log(int n,const char*,T&&...){infos+=n==LOGINFO;errors+=n==LOGERROR;}};
 namespace fmt {template<class... T>std::string format(const char*,T&&...){return {};}}
-enum class StreamHdrType{HDR_TYPE_SDR,HDR_TYPE_DOLBYVISION};
+enum class StreamHdrType{HDR_TYPE_NONE,HDR_TYPE_HDR10,HDR_TYPE_HDR10PLUS,HDR_TYPE_HLG,HDR_TYPE_DOLBYVISION};
+constexpr unsigned DOLBY_VISION_OUTPUT_MODE_IPT=0,DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL=1,
+    DOLBY_VISION_OUTPUT_MODE_SDR10=3,DOLBY_VISION_OUTPUT_MODE_BYPASS=5;
+static unsigned aml_dv_open_output_mode(){return DOLBY_VISION_OUTPUT_MODE_BYPASS;}
 struct CStreamDetails{static std::string DynamicRangeToString(StreamHdrType){return {};}};
 using RENDER_STEREO_MODE=int;constexpr int D3DPRESENTFLAG_MODEMASK=255,DV_MODE_OFF=0;
 struct RESOLUTION_INFO{int iWidth=1280,iHeight=720,iScreenWidth=1280,iScreenHeight=720;float fRefreshRate=60;int dwFlags=0;};
@@ -62,7 +65,7 @@ struct CEGLContextUtils{
  bool BindContext(){++binds;bound=bindSuccess;return bound;}
  void DestroySurface(){m_eglSurface=0;bound=false;}
 };
-struct Gfx{int GetVideoResolution(){return 0;}bool IsFullScreenVideo(){return true;}StreamHdrType hdr=StreamHdrType::HDR_TYPE_SDR;int GetStereoMode(){return 0;}int GetStereoModeForResolution(int){return GetStereoMode();}StreamHdrType GetHDRType(){return hdr;}};
+struct Gfx{int GetVideoResolution(){return 0;}bool IsFullScreenVideo(){return true;}StreamHdrType hdr=StreamHdrType::HDR_TYPE_NONE;int GetStereoMode(){return 0;}int GetStereoModeForResolution(int){return GetStereoMode();}StreamHdrType GetHDRType(){return hdr;}};
 struct BrokerWindow{Gfx gfx;Gfx& GetGfxContext(){return gfx;}};
 // Keep the existing fixture on the normal DV handshake path.
 struct CSettings{static constexpr int SETTING_COREELEC_AMLOGIC_DV_HANDSHAKE_BYPASS=1;};
@@ -82,7 +85,7 @@ struct CWinSystemAmlogic{
  void SetNativeGuiWait(bool enabled){assert(!enabled);}
  bool m_bWindowCreated=true,m_bFullScreen=true,m_force_mode_switch=false,m_delayDispReset=false;
  int m_stereo_mode=0;uintptr_t m_nativeWindow=1;
- StreamHdrType m_hdrType=StreamHdrType::HDR_TYPE_SDR;
+ StreamHdrType m_hdrType=StreamHdrType::HDR_TYPE_NONE;
  struct Timer{bool past=false;bool IsTimePast(){return past;}}m_dispResetTimer;
  CCriticalSection m_resourceSection;std::vector<IDispResource*>m_resources;
  Gfx& GetGfxContext(){return CServiceBroker::window.gfx;}
@@ -128,7 +131,7 @@ struct CWinSystemAmlogicGLESContext:CWinSystemAmlogic,CRenderSystemGLES{
 };
 """
 TESTS=r"""
-static void resetCounters(){CLog::infos=CLog::errors=intervalCalls=errorReads=swapCalls=0;intervalSuccess=swapSuccess=true;eglError=1234;current={};CServiceBroker::window.gfx.hdr=StreamHdrType::HDR_TYPE_SDR;}
+static void resetCounters(){CLog::infos=CLog::errors=intervalCalls=errorReads=swapCalls=0;intervalSuccess=swapSuccess=true;eglError=1234;current={};CServiceBroker::window.gfx.hdr=StreamHdrType::HDR_TYPE_NONE;}
 int main(){
  resetCounters();{
  CWinSystemAmlogicGLESContext w;w.SetVSync(true);assert(w.m_bVsyncInit&&intervalCalls==1&&CLog::infos==1);
@@ -201,6 +204,7 @@ def harness():
     sources={
       'xbmc/rendering/gles/RenderSystemGLES.cpp':['void CRenderSystemGLES::SetVSync('],
       'xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp':[
+        'StreamHdrType SinkHdrType(',
         'bool CWinSystemAmlogicGLESContext::CreateNewWindow(',
         'bool CWinSystemAmlogicGLESContext::DestroyWindow()',
         'bool CWinSystemAmlogicGLESContext::SetFullScreen(',

@@ -185,6 +185,7 @@ bool throwEngage=false;
 static unsigned int s_dvDiscDeferredMode = 0;
 static bool s_dvEngagingAtModeSet = false;
 static bool s_dvPlaybackActive = false;
+static std::atomic<unsigned int> s_dvOpenOutputMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
 static std::atomic<int64_t> s_dvDiscDeferredSinceMs{0};
 int64_t g_nowMs = 100000;
 int64_t aml_steady_ms() { return g_nowMs; }
@@ -356,6 +357,7 @@ void deferred_open() {
    aml_dv_begin_startup_output_transition(s_dvPlaybackSession,true);}
   check(g_dvEnabled && s_dvDiscDeferred && aml_dv_output_transition_pending(s_dvPlaybackSession),
         "decoder core enabled, output deferred under blackout");
+  check(s_dvOpenOutputMode == DOLBY_VISION_OUTPUT_MODE_IPT, "deferred open: admitted mode not published");
   g_render.m_bTriggerUpdateResolution = true;  // the codec's first configure
   g_render.m_hdrType_override = StreamHdrType::HDR_TYPE_NONE;
 }

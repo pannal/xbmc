@@ -31,7 +31,8 @@ def harness():
         'render': 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
     }
     signatures = {
-        'window': ['bool CWinSystemAmlogicGLESContext::CreateNewWindow(',
+        'window': ['StreamHdrType SinkHdrType(',
+                   'bool CWinSystemAmlogicGLESContext::CreateNewWindow(',
                    'bool CWinSystemAmlogicGLESContext::DestroyWindow()',
                    'bool CWinSystemAmlogicGLESContext::SetFullScreen(',
                    'bool CWinSystemAmlogicGLESContext::ResetRenderSystem(',
@@ -99,6 +100,12 @@ def main():
             ('unready display releases handoff', 'IsDisplayReadyForVideo(), GetGfxContext().IsFullScreenVideo()', 'true, GetGfxContext().IsFullScreenVideo()'),
             ('skipped renders never expire handoff', '  aml_video_mute_controller().Expire(std::chrono::steady_clock::now());', ''),
 
+            ('VS10 to DV keeps its source type',
+             'SinkHdrType(CServiceBroker::GetWinSystem()->GetGfxContext().GetHDRType())',
+             'CServiceBroker::GetWinSystem()->GetGfxContext().GetHDRType()'),
+            ('native DV mapped to SDR counts as DV',
+             'return mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ? StreamHdrType::HDR_TYPE_NONE : hdrType;',
+             'return hdrType;'),
             ('GUI resize suppresses required HDMI handshake',
              'if (((current_resolution.iScreenWidth == res.iScreenWidth',
              'if (((current_resolution.iWidth == res.iWidth && current_resolution.iScreenWidth == res.iScreenWidth'),
@@ -178,7 +185,12 @@ enum RENDER_STEREO_MODE{RENDER_STEREO_MODE_OFF,RENDER_STEREO_MODE_HARDWAREBASED,
 constexpr int RENDER_STEREO_VIEW_OFF=0;
 enum STEREOSCOPIC_PLAYBACK_MODE{STEREOSCOPIC_PLAYBACK_MODE_OFF,STEREOSCOPIC_PLAYBACK_MODE_ASK};
 constexpr int ADJUST_REFRESHRATE_OFF=0;
-enum class StreamHdrType{HDR_TYPE_NONE,HDR_TYPE_HDR10,HDR_TYPE_DOLBYVISION};
+enum class StreamHdrType{HDR_TYPE_NONE,HDR_TYPE_HDR10,HDR_TYPE_HDR10PLUS,HDR_TYPE_HLG,HDR_TYPE_DOLBYVISION};
+constexpr unsigned DOLBY_VISION_OUTPUT_MODE_IPT=0,DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL=1,
+    DOLBY_VISION_OUTPUT_MODE_SDR10=3,DOLBY_VISION_OUTPUT_MODE_BYPASS=5;
+// The output mode aml_dv_open() admitted; test-dv-disc-hold runs the real one.
+unsigned dvOpenOutputMode=DOLBY_VISION_OUTPUT_MODE_BYPASS;
+unsigned aml_dv_open_output_mode(){return dvOpenOutputMode;}
 struct RESOLUTION_INFO{int iWidth{1920},iHeight{1080},iScreenWidth{1920},iScreenHeight{1080},iBlanking{0};float fRefreshRate{60.0f};unsigned dwFlags{0};std::string strId,strMode;};
 struct CLog{template<class... T>static void Log(T&&...) {}};
 namespace fmt{template<class... T>std::string format(T&&...){return {};}}
@@ -220,9 +232,9 @@ struct CSettings{static constexpr int SETTING_VIDEOPLAYER_STEREOSCOPICPLAYBACKMO
 struct Settings{
   std::vector<CVariant> whitelist;
   auto GetList(int){return whitelist;}
-  bool m_fullScreen=true;int delay=0,adjust=1,stereo=0;
+  bool m_fullScreen=true;bool handshakeBypass=false;int delay=0,adjust=1,stereo=0;
   Settings* GetAdvancedSettings(){return this;}Settings* GetSettings(){return this;}
-  bool GetBool(int){return false;} // Normal DV handshake; preserve existing fixture behavior.
+  bool GetBool(int setting){return setting==CSettings::SETTING_COREELEC_AMLOGIC_DV_HANDSHAKE_BYPASS&&handshakeBypass;}
   int GetInt(const char*){return delay;}
   int GetInt(int setting){return setting==CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE?adjust:stereo;}
 };
@@ -449,7 +461,7 @@ public:
 TESTS = r'''
 struct Fixture{
   CAMLSession session;CGraphicContext gfx;CWinSystemAmlogicGLESContext win;IDispResource resource;
-  Fixture(){auto open=session.Fence();assert(session.BeginMutation(open)&&session.Complete(open,true));probe=&session;window=&win;graphics=&gfx;settings=Settings{};messenger.main=true;currentNative=RESOLUTION_INFO{};currentBound=true;nativeRead=true;restoreGui=false;fracPolicy=false;fracValue=0;dvMode=1;nativeGuiResize=false;lastNativeForced=false;rejectNativeResolution=false;engageHook={};events.clear();win.m_resources.push_back(&resource);}
+  Fixture(){auto open=session.Fence();assert(session.BeginMutation(open)&&session.Complete(open,true));probe=&session;window=&win;graphics=&gfx;settings=Settings{};messenger.main=true;currentNative=RESOLUTION_INFO{};currentBound=true;nativeRead=true;restoreGui=false;fracPolicy=false;fracValue=0;dvMode=1;nativeGuiResize=false;lastNativeForced=false;rejectNativeResolution=false;dvOpenOutputMode=DOLBY_VISION_OUTPUT_MODE_BYPASS;engageHook={};events.clear();win.m_resources.push_back(&resource);}
   ~Fixture(){probe=nullptr;engageHook={};assert(!session.DisplayBlocked());}
   void Repair(){win.m_pGLContext.bindOk=true;win.m_pGLContext.surfaceOk=true;win.geometryOk=true;win.m_delayDispReset=false;currentBound=true;assert(win.ResetRenderSystem(1920,1080));}
 };
@@ -666,6 +678,44 @@ void GuiResizeKeepsRequiredHandshake(){
     assert(!f.session.DisplayBlocked());
   }
 }
+// One playback or GUI step at a 24 Hz mode: the stream's HDR type, the output
+// mode aml_dv_open() admitted for it, and whether DV forced the mode switch.
+bool DvForcesSwitch(Fixture& f,StreamHdrType source,unsigned admitted){
+  auto film=CDisplaySettings::GetInstance().GetResolutionInfo(1);film.fRefreshRate=24.0f;
+  f.gfx.hdr=source;dvOpenOutputMode=admitted;lastNativeForced=false;
+  assert(f.win.SetFullScreen(true,film,false));
+  assert(f.gfx.hdr==source&&!f.session.DisplayBlocked()); // the source type is left alone
+  return lastNativeForced;
+}
+void Vs10ToDvCountsAsDv(){
+  using T=StreamHdrType;
+  for(unsigned dv:{DOLBY_VISION_OUTPUT_MODE_IPT,DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL})
+    for(bool bypass:{false,true}) for(T mapped:{T::HDR_TYPE_HDR10,T::HDR_TYPE_HDR10PLUS,T::HDR_TYPE_HLG}) {
+      Fixture f;settings.handshakeBypass=bypass;
+      // DV title, then one mapped to DV without a stop: DV stays up, the stop leaves it.
+      assert(!DvForcesSwitch(f,T::HDR_TYPE_DOLBYVISION,dv)&&has("native-set:1920")); // 60 -> 24 Hz
+      assert(!DvForcesSwitch(f,mapped,dv));
+      assert(DvForcesSwitch(f,T::HDR_TYPE_NONE,DOLBY_VISION_OUTPUT_MODE_BYPASS)==!bypass);
+      // Bypass keeps the source type: a DV title, then an unconverted one, leaves DV at once.
+      assert(DvForcesSwitch(f,T::HDR_TYPE_DOLBYVISION,DOLBY_VISION_OUTPUT_MODE_BYPASS)==!bypass);
+      assert(DvForcesSwitch(f,mapped,DOLBY_VISION_OUTPUT_MODE_BYPASS)==!bypass);
+      assert(!DvForcesSwitch(f,T::HDR_TYPE_NONE,DOLBY_VISION_OUTPUT_MODE_BYPASS));
+    }
+}
+void DvMappedToSdrLeavesDv(){
+  using T=StreamHdrType;
+  for(unsigned dv:{DOLBY_VISION_OUTPUT_MODE_IPT,DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL}) for(bool bypass:{false,true}) {
+    Fixture f;settings.handshakeBypass=bypass;
+    // Deferred disc start mapped to DV: the graphics context still reports HDR10.
+    assert(!DvForcesSwitch(f,T::HDR_TYPE_HDR10,dv)&&has("native-set:1920")); // 60 -> 24 Hz
+    // Then a native DV segment mapped to SDR, without a stop: DV ends here, not at the stop.
+    assert(DvForcesSwitch(f,T::HDR_TYPE_DOLBYVISION,DOLBY_VISION_OUTPUT_MODE_SDR10)==!bypass);
+    assert(!DvForcesSwitch(f,T::HDR_TYPE_NONE,DOLBY_VISION_OUTPUT_MODE_BYPASS));
+    // Started from the GUI, it never enters DV.
+    assert(!DvForcesSwitch(f,T::HDR_TYPE_DOLBYVISION,DOLBY_VISION_OUTPUT_MODE_SDR10));
+    assert(!DvForcesSwitch(f,T::HDR_TYPE_NONE,DOLBY_VISION_OUTPUT_MODE_BYPASS));
+  }
+}
 void ShutdownOwnsPendingDisplay()
 {
   Fixture f;
@@ -728,7 +778,7 @@ void CloseHandoffPresentation(){
   owner=mute.Acquire();mute.Handoff(owner,std::chrono::steady_clock::now()-std::chrono::seconds(1));
   f.win.PresentRenderImpl(false);assert(!mute.HandoffGeneration()); // skipped renders still expire
 }
-int main(){HeadlessWindow();ExactWhitelistSizeWins();FramePackingTiming();CloseHandoffPresentation();ExactNativeParents();PendingAndLatestPayload();OwnCaptureAndDirectWindow();FailedRebind();FailedGeometry();DelayedResetAndSwap();RenderIntentAndEngage();NoModeAndForcedFrac();GuiResizeKeepsRequiredHandshake();ShutdownOwnsPendingDisplay();NoModeNeedsReadiness();OffMainDispatch();}
+int main(){HeadlessWindow();ExactWhitelistSizeWins();FramePackingTiming();CloseHandoffPresentation();ExactNativeParents();PendingAndLatestPayload();OwnCaptureAndDirectWindow();FailedRebind();FailedGeometry();DelayedResetAndSwap();RenderIntentAndEngage();NoModeAndForcedFrac();GuiResizeKeepsRequiredHandshake();Vs10ToDvCountsAsDv();DvMappedToSdrLeavesDv();ShutdownOwnsPendingDisplay();NoModeNeedsReadiness();OffMainDispatch();}
 '''
 
 if __name__ == '__main__':
