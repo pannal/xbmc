@@ -111,6 +111,7 @@ struct ProcessInfo
   auto& GetVideoSettings() { return settings; }
 };
 void aml_dv_backend_sample(std::shared_ptr<const void>&, uint64_t&, uint64_t&) {}
+void aml_dv_tonemap_sample(int64_t&) {}
 bool activeAreaPending=false,activeAreaHeld=false;
 bool aml_subtitle_active_area_startup_held(const std::shared_ptr<const void>&){return activeAreaHeld;}
 void aml_subtitle_active_area_startup_admitted(const std::shared_ptr<const void>&){activeAreaPending=false;}
@@ -140,6 +141,7 @@ public:
   int m_speed = DVD_PLAYSPEED_NORMAL, m_decoder_drain_timeout = 5, m_decoder_timeout = 5;
   std::shared_ptr<const void> m_dvSession;
   uint64_t m_dvBackendEpoch = 0, m_dvBackendSampleTime = 0;
+  int64_t m_tonemapSampleTime = 0;
   uint64_t m_prev_last_pts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   uint64_t m_last_pts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   uint64_t m_cur_pts = static_cast<uint64_t>(DVD_NOPTS_VALUE);

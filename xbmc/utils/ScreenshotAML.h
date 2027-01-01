@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <mutex>
+
 class CScreenshotAML
 {
   public:
@@ -26,4 +28,6 @@ class CScreenshotAML
     // amvideocap reads the decoder's frame, which it cannot decode while the
     // decoder writes it compressed (10-bit HEVC).
     static bool CaptureVideoFrame(unsigned char *buffer, int iWidth, int iHeight, bool bBlendToBuffer = true);
+    // Serializes /dev/amvideocap0 users (screenshots, CAMLPeakMeter).
+    static std::mutex& CaptureMutex();
 };
