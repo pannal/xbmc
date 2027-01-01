@@ -75,6 +75,7 @@ public:
   int m_iChannels = -1;
   std::string m_strCodec;
   std::string m_strLanguage;
+  std::string m_strLayout; //!< see StreamUtils::GetAudioLayoutName(), empty if unknown
 };
 
 class CStreamDetailSubtitle final : public CStreamDetail
@@ -129,6 +130,7 @@ public:
   std::string GetAudioCodec(int idx = 0) const;
   std::string GetAudioLanguage(int idx = 0) const;
   int GetAudioChannels(int idx = 0) const;
+  std::string GetAudioLayout(int idx = 0) const;
 
   std::string GetSubtitleLanguage(int idx = 0) const;
 

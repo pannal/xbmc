@@ -100,7 +100,8 @@ CStreamDetailAudio::CStreamDetailAudio(const AudioStreamInfo &info) :
   CStreamDetail(CStreamDetail::AUDIO),
   m_iChannels(info.channels),
   m_strCodec(info.codecName),
-  m_strLanguage(info.language)
+  m_strLanguage(info.language),
+  m_strLayout(info.channelLayout)
 {
 }
 
@@ -111,12 +112,14 @@ void CStreamDetailAudio::Archive(CArchive& ar)
     ar << m_strCodec;
     ar << m_strLanguage;
     ar << m_iChannels;
+    ar << m_strLayout;
   }
   else
   {
     ar >> m_strCodec;
     ar >> m_strLanguage;
     ar >> m_iChannels;
+    ar >> m_strLayout;
   }
 }
 void CStreamDetailAudio::Serialize(CVariant& value) const
@@ -124,6 +127,7 @@ void CStreamDetailAudio::Serialize(CVariant& value) const
   value["codec"] = m_strCodec;
   value["language"] = m_strLanguage;
   value["channels"] = m_iChannels;
+  value["layout"] = m_strLayout;
 }
 
 bool CStreamDetailAudio::IsWorseThan(const CStreamDetail &that) const
@@ -244,7 +248,8 @@ bool CStreamDetails::operator ==(const CStreamDetails &right) const
   {
     if (GetAudioCodec(iStream)    != right.GetAudioCodec(iStream)    ||
         GetAudioLanguage(iStream) != right.GetAudioLanguage(iStream) ||
-        GetAudioChannels(iStream) != right.GetAudioChannels(iStream) )
+        GetAudioChannels(iStream) != right.GetAudioChannels(iStream) ||
+        GetAudioLayout(iStream) != right.GetAudioLayout(iStream))
       return false;
   }
 
@@ -553,6 +558,16 @@ int CStreamDetails::GetAudioChannels(int idx) const
     return item->m_iChannels;
   else
     return -1;
+}
+
+std::string CStreamDetails::GetAudioLayout(int idx) const
+{
+  const CStreamDetailAudio* item =
+      dynamic_cast<const CStreamDetailAudio*>(GetNthStream(CStreamDetail::AUDIO, idx));
+  if (item)
+    return item->m_strLayout;
+  else
+    return "";
 }
 
 std::string CStreamDetails::GetSubtitleLanguage(int idx) const

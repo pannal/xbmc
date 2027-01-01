@@ -48,6 +48,7 @@ struct AudioStreamRow
   std::string codec;
   int channels{0};
   std::string language;
+  std::string layout;
   //! Columns this build does not write, each with its value as an SQL literal. Only columns
   //! that hold a value are listed.
   std::vector<std::pair<std::string, std::string>> otherColumns;

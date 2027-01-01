@@ -472,6 +472,9 @@ bool CVideoGUIInfo::GetLabel(std::string& value, const CFileItem *item, int cont
         }
         break;
       }
+      case LISTITEM_AUDIO_LAYOUT:
+        value = tag->m_streamDetails.GetAudioLayout();
+        return true;
       case LISTITEM_AUDIO_LANGUAGE:
         value = tag->m_streamDetails.GetAudioLanguage();
         return true;
@@ -632,7 +635,7 @@ bool CVideoGUIInfo::GetLabel(std::string& value, const CFileItem *item, int cont
     case VIDEOPLAYER_AUDIO_CODEC:
       value = m_audioInfo.codecName;
       return true;
-    case VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT:
+    case VIDEOPLAYER_AUDIO_LAYOUT:
       value = m_audioInfo.channelLayout;
       return true;
     case VIDEOPLAYER_AUDIO_CHANNELS:

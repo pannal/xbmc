@@ -699,7 +699,7 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
       {
         s.codecDesc = aStream->GetStreamType();
         s.channels = aStream->iChannels;
-        s.channelLayout = aStream->m_channelLayoutName;
+        s.channelLayout = StreamUtils::GetAudioLayoutName(aStream->iChannelLayout);
         s.samplerate = aStream->iSampleRate;
         s.bitrate = aStream->iBitRate;
       }
@@ -796,7 +796,7 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
         auto* audio = static_cast<CDemuxStreamAudio*>(stream);
         s.codecDesc = audio->GetStreamType();
         s.channels = audio->iChannels;
-        s.channelLayout = audio->m_channelLayoutName;
+        s.channelLayout = StreamUtils::GetAudioLayoutName(audio->iChannelLayout);
         s.samplerate = audio->iSampleRate;
         s.bitrate = audio->iBitRate;
       }

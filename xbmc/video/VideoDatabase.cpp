@@ -113,6 +113,7 @@ void CVideoDatabase::AddMissingColumns()
 
   AddMissingColumn("streamdetails", "strHdrTypeAlt", "text");
   AddMissingColumn("streamdetails", "strDvProfile", "text");
+  AddMissingColumn("streamdetails", "strAudioLayout", "text");
   // MySQL's dataset maps numeric NULLs to zero. A character flag preserves the
   // distinction between a legacy row (NULL) and an embedded subtitle ('0').
   AddMissingColumn("settings", "SubtitleExternal", "char(1)");
@@ -314,7 +315,7 @@ void CVideoDatabase::CreateTables()
     "strVideoCodec text, fVideoAspect float, iVideoWidth integer, iVideoHeight integer, "
     "strAudioCodec text, iAudioChannels integer, strAudioLanguage text, "
     "strSubtitleLanguage text, iVideoDuration integer, strStereoMode text, strVideoLanguage text, "
-    "strHdrType text, strHdrTypeAlt text, strDvProfile text)");
+    "strHdrType text, strHdrTypeAlt text, strDvProfile text, strAudioLayout text)");
 
   CLog::Log(LOGINFO, "create sets table");
   m_pDS->exec("CREATE TABLE sets ( idSet integer primary key, strSet text, strOverview text)");
@@ -3351,7 +3352,8 @@ const std::vector<std::string> ownStreamDetailColumns = {
     "idFile",           "iStreamType",         "strVideoCodec",  "fVideoAspect",
     "iVideoWidth",      "iVideoHeight",        "strAudioCodec",  "iAudioChannels",
     "strAudioLanguage", "strSubtitleLanguage", "iVideoDuration", "strStereoMode",
-    "strVideoLanguage", "strHdrType",          "strHdrTypeAlt",  "strDvProfile"};
+    "strVideoLanguage", "strHdrType",          "strHdrTypeAlt",  "strDvProfile",
+    "strAudioLayout"};
 
 //! \brief The columns this build writes on an audio row, in the order it writes them.
 const std::vector<std::string> audioRowColumns = {"idFile", "iStreamType", "strAudioCodec",
@@ -3417,6 +3419,7 @@ void CVideoDatabase::SetStreamDetailsForFileId(const CStreamDetails& details,
     // appended later, so a database that never received them must not fail the whole read.
     const int idxHdrTypeAlt = pDS->fieldIndex("strHdrTypeAlt");
     const int idxDvProfile = pDS->fieldIndex("strDvProfile");
+    const bool hasAudioLayout = pDS->fieldIndex("strAudioLayout") >= 0;
     while (!pDS->eof())
     {
       switch (static_cast<CStreamDetail::StreamType>(pDS->fv(1).get_asInt()))
@@ -3493,14 +3496,24 @@ void CVideoDatabase::SetStreamDetailsForFileId(const CStreamDetails& details,
     // still carry the columns another build keeps.
     std::vector<AudioStreamRow> audioStreams;
     for (int i = 1; i <= details.GetAudioStreamCount(); i++)
-      audioStreams.push_back(
-          {details.GetAudioCodec(i), details.GetAudioChannels(i), details.GetAudioLanguage(i), {}});
+      audioStreams.push_back({details.GetAudioCodec(i),
+                              details.GetAudioChannels(i),
+                              details.GetAudioLanguage(i),
+                              details.GetAudioLayout(i),
+                              {}});
 
     for (const auto& row : PlanAudioRows(storedAudio, audioStreams))
     {
       std::string columns = StringUtils::Join(audioRowColumns, ", ");
       std::string values = PrepareSQL("%i,%i,'%s',%i,'%s'", idFile, (int)CStreamDetail::AUDIO,
                                       row.codec.c_str(), row.channels, row.language.c_str());
+      // Not every server lets Kodi add the column, and an insert that fails here would leave the
+      // file without its audio and subtitle rows.
+      if (hasAudioLayout)
+      {
+        columns += ", strAudioLayout";
+        values += PrepareSQL(",'%s'", row.layout.c_str());
+      }
       for (const auto& [column, value] : row.otherColumns)
       {
         columns += ", " + column;
@@ -4497,6 +4510,7 @@ bool CVideoDatabase::GetStreamDetails(CVideoInfoTag& tag) const
     // database that never got them yields empty fields instead of failing every read.
     const int idxHdrTypeAlt = pDS->fieldIndex("strHdrTypeAlt");
     const int idxDvProfile = pDS->fieldIndex("strDvProfile");
+    const int idxAudioLayout = pDS->fieldIndex("strAudioLayout");
 
     while (!pDS->eof())
     {
@@ -4531,6 +4545,8 @@ bool CVideoDatabase::GetStreamDetails(CVideoInfoTag& tag) const
           else
             p->m_iChannels = pDS->fv(7).get_asInt();
           p->m_strLanguage = pDS->fv(8).get_asString();
+          if (idxAudioLayout >= 0)
+            p->m_strLayout = pDS->fv(idxAudioLayout).get_asString();
           details.AddStream(p);
           retVal = true;
           break;

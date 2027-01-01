@@ -14,6 +14,7 @@ extern "C"
 {
 #include <libavcodec/avcodec.h>
 #include <libavcodec/defs.h>
+#include <libavutil/channel_layout.h>
 }
 
 namespace
@@ -51,10 +52,20 @@ constexpr int DTSX_HEIGHT_CHANNELS = 4;
 constexpr int AURO3D_LFE_STREAM_MASK = 1 << 3;
 constexpr int AURO3D_HEIGHT_STREAM_MASK = 0x3F << 9;
 
-int CountBits(int mask)
+// The LFE and height speakers of an ffmpeg channel mask.
+constexpr uint64_t CHANNEL_MASK_LFE = AV_CH_LOW_FREQUENCY | AV_CH_LOW_FREQUENCY_2;
+constexpr uint64_t CHANNEL_MASK_HEIGHTS =
+#ifdef AV_CH_TOP_SURROUND_LEFT
+    AV_CH_TOP_SURROUND_LEFT | AV_CH_TOP_SURROUND_RIGHT |
+#endif
+    AV_CH_TOP_CENTER | AV_CH_TOP_FRONT_LEFT | AV_CH_TOP_FRONT_CENTER | AV_CH_TOP_FRONT_RIGHT |
+    AV_CH_TOP_BACK_LEFT | AV_CH_TOP_BACK_CENTER | AV_CH_TOP_BACK_RIGHT | AV_CH_TOP_SIDE_LEFT |
+    AV_CH_TOP_SIDE_RIGHT;
+
+int CountBits(uint64_t mask)
 {
   int bits = 0;
-  for (unsigned int m = static_cast<unsigned int>(mask); m; m &= m - 1)
+  for (; mask; mask &= mask - 1)
     ++bits;
   return bits;
 }
@@ -196,6 +207,21 @@ std::string StreamUtils::GetCodecName(int codecId, int profile)
     codecName = avcodec_get_name(codec->id);
 
   return codecName;
+}
+
+std::string StreamUtils::GetAudioLayoutName(uint64_t channelMask)
+{
+  if (!channelMask)
+    return {};
+
+  const int lfe = CountBits(channelMask & CHANNEL_MASK_LFE);
+  const int heights = CountBits(channelMask & CHANNEL_MASK_HEIGHTS);
+
+  std::string name =
+      std::to_string(CountBits(channelMask) - lfe - heights) + "." + std::to_string(lfe);
+  if (heights > 0)
+    name += "." + std::to_string(heights);
+  return name;
 }
 
 bool StreamUtils::IsDTSXProfile(int profile)
