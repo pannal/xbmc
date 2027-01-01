@@ -120,6 +120,17 @@ int main() {
   check(AV_CHANNEL_LAYOUT_6POINT0_FRONT, 0x6c3, "6.0");
   check(AV_CHANNEL_LAYOUT_7POINT0, 0x637, "7.0");
   check(AV_CHANNEL_LAYOUT_7POINT1, 0x63f, "7.1");
+  AVChannelLayout eight = AV_CHANNEL_LAYOUT_7POINT1;
+  eight.u.mask = AV_CH_LAYOUT_5POINT1 | AV_CH_TOP_SIDE_LEFT | AV_CH_TOP_SIDE_RIGHT;
+  check(eight, eight.u.mask, "5.1.2");
+#ifdef AV_CH_TOP_SURROUND_LEFT
+  eight.u.mask = AV_CH_LAYOUT_5POINT1 | AV_CH_TOP_SURROUND_LEFT | AV_CH_TOP_SURROUND_RIGHT;
+  check(eight, eight.u.mask, "5.1.2");
+#endif
+#ifdef AV_CH_SIDE_SURROUND_LEFT
+  eight.u.mask = AV_CH_LAYOUT_5POINT1 | AV_CH_SIDE_SURROUND_LEFT | AV_CH_SIDE_SURROUND_RIGHT;
+  check(eight, eight.u.mask, "7.1");
+#endif
   AVChannelLayout wide = AV_CHANNEL_LAYOUT_6POINT0;
   wide.u.mask = AV_CH_LAYOUT_SURROUND | AV_CH_BACK_CENTER | AV_CH_WIDE_LEFT | AV_CH_WIDE_RIGHT;
   check(wide, wide.u.mask, "6.0");
