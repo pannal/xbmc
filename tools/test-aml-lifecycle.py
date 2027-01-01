@@ -244,6 +244,9 @@ void aml_subtitle_active_area_invalidate(bool = false,bool = false){++subtitleIn
 // Cache semantics are exercised with production bodies in test-dv-backend-info.py.
 void aml_dv_backend_invalidate(const std::shared_ptr<const void>&) {}
 void aml_dv_backend_pause(const std::shared_ptr<const void>&,bool) {}
+void aml_dv_set_static_rpu(bool) {}
+void aml_dv_set_hdr10plus_convert(bool) {}
+bool aml_dv_hdr10_cb1_wanted() {return false;}
 // The in-band SPS probe of AddData: no SPS in these packets, nothing written.
 struct CBitstreamConverter {
   static constexpr int CHROMA_LOC_NO_SPS=-2;
@@ -293,6 +296,7 @@ public:
   std::function<void()> onClose;
   int m_pollDevice{-1},nextDescriptor{42};
   void CheckVideoHold() {} // Restart receipts exercised by test-aml-restart-hold.py.
+  void SetCb1(bool) {}
   int PollFrame(const CAMLSession::Permit&);
   void SetPollDevice(int);
   bool OpenDecoder(); bool CloseDecoder(std::function<void()> beforeClose = {}); bool Reset(bool holdVideo = true); bool ReopenDecoder();
@@ -374,7 +378,7 @@ public:
 constexpr int AML_G12B=1;
 int cpu=AML_G12B;
 int aml_get_cpufamily_id() {return cpu;}
-struct Bitstream {int resets{0}; void ResetStartDecode() {++resets;}};
+struct Bitstream {int resets{0}; void ResetStartDecode() {++resets;} bool IsStaticRpu() const {return false;} bool IsConvertHdr10Plus() const {return false;}};
 int freed=0;
 namespace KODI {namespace MEMORY {
 void AlignedFree(uint8_t* data) {++freed; delete[] data;}

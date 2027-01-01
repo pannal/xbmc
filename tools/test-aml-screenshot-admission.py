@@ -33,6 +33,7 @@ def harness():
     source += '\n'.join(function(codec, signature) for signature in [
         'void CAMLCodec::SetCaptureSource(', 'CAMLCodec::CaptureSource CAMLCodec::GetCaptureSource()'])
     source += '\n' + '\n'.join(line for line in hardware.splitlines() if line.startswith('#define '))
+    source += '\n' + function(hardware, 'std::mutex& CScreenshotAML::CaptureMutex(')
     source += '\n' + function(hardware, 'bool CScreenshotAML::ComposeVideo(')
     source += '\n#define open fakeOpen\n#define ioctl fakeIoctl\n#define pread fakePread\n#define close fakeClose\n'
     source += function(hardware, 'bool CScreenshotAML::CaptureVideoFrame(')

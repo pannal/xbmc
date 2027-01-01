@@ -38,14 +38,16 @@ def main():
     conditions = (ROOT / 'xbmc/settings/SettingConditions.cpp').read_text()
     for key, name, offset in [('amlogic.dv.backend', 'PLAYER_PROCESS_AML_DV_BACKEND', 138),
                               ('amlogic.dv.backend.available', 'PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE', 139),
-                              ('amlogic.dv.source.format', 'PLAYER_PROCESS_AML_DV_SOURCE_FORMAT', 141)]:
+                              ('amlogic.dv.source.format', 'PLAYER_PROCESS_AML_DV_SOURCE_FORMAT', 141),
+                              ('amlogic.dv.tonemap', 'PLAYER_PROCESS_AML_DV_TONEMAP', 142)]:
         assert manager.count('{"' + key + '", ' + name + ' }') == 1
         assert f'#define {name} (PLAYER_PROCESS + {offset})' in labels
         offsets = re.findall(r'^#define (\w+) \(PLAYER_PROCESS \+ ' + str(offset) + r'\)', labels, re.M)
         assert offsets == [name], offsets
     cases = gui[gui.index('    case PLAYER_PROCESS_AML_DV_BACKEND:'):gui.index('    case PLAYER_PROCESS_AML_PIXELFORMAT:')]
-    assert cases.count('#ifdef HAS_LIBAMCODEC') == 3
-    for name in ['aml_dv_backend_label(', 'aml_dv_backend_available_label(', 'aml_dv_source_format_label(']:
+    assert cases.count('#ifdef HAS_LIBAMCODEC') == 4
+    for name in ['aml_dv_backend_label(', 'aml_dv_backend_available_label(', 'aml_dv_source_format_label(',
+                 'aml_dv_tonemap_label(']:
         body = function(aml, name if name.startswith('std::') else
                         ('std::string ' if 'label' in name else 'int ') + name)
         assert 'CSysfsPath' not in body and 'CDVCoreGuard' not in body
@@ -73,6 +75,7 @@ def main():
     assert 'Set(true)' in function(aml, 'void aml_dv_enable_new_backend(')
 
     state = aml[aml.index('static std::atomic<bool> s_dvNewBackendAvailable'):aml.index('bool aml_support_dolby_vision(')]
+    state += '\n' + function(aml, 'bool aml_dv_cb1_active(')
     preamble = r'''
 #include "utils/DVBackendState.h"
 #include <atomic>
@@ -101,6 +104,10 @@ struct CSysfsPath {
 };
 std::map<std::string,std::string> CSysfsPath::nodes;
 int CSysfsPath::reads=0;
+enum class StreamHdrType {HDR_TYPE_NONE,HDR_TYPE_HDR10,HDR_TYPE_DOLBYVISION,HDR_TYPE_HLG,HDR_TYPE_HDR10PLUS};
+struct StringUtils {template<class T> static std::string Format(std::string f,T v) {return f.replace(f.find("{}"),2,std::to_string(v));}};
+std::string aml_dv_backend_label();
+bool aml_dv_cb1_active();
 bool aml_dv_new_backend_available();
 '''
     tests = r'''
@@ -130,6 +137,15 @@ int main(){
  for(int i=0;i<100;++i){assert(aml_dv_backend_label()=="dovi");assert(aml_dv_source_format_label()=="1");assert(aml_dv_backend_available_label()=="1");aml_dv_backend_sample(first,10,sampled);}
  assert(CSysfsPath::reads==reads); // CPU readers and sampling throttle
  nodes[path]="11 1 1";clock_ms+=250;aml_dv_backend_sample(first,10,sampled);assert(aml_dv_backend_label()=="dovi5");
+ // Tone mapping label: static RPU, then dynamic metadata, measured peak, mastering peak.
+ {using H=StreamHdrType;const auto hdr10=H::HDR_TYPE_HDR10,plus=H::HDR_TYPE_HDR10PLUS,dovi=H::HDR_TYPE_DOLBYVISION,sdr=H::HDR_TYPE_NONE;
+ const char* peak="/sys/module/amdolby_vision/parameters/xbmc_dv_new_hdr10_meas_peak";int64_t last=0;
+ assert(aml_dv_tonemap_label(sdr,sdr,1000)=="dovi5");assert(aml_dv_tonemap_label(dovi,dovi,1000)=="dovi5, dynamic metadata");
+ assert(aml_dv_tonemap_label(hdr10,hdr10,0)=="dovi5");assert(aml_dv_tonemap_label(hdr10,hdr10,1000)=="dovi5, mastering 1000 nits");
+ nodes[peak]="600";aml_dv_tonemap_sample(last);assert(aml_dv_tonemap_label(hdr10,hdr10,1000)=="dovi5, peak 600 nits");
+ aml_dv_set_hdr10plus_convert(true);assert(aml_dv_tonemap_label(hdr10,plus,1000)=="dovi5, dynamic metadata");aml_dv_set_hdr10plus_convert(false);
+ aml_dv_set_static_rpu(true);assert(aml_dv_tonemap_label(dovi,hdr10,1000)=="dovi5, static RPU");s_dvCb1Active=true;assert(aml_dv_tonemap_label(dovi,hdr10,1000)=="dovi5, CB1");aml_dv_set_static_rpu(false);
+ aml_dv_tonemap_reset();assert(aml_dv_tonemap_label(hdr10,hdr10,1000)=="dovi5, mastering 1000 nits");}
  aml_dv_backend_pause(first,true);clock_ms+=5000;assert(aml_dv_source_format_label()=="1"); // kept while paused
  aml_dv_backend_pause(first,false);assert(aml_dv_source_format_label().empty());
  nodes[applied]="N";clock_ms+=250;aml_dv_backend_sample(first,10,sampled);assert(aml_dv_source_format_label()=="0");
@@ -176,7 +192,7 @@ struct CAMLCodec {
  CAMLSession m_session;
  std::shared_ptr<const void> m_dvSession;
  uint64_t m_dvBackendEpoch=20;
- int64_t m_dvBackendSampleTime=0;
+ int64_t m_dvBackendSampleTime=0; int64_t m_tonemapSampleTime=0;
  bool m_dvBackendPaused=false,m_opened=true,m_speedPending=false;
  int m_speed=1000,m_requestedSpeed=1000,driverCalls=0;
  bool LifecyclePending(){return false;}
@@ -335,16 +351,30 @@ int main(){
             source = ('#define HAS_LIBAMCODEC\n' if supported else '') + r'''
 #include <cassert>
 #include <string>
-constexpr int PLAYER_PROCESS_AML_DV_BACKEND=1,PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE=2,PLAYER_PROCESS_AML_DV_SOURCE_FORMAT=3;
+constexpr int PLAYER_PROCESS_AML_DV_BACKEND=1,PLAYER_PROCESS_AML_DV_BACKEND_AVAILABLE=2,PLAYER_PROCESS_AML_DV_SOURCE_FORMAT=3,PLAYER_PROCESS_AML_DV_TONEMAP=4;
 struct Player {bool playing=false;bool IsPlayingVideo(){return playing;}};
 int calls=0;
 std::string aml_dv_backend_label(){++calls;return "dovi5";}
 std::string aml_dv_backend_available_label(){++calls;return "1";}
 std::string aml_dv_source_format_label(){++calls;return "0";}
+enum class StreamHdrType {HDR_TYPE_NONE,HDR_TYPE_HDR10};
+struct HDRStaticMetadataInfo {unsigned int max_lum=1000;};
+struct CServiceBroker {
+ static CServiceBroker& GetDataCacheCore(){static CServiceBroker cache;return cache;}
+ StreamHdrType GetVideoHdrType(){return StreamHdrType::HDR_TYPE_HDR10;}
+ StreamHdrType GetVideoSourceHdrType(){return StreamHdrType::HDR_TYPE_HDR10;}
+ HDRStaticMetadataInfo GetVideoHDRStaticMetadataInfo(){return {};}
+};
+std::string aml_dv_tonemap_label(StreamHdrType,StreamHdrType,unsigned int peak){return "dovi5, mastering "+std::to_string(peak)+" nits";}
+#ifdef HAS_LIBAMCODEC
+const std::string tonemap="dovi5, mastering 1000 nits";
+#else
+const std::string tonemap;
+#endif
 struct GUI {Player player;Player* m_appPlayer=&player;
 bool Get(int info,std::string& value){switch(info){
 ''' + cases + r'''default:return false;}}};
-int main(){GUI gui;std::string value="stale";assert(gui.Get(1,value)&&value.empty());gui.player.playing=true;assert(gui.Get(1,value));
+int main(){GUI gui;std::string value="stale";assert(gui.Get(1,value)&&value.empty());gui.player.playing=true;assert(gui.Get(4,value)&&value==tonemap);value="stale";assert(gui.Get(1,value));
 ''' + ('assert(value=="dovi5");assert(gui.Get(2,value)&&value=="1");assert(gui.Get(3,value)&&value=="0");assert(calls==3);' if supported else 'assert(value.empty());assert(gui.Get(2,value)&&value.empty());value="stale";assert(gui.Get(3,value)&&value.empty());assert(calls==0);') + '}'
             run(source, 'gui-' + str(supported))
         if args.negative_controls:

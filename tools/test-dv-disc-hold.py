@@ -185,6 +185,7 @@ bool throwEngage=false;
 static unsigned int s_dvDiscDeferredMode = 0;
 static bool s_dvEngagingAtModeSet = false;
 static bool s_dvPlaybackActive = false;
+static bool s_dvSourceSdr = false;
 static std::atomic<int64_t> s_dvDiscDeferredSinceMs{0};
 int64_t g_nowMs = 100000;
 int64_t aml_steady_ms() { return g_nowMs; }

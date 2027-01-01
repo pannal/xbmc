@@ -25,6 +25,7 @@ def harness():
     aml = (ROOT / 'xbmc/utils/ScreenshotAML.cpp').read_text()
     defines = '\n'.join(line for line in aml.splitlines() if line.startswith('#define '))
     source = PRELUDE + '\n' + defines + '\n'
+    source += '\n' + function(aml, 'std::mutex& CScreenshotAML::CaptureMutex(')
     source += function(aml, 'bool CScreenshotAML::CaptureVideoFrame(')
     source += '\n' + function(aml, 'bool CScreenshotAML::ComposeVideo(')
     source += '\n#undef open\n#undef ioctl\n#undef pread\n#undef close\n'
