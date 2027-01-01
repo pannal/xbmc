@@ -356,6 +356,12 @@ struct Parent {
   IPlayerCallback m_callback; int m_item=0;
   struct Events {void Submit(std::function<void()> call) {call();} } events;
   Events* m_outboundEvents=&events;
+  bool m_avStartedPending=false;
+  void NotifyAVStarted() {
+    m_avStartedPending=false;
+    IPlayerCallback* cb=&m_callback; CFileItem fileItem=m_item;
+    m_outboundEvents->Submit([=]() {cb->OnAVStarted(fileItem);});
+  }
   CVideoRecoveryGate m_videoRecoveryGate;
   uint64_t m_videoRecoveryGeneration=10;
   double m_videoRecoveryStartPts=DVD_NOPTS_VALUE,m_videoRecoveryStartTime=DVD_NOPTS_VALUE;

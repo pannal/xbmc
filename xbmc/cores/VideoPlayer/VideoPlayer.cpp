@@ -8978,9 +8978,11 @@ void CVideoPlayer::OnResetDisplay()
           g_startupRestartClockHeld = this;
           ++g_startupRestarts;
           m_pendingSeek = request;
-          CServiceBroker::GetDataCacheCore().SetSeekTarget(
-              std::clamp(restartTime, static_cast<int64_t>(m_State.timeMin),
-                         static_cast<int64_t>(m_State.timeMax)));
+          // std::clamp needs a valid range; a stream that hasn't reported its times yet has none.
+          if (m_State.timeMax > m_State.timeMin)
+            CServiceBroker::GetDataCacheCore().SetSeekTarget(
+                std::clamp(restartTime, static_cast<int64_t>(m_State.timeMin),
+                           static_cast<int64_t>(m_State.timeMax)));
           m_pendingLargeSkip = nullptr;
         }
         else

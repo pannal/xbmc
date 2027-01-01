@@ -241,6 +241,8 @@ protected:
   void ReturnKeptBridgeEmpty(Message* msg, CSampleBuffer* samples);
   // OpenSink() fell back to the first device instead of the requested one.
   bool m_sinkFallback{false};
+  // Whether a PCM start on the device actually opened (after any fallback) is primed.
+  bool m_pcmPrimeOutput{true};
   std::chrono::milliseconds m_bridgeCap{8000};
   bool m_bridgeKept{false};
   uint64_t m_bridgeFramesAtKeep{0};

@@ -14,6 +14,9 @@
 
 #include <stdint.h>
 
+#include <chrono>
+#include <optional>
+
 #include <alsa/asoundlib.h>
 
 #define AE_MIN_PERIODSIZE 256
@@ -49,6 +52,7 @@ public:
   virtual void Stop ();
   void GetDelay(AEDelayStatus& status) override;
   bool GetStartupDelay(AEDelayStatus& status) override;
+  unsigned int GetRunningMs() override;
   double GetCacheTotal() override;
   unsigned int AddPackets(uint8_t **data, unsigned int frames, unsigned int offset) override;
   void Drain() override;
@@ -82,6 +86,9 @@ private:
   std::string m_device;
   snd_pcm_t *m_pcm;
   int m_timeout = 0;
+  // When the transport last started playing; reset on every open, stop, drain and underrun.
+  std::optional<std::chrono::steady_clock::time_point> m_runningSince;
+  void TrackRunning();
   // support fragmentation, e.g. looping in the sink to get a certain amount of data onto the device
   bool m_fragmented = false;
   unsigned int m_originalPeriodSize = AE_MIN_PERIODSIZE;

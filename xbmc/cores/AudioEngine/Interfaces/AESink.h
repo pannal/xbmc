@@ -67,6 +67,8 @@ public:
   */
   virtual void GetDelay(AEDelayStatus& status) = 0;
   virtual bool GetStartupDelay(AEDelayStatus& status) { return false; }
+  //! Milliseconds the transport has been running without a stop, underrun or reopen; 0 if unknown.
+  virtual unsigned int GetRunningMs() { return 0; }
 
   /*
     Drain the sink

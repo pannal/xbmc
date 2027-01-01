@@ -59,6 +59,68 @@ constexpr unsigned int RemainingPrimeMs(unsigned int primeMs, unsigned int credi
   return keepMinimum ? std::max(rest, std::min(primeMs, MIN_PRIME_MS)) : rest;
 }
 
+//! How long the transport must have played without a break before the receiver counts as locked
+//! to it, so a start in the same format skips the prime: the longest prime any profile writes.
+constexpr unsigned int LOCKED_RUNNING_MS = MAX_PRIME_MS;
+
+//! Whether a start may skip the prime: the transport is running, the engine saw no output change,
+//! no early or bridge silence is waiting to be credited, and the transport has played for at least
+//! LOCKED_RUNNING_MS. A sink opened or restarted moments before (a display reset, a codec change at
+//! the same output rate and layout) has not given the receiver time to lock, even when the engine's
+//! format comparison found no change.
+constexpr bool CanSkipPrime(bool running,
+                            bool reopened,
+                            bool formatChanged,
+                            unsigned int creditMs,
+                            unsigned int runningMs)
+{
+  return running && !reopened && !formatChanged && creditMs == 0 &&
+         runningMs >= LOCKED_RUNNING_MS;
+}
+
+namespace detail
+{
+constexpr char Lower(char c)
+{
+  return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+constexpr bool ContainsNoCase(std::string_view text, std::string_view word)
+{
+  if (word.size() > text.size())
+    return false;
+  for (size_t i = 0; i + word.size() <= text.size(); ++i)
+  {
+    size_t j = 0;
+    while (j < word.size() && Lower(text[i + j]) == Lower(word[j]))
+      ++j;
+    if (j == word.size())
+      return true;
+  }
+  return false;
+}
+} // namespace detail
+
+/*!
+ * \brief Whether a PCM output may feed a receiver that must lock to a new format.
+ *
+ * HDMI, DisplayPort and S/PDIF outputs (digitalType) always qualify, as does every output on the
+ * Amlogic card: its multichannel HDMI PCM device (surround71) enumerates as plain PCM. Bluetooth
+ * and ALSA devices on another card (e.g. a USB DAC) do not. A name that doesn't say which card it
+ * uses (the ALSA default device, a numbered card, another audio server) is primed.
+ */
+constexpr bool IsPcmPrimeOutput(std::string_view driver, std::string_view device, bool digitalType)
+{
+  if (digitalType)
+    return true;
+  if (detail::ContainsNoCase(device, "bluez") || detail::ContainsNoCase(device, "bluealsa") ||
+      detail::ContainsNoCase(device, "bluetooth"))
+    return false;
+  if (driver == "ALSA" && detail::ContainsNoCase(device, "CARD="))
+    return detail::ContainsNoCase(device, "CARD=AMLAUGESOUND");
+  return true;
+}
+
 constexpr bool IsPrimeCodec(AVCodecID codec)
 {
   return codec == AV_CODEC_ID_AC3 || codec == AV_CODEC_ID_EAC3 || codec == AV_CODEC_ID_DTS ||

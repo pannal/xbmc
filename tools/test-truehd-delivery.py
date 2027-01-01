@@ -9,6 +9,7 @@ is removed. Does not establish real ALSA or HDMI delivery.
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import os
 import shutil
 import hashlib
@@ -158,9 +159,13 @@ def source(root,path,ref):
 
 
 def without_startup_prime(output):
-    # Startup prime is off (default): its codec-silence block never runs and needs libav encoders.
-    prime='  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_startupHold &&'
-    return output.replace(block(output,prime),'',1) if prime in output else output
+    # No startup is held in this harness, so neither prime block runs; they need libav encoders
+    # and the prime's globals.
+    for prime in ('  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_startupHold &&',
+                  '  if (m_requestedFormat.m_dataFormat != AE_FMT_RAW && m_startupHold && g_startupPrimePending &&'):
+        if prime in output:
+            output=output.replace(block(output,prime),'',1)
+    return output
 
 
 def build(root,directory,ref=None,mutation=None,sanitize=False,require_diagnostics=False):
@@ -230,7 +235,10 @@ double GetDuration()const{double samples=m_type==STREAM_TYPE_TRUEHD?3840:m_type=
     cmd=['g++','-std=c++17','-O1','-g','-DTARGET_POSIX','-I'+str(directory),str(directory/'main.cpp'),str(directory/'AEBitstreamPacker.cpp'),str(directory/'AEPackIEC61937.cpp'),str(directory/'Crc32.cpp'),str(directory/'EndianSwap.cpp'),'-o',str(directory/'run')]
     if silence:cmd[-2:-2]=[str(directory/'AEBitstreamSilence.cpp')]
     if sanitize:cmd[1:1]=['-fsanitize=address,undefined','-fno-omit-frame-pointer']
-    subprocess.run(cmd,check=True,capture_output=True,text=True)
+    compiled=subprocess.run(cmd,capture_output=True,text=True)
+    if compiled.returncode:
+        sys.stderr.write(compiled.stdout+compiled.stderr)
+        compiled.check_returncode()
     result=directory/'behavior.bin'
     r=subprocess.run([str(directory/'run'),str(result)],capture_output=True,text=True,env=os.environ.copy())
     (directory/'stdout.txt').write_text(r.stdout);(directory/'stderr.txt').write_text(r.stderr)

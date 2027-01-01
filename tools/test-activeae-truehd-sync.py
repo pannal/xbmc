@@ -159,6 +159,7 @@ struct CActiveAEStream {
   CActiveAE* m_activeAE = nullptr;
   unsigned int m_id = 1;
   uint64_t m_earlyGen = 0; // no early prime key with the prime off
+  bool m_startupPrimeOffer = false; // music only; every stream here has a clock
   bool m_paused = false, m_started = false;
   AEStreamResume m_resumeReason=AEStreamResume::NORMAL;
   void Resume(AEStreamResume);
@@ -176,7 +177,7 @@ struct CActiveAEStream {
 };
 @RESUME_MESSAGE@;
 struct CActiveAEControlProtocol {enum {RESUMESTREAM};};
-struct CSinkControlProtocol {enum {STREAMING, STARTUPDELAY, CANCELSTARTUP, ACC};};
+struct CSinkControlProtocol {enum {STREAMING, STARTUPDELAY, CANCELSTARTUP, ACC, STARTUPNOTNEEDED};};
 struct Message {int signal = 0; void Release() {}};
 struct CSinkDataProtocol {enum {SAMPLE};};
 using CCriticalSection = std::mutex;
@@ -230,6 +231,8 @@ struct CActiveAE {
   int m_state = -1;
   std::chrono::milliseconds m_extTimeout{};
   uint64_t m_startupEpoch = 0;
+  bool m_startupFormatChanged = false;
+  void OfferClocklessStartupPrime(CActiveAEStream*) {assert(false);}
   // Startup prime is off: no stream reaches SYNC_STARTUP, so production's cancel is a no-op.
   void CancelStartupSync(CActiveAEStream* s, bool = true) {assert(s->m_syncState != CAESyncInfo::SYNC_STARTUP);}
   void ResumeStream(CActiveAEStream*,AEStreamResume);

@@ -158,6 +158,10 @@ def build(files, directory, sanitize):
     prime = "  if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_startupHold &&"
     if prime in sink:
         sink = sink.replace(block(sink, prime), "", 1)
+    # No startup is held here, so the PCM prime never runs either; it needs the prime's globals.
+    pcm_prime = "  if (m_requestedFormat.m_dataFormat != AE_FMT_RAW && m_startupHold && g_startupPrimePending &&"
+    if pcm_prime in sink:
+        sink = sink.replace(block(sink, pcm_prime), "", 1)
     duration = block(files["AEStreamInfo.cpp"], "double CAEStreamInfo::GetDuration() const")
     fixtures = (UTILS / "test" / "TestAEBitstreamSilence.cpp").read_text(encoding="utf-8")
     extensions = "\n".join(block(fixtures, "const std::vector<uint8_t> " + name + "{") + ";"

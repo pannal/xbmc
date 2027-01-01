@@ -209,6 +209,8 @@ struct CVideoPlayer {
  struct {bool fullscreen=false;}m_playerOptions;
  IPlayerCallback m_callback;CFileItem m_item;
  Outbound outbound;Outbound* m_outboundEvents=&outbound;
+ bool m_avStartedPending=false;
+ void NotifyAVStarted(){m_avStartedPending=false;IPlayerCallback* cb=&m_callback;CFileItem fileItem=m_item;m_outboundEvents->Submit([=](){cb->OnAVStarted(fileItem);});}
  void UpdatePlayState(int){}
  void FlushBuffers(double,bool,bool,std::initializer_list<int>,bool){assert(false);}
  void SetCaching(ECacheState state);

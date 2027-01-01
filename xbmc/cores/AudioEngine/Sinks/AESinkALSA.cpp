@@ -1216,6 +1216,7 @@ bool CAESinkALSA::InitializeSW(const ALSAConfig &inconfig)
 
 void CAESinkALSA::Deinitialize()
 {
+  m_runningSince.reset();
   if (m_pcm)
   {
     Stop();
@@ -1226,9 +1227,28 @@ void CAESinkALSA::Deinitialize()
 
 void CAESinkALSA::Stop()
 {
+  m_runningSince.reset();
   if (!m_pcm)
     return;
   snd_pcm_drop(m_pcm);
+}
+
+void CAESinkALSA::TrackRunning()
+{
+  if (!m_pcm || snd_pcm_state(m_pcm) != SND_PCM_STATE_RUNNING)
+    m_runningSince.reset();
+  else if (!m_runningSince)
+    m_runningSince = std::chrono::steady_clock::now();
+}
+
+unsigned int CAESinkALSA::GetRunningMs()
+{
+  TrackRunning();
+  if (!m_runningSince)
+    return 0;
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - *m_runningSince);
+  return static_cast<unsigned int>(std::min<int64_t>(ms.count(), UINT_MAX));
 }
 
 bool CAESinkALSA::GetStartupDelay(AEDelayStatus& status)
@@ -1263,6 +1283,7 @@ void CAESinkALSA::GetDelay(AEDelayStatus& status)
 
   if (frames < 0)
   {
+    m_runningSince.reset();
     snd_pcm_forward(m_pcm, -frames);
     frames = 0;
   }
@@ -1298,6 +1319,7 @@ unsigned int CAESinkALSA::AddPackets(uint8_t **data, unsigned int frames, unsign
     int ret = snd_pcm_writei(m_pcm, buffer, amount);
     if (ret < 0)
     {
+      m_runningSince.reset();
       CLog::Log(LOGERROR, "CAESinkALSA - snd_pcm_writei({}) {} - trying to recover", ret,
                 snd_strerror(ret));
       ret = snd_pcm_recover(m_pcm, ret, 1);
@@ -1323,6 +1345,7 @@ unsigned int CAESinkALSA::AddPackets(uint8_t **data, unsigned int frames, unsign
     data_left -= ret;
     buffer = data[0]+offset*m_format.m_frameSize + frames_written*m_format.m_frameSize;
   }
+  TrackRunning();
   return frames_written;
 }
 
@@ -1360,6 +1383,7 @@ void CAESinkALSA::HandleError(const char* name, int err)
 
 void CAESinkALSA::Drain()
 {
+  m_runningSince.reset();
   if (!m_pcm)
     return;
 

@@ -1393,13 +1393,18 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
       return;
     if (!InitSink())
       return;
-    // Only a reopen for a stream counts: a reopen with no stream (back to the GUI format
-    // after the last title) is not what the next title's receiver lock depends on. A second
-    // reopen before the stream starts must not hide the first one's change.
+    // A reopen with no stream (back to the GUI format after the last title) is not what the next
+    // title's receiver lock depends on. A second reopen before the stream starts must not hide
+    // the first one's change. A sink may report a bitstream as plain PCM frames (ALSA opens RAW
+    // as S16), so a codec change at the same rate and layout is found from the requests.
+    const bool rawCodecChanged =
+        oldSinkRequestFormat.m_dataFormat == AE_FMT_RAW &&
+        m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW &&
+        oldSinkRequestFormat.m_streamInfo.m_type != m_sinkRequestFormat.m_streamInfo.m_type;
     m_startupFormatChanged =
         m_startupFormatChanged ||
-        (!m_streams.empty() &&
-         (!sinkWasOpen || !CompareFormat(previousSinkFormat, m_sinkFormat)));
+        (!m_streams.empty() && (!sinkWasOpen || rawCodecChanged ||
+                                !CompareFormat(previousSinkFormat, m_sinkFormat)));
     m_settings.driver = dev.driver;
     m_currDevice = dev.name;
     initSink = true;
@@ -3224,6 +3229,9 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
       // hold.
       stream->m_pClock->CancelStartupSync();
     }
+    // This start has had its chance at a prime; a change it saw must not prime a later start
+    // that finds the output already running.
+    m_startupFormatChanged = false;
     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
     stream->m_syncError.Flush(100ms);
     stream->m_processingBuffers->SetRR(baseRR, m_settings.atempoThreshold);

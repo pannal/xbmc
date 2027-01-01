@@ -1865,15 +1865,31 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           // A PCM sink is primed with PCM silence; a bitstream needs the IEC packer.
           const bool native =
               m_sink && (m_requestedFormat.m_dataFormat != AE_FMT_RAW || m_needIecPack);
+          if (native && m_requestedFormat.m_dataFormat != AE_FMT_RAW && !m_pcmPrimeOutput)
+          {
+            // Analog, USB and Bluetooth outputs have no receiver to lock; priming them only
+            // delays the start.
+            CLog::Log(LOGINFO, "ActiveAESink - PCM output needs no prime, startup prime skipped");
+            m_bridgeCreditMs = 0;
+            m_earlyCreditMs = 0;
+            msg->Reply(CSinkControlProtocol::STARTUPNOTNEEDED);
+            return;
+          }
           bool ready = native && m_sink->GetStartupDelay(status);
-          if (ready && !reopened && !request.formatChanged && m_bridgeCreditMs == 0 &&
-              m_earlyCreditMs == 0)
+          if (AEStartupPrime::CanSkipPrime(ready, reopened, request.formatChanged,
+                                           m_bridgeCreditMs + m_earlyCreditMs,
+                                           ready ? m_sink->GetRunningMs() : 0))
           {
             // The receiver has been getting this format without a break, so it is locked.
             CLog::Log(LOGINFO, "ActiveAESink - output format unchanged, startup prime skipped");
             msg->Reply(CSinkControlProtocol::STARTUPNOTNEEDED);
             return;
           }
+          if (ready && !reopened && !request.formatChanged && m_bridgeCreditMs == 0 &&
+              m_earlyCreditMs == 0)
+            CLog::Log(LOGINFO,
+                      "ActiveAESink - transport running for only {} ms, priming the receiver",
+                      m_sink->GetRunningMs());
           if (!ready)
             // The bridge's link was lost, or its position is unknown.
             m_bridgeCreditMs = 0;
@@ -2669,6 +2685,15 @@ void CActiveAESink::OpenSink()
     CLog::Log(LOGERROR, "CActiveAESink::OpenSink - no sink was returned");
     m_extError = true;
     return;
+  }
+
+  {
+    const AEDeviceType type = GetDeviceType(dev.name);
+    m_pcmPrimeOutput = AEStartupPrime::IsPcmPrimeOutput(
+        m_sink->GetName(), dev.name,
+        type == AE_DEVTYPE_HDMI || type == AE_DEVTYPE_IEC958 || type == AE_DEVTYPE_DP);
+    if (!m_pcmPrimeOutput)
+      CLog::Log(LOGDEBUG, "CActiveAESink::OpenSink - PCM starts on {} are not primed", device);
   }
 
   m_sink->SetVolume(m_volume);

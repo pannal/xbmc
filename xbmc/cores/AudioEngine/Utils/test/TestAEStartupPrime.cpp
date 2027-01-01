@@ -1437,3 +1437,40 @@ TEST(TestAEStartupPrime, PresentationHoldEndsOnReleasePauseCancelOrTimeout)
     EXPECT_FALSE(clock.IsStartupPresentationHeld());
   }
 }
+
+TEST(TestAEStartupPrime, SkipsOnlyAfterTheTransportRanLongEnough)
+{
+  using AEStartupPrime::CanSkipPrime;
+  using AEStartupPrime::LOCKED_RUNNING_MS;
+  // Same format after a long run: no prime, so the next track or title gains no gap.
+  EXPECT_TRUE(CanSkipPrime(true, false, false, 0, LOCKED_RUNNING_MS));
+  EXPECT_TRUE(CanSkipPrime(true, false, false, 0, 60000));
+  // A sink reopened moments before (display reset, or AC-3 -> DTS / TrueHD -> DTS-HD MA at the
+  // same rate and layout, where the PCM format comparison sees no change) still primes.
+  EXPECT_FALSE(CanSkipPrime(true, false, false, 0, 0));
+  EXPECT_FALSE(CanSkipPrime(true, false, false, 0, LOCKED_RUNNING_MS - 1));
+  EXPECT_FALSE(CanSkipPrime(true, false, true, 0, 60000));
+  EXPECT_FALSE(CanSkipPrime(true, true, false, 0, 60000));
+  EXPECT_FALSE(CanSkipPrime(true, false, false, 250, 60000));
+  EXPECT_FALSE(CanSkipPrime(false, false, false, 0, 60000));
+}
+
+TEST(TestAEStartupPrime, PcmPrimeFollowsTheOutputDevice)
+{
+  using AEStartupPrime::IsPcmPrimeOutput;
+  EXPECT_TRUE(IsPcmPrimeOutput("ALSA", "hdmi:CARD=AMLAUGESOUND,DEV=0", true));
+  EXPECT_TRUE(IsPcmPrimeOutput("ALSA", "iec958:CARD=AMLAUGESOUND,DEV=0", true));
+  // The Amlogic card's multichannel HDMI device and defaults enumerate as plain PCM.
+  EXPECT_TRUE(IsPcmPrimeOutput("ALSA", "surround71:CARD=AMLAUGESOUND,DEV=0", false));
+  EXPECT_TRUE(IsPcmPrimeOutput("ALSA", "sysdefault:CARD=AMLAUGESOUND", false));
+  EXPECT_TRUE(IsPcmPrimeOutput("ALSA", "@", false));
+  EXPECT_TRUE(IsPcmPrimeOutput("ALSA", "default", false));
+  EXPECT_TRUE(IsPcmPrimeOutput("ALSA", "hw:0,0", false));
+  EXPECT_TRUE(IsPcmPrimeOutput("PULSE", "Default", false));
+  // A USB S/PDIF adapter that enumerates as IEC958 has a receiver to lock.
+  EXPECT_TRUE(IsPcmPrimeOutput("ALSA", "iec958:CARD=Device,DEV=0", true));
+  EXPECT_FALSE(IsPcmPrimeOutput("ALSA", "front:CARD=Audio,DEV=0", false));
+  EXPECT_FALSE(IsPcmPrimeOutput("ALSA", "sysdefault:CARD=DAC", false));
+  EXPECT_FALSE(IsPcmPrimeOutput("ALSA", "bluealsa", false));
+  EXPECT_FALSE(IsPcmPrimeOutput("PULSE", "bluez_sink.00_11_22_33_44_55.a2dp_sink", false));
+}
