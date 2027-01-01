@@ -33,6 +33,7 @@
 #include "guilib/DispResource.h"
 #include "messaging/ApplicationMessenger.h"
 #include "utils/AMLUtils.h"
+#include "utils/AMLVideoMute.h"
 #include "utils/PlaybackDiagnostics.h"
 #include "utils/PlaybackEndDiagnostics.h"
 #include "utils/StringUtils.h"
@@ -50,6 +51,13 @@
 #include <fstream>
 
 #include "system_egl.h"
+
+namespace
+{
+// videoscreen.displayreadysource
+constexpr int DISPLAY_READY_EPSON = 1;
+constexpr int DISPLAY_READY_EXTERNAL = 2;
+} // namespace
 
 using namespace KODI;
 
@@ -135,10 +143,59 @@ bool CWinSystemAmlogic::RetireNativeTransactions()
   return settings && background;
 }
 
+void CWinSystemAmlogic::SetDelayDispReset(bool active)
+{
+  m_delayDispReset = active;
+  // A new mode change restarts the wait: the display resyncs once more.
+  m_displayReadyProbe.reset();
+  aml_display_ready_arm(false);
+  if (active)
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    const int source = settings->GetInt("videoscreen.displayreadysource");
+    const std::string host = settings->GetString("videoscreen.displayreadyhost");
+    if (source == DISPLAY_READY_EPSON && !host.empty())
+      m_displayReadyProbe = std::make_unique<CAMLDisplayReadyProbe>(host);
+    else if (source == DISPLAY_READY_EXTERNAL)
+      aml_display_ready_arm(true);
+  }
+  if (active)
+  {
+    // The player may have blacked the output already at its configure.
+    auto early = aml_refresh_preblack_take();
+    if (!m_delayMuteOwner)
+    {
+      const bool kept = early != nullptr;
+      m_delayMuteOwner = kept ? std::move(early) : aml_video_mute_controller().Acquire();
+      CLog::Log(LOGINFO, "CWinSystemAmlogic: refresh change delay - video output black{}",
+                kept ? " (kept from the player's configure)" : "");
+    }
+    else if (early)
+      aml_video_mute_controller().Release(early);
+    aml_publish_refresh_delay(true);
+  }
+  else if (m_delayMuteOwner)
+  {
+    aml_video_mute_controller().Release(std::exchange(m_delayMuteOwner, {}));
+    CLog::Log(LOGINFO, "CWinSystemAmlogic: refresh change delay - video output released");
+    aml_publish_refresh_delay(false);
+  }
+}
+
+bool CWinSystemAmlogic::DelayDispResetDone() const
+{
+  if (m_dispResetTimer.IsTimePast())
+    return true;
+  if (m_displayReadyProbe && m_displayReadyProbe->IsReady())
+    return true;
+  return aml_display_ready_signalled();
+}
+
 bool CWinSystemAmlogic::DestroyWindowSystem()
 {
   if (!RetireNativeTransactions())
     return false;
+  SetDelayDispReset(false);
   m_dolbyVisionAML.reset();
   return true;
 }
@@ -162,7 +219,7 @@ bool CWinSystemAmlogic::CreateNativeWindow(const std::string& name,
   int delay = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt("videoscreen.delayrefreshchange");
   if (!placeholder && delay > 0 && aml_display_mode_changing(res))
   {
-    m_delayDispReset = true;
+    SetDelayDispReset(true);
     m_dispResetTimer.Set(std::chrono::milliseconds(static_cast<unsigned int>(delay * 100)));
   }
 
@@ -205,7 +262,7 @@ bool CWinSystemAmlogic::CreateNativeWindow(const std::string& name,
   m_force_mode_switch = false;
   if (!resolutionSet)
   {
-    m_delayDispReset = false;
+    SetDelayDispReset(false);
     aml_hdr10plus_vsif_hold(false);
     return false;
   }

@@ -63,6 +63,7 @@ COMMON = r'''
 #include "utils/AMLVideoMute.h"
 #include "utils/GUIFrameTiming.h"
 void aml_native_gui_osd_present(bool){}
+void aml_refresh_preblack_expire(){}
 CAMLVideoMute& aml_video_mute_controller(){static CAMLVideoMute c([](bool){});return c;}
 #include "utils/Variant.h"
 #include "utils/DVBackendState.h"
@@ -186,7 +187,7 @@ struct Context {
  bool TrySwapBuffers(CEGLContextUtils::SwapDiagnostics* d){++count.swaps;event("swap");if(d){d->attempted=true;d->error=swap?0:1;}return swap;}
 };
 struct Lifecycle {uint64_t serial=1;bool ready=true;uint64_t Serial(){return serial;}bool Ready(){return ready;}void Resume(){}};
-struct Timer {bool IsTimePast(){return false;}};
+struct Timer {bool IsTimePast(){return false;} std::chrono::milliseconds GetTimeLeft()const{return {};}};
 struct IDispResource{virtual void OnResetDisplay()=0;};
 enum class AMLHDMILinkSample {SKIPPED,CHANGED};
 AMLHDMILinkSample aml_hdmi_link_probe(const char*){return AMLHDMILinkSample::SKIPPED;}
@@ -222,6 +223,8 @@ class CWinSystemAmlogicGLESContext:public CWinSystemAmlogic,public CRenderSystem
  struct PendingSwitch {const char*path=nullptr;};std::array<PendingSwitch,2>m_pendingSwitches;
  bool m_menuShown=false,m_shutdownRequested=false,m_guiFboBound=false,m_delayDispReset=false,m_displayGeometryReady=true;
  Lifecycle m_displayLifecycle;Context m_pGLContext;Timer m_dispResetTimer;
+ void SetDelayDispReset(bool active){m_delayDispReset=active;}
+ bool DelayDispResetDone(){return m_dispResetTimer.IsTimePast();}
  CCriticalSection m_resourceSection;std::vector<IDispResource*>m_resources;
  bool limited=false,suppressFlip=false;
  bool IsDisplayReadyForVideo(){return m_displayLifecycle.Ready()&&m_displayGeometryReady&&!m_delayDispReset&&CanRender();}

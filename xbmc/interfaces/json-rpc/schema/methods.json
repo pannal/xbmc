@@ -6832,6 +6832,21 @@
       ]
     }
   },
+  "Application.DisplayReady": {
+    "type": "method",
+    "description": "Amlogic: the display chain shows the picture again. Ends the delay after a refresh rate change early when the display ready detection setting is External. Ignored when no delay is waiting for it.",
+    "transport": "Response",
+    "permission": "ControlGUI",
+    "params": [],
+    "returns": {
+      "type": "string",
+      "enum": [
+        "accepted",
+        "ignored",
+        "unsupported"
+      ]
+    }
+  },
   "XBMC.GetInfoLabels": {
     "type": "method",
     "description": "Retrieve info labels about Kodi and the system",
