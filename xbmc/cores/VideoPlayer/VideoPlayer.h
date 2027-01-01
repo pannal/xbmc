@@ -134,6 +134,8 @@ public:
   double replayDts; // last dts delivered before the re-read
   bool replayPasses; // a packet that can't be told apart went on during the replay
   bool dtsFromPts; // dts isn't a decode timestamp, the packet had none
+  bool positionOrdinalSafe; // the current audio position run was observed from its start
+  bool replayPositionOrdinal;
   // pts and size of the last packets delivered since the last flush, a ring, to find replayed
   // packets the re-read can't order by dts
   struct RecentPacket
@@ -141,6 +143,7 @@ public:
     double pts;
     int size;
     int64_t position{-1};
+    int64_t ordinal{-1};
   };
   std::array<RecentPacket, 64> recentPackets;
   size_t recentPacketsNext;
@@ -181,6 +184,8 @@ public:
     replayDts = DVD_NOPTS_VALUE;
     replayPasses = false;
     dtsFromPts = false;
+    positionOrdinalSafe = false;
+    replayPositionOrdinal = false;
     // A negative size distinguishes unused slots from packets without a PTS.
     recentPackets.fill({DVD_NOPTS_VALUE, -1});
     evictedMissingPts = false;

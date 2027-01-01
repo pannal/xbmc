@@ -10,6 +10,7 @@
 
 #include "DVDDemux.h"
 #include "DemuxStreamSSIF.h"
+#include "MatroskaPacketPosition.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "threads/CriticalSection.h"
 #include "threads/SystemClock.h"
@@ -168,6 +169,7 @@ protected:
   CCriticalSection m_critSection;
   std::map<int, CDemuxStream*> m_streams;
   std::map<int, std::unique_ptr<CDemuxParserFFmpeg>> m_parsers;
+  CMatroskaPacketPosition m_matroskaPacketPosition;
 
   // One entry per timing change, retained until flush/disposal: a sparse PES
   // can remain buffered across arbitrarily many intervening menu generations.
@@ -202,6 +204,7 @@ protected:
   {
     AVPacket pkt;       // packet ffmpeg returned
     int      result;    // result from av_read_packet
+    int64_t positionOrdinal{-1};
   }m_pkt;
 
   bool m_streaminfo;

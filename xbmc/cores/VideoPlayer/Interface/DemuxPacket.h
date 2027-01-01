@@ -60,6 +60,8 @@ extern "C"
     int subtitlePlane;
     //! Byte position reported by the demuxer. Laced packets can share one position.
     int64_t filePosition{-1};
+    //! Packet index for this stream at that Matroska position, or -1 if unknown.
+    int64_t filePositionOrdinal{-1};
   };
 
 #ifdef __cplusplus

@@ -2529,17 +2529,51 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
     }
 
     // The demuxer reads a stream in order: up to the last packet delivered before the re-read
-    // the packets are replayed, after it they are new. With a dts that is the cutoff, without
-    // one the pts. Match position as well as PTS and size: an earlier packet
-    // can acquire the same timestamp on reread. Count matches at that position
-    // because several TrueHD frames can share one block. Any other DTS
-    // past the cutoff ends the replay too.
+    // the packets are replayed, after it they are new.
     const double cutoff{current->replayDts};
     if (cutoff == DVD_NOPTS_VALUE)
     {
       current->replaying = false;
       return false;
     }
+    if (current->replayPositionOrdinal)
+    {
+      const auto& end = current->replayEnd;
+      const bool timed = packet->pts != DVD_NOPTS_VALUE && packet->dts != DVD_NOPTS_VALUE &&
+                         packet->dts <= cutoff;
+      const bool beforePosition = packet->filePosition >= 0 && packet->filePosition < end.position;
+      const bool samePosition = packet->filePosition == end.position &&
+                                packet->filePositionOrdinal >= 0 &&
+                                packet->filePositionOrdinal <= end.ordinal;
+      if (timed && (beforePosition || samePosition))
+      {
+        if (!samePosition || packet->filePositionOrdinal < end.ordinal)
+          return true;
+        if (packet->pts == end.pts && packet->iSize == end.size)
+        {
+          current->replaying = false;
+          return true;
+        }
+      }
+
+      // The demuxer has already moved. Do not treat a missing or changed marker
+      // as a new packet without first requesting the normal synchronized seek.
+      if (m_subtitleReplaySeek == SubtitleReplaySeek::NONE)
+      {
+        CLog::LogF(LOGDEBUG, "audio position marker lost while re-reading subtitle data, seeking");
+        m_subtitleReplaySeek = SubtitleReplaySeek::QUEUED;
+        SeekForSubtitleData();
+      }
+      current->replayPasses = true;
+      if (end.position >= 0 &&
+          (packet->filePosition > end.position ||
+           (packet->filePosition == end.position && packet->filePositionOrdinal > end.ordinal)))
+        current->replaying = false;
+      return false;
+    }
+    // Without a position ordinal, match PTS and size at the position and count
+    // matches because several packets can share one block. A later DTS also
+    // ends the replay.
     if ((packet->dts == DVD_NOPTS_VALUE || packet->dts <= cutoff) &&
         packet->pts != DVD_NOPTS_VALUE && packet->pts == current->replayEnd.pts &&
         packet->iSize == current->replayEnd.size &&
@@ -3883,6 +3917,20 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
     dts = pPacket->pts;
   current.dtsFromPts = pPacket->dts == DVD_NOPTS_VALUE;
 
+  if (current.type == STREAM_AUDIO)
+  {
+    const bool timed = pPacket->pts != DVD_NOPTS_VALUE && pPacket->dts != DVD_NOPTS_VALUE &&
+                       pPacket->iSize > 0;
+    if (pPacket->filePosition != current.lastPacket.position)
+      current.positionOrdinalSafe = timed && current.lastPacket.position >= 0 &&
+                                    pPacket->filePosition > current.lastPacket.position &&
+                                    pPacket->filePositionOrdinal == 0;
+    else
+      current.positionOrdinalSafe =
+          current.positionOrdinalSafe && timed && pPacket->filePositionOrdinal > 0 &&
+          pPacket->filePositionOrdinal - 1 == current.lastPacket.ordinal;
+  }
+
   // A demuxer can fill in a missing PTS on reread. Keep the original size
   // even when both timestamps are absent. Only a real flush clears history.
   auto& slot = current.recentPackets[current.recentPacketsNext];
@@ -3895,7 +3943,7 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
            slot.pts > current.recentPacketsEvictedPts)
     current.recentPacketsEvictedPts = slot.pts;
 
-  slot = {pPacket->pts, pPacket->iSize, pPacket->filePosition};
+  slot = {pPacket->pts, pPacket->iSize, pPacket->filePosition, pPacket->filePositionOrdinal};
   current.lastPacket = slot;
   current.recentPacketsNext = (current.recentPacketsNext + 1) % current.recentPackets.size();
 
@@ -5864,13 +5912,20 @@ bool CVideoPlayer::RereadSubtitleData()
   if (ffrw || m_offset_pts != 0.0 || !m_State.canseek || !m_pDemuxer || !m_pInputStream ||
       !m_pInputStream->IsStreamType(DVDSTREAM_TYPE_FILE) || m_pInputStream->IsEOF() ||
       m_CurrentVideo.hint.is_dual_track)
+  {
+    CLog::LogF(LOGDEBUG, "subtitle reread refused: playback or input state");
     return false;
+  }
 
   // After a seek the clock keeps the old time until A/V are in sync
   for (const CCurrentStream* current : {&m_CurrentAudio, &m_CurrentVideo})
   {
     if (current->id >= 0 && current->syncState != IDVDStreamPlayer::SYNC_INSYNC)
+    {
+      CLog::LogF(LOGDEBUG, "subtitle reread refused: {} is not in sync",
+                 current == &m_CurrentAudio ? "audio" : "video");
       return false;
+    }
   }
 
   // Replayed packets are found by dts, the demuxer has to be ahead of the clock. Keep a
@@ -5884,7 +5939,11 @@ bool CVideoPlayer::RereadSubtitleData()
     if (current->id >= 0 &&
         (current->dts == DVD_NOPTS_VALUE || current->dtsFromPts ||
          current->dts < clock + DVD_MSEC_TO_TIME(1000)))
+    {
+      CLog::LogF(LOGDEBUG, "subtitle reread refused: {} timestamp or buffer margin",
+                 current == &m_CurrentAudio ? "audio" : "video");
       return false;
+    }
     // A formerly untimed packet of the same size could acquire the end
     // marker's PTS and consume its count early, even with a valid DTS.
     // Once such a packet leaves the ring we no longer know its size. Use
@@ -5900,35 +5959,50 @@ bool CVideoPlayer::RereadSubtitleData()
                          return recent.size == end.size;
                        if (recent.position != end.position)
                          return false;
-                       // At a shared or unknown position, a new PTS on
-                       // a same-sized packet could consume the marker.
+                       // With no complete ordinal run, a changed PTS on a
+                       // same-sized packet could consume the marker.
                        if (recent.size == end.size)
-                         return recent.pts != end.pts;
+                         return recent.pts != end.pts &&
+                                !(current == &m_CurrentAudio && current->positionOrdinalSafe &&
+                                  end.ordinal > 0);
                        // Also guard a video packet changing size. Laced
                        // audio can legitimately mix sizes at one PTS.
                        return current == &m_CurrentVideo && recent.pts == end.pts;
                      })))
+    {
+      CLog::LogF(LOGDEBUG, "subtitle reread refused: ambiguous {} packet marker",
+                 current == &m_CurrentAudio ? "audio" : "video");
       return false;
+    }
     // The replay ends after as many packets with the pts and size of the last one as were
     // delivered. If one with a pts as high was forgotten, the count may be short (hundreds of
     // PCM packets can share a pts, reordered video can interleave older ones).
     if (current->id >= 0 && current->lastPacket.pts != DVD_NOPTS_VALUE &&
         current->recentPacketsEvictedPts != DVD_NOPTS_VALUE &&
         current->recentPacketsEvictedPts >= current->lastPacket.pts)
+    {
+      CLog::LogF(LOGDEBUG, "subtitle reread refused: {} marker history evicted",
+                 current == &m_CurrentAudio ? "audio" : "video");
       return false;
+    }
   }
 
   // The clock is in demuxer time
   const double time{static_cast<double>(DVD_TIME_TO_MSEC(clock))};
 
   if (!m_pDemuxer->SeekTime(time, true))
+  {
+    CLog::LogF(LOGDEBUG, "subtitle reread refused: demuxer seek failed");
     return false;
+  }
 
   for (CCurrentStream* current : {&m_CurrentAudio, &m_CurrentVideo})
   {
     current->replaying = current->id >= 0;
     current->replayDts = current->dts;
     current->replayEnd = current->lastPacket;
+    current->replayPositionOrdinal = current == &m_CurrentAudio && current->positionOrdinalSafe &&
+                                     current->lastPacket.ordinal > 0;
     current->replayEndCount =
         current->replayEnd.pts == DVD_NOPTS_VALUE
             ? 0
