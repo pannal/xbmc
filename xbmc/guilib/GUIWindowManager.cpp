@@ -963,29 +963,26 @@ bool CGUIWindowManager::SwitchToFullScreen(bool force /* = false */)
   if (IsWindowActive(WINDOW_SLIDESHOW))
     return false;
 
-  // if playing from the video info window, close it first!
-  if (IsModalDialogTopmost(WINDOW_DIALOG_VIDEO_INFO))
+  // Close an active media info dialog before switching to fullscreen.
+  // During a forced switch, playback startup may hold a busy dialog above the info dialog.
+  std::shared_ptr<CGUIWindow> infoDialog;
   {
-    CGUIDialogVideoInfo* pDialog = GetWindow<CGUIDialogVideoInfo>(WINDOW_DIALOG_VIDEO_INFO);
-    if (pDialog)
-      pDialog->Close(true);
+    std::unique_lock<CCriticalSection> lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+    for (auto rit = m_activeDialogs.rbegin(); rit != m_activeDialogs.rend(); ++rit)
+    {
+      if (!(*rit)->IsModalDialog())
+        continue;
+      const int dialogID = (*rit)->GetID() & WINDOW_ID_MASK;
+      if (force && (dialogID == WINDOW_DIALOG_BUSY || dialogID == WINDOW_DIALOG_BUSY_NOCANCEL))
+        continue;
+      if (dialogID == WINDOW_DIALOG_VIDEO_INFO || dialogID == WINDOW_DIALOG_MUSIC_INFO ||
+          dialogID == WINDOW_DIALOG_SONG_INFO)
+        infoDialog = *rit;
+      break;
+    }
   }
-
-  // if playing from the album info window, close it first!
-  if (IsModalDialogTopmost(WINDOW_DIALOG_MUSIC_INFO))
-  {
-    CGUIDialogVideoInfo* pDialog = GetWindow<CGUIDialogVideoInfo>(WINDOW_DIALOG_MUSIC_INFO);
-    if (pDialog)
-      pDialog->Close(true);
-  }
-
-  // if playing from the song info window, close it first!
-  if (IsModalDialogTopmost(WINDOW_DIALOG_SONG_INFO))
-  {
-    CGUIDialogVideoInfo* pDialog = GetWindow<CGUIDialogVideoInfo>(WINDOW_DIALOG_SONG_INFO);
-    if (pDialog)
-      pDialog->Close(true);
-  }
+  if (infoDialog)
+    infoDialog->Close(true);
 
   const int activeWindowID = GetActiveWindow();
   int windowID = WINDOW_INVALID;
