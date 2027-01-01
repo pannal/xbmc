@@ -6,6 +6,7 @@ parameter boundary; driver register packing is a byte-buffer boundary. This is
 host verification of metadata precedence, not device/HDMI or RPU decoder proof.
 """
 import argparse, hashlib, json, pathlib, runpy, subprocess, tempfile
+import xml.etree.ElementTree as ET
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 F=runpy.run_path(str(ROOT/'tools/test-render-slot-publication.py'))['function']
 PREFIX=r'''
@@ -166,13 +167,18 @@ int main(){
  s_detectSource->result=std::make_shared<DetectResult>(DetectResult{132,132,0,0,true});
  assert(detect_native_result_enabled(s_detectSource));aml_dv_apply_l5_override_sysfs();
  assert(!xbmc_force_l5_override&&output(pillars,true,&live)==pillars);
- // #170: enable live corrections without authorizing missing L5 fill or a file scan.
+ // #170: an explicit opt-out must preserve authored borders even on a full frame.
  nativeEnabled=false;
+ settings()->clamp=false;
  aml_dv_apply_l5_sysfs();
  assert(!xbmc_clamp_l5 && !aml_dv_live_l5_clamp_eligible(liveL5Session));
- settings()->clamp=true;aml_dv_apply_l5_sysfs();
+ const std::array<u16,4> letterbox{138,138,0,0};
+ assert(output(letterbox,true,&full)==letterbox);
+ // The XML default corrects the border without enabling a file scan or L5 fill.
+ settings()->clamp=clampDefault;aml_dv_apply_l5_sysfs();
  assert(xbmc_clamp_l5 && !xbmc_detect_active_area && !detect_native_result_enabled(s_detectSource));
  assert(aml_dv_live_l5_clamp_eligible(liveL5Session));
+ assert(output(letterbox,true,&full)==zero && output(authored,true,&full)==authored);
  assert(!aml_dv_live_l5_clamp_eligible({}) && !aml_dv_live_l5_clamp_eligible(std::make_shared<int>(2)));
  const provider_active_area_req_s scope{nullptr,true,0,274,274,0,0},tall{nullptr,true,0,118,118,0,0},
      narrow{nullptr,true,0,0,0,114,114},control{nullptr,true,0,278,278,0,0};
@@ -222,7 +228,12 @@ int main(){
 '''
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--kernel-source',type=pathlib.Path,required=True);p.add_argument('--output',type=pathlib.Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
- aml=(ROOT/'xbmc/utils/AMLUtils.cpp').read_text();kernel=a.kernel_source.read_text();code=PREFIX
+ settings_path=ROOT/'system/settings/settings.xml'
+ xml=ET.parse(settings_path)
+ default=xml.findtext(".//setting[@id='coreelec.amlogic.dolbyvision.l5.clamp']/default")
+ assert default in ('true','false')
+ aml=(ROOT/'xbmc/utils/AMLUtils.cpp').read_text();kernel=a.kernel_source.read_text()
+ code=f'constexpr bool clampDefault = {default};\n'+PREFIX
  codec_path=ROOT/'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp'
  codec=codec_path.read_text()
  code+='\n'+F(codec,'bool UseFrameL5(')
@@ -236,5 +247,5 @@ def main():
  with (a.output/'compile.log').open('w') as log:subprocess.run(argv,stdout=log,stderr=subprocess.STDOUT,check=True)
  import os
  with (a.output/'result.log').open('w') as log:subprocess.run([str(exe)],stdout=log,stderr=subprocess.STDOUT,check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'})
- (a.output/'verification.json').write_text(json.dumps(dict(result='PASS',compiler_argv=argv,kernel_source=str(a.kernel_source),source_sha256={str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in [codec_path,ROOT/'xbmc/utils/AMLUtils.cpp',ROOT/'xbmc/utils/DetectorPlayback.h',pathlib.Path(__file__),a.kernel_source,cpp]},driver_register_packing_stubbed=True,device_verified=False),indent=2));print((a.output/'result.log').read_text().strip())
+ (a.output/'verification.json').write_text(json.dumps(dict(result='PASS',compiler_argv=argv,kernel_source=str(a.kernel_source),source_sha256={str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in [settings_path,codec_path,ROOT/'xbmc/utils/AMLUtils.cpp',ROOT/'xbmc/utils/DetectorPlayback.h',pathlib.Path(__file__),a.kernel_source,cpp]},driver_register_packing_stubbed=True,device_verified=False),indent=2));print((a.output/'result.log').read_text().strip())
 if __name__=='__main__':main()
