@@ -160,6 +160,7 @@ def main():
     invalidation = function(header, 'void InvalidateDoViCache(')
     settings_constants = '\n'.join('static constexpr const char* ' + name + ' = "' + value + '";' for name, value in re.findall(r'(SETTING_[A-Z0-9_]+)\s*=\s*"([^"]+)"', settings_h) if value.startswith('coreelec.amlogic.dolbyvision.'))
     production = function(converter, 'bool CachedRpuInputMatches(')
+    production += function(converter, 'inline bool HasL2Trim100Nits(')
     production += function(converter, 'inline bool AppendCMv40(')
     production += function(converter, 'inline bool StripCMv40(')
     process = function(converter, 'void CBitstreamConverter::ProcessDoViRpu(')
@@ -200,10 +201,14 @@ enum DOVIELType {TYPE_NONE=0,TYPE_FEL=1};
 struct DoviRpuDataHeader {int guessed_profile=7; const char* el_type="FEL";};
 namespace StringUtils {bool EqualsNoCase(const char* a,const char* b) {return std::string(a)==b;}}
 struct Level1 { uint16_t max_pq=3079; };
+struct DoviExtMetadataBlockLevel2 {uint16_t target_max_pq=0;};
 struct DoviVdrDmData {
   uint16_t source_max_pq=3079;
-  struct {void* level254=nullptr; struct {size_t len=1;} level2; Level1* level1=nullptr;} dm_data;
+  struct {void* level254=nullptr; struct {size_t len=1; const DoviExtMetadataBlockLevel2* const* list=nullptr;} level2; struct {size_t len=0;} level8; Level1* level1=nullptr;} dm_data;
 };
+// The one L2 trim a packet can carry; its target is set per case.
+DoviExtMetadataBlockLevel2 trim;
+const DoviExtMetadataBlockLevel2* const trims[]={&trim};
 struct DoviRpuOpaque {DoviRpuDataHeader header; DoviVdrDmData dm; Level1 level1; std::vector<uint8_t> bytes;};
 bool melFailure=false,writeFailure=false;
 int dovi_convert_rpu_with_mode(DoviRpuOpaque* p,DOVIMode mode) {
@@ -216,7 +221,7 @@ DoviRpuOpaque* dovi_parse_unspec62_nalu(uint8_t* buf,int len) {
   ++parses;if(parseFailure)return nullptr;assert(len==7);
   auto* p=new DoviRpuOpaque;p->bytes.assign(buf,buf+len);
   p->dm.source_max_pq=(buf[0]<<8)|buf[1];p->level1.max_pq=(buf[2]<<8)|buf[3];
-  p->dm.dm_data.level1=buf[6]?&p->level1:nullptr;p->dm.dm_data.level2.len=buf[4];
+  p->dm.dm_data.level1=buf[6]?&p->level1:nullptr;p->dm.dm_data.level2.len=buf[4];p->dm.dm_data.level2.list=trims;
   p->dm.dm_data.level254=buf[5]?p:nullptr;return p;
 }
 const DoviRpuDataHeader* dovi_rpu_get_header(DoviRpuOpaque* p) {return headerFailure?nullptr:&p->header;}
@@ -246,7 +251,7 @@ bool AppendPtsToDoviRpuNalu(std::vector<uint8_t>&,double) {assert(false);return 
 ''' + production + r'''
 struct CBitstreamConverter {
  DOVIMode m_convert_dovi=MODE_NONE;DOVICMv40Mode m_append_cmv40=CMV40_NONE,m_smart_last_effective=CMV40_SMART;
- bool m_first_frame=false,m_strip_cmv40=false,m_is_dt_dl=false,m_l5_override_active=false;
+ bool m_first_frame=false,m_strip_cmv40=false,m_static_trim_keeps_cmv29=false,m_is_dt_dl=false,m_l5_override_active=false;
  int m_smart_display_nits=0,m_smart_threshold_pct=20,m_cmv40_auto_trigger=0;
  uint16_t m_l5_override_top=0,m_l5_override_bottom=0,m_l5_override_left=0,m_l5_override_right=0;
  Hints m_hints;Cache m_dataCacheCore;DOVIFrameMetadata m_cached_dovi_frame_metadata;
@@ -337,6 +342,10 @@ int main() {
  for(int invalid:{0,5000})expect(c,rpu(invalid),true);
  c.SetCMv40AutoTrigger(0);c.SetSmartBypassDisplayNits(0);expect(c,rpu(4095),true);
  c.SetCMv40AutoTrigger(99);expect(c,rpu(4095),true);
+ // The static 100-nit trim keeps an RPU without such a trim in CMv2.9.
+ {CBitstreamConverter s;s.SetAppendCMv40(CMV40_ALWAYS);s.m_static_trim_keeps_cmv29=true;
+ expect(s,rpu(4095,3079,false),false);expect(s,rpu(4094),false);
+ trim.target_max_pq=2081;expect(s,rpu(4093),true);trim.target_max_pq=0;}
  // Authored CMv4 is retained and strip wins even if append was requested.
  int adds=additions;expect(c,rpu(3079,3079,true,true),true);assert(additions==adds);
  c.SetStripCMv40(true);expect(c,rpu(3079,3079,true,true),false);assert(removals>0 && additions==adds);
@@ -510,7 +519,7 @@ int main() {
         # Compile the real SEI decision, the codec's reaction and the driver flag: a
         # title's own DV is native until its HDR10+ is converted instead, on any packet.
         sei = function(converter, 'void CBitstreamConverter::ProcessSeiPrefix(')
-        decide = sei[sei.index('    bool isDual ='):sei.index('    if (convert || m_removeHdr10Plus) {')]
+        decide = sei[sei.index('    bool isDual ='):sei.index('    if (convert || m_removeHdr10Plus || toStatic) {')]
         tell = '''if (m_bitstream->Hdr10PlusConverted())
         m_Codec->SetSourceConverted();
 '''
@@ -546,7 +555,8 @@ struct Hints {StreamHdrType hdrType{};};
 struct Result {int value() {return 1;}};
 struct Converter {
  StreamHdrType m_intial_hdrType;bool m_convert_Hdr10Plus,m_prefer_Hdr10Plus_conversion,m_dual_priority_Hdr10Plus;
- bool m_first_frame=true,m_hdr10PlusConverted=false;Cache m_dataCacheCore{};Hints m_hints{m_intial_hdrType};
+ bool m_first_frame=true,m_hdr10PlusConverted=false;Cache m_dataCacheCore{};
+ bool m_convert_hdr10_static_rpu=false,m_hdr10plus_static_rpu=false,m_hdr10plus_dropped_for_static=false;Hints m_hints{m_intial_hdrType};
  bool Hdr10PlusConverted() const {return m_hdr10PlusConverted;}
  bool Packet(bool hdr10plus) {
   bool convert_hdr10plus_meta=false;Result res;int meta=0;
@@ -585,6 +595,9 @@ int main() {
   play(hdr10,from,opens,convert,false,priority,windowed);
   play(dv,0,opens,convert,prefer,priority,false);assert(nodes[flag]==1); // straight back to native DV
  }
+ // HDR10+ on the static curve drops its metadata instead of converting it.
+ {Converter c{hdr10,true,false,false};c.m_convert_hdr10_static_rpu=c.m_hdr10plus_static_rpu=true;
+ assert(!c.Packet(true)&&!c.Hdr10PlusConverted()&&c.m_hdr10plus_dropped_for_static);}
  // A codec that is closing must not touch the next title's flag.
  CAMLCodec old{dv,std::make_shared<const unsigned char>(0)};s_dvPlaybackSession=std::make_shared<const unsigned char>(0);
  nodes[flag]=1;old.SetSourceConverted();assert(nodes[flag]==1);

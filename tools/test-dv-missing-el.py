@@ -35,7 +35,8 @@ def harness(real):
 #include <vector>
 using Bytes = std::vector<uint8_t>;
 enum { AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, LOGDEBUG, LOGINFO };
-enum class StreamHdrType { HDR_TYPE_DOLBYVISION, HDR_TYPE_HDR10PLUS };
+enum class StreamHdrType { HDR_TYPE_DOLBYVISION, HDR_TYPE_HDR10PLUS, HDR_TYPE_HDR10 };
+struct CLog { template<class... T> static void Log(T...) {} };
 enum DOVIELType { TYPE_FEL, TYPE_MEL };
 struct Hdr10PlusMetadata {};
 struct Hints {
@@ -66,7 +67,6 @@ bool has_sei_recovery_point(const uint8_t*, const uint8_t*) { return false; }
 extern "C" {
 #include <libdovi/rpu_parser.h>
 }
-struct CLog { template<class... T> static void Log(T...) {} };
 namespace StringUtils {bool EqualsNoCase(const char* x,const char* y) {return strcasecmp(x,y)==0;}}
 int max_pq_to_nits(int v) { return v; }
 // Compare repair output before trailer injection. test-aml-lifecycle exercises the writer.
@@ -76,7 +76,7 @@ template<class... T>
 void PopulateDoviRpuInfo(DoviRpuOpaque*,bool,DOVIELType&,int,double pts,Cache& cache,
                          bool,DOVIFrameMetadata* frame,T...) { frame->pts = cache.pts = pts; }
 '''
-        for name in ['bool CachedRpuInputMatches(', 'inline bool AppendCMv40(', 'inline bool StripCMv40(']:
+        for name in ['bool CachedRpuInputMatches(', 'inline bool HasL2Trim100Nits(', 'inline bool AppendCMv40(', 'inline bool StripCMv40(']:
             source += function(name)
     source += r'''
 struct CBitstreamConverter {
@@ -86,6 +86,8 @@ struct CBitstreamConverter {
   bool m_start_decode = true, m_first_frame = true, m_is_dt_dl = false;
   bool m_removeDovi = false, m_repairMissingEl = true, m_cachedMissingEl = false;
   bool m_lastHdr10PlusMetaValid = false, m_strip_cmv40 = false, m_l5_override_active = false;
+  bool m_convert_hdr10_static_rpu = false, m_hdr10_static_rpu_active = false;
+  bool m_hdr10plus_dropped_for_static = false, m_static_trim_keeps_cmv29 = false;
   int m_l5_override_top=0, m_l5_override_bottom=0, m_l5_override_left=0, m_l5_override_right=0;
   int m_smart_display_nits=0, m_smart_threshold_pct=20, m_cmv40_auto_trigger=0;
   DOVIMode m_convert_dovi = MODE_NONE;
@@ -102,6 +104,7 @@ struct CBitstreamConverter {
   void ProcessDoViRpu(uint8_t*,int32_t,uint8_t**,int*,double,bool);
   template<class... T> void ProcessSeiPrefix(T...) {assert(false);}
   template<class... T> void AddDoViRpuNalu(T...) {assert(false);}
+  template<class... T> void AddStaticDoViRpuNalu(T...) {assert(false);}
 };
 '''
     for name in ['bool CBitstreamConverter::IsIDR(', 'bool CBitstreamConverter::IsSlice(',
