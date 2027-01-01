@@ -207,6 +207,7 @@ void aml_dv_engage_deferred_disc(bool,const std::shared_ptr<const void>&){
  ++dvEffects;dvPending=false;if(dvEffect)dvEffect();
 }
 void aml_dv_engage_stale_deferred_disc(const std::shared_ptr<const void>&){++dvEffects;}
+void aml_refresh_preblack_end(const char*){}
 void aml_dv_complete_output_transition(const std::shared_ptr<const void>&){}
 struct Renderer {int updates=0;void Update(){++updates;}};
 struct Port {int changes=0;void VideoParamsChange(){++changes;}};
