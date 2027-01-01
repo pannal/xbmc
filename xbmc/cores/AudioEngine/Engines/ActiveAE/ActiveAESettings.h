@@ -34,6 +34,12 @@ public:
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
   void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;
 
+  /*!
+   * \brief Read the chosen equalizer presets and hand them to the engine. There is none when the
+   * equalizer is off or the preset cannot be used.
+   */
+  void LoadEqualizer();
+
   static void SettingOptionsAudioDevicesFiller(const std::shared_ptr<const CSetting>& setting,
                                                std::vector<StringSettingOption>& list,
                                                std::string& current,
@@ -69,6 +75,8 @@ protected:
 
   CActiveAE &m_audioEngine;
   CCriticalSection m_cs;
+  CCriticalSection m_equalizerSection; //!< keeps the engine's setup the one set last
+
   /*!
    * \brief React to the binaural response being switched.
    *

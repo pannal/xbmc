@@ -85,6 +85,8 @@ struct CAESyncInfo {
   double delay, error, rr;
   unsigned errortime;
 };
+struct CAEChannelInfo {};
+struct AEEqualizerState { bool surround = false; CAEChannelInfo layout; };
 struct CActiveAEStream {
   unsigned m_id = 1;
   double m_bufferedTime = 0;
@@ -136,6 +138,7 @@ struct CActiveAE {
   } m_sink;
   struct { void Reset() {} } m_inMsgEvent;
   bool m_sinkHasVolume = false, m_extError = false, m_sinkFlushPending = false;
+  struct { void Reset() {} } m_equalizer;
   void ReleasePausedSinkSamples() {}
   AEAudioFormat m_sinkRequestFormat, m_sinkFormat;
   CEngineStats m_stats;

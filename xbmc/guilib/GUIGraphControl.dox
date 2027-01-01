@@ -1,0 +1,56 @@
+/*!
+
+\page Graph_Control Graph Control
+\brief **Used to show what an equalizer does**
+
+\tableofcontents
+
+The graph control shows gains in dB over the frequencies from 20 Hz to 20 kHz, with a scale around
+them. Kodi fills it in the window that adjusts the equalizer, `DialogEqualizer.xml`, where it needs
+the id 20. The other controls of that window are those of `DialogSettings.xml`. In a skin that has no
+`DialogEqualizer.xml` the window uses `DialogSettings.xml` and has no graph.
+
+--------------------------------------------------------------------------------
+\section Graph_Control_sect1 Example
+
+~~~~~~~~~~~~~xml
+<control type="graph" id="20">
+    <left>40</left>
+    <top>100</top>
+    <width>1160</width>
+    <height>240</height>
+    <font>font10</font>
+    <textcolor>grey</textcolor>
+    <backgroundcolor>black</backgroundcolor>
+    <gridcolor>40FFFFFF</gridcolor>
+    <linecolor>white</linecolor>
+    <areacolor>button_focus</areacolor>
+</control>
+~~~~~~~~~~~~~
+
+--------------------------------------------------------------------------------
+\section Graph_Control_sect2 Available tags
+
+In addition to the [Default Control Tags](http://kodi.wiki/view/Default_Control_Tags)
+the following tags are available. Note that each tag is lower case only. This is
+important, as xml tags are case-sensitive.
+
+| Tag             | Description                                                   |
+|----------------:|:--------------------------------------------------------------|
+| font            | The font of the numbers on the scale and of the channels next to the lines. There are none without it.
+| textcolor       | The colour of the numbers on the scale.
+| shadowcolor     | The colour of the drop shadow of the numbers and of the channels.
+| backgroundcolor | The colour behind the lines. It is always opaque. Defaults to black.
+| gridcolor       | The colour of the lines of the scale.
+| linecolor       | The colour of the lines that show the gain of all filters together, one for each group of channels with the same filters. If there are several, the names of the channels are next to them in the same colour.
+| areacolor       | The colour of the area that shows the gain of the filter on the page.
+
+--------------------------------------------------------------------------------
+\section Graph_Control_sect3 See also
+
+#### Development:
+
+- [Add-on development](http://kodi.wiki/view/Add-on_development)
+- [Skinning](http://kodi.wiki/view/Skinning)
+
+*/
