@@ -26068,7 +26068,7 @@ msgstr ""
 #. Setting label for the passthrough startup prime
 #: system/settings/settings.xml
 msgctxt "#55015"
-msgid "Prime receiver before AC3 / EAC3 / DTS / TrueHD playback (experimental)"
+msgid "Prime receiver before AC3 / EAC3 / DTS / TrueHD playback"
 msgstr ""
 
 #. Setting help for the passthrough startup prime
