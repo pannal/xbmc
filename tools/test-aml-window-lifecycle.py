@@ -300,7 +300,7 @@ struct IDispResource{
 struct Timer{
   bool past=false;std::chrono::steady_clock::time_point start{};std::chrono::milliseconds timeout{};
   void Set(std::chrono::milliseconds value){past=false;start=std::chrono::steady_clock::now();timeout=value;}
-  bool IsTimePast(){return past;}
+  bool IsTimePast(){return past;} std::chrono::milliseconds GetTimeLeft()const{return {};}
   auto GetStartTime()const{return start;}auto GetInitialTimeoutValue()const{return timeout;}
 };
 struct fbdev_window{int width{},height{};};
@@ -329,6 +329,7 @@ public:
   bool m_delayDispReset{false},m_force_mode_switch{false},m_bWindowCreated{true},m_bFullScreen{true};
   Timer m_dispResetTimer;CCriticalSection m_resourceSection;std::vector<IDispResource*> m_resources;
   void SetDelayDispReset(bool active){m_delayDispReset=active;}
+  bool DelayDispResetDone(){return m_dispResetTimer.IsTimePast();}
   RENDER_STEREO_MODE m_stereo_mode{RENDER_STEREO_MODE_OFF};std::string m_framebuffer_name="fb0";
 };
 class CRenderSystemGLES{

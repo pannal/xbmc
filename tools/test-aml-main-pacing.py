@@ -96,8 +96,9 @@ struct CWinSystemAmlogicGLESContext {
  void PollDisplayRecovery() {}
  void RefreshHDRCapabilities(){}
  bool m_delayDispReset=false,m_displayGeometryReady=true;
- struct Timer {bool IsTimePast(){return false;}}m_dispResetTimer;
+ struct Timer {bool IsTimePast(){return false;} std::chrono::milliseconds GetTimeLeft()const{return {};}}m_dispResetTimer;
  void SetDelayDispReset(bool active){m_delayDispReset=active;}
+ bool DelayDispResetDone(){return m_dispResetTimer.IsTimePast();}
  CCriticalSection m_resourceSection;
  std::vector<IDispResource*>m_resources;
  struct Life {void Resume(){}bool Ready(){return true;}uint64_t Serial(){return 1;}}m_displayLifecycle;

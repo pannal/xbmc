@@ -338,12 +338,14 @@ void glDisable(int) {scissor=false;record("scissor-off");}
 enum class AMLHDMILinkSample {SKIPPED,UNCHANGED,CHANGED};
 AMLHDMILinkSample aml_hdmi_link_probe(const char*) {record("probe");return AMLHDMILinkSample::SKIPPED;}
 void aml_hdr10plus_vsif_hold(bool) {record("hdr-release");}
+constexpr int LOGINFO=1;
+struct CLog {template<class... T>static void Log(int,const char*,T&&...) {}};
 struct IDispResource
 {
   virtual ~IDispResource()=default;
   virtual void OnResetDisplay()=0;
 };
-struct Timer {bool past{false};bool IsTimePast() const {return past;}};
+struct Timer {bool past{false};bool IsTimePast() const {return past;} std::chrono::milliseconds GetTimeLeft()const{return {};}};
 struct Fbo
 {
   bool begin{true};
@@ -413,6 +415,7 @@ public:
   bool m_guiScissor{false};
   Timer m_dispResetTimer;
   void SetDelayDispReset(bool active){m_delayDispReset=active;}
+  bool DelayDispResetDone(){return m_dispResetTimer.IsTimePast();}
   CCriticalSection m_resourceSection;
   std::vector<IDispResource*> m_resources;
   Fbo m_guiFbo;

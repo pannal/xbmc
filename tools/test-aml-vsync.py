@@ -84,8 +84,9 @@ struct CWinSystemAmlogic{
  bool m_bWindowCreated=true,m_bFullScreen=true,m_force_mode_switch=false,m_delayDispReset=false;
  int m_stereo_mode=0;uintptr_t m_nativeWindow=1;
  StreamHdrType m_hdrType=StreamHdrType::HDR_TYPE_SDR;
- struct Timer{bool past=false;bool IsTimePast(){return past;}}m_dispResetTimer;
+ struct Timer{bool past=false;bool IsTimePast(){return past;} std::chrono::milliseconds GetTimeLeft()const{return {};}}m_dispResetTimer;
  void SetDelayDispReset(bool active){m_delayDispReset=active;}
+ bool DelayDispResetDone(){return m_dispResetTimer.IsTimePast();}
  CCriticalSection m_resourceSection;std::vector<IDispResource*>m_resources;
  Gfx& GetGfxContext(){return CServiceBroker::window.gfx;}
  bool CreateNativeWindow(const std::string&,bool,RESOLUTION_INFO& r,CAMLSession::DisplayRequest){current=r;m_bWindowCreated=true;return true;}
