@@ -75,6 +75,7 @@ def main():
     assert 'Set(true)' in function(aml, 'void aml_dv_enable_new_backend(')
 
     state = aml[aml.index('static std::atomic<bool> s_dvNewBackendAvailable'):aml.index('bool aml_support_dolby_vision(')]
+    state += '\n' + function(aml, 'bool aml_dv_cb1_active(')
     preamble = r'''
 #include "utils/DVBackendState.h"
 #include <atomic>
@@ -106,6 +107,7 @@ int CSysfsPath::reads=0;
 enum class StreamHdrType {HDR_TYPE_NONE,HDR_TYPE_HDR10,HDR_TYPE_DOLBYVISION,HDR_TYPE_HLG,HDR_TYPE_HDR10PLUS};
 struct StringUtils {template<class T> static std::string Format(std::string f,T v) {return f.replace(f.find("{}"),2,std::to_string(v));}};
 std::string aml_dv_backend_label();
+bool aml_dv_cb1_active();
 bool aml_dv_new_backend_available();
 '''
     tests = r'''
@@ -142,7 +144,7 @@ int main(){
  assert(aml_dv_tonemap_label(hdr10,hdr10,0)=="dovi5");assert(aml_dv_tonemap_label(hdr10,hdr10,1000)=="dovi5, mastering 1000 nits");
  nodes[peak]="600";aml_dv_tonemap_sample(last);assert(aml_dv_tonemap_label(hdr10,hdr10,1000)=="dovi5, peak 600 nits");
  aml_dv_set_hdr10plus_convert(true);assert(aml_dv_tonemap_label(hdr10,plus,1000)=="dovi5, dynamic metadata");aml_dv_set_hdr10plus_convert(false);
- aml_dv_set_static_rpu(true);assert(aml_dv_tonemap_label(dovi,hdr10,1000)=="dovi5, static RPU");aml_dv_set_static_rpu(false);
+ aml_dv_set_static_rpu(true);assert(aml_dv_tonemap_label(dovi,hdr10,1000)=="dovi5, static RPU");s_dvCb1Active=true;assert(aml_dv_tonemap_label(dovi,hdr10,1000)=="dovi5, CB1");aml_dv_set_static_rpu(false);
  aml_dv_tonemap_reset();assert(aml_dv_tonemap_label(hdr10,hdr10,1000)=="dovi5, mastering 1000 nits");}
  aml_dv_backend_pause(first,true);clock_ms+=5000;assert(aml_dv_source_format_label()=="1"); // kept while paused
  aml_dv_backend_pause(first,false);assert(aml_dv_source_format_label().empty());
