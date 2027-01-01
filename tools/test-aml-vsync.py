@@ -14,6 +14,7 @@ PRELUDE=r"""
 #include "utils/AMLVideoMute.h"
 #include "utils/GUIFrameTiming.h"
 void aml_native_gui_osd_present(bool){}
+void aml_refresh_preblack_expire(){}
 CAMLVideoMute& aml_video_mute_controller(){static CAMLVideoMute c([](bool){});return c;}
 #include "windowing/amlogic/AMLDisplayLifecycle.h"
 #include "windowing/amlogic/AMLNativeTransaction.h"
@@ -84,6 +85,7 @@ struct CWinSystemAmlogic{
  int m_stereo_mode=0;uintptr_t m_nativeWindow=1;
  StreamHdrType m_hdrType=StreamHdrType::HDR_TYPE_SDR;
  struct Timer{bool past=false;bool IsTimePast(){return past;}}m_dispResetTimer;
+ void SetDelayDispReset(bool active){m_delayDispReset=active;}
  CCriticalSection m_resourceSection;std::vector<IDispResource*>m_resources;
  Gfx& GetGfxContext(){return CServiceBroker::window.gfx;}
  bool CreateNativeWindow(const std::string&,bool,RESOLUTION_INFO& r,CAMLSession::DisplayRequest){current=r;m_bWindowCreated=true;return true;}

@@ -211,6 +211,8 @@ void aml_dv_engage_deferred_disc(bool mode){event(mode?"engage-mode":"engage-no-
 bool aml_set_framebuffer_resolution(const RESOLUTION_INFO&,const std::string&){native("framebuffer");return true;}
 bool aml_set_native_resolution(const RESOLUTION_INFO& info,const std::string&,RENDER_STEREO_MODE,bool forced){lastNativeForced=forced;native("native-set:"+std::to_string(info.iWidth));if(rejectNativeResolution)return false;currentNative=info;return true;}
 void aml_hdr10plus_vsif_hold(bool hold){event(hold?"hdr-hold":"hdr-release");}
+void aml_refresh_preblack_expire(){}
+void aml_refresh_preblack_end(const char*){}
 enum class AMLHDMILinkSample {SKIPPED,UNCHANGED,CHANGED};
 AMLHDMILinkSample linkSample=AMLHDMILinkSample::SKIPPED;
 AMLHDMILinkSample aml_hdmi_link_probe(const char*){event("link-probe");return linkSample;}
@@ -327,6 +329,7 @@ public:
   fbdev_window* m_nativeWindow{nullptr};
   bool m_delayDispReset{false},m_force_mode_switch{false},m_bWindowCreated{true},m_bFullScreen{true};
   Timer m_dispResetTimer;CCriticalSection m_resourceSection;std::vector<IDispResource*> m_resources;
+  void SetDelayDispReset(bool active){m_delayDispReset=active;}
   RENDER_STEREO_MODE m_stereo_mode{RENDER_STEREO_MODE_OFF};std::string m_framebuffer_name="fb0";
 };
 class CRenderSystemGLES{

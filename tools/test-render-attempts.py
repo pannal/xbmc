@@ -392,6 +392,7 @@ public:
   };
   Graphics GetGfxContext(){return {};}
   void aml_native_gui_osd_present(bool){}
+  void aml_refresh_preblack_expire(){}
   bool aml_native_gui_needs_update(int){return false;}
   static constexpr int VNC_GUI_READY=1,MSG_NOSIGNAL=0;
   int send(int,const int*,int,int){std::abort();}
@@ -411,6 +412,7 @@ public:
   std::shared_ptr<CGLESTextureResources> m_guiResources;
   bool m_guiScissor{false};
   Timer m_dispResetTimer;
+  void SetDelayDispReset(bool active){m_delayDispReset=active;}
   CCriticalSection m_resourceSection;
   std::vector<IDispResource*> m_resources;
   Fbo m_guiFbo;
