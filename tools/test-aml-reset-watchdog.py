@@ -95,6 +95,7 @@ struct CAMLCodec {
   double m_cur_pts=1, m_last_pts=1, m_prev_last_pts=1;
   double m_felInputDts=1;
   std::vector<int> m_reorderQueue{1};
+  struct PeakMeter {void Flush() {}}* m_peakMeter=nullptr;
   int m_repairExcursionRun=1, m_outPtsRingPos=1, m_outPtsRingCount=1, m_state=1;
   uint32_t m_vc1SkipConfirm = 1;
   bool m_vc1SkipRevert = true;
