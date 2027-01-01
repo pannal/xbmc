@@ -64,6 +64,57 @@ CActiveAESink::CActiveAESink(CEvent* inMsgEvent)
   m_streamNoise = true;
 }
 
+namespace
+{
+// TrueHD silence units packed into MAT frames exactly as the passthrough codec does, on a
+// timeline that steps by 40 per unit. The startup prime and pause silence both use it.
+class CTrueHDSilenceFrames
+{
+public:
+  //! Starts with unit 0 of the restart cycle at firstTiming, in layout or the built-in 5.1.
+  void Start(uint16_t firstTiming, const CAETrueHDSilence::Layout* layout)
+  {
+    m_own = layout != nullptr;
+    if (layout)
+      m_layout = *layout;
+    m_timing = firstTiming;
+    m_index = 0;
+    m_mat.Reset();
+  }
+  //! Packs the next unit; true when a MAT frame is ready.
+  bool AddUnit()
+  {
+    // Built per unit so restart output_timing follows the timeline too.
+    m_unit.clear();
+    if (m_own)
+      CAETrueHDSilence::AppendUnit(m_unit, m_layout, m_index, m_timing);
+    else
+      CAETrueHDSilence::AppendUnit(m_unit, m_index, m_timing);
+    m_timing = static_cast<uint16_t>(m_timing + 40);
+    m_index = (m_index + 1) % 16;
+    return m_mat.PackTrueHD(m_unit.data(), static_cast<int>(m_unit.size()));
+  }
+  std::vector<uint8_t> GetFrame() { return m_mat.GetOutputFrame(); }
+  //! The next MAT frame, packing units as needed; empty if none came out.
+  std::vector<uint8_t> NextFrame()
+  {
+    std::vector<uint8_t> frame = GetFrame();
+    for (int i = 0; frame.empty() && i < 256; ++i)
+      if (AddUnit())
+        frame = GetFrame();
+    return frame;
+  }
+
+private:
+  CPackerMAT m_mat;
+  CAETrueHDSilence::Layout m_layout;
+  std::vector<uint8_t> m_unit;
+  size_t m_index{0};
+  uint16_t m_timing{0};
+  bool m_own{false};
+};
+} // unnamed namespace
+
 // Silent TrueHD carried across a pause. The content's MAT frames are walked to follow the
 // input_timing of its last access unit, so the silence continues that timeline.
 struct CActiveAESink::TrueHDPause
@@ -86,13 +137,11 @@ struct CActiveAESink::TrueHDPause
   size_t left{0};
   uint16_t last{0};
   //! The content's layout, from its latest major sync, for silence with more than 5.1
-  AEStartupPrime::TrueHDLayout layout;
+  CAETrueHDSilence::Layout layout;
   bool hasLayout{false};
 
   bool active{false};
-  size_t next{0};
-  uint16_t timing{0};
-  CPackerMAT mat;
+  CTrueHDSilenceFrames silence;
 };
 
 CActiveAESink::~CActiveAESink()
@@ -501,9 +550,9 @@ std::vector<std::vector<uint8_t>> LoadTrueHDSilence(std::string& source,
   const uint16_t start = timed ? static_cast<uint16_t>(first - 40 * sent) : TRUEHD_SILENCE_TIMING;
   // The built-in units are 5.1. Content with more substreams (7.1, Atmos) gets silence in
   // its own layout, or receivers relock when the content's own layout arrives.
-  AEStartupPrime::TrueHDLayout layout;
+  CAETrueHDSilence::Layout layout;
   const bool own = timed &&
-                   AEStartupPrime::ParseTrueHDLayout(content + unit, contentSize - unit, layout) &&
+                   CAETrueHDSilence::ParseLayout(content + unit, contentSize - unit, layout) &&
                    layout.substreams.size() > 2;
   // Other layouts (stereo) would see the built-in 5.1 silence change to their own layout
   // when the content starts, which relocks the receiver, so they are not primed.
@@ -512,39 +561,14 @@ std::vector<std::vector<uint8_t>> LoadTrueHDSilence(std::string& source,
     source = fmt::format("truehd-layout-unsupported channels={}", channels);
     return out;
   }
-  std::vector<uint8_t> data;
-  if (own)
-  {
-    for (size_t k = 0; k < total; ++k)
-      AEStartupPrime::AppendTrueHDSilenceUnit(data, layout, k,
-                                              static_cast<uint16_t>(start + 40 * k));
-  }
-  else
-    data = AEStartupPrime::MakeTrueHDSilence(total, start);
   source = own ? fmt::format("generated layout substreams={}", layout.substreams.size())
                : "generated";
-  CAEStreamParser parser;
-  parser.SetSyncFamily(CAEStreamParser::SyncFamily::TrueHD);
-  CPackerMAT mat;
-  uint8_t* buf = nullptr;
-  unsigned int cap = 0;
-  size_t off = 0;
-  while (off < data.size())
-  {
-    unsigned int size = cap;
-    // The parser emits at most one packet per call, so feed no more than the
-    // smallest unit per call or it buffers units it never returns.
-    const unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(16, data.size() - off));
-    const int used = parser.AddData(data.data() + off, chunk, &buf, &size);
-    cap = std::max(cap, size);
-    if (used <= 0 && size == 0)
-      break;
-    off += std::max(used, 0);
-    if (size > 0 && mat.PackTrueHD(buf, size))
-      out.push_back(mat.GetOutputFrame());
-  }
-  delete[] buf;
-  source += fmt::format(" bytes={} retimed_to={} units={}", data.size(),
+  CTrueHDSilenceFrames silence;
+  silence.Start(start, own ? &layout : nullptr);
+  for (size_t k = 0; k < total; ++k)
+    if (silence.AddUnit())
+      out.push_back(silence.GetFrame());
+  source += fmt::format(" units_generated={} retimed_to={} units={}", total,
                         units ? std::to_string(first) : "none", units);
   return out;
 }
@@ -615,8 +639,8 @@ void CActiveAESink::TrueHDPause::Track(const uint8_t* f, unsigned int size)
       if (p >= r[0] + 4 && p + 4 <= r[1] && f[p] == 0xF8 && f[p + 1] == 0x72 &&
           f[p + 2] == 0x6F && f[p + 3] == 0xBA)
       {
-        AEStartupPrime::TrueHDLayout l;
-        if (AEStartupPrime::ParseTrueHDLayout(f + p - 4, r[1] - (p - 4), l))
+        CAETrueHDSilence::Layout l;
+        if (CAETrueHDSilence::ParseLayout(f + p - 4, r[1] - (p - 4), l))
         {
           layout = std::move(l);
           hasLayout = true;
@@ -653,28 +677,12 @@ bool CActiveAESink::PackTrueHDPauseSilence()
   if (!t.active)
   {
     t.active = true;
-    t.mat.Reset();
-    t.next = 0;
-    t.timing = t.last;
+    t.silence.Start(static_cast<uint16_t>(t.last + 40), own ? &t.layout : nullptr);
     CLog::Log(LOGINFO,
               "ActiveAESink - pause truehd silence from timing={} channels={} substreams={}",
-              t.timing, m_sinkFormat.m_streamInfo.m_channels,
-              own ? t.layout.substreams.size() : 2);
+              t.last, m_sinkFormat.m_streamInfo.m_channels, own ? t.layout.substreams.size() : 2);
   }
-  std::vector<uint8_t> frame = t.mat.GetOutputFrame();
-  for (int i = 0; frame.empty() && i < 256; ++i)
-  {
-    // Built per unit so restart output_timing follows the content's timeline too.
-    std::vector<uint8_t> unit;
-    t.timing += 40;
-    if (own)
-      AEStartupPrime::AppendTrueHDSilenceUnit(unit, t.layout, t.next, t.timing);
-    else
-      AEStartupPrime::AppendTrueHDSilenceUnit(unit, t.next, t.timing);
-    t.next = (t.next + 1) % 16;
-    if (t.mat.PackTrueHD(unit.data(), static_cast<int>(unit.size())))
-      frame = t.mat.GetOutputFrame();
-  }
+  std::vector<uint8_t> frame = t.silence.NextFrame();
   if (frame.empty())
     return false;
   m_packer->Reset();
@@ -777,7 +785,7 @@ std::vector<std::vector<uint8_t>> CActiveAESink::MakeBridgeSilence(std::string& 
   if (AEStartupPrime::IsDtsType(m_bridgeFrameInfo.m_type))
   {
     std::vector<uint8_t> f;
-    if (AEStartupPrime::MakeDtsSilence(frame, bytes, m_bridgeFrameInfo.m_dataIsLE, f))
+    if (CAEBitstreamSilence::GenerateDts(frame, bytes, m_bridgeFrameInfo.m_dataIsLE, f))
     {
       silence.assign(AEStartupPrime::DtsPrimeFrames(rate, ms), f);
       source = "frame-dts";
@@ -2631,9 +2639,7 @@ void CActiveAESink::OpenSink()
     if (m_needIecPack)
     {
       m_packer = std::make_unique<CAEBitstreamPacker>();
-      const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-      InitPauseSilence(settings &&
-                       settings->GetBool(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME));
+      InitPauseSilence();
       m_requestedFormat.m_sampleRate = CAEBitstreamPacker::GetOutputRate(m_requestedFormat.m_streamInfo);
       m_requestedFormat.m_channelLayout = CAEBitstreamPacker::GetOutputChannelMap(m_requestedFormat.m_streamInfo);
     }
@@ -2957,7 +2963,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
     else if (genMs > 0 && AEStartupPrime::IsDtsType(m_sinkFormat.m_streamInfo.m_type))
     {
       std::vector<uint8_t> frame;
-      if (AEStartupPrime::MakeDtsSilence(buffer[0], frames, m_sinkFormat.m_streamInfo.m_dataIsLE,
+      if (CAEBitstreamSilence::GenerateDts(buffer[0], frames, m_sinkFormat.m_streamInfo.m_dataIsLE,
                                          frame))
       {
         source = fmt::format("dts-silence type={} frame_bytes={}",
@@ -3326,15 +3332,11 @@ void CActiveAESink::GenerateNoise()
   KODI::MEMORY::AlignedFree(noise);
 }
 
-void CActiveAESink::InitPauseSilence(bool formatMatched)
+void CActiveAESink::InitPauseSilence()
 {
-  // TrueHD pause silence in the content's layout comes with receiver priming. With
-  // priming off, nothing here runs: pauses use the pause silence and pause bursts of
-  // the plain passthrough pause handling. The setting is read when the sink opens.
-  if (formatMatched)
-    m_thdPause = std::make_unique<TrueHDPause>();
-  else
-    m_thdPause.reset();
+  // TrueHD pauses send silence on the content's timeline whether or not the receiver is
+  // primed at startup: it loses less audio on resume than pause bursts do.
+  m_thdPause = std::make_unique<TrueHDPause>();
 }
 
 void CActiveAESink::TrackPausePacket(const uint8_t* data, unsigned int size)

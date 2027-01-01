@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Host test: with receiver priming off, passthrough pauses use no priming code.
+"""Host test: TrueHD pause silence doesn't depend on receiver priming.
 
-TrueHD pause silence in the content's layout comes with the startup prime
-option. DTS-HD pause silence is the plain passthrough pause handling's in both
-cases, so the sink doesn't configure it. This test compiles the sink's real
-InitPauseSilence, TrackPausePacket and ResetStreamState against counting stubs
-and checks that:
+Pause silence loses less audio on resume than pause bursts, so the sink sends
+it for every passthrough TrueHD stream, primed at startup or not. DTS-HD and
+AC-3 pause silence belong to the plain passthrough pause handling. This test
+compiles the sink's real InitPauseSilence, TrackPausePacket and
+ResetStreamState against counting stubs and checks that:
 
-* with the option off, no TrueHD tracker exists and TrueHD packets are not
-  tracked, also after a new stream starts;
-* with the option on, TrueHD packets are tracked;
-* OpenSink passes the option to InitPauseSilence and nothing else creates the
-  tracker.
+* the TrueHD tracker exists once pause silence is set up, and only TrueHD
+  packets are tracked;
+* a new stream forgets the previous stream's layout;
+* OpenSink sets pause silence up without reading the startup prime option, and
+  nothing else in the pause path reads it or creates the tracker.
 
 Run with --negative-control to check that broken copies of the code fail.
 """
@@ -76,7 +76,7 @@ struct CActiveAESink
   };
   Format m_sinkFormat;
   std::unique_ptr<TrueHDPause> m_thdPause;
-  void InitPauseSilence(bool formatMatched);
+  void InitPauseSilence();
   void TrackPausePacket(const uint8_t* data, unsigned int size);
   void ResetStreamState();
 };
@@ -103,35 +103,17 @@ void Play(CActiveAESink& s, CAEStreamInfo::DataType type, int packets)
 
 int main()
 {
-  {
-    // Priming off: the state a sink opened with the option off is in, including after
-    // an earlier sink with it on.
-    CActiveAESink s;
-    s.InitPauseSilence(true);
-    g_tracks = g_trackers = 0;
-    s.InitPauseSilence(false);
-    Expect(!s.m_thdPause, "off: no TrueHD tracker");
-    Play(s, CAEStreamInfo::STREAM_TYPE_DTSHD_MA, 200);
-    Play(s, CAEStreamInfo::STREAM_TYPE_TRUEHD, 200);
-    Expect(g_tracks == 0, "off: TrueHD packets are not tracked");
-    s.ResetStreamState();
-    Play(s, CAEStreamInfo::STREAM_TYPE_TRUEHD, 10);
-    Expect(g_tracks == 0 && g_trackers == 0, "off: nothing is created after a new stream");
-  }
-  {
-    // Priming on
-    CActiveAESink s;
-    g_tracks = 0;
-    s.InitPauseSilence(true);
-    Expect(s.m_thdPause != nullptr, "on: TrueHD tracker exists");
-    Play(s, CAEStreamInfo::STREAM_TYPE_DTSHD_MA, 3);
-    Expect(g_tracks == 0, "on: DTS-HD MA packets are not tracked");
-    s.ResetStreamState();
-    Play(s, CAEStreamInfo::STREAM_TYPE_TRUEHD, 2);
-    Expect(g_tracks == 2 && !s.m_thdPause->active, "on: TrueHD packets are tracked");
-    Play(s, CAEStreamInfo::STREAM_TYPE_AC3, 5);
-    Expect(g_tracks == 2, "on: other formats are not tracked");
-  }
+  CActiveAESink s;
+  s.InitPauseSilence();
+  Expect(s.m_thdPause != nullptr && g_trackers == 1, "TrueHD tracker exists");
+  Play(s, CAEStreamInfo::STREAM_TYPE_DTSHD_MA, 3);
+  Expect(g_tracks == 0, "DTS-HD MA packets are not tracked");
+  Play(s, CAEStreamInfo::STREAM_TYPE_TRUEHD, 2);
+  Expect(g_tracks == 2 && !s.m_thdPause->active, "TrueHD packets are tracked");
+  Play(s, CAEStreamInfo::STREAM_TYPE_AC3, 5);
+  Expect(g_tracks == 2, "other formats are not tracked");
+  s.ResetStreamState();
+  Expect(!s.m_thdPause->hasLayout, "a new stream forgets the layout");
   std::printf("%s\n", failures ? "FAILED" : "OK");
   return failures ? 1 : 0;
 }
@@ -139,12 +121,16 @@ int main()
 
 
 def structural(source):
-    """OpenSink must pass the option, and only InitPauseSilence may create the helpers."""
+    """Pause silence must not depend on the startup prime option."""
     problems = []
     open_sink = block(source, "void CActiveAESink::OpenSink(")
-    if not re.search(r"InitPauseSilence\([^;]*SETTING_COREELEC_AUDIO_STARTUP_PRIME\)", open_sink,
-                     re.S):
-        problems.append("OpenSink does not pass the startup prime option to InitPauseSilence")
+    if "make_unique<CAEBitstreamPacker>();\n      InitPauseSilence();\n" not in open_sink:
+        problems.append("OpenSink does not set pause silence up unconditionally")
+    option = "SETTING_COREELEC_AUDIO_STARTUP_PRIME"
+    for marker in FUNCTIONS + ["bool CActiveAESink::PackTrueHDPauseSilence()",
+                               "void CActiveAESink::TrueHDPause::Track("]:
+        if option in block(source, marker):
+            problems.append(f"{marker} reads the startup prime option")
     init = block(source, FUNCTIONS[0])
     helper = "TrueHDPause>("
     if source.count(helper) != init.count(helper):
@@ -171,11 +157,12 @@ def run(source):
 
 
 MUTANTS = [
-    ("tracker created with priming off", "  else\n    m_thdPause.reset();",
-     "  else\n    m_thdPause = std::make_unique<TrueHDPause>();"),
-    ("OpenSink ignores the option",
-     "InitPauseSilence(settings &&\n                       settings->GetBool(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME));",
-     "InitPauseSilence(true);"),
+    ("OpenSink gates on the option", "      InitPauseSilence();\n",
+     "      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(\n"
+     "              CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME))\n"
+     "        InitPauseSilence();\n"),
+    ("TrueHD not tracked", "    m_thdPause->Track(data, size);\n", ""),
+    ("layout kept across streams", "    m_thdPause->hasLayout = false;\n", ""),
 ]
 
 

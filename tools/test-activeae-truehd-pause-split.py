@@ -8,9 +8,11 @@ checks that:
 * when every frame ends on a unit boundary, pause silence starts;
 * when the last unit continues in the next frame, the pause keeps the pause
   bursts (no silence) and logs that once, and silence starts again once
-  frames end on a boundary.
+  frames end on a boundary;
+* other sample rates, and more than 5.1 without the content's own layout, keep
+  the pause bursts.
 
-Run with --negative-control to check that a copy without the check fails.
+Run with --negative-control to check that copies without each check fail.
 """
 
 import argparse
@@ -55,19 +57,19 @@ struct CLog
   }
 };
 
-namespace AEStartupPrime
+struct CAETrueHDSilence
 {
-struct TrueHDLayout
-{
-  std::vector<int> substreams;
+  struct Layout
+  {
+    std::vector<int> substreams;
+  };
+  static bool ParseLayout(const uint8_t*, size_t, Layout&) { return false; }
+  static void AppendUnit(std::vector<uint8_t>& u, size_t, uint16_t) { u.assign(8, 1); }
+  static void AppendUnit(std::vector<uint8_t>& u, const Layout&, size_t, uint16_t)
+  {
+    u.assign(8, 1);
+  }
 };
-inline bool ParseTrueHDLayout(const uint8_t*, size_t, TrueHDLayout&) { return false; }
-inline void AppendTrueHDSilenceUnit(std::vector<uint8_t>& u, size_t, uint16_t) { u.assign(8, 1); }
-inline void AppendTrueHDSilenceUnit(std::vector<uint8_t>& u, const TrueHDLayout&, size_t, uint16_t)
-{
-  u.assign(8, 1);
-}
-} // namespace AEStartupPrime
 
 struct CPackerMAT
 {
@@ -102,6 +104,8 @@ struct Packer
 };
 
 @MAT@
+
+@FRAMES@
 
 struct CActiveAESink
 {
@@ -210,6 +214,19 @@ int main()
   }
   assert(t.valid && !t.MidUnit());
   assert(Pause(sink) == 4 && t.active && g_splitLogs == 1);
+
+  // Other rates, and more than 5.1 without the content's layout, keep the pause bursts.
+  auto& info = sink.m_sinkFormat.m_streamInfo;
+  t.active = false;
+  info.m_sampleRate = 96000;
+  assert(Pause(sink) == 0 && !t.active);
+  info.m_sampleRate = 48000;
+  info.m_channels = 8;
+  t.hasLayout = false;
+  assert(Pause(sink) == 0 && !t.active);
+  t.hasLayout = true;
+  t.layout.substreams = {1, 2, 3};
+  assert(Pause(sink) == 4 && t.active);
   puts("truehd pause split checks passed");
   return 0;
 }
@@ -221,7 +238,8 @@ def driver(source):
     struct = block(source, "struct CActiveAESink::TrueHDPause\n{", ";")
     functions = "\n\n".join(block(source, m) for m in [
         "void CActiveAESink::TrueHDPause::Track(", "bool CActiveAESink::PackTrueHDPauseSilence()"])
-    return (DRIVER.replace("@MAT@", mat).replace("@STRUCT@", struct)
+    frames = block(source, "class CTrueHDSilenceFrames\n{", ";")
+    return (DRIVER.replace("@MAT@", mat).replace("@FRAMES@", frames).replace("@STRUCT@", struct)
             .replace("@FUNCTIONS@", functions))
 
 
@@ -249,12 +267,17 @@ def main():
     if result.returncode:
         raise SystemExit(result.returncode)
     if args.negative_control:
-        check = "if (!t.active && t.MidUnit())"
-        assert check in source
-        broken = run(source.replace(check, "if (false)", 1))
-        if broken.returncode == 0:
-            raise SystemExit("negative control passed without the split-unit check")
-        print("negative control failed as expected")
+        mutants = {
+            "split-unit": ("if (!t.active && t.MidUnit())", "if (false)"),
+            "sample rate": ("!m_thdPause || m_sinkFormat.m_streamInfo.m_sampleRate != 48000",
+                            "!m_thdPause"),
+            "layout": ("if (!own && m_sinkFormat.m_streamInfo.m_channels != 6)", "if (false)"),
+        }
+        for name, (check, replacement) in mutants.items():
+            assert source.count(check) == 1, name
+            if run(source.replace(check, replacement, 1)).returncode == 0:
+                raise SystemExit(f"negative control passed without the {name} check")
+        print("negative controls failed as expected")
 
 
 if __name__ == "__main__":
