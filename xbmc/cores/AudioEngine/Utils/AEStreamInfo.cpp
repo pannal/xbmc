@@ -129,6 +129,7 @@ void CAEStreamParser::Reset()
   m_needBytes = 0;
 
   m_hasSync = false;
+  m_preSyncDiscarded = false;
 
   // re-log the TrueHD major sync fields after a flush/seek
   m_thdFieldsValid = false;
@@ -154,6 +155,7 @@ int CAEStreamParser::AddData(uint8_t* data,
                              uint8_t** buffer,
                              unsigned int* bufferSize)
 {
+  m_preSyncDiscarded = false;
   if (size == 0)
   {
     if (bufferSize)
@@ -226,6 +228,8 @@ int CAEStreamParser::AddData(uint8_t* data,
           room += offset;
           memmove(m_buffer, m_buffer + offset, m_bufferSize);
         }
+        if (offset > 0 && !m_needBytes)
+          m_preSyncDiscarded = true;
       }
     }
 
@@ -2024,7 +2028,8 @@ unsigned int CAEStreamParser::SyncTrueHD(uint8_t* data, unsigned int size)
     // beyond the available fragment in the backing buffer.
     if (left < 8)
     {
-      m_needBytes = 8;
+      if (m_hasSync)
+        m_needBytes = 8;
       return skip;
     }
 

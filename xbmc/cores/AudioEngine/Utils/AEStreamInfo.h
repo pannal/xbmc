@@ -117,6 +117,9 @@ public:
     m_eac3DialNormSkipLogged = false;
   }
   unsigned int IsValid() const { return m_hasSync; }
+  //! \brief True if the last AddData() call scanned and discarded bytes while
+  //! unsynced without holding a candidate syncword header.
+  bool DiscardedPreSync() const { return m_preSyncDiscarded && !m_hasSync && m_needBytes == 0; }
   unsigned int GetSampleRate() const { return m_info.m_sampleRate; }
   unsigned int GetChannels() const { return m_info.m_channels; }
   unsigned int GetFrameSize() const { return m_fsize; }
@@ -172,6 +175,7 @@ private:
   unsigned int m_needBytes = 0;
   ParseFunc m_syncFunc;
   bool m_hasSync = false;
+  bool m_preSyncDiscarded = false;
 
   unsigned int m_coreSize = 0;         /* core size for dtsHD */
   unsigned int m_dtsBlocks = 0;
