@@ -1840,6 +1840,16 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           }
           StopEarlyPrime("startup");
           const auto& request = *reinterpret_cast<const StartupRequest*>(msg->data);
+          if (m_requestedFormat.m_dataFormat != AE_FMT_RAW && !m_pcmPrimeOutput)
+          {
+            // Analog, USB and Bluetooth outputs have no receiver to lock; priming them only
+            // delays the start. A suspended sink is left for the first sample to reopen.
+            CLog::Log(LOGINFO, "ActiveAESink - PCM output needs no prime, startup prime skipped");
+            m_bridgeCreditMs = 0;
+            m_earlyCreditMs = 0;
+            msg->Reply(CSinkControlProtocol::STARTUPNOTNEEDED);
+            return;
+          }
           bool reopened = false;
           AEDelayStatus status;
           if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND)
@@ -1865,18 +1875,11 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
           // A PCM sink is primed with PCM silence; a bitstream needs the IEC packer.
           const bool native =
               m_sink && (m_requestedFormat.m_dataFormat != AE_FMT_RAW || m_needIecPack);
-          if (native && m_requestedFormat.m_dataFormat != AE_FMT_RAW && !m_pcmPrimeOutput)
-          {
-            // Analog, USB and Bluetooth outputs have no receiver to lock; priming them only
-            // delays the start.
-            CLog::Log(LOGINFO, "ActiveAESink - PCM output needs no prime, startup prime skipped");
-            m_bridgeCreditMs = 0;
-            m_earlyCreditMs = 0;
-            msg->Reply(CSinkControlProtocol::STARTUPNOTNEEDED);
-            return;
-          }
           bool ready = native && m_sink->GetStartupDelay(status);
-          if (AEStartupPrime::CanSkipPrime(ready, reopened, request.formatChanged,
+          const bool formatChanged = AEStartupPrime::BitstreamChanged(
+              request.formatChanged, m_requestedFormat.m_dataFormat == AE_FMT_RAW,
+              m_sinkFormat.m_streamInfo.m_dtsX, request.dtsX);
+          if (AEStartupPrime::CanSkipPrime(ready, reopened, formatChanged,
                                            m_bridgeCreditMs + m_earlyCreditMs,
                                            ready ? m_sink->GetRunningMs() : 0))
           {
@@ -1885,7 +1888,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             msg->Reply(CSinkControlProtocol::STARTUPNOTNEEDED);
             return;
           }
-          if (ready && !reopened && !request.formatChanged && m_bridgeCreditMs == 0 &&
+          if (ready && !reopened && !formatChanged && m_bridgeCreditMs == 0 &&
               m_earlyCreditMs == 0)
             CLog::Log(LOGINFO,
                       "ActiveAESink - transport running for only {} ms, priming the receiver",

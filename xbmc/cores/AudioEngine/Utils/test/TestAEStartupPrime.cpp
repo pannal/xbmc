@@ -1455,6 +1455,23 @@ TEST(TestAEStartupPrime, SkipsOnlyAfterTheTransportRanLongEnough)
   EXPECT_FALSE(CanSkipPrime(false, false, false, 0, 60000));
 }
 
+TEST(TestAEStartupPrime, DtsXSwitchIsABitstreamChange)
+{
+  using AEStartupPrime::BitstreamChanged;
+  using AEStartupPrime::CanSkipPrime;
+  using AEStartupPrime::LOCKED_RUNNING_MS;
+  // DTS-HD MA -> DTS:X (and back) after a long run: same type and output format, still primes.
+  EXPECT_TRUE(BitstreamChanged(false, true, false, true));
+  EXPECT_TRUE(BitstreamChanged(false, true, true, false));
+  EXPECT_FALSE(CanSkipPrime(true, false, BitstreamChanged(false, true, false, true), 0,
+                            LOCKED_RUNNING_MS + 1000));
+  EXPECT_FALSE(BitstreamChanged(false, true, true, true));
+  EXPECT_FALSE(BitstreamChanged(false, true, false, false));
+  EXPECT_TRUE(BitstreamChanged(true, true, false, false));
+  // PCM carries no DTS:X.
+  EXPECT_FALSE(BitstreamChanged(false, false, true, false));
+}
+
 TEST(TestAEStartupPrime, PcmPrimeFollowsTheOutputDevice)
 {
   using AEStartupPrime::IsPcmPrimeOutput;

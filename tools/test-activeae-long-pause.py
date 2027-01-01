@@ -124,11 +124,17 @@ struct Transport {
   void Deinitialize(){++stats->closes;}
   // Startup prime is off, so no STARTUPDELAY request asks for the native queue position.
   bool GetStartupDelay(AEDelayStatus&){assert(false);return false;}
+  unsigned int GetRunningMs(){assert(false);return 0;}
   double GetCacheTotal(){return .1;}
   double GetLatency(){return 0;}
   bool HasVolume(){return false;}
   void SetVolume(float){}
 };
+// Startup prime is off, so no STARTUPDELAY request reaches the skip decision.
+namespace AEStartupPrime {
+constexpr bool BitstreamChanged(bool,bool,bool,bool){return true;}
+inline bool CanSkipPrime(bool,bool,bool,unsigned int,unsigned int){assert(false);return false;}
+}
 struct CActiveAESink {
   Protocol m_controlPort,m_dataPort;
   int m_state=S_TOP_CONFIGURED_PLAY,m_sinkLatency=0;
@@ -169,6 +175,7 @@ struct CActiveAESink {
   void ReturnKeptBridgeEmpty(Message*,CSampleBuffer*){assert(false);}
   SinkReply MakeConfigureReply();
   bool m_streamNoise=false,m_needIecPack=true,m_bStateMachineSelfTrigger=false;
+  bool m_pcmPrimeOutput=true;
   std::chrono::milliseconds m_extTimeout{0},m_extSilenceTimeout{0};
   std::chrono::minutes m_silenceTimeOut{1};
   XbmcThreads::EndTime<> m_extSilenceTimer;

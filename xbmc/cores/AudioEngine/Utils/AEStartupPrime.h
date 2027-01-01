@@ -78,6 +78,14 @@ constexpr bool CanSkipPrime(bool running,
          runningMs >= LOCKED_RUNNING_MS;
 }
 
+//! Whether a bitstream start changes what the receiver decodes. DTS-HD MA with and without DTS:X
+//! share a stream type and output format, so the engine's format comparison cannot see that
+//! switch; the sink keeps the DTS:X flag of the last stream it carried.
+constexpr bool BitstreamChanged(bool engineFormatChanged, bool raw, bool sinkDtsX, bool streamDtsX)
+{
+  return engineFormatChanged || (raw && sinkDtsX != streamDtsX);
+}
+
 namespace detail
 {
 constexpr char Lower(char c)

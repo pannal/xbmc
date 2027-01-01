@@ -40,6 +40,7 @@ HARNESS = r'''
 #include <iterator>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -72,7 +73,7 @@ int snd_pcm_prepare(PCM*p){recordText("prepare");record(p->prepareResult);p->sta
 int snd_pcm_resume(PCM*p){int r=p->resume.empty()?0:p->resume.front();if(!p->resume.empty())p->resume.pop_front();recordText("resume");record(r);return r;}
 struct CThread {static void Sleep(std::chrono::milliseconds n){recordText("sleep");record(n.count());}};
 namespace KODI::TIME {void Sleep(std::chrono::milliseconds n){CThread::Sleep(n);}}
-struct CAESinkALSA {PCM*m_pcm=nullptr;Format m_format;bool m_passthrough=true,m_fragmented=false;unsigned m_originalPeriodSize=233;unsigned AddPackets(uint8_t**,unsigned,unsigned);void HandleError(const char*,int);};
+struct CAESinkALSA {PCM*m_pcm=nullptr;Format m_format;bool m_passthrough=true,m_fragmented=false;unsigned m_originalPeriodSize=233;std::optional<std::chrono::steady_clock::time_point> m_runningSince;void TrackRunning(){}unsigned AddPackets(uint8_t**,unsigned,unsigned);void HandleError(const char*,int);};
 @ALSA@
 @HANDLE_ERROR@
 size_t cases=0,traceRecords=0;
