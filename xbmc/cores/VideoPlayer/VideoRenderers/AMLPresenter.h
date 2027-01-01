@@ -56,6 +56,9 @@ public:
     int64_t advanceCount{0};
     PLAYBACK_DIAGNOSTICS::SyncTrace* trace{nullptr};
     uint64_t clockSerial{0};
+    // Clock-domain spacing between 3:2 cadence ties when refresh/fps is a
+    // half-integer (e.g. 24p at 60 Hz); 0 when there is no such ratio.
+    double halfSyncUnit{0};
   };
   enum class OverlayContent
   {
@@ -551,8 +554,98 @@ private:
     if (requested > 0 && m_hooks.liveDropped)
       m_hooks.liveDropped(dropped, requested, depth, m_queue.front()->pts);
   }
+  // At a half-integer ratio every second picture boundary falls a whole
+  // number of refreshes from the previous one and the others half a refresh
+  // later, so (render - next) modulo half a refresh is the same for all
+  // pictures. Left alone that phase is wherever playback started; near zero
+  // clock jitter flips the 3:2 pattern back and forth. Lock it to the middle,
+  // a quarter refresh from either tie, and only move the lock for a coherent
+  // change larger than the hysteresis.
+  void ResetHalfSync()
+  {
+    m_halfUnit = m_halfPhase = m_halfShift = 0;
+    m_halfCos = m_halfSin = 0;
+    m_halfSamples = 0;
+    m_halfLocked = m_halfPaused = m_halfFresh = false;
+  }
+  double HalfSyncPhase(double error, const Timing& timing) // worker, mutex held
+  {
+    const double unit = timing.halfSyncUnit;
+    if (unit != m_halfUnit)
+    {
+      ResetHalfSync();
+      m_halfUnit = unit;
+    }
+    if (timing.paused)
+      m_halfPaused = true;
+    else
+    {
+      if (m_halfPaused)
+      {
+        // The clock resumes at a new phase: measure afresh, no hysteresis.
+        m_halfPaused = false;
+        m_halfCos = m_halfSin = 0;
+        m_halfSamples = 0;
+        m_halfFresh = true;
+      }
+      const double angle = 2 * M_PI * std::fmod(error, unit) / unit;
+      m_halfCos += std::cos(angle);
+      m_halfSin += std::sin(angle);
+      if (++m_halfSamples >= 30)
+      {
+        // Only a coherent phase is a lock; a spread one is noise.
+        if (std::hypot(m_halfCos, m_halfSin) > 0.5 * m_halfSamples)
+        {
+          const double phase = unit * std::atan2(m_halfSin, m_halfCos) / (2 * M_PI);
+          if (!m_halfLocked)
+          {
+            // Picks happen where (render - next) is phase or phase + unit.
+            // With phase in [0, unit) a shift within half a unit keeps every
+            // picture on the refresh it already had, only with more margin.
+            m_halfPhase = phase < 0 ? phase + unit : phase;
+            m_halfShift = unit / 2 - m_halfPhase;
+            m_halfLocked = true;
+          }
+          else
+          {
+            // Follow the phase continuously, so a relock moves render only by
+            // the measured change and never jumps across a tie.
+            const double move = std::remainder(phase - m_halfPhase, unit);
+            if (m_halfFresh || std::abs(move) > unit / 8)
+            {
+              m_halfPhase += move;
+              m_halfShift -= move;
+              if (std::abs(m_halfShift) > unit)
+              {
+                // Bound slow drift; recentring costs one cadence break.
+                m_halfPhase = m_halfPhase - unit * std::floor(m_halfPhase / unit);
+                m_halfShift = unit / 2 - m_halfPhase;
+              }
+            }
+          }
+          m_halfFresh = false;
+        }
+        m_halfCos = m_halfSin = 0;
+        m_halfSamples = 0;
+      }
+    }
+    if (!m_halfLocked)
+      return 0;
+    // Pictures are picked at (render - next) of unit/2 or 3*unit/2, so video
+    // is on average (unit - shift) late; give audio the same delay. This is
+    // never zero, so audio corrections step by whole pictures, keeping phase.
+    if (!timing.paused)
+    {
+      const double adjust = m_halfShift - unit;
+      m_hooks.adjustClock(adjust != 0 ? adjust : -1);
+    }
+    return m_halfShift;
+  }
   void Select(const Timing& timing) // worker, mutex held
   {
+    // An ordinary pause returns below before the half-ratio lock runs.
+    if (timing.paused && m_halfUnit > 0)
+      m_halfPaused = true;
     if (!timing.paused || !timing.frameAdvance)
       m_invalidatedAdvanceCount.reset();
     if (m_current && (!timing.paused || !timing.frameAdvance))
@@ -603,6 +696,8 @@ private:
       }
       m_shiftRequest = 0;
     }
+    if (timing.halfSyncUnit <= 0 && m_halfUnit > 0)
+      ResetHalfSync();
     if (timing.sync)
     {
       if (!timing.paused)
@@ -618,6 +713,8 @@ private:
       }
       render += duration / 2 - m_syncOffset;
     }
+    else if (timing.halfSyncUnit > 0)
+      render += HalfSyncPhase(render - next, timing);
     else if (!timing.paused)
       m_hooks.adjustClock(0);
 
@@ -797,6 +894,7 @@ private:
             m_error = 0;
             m_samples = 0;
             m_syncOffset = 0;
+            ResetHalfSync();
             m_resetClock = false;
             m_hooks.adjustClock(0);
           }
@@ -824,6 +922,8 @@ private:
           m_nextRefreshPts = timing.clock + timing.latency + m_guiRefreshPeriod * timing.speed;
           if (timing.sync)
             m_nextRefreshPts += m_guiRefreshPeriod / 2 - m_syncOffset;
+          else if (m_halfLocked && m_halfUnit > 0 && timing.halfSyncUnit == m_halfUnit)
+            m_nextRefreshPts += m_halfShift;
           frame = m_current;
           retired.swap(m_retired);
         }
@@ -1016,4 +1116,7 @@ private:
   uint64_t m_control{1}, m_applied{0}, m_appliedEpoch{0};
   double m_error{0}, m_syncOffset{0}, m_renderPts{DVD_NOPTS_VALUE};
   int m_samples{0}, m_skipped{0}, m_previousPts{-1}, m_late{-1};
+  double m_halfUnit{0}, m_halfPhase{0}, m_halfShift{0}, m_halfCos{0}, m_halfSin{0};
+  int m_halfSamples{0};
+  bool m_halfLocked{false}, m_halfPaused{false}, m_halfFresh{false};
 };
