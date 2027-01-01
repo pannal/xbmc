@@ -363,6 +363,7 @@ protected:
   bool RunStages();
   bool HasWork();
   CSampleBuffer* SyncStream(CActiveAEStream* stream,
+                            bool& waitForSilence,
                             std::array<CSampleBuffer*, 2>* extraPauses = nullptr);
 
   void ResampleSounds();

@@ -29,6 +29,7 @@ CGUIListContainer::~CGUIListContainer(void) = default;
 
 bool CGUIListContainer::OnAction(const CAction &action)
 {
+  EndHoldFor(action);
   switch (action.GetID())
   {
   case ACTION_PAGE_UP:

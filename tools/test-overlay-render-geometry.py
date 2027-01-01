@@ -148,7 +148,39 @@ void expect(SRenderState s,float x,float y,float w,float h){
 '''
 
 TESTS = r'''
+#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlaySpu.h"
+
+// CoreELEC #190. A mixed batch still reads the user's zoom for the subtitle.
+// The cache test checks the actual Convert() path on new and reused textures.
+void CheckDvdHighlights(){
+  CRenderer r;
+  auto subtitle=std::make_shared<CDVDOverlaySpu>();
+  subtitle->bForced=true;
+  auto button=std::make_shared<CDVDOverlaySpu>(*subtitle);
+  button->crop_i_x_start=100;button->crop_i_x_end=299;
+  button->crop_i_y_start=100;button->crop_i_y_end=139;
+  CRenderer::OverlayBatch batch{{0,button},{0,subtitle}};
+  r.conversion=[](const CDVDOverlay& o){
+    auto texture=std::make_shared<COverlay>();
+    texture->m_align=COverlay::ALIGN_VIDEO;texture->m_pos=COverlay::POSITION_ABSOLUTE;
+    texture->m_isBitmapOverlay=true;
+    texture->m_discMenuOverlay=static_cast<const CDVDOverlaySpu&>(o).IsMenuHighlight();
+    texture->m_x=100;texture->m_y=100;texture->m_width=200;texture->m_height=40;
+    return texture;
+  };
+  for(int zoom : {65,100,150}){
+    services.zoom=zoom;
+    const auto items=r.PrepareRenderItems(batch);
+    assert(items.size()==2);
+    expect(items[0].state,100,100,200,40);
+    const float z=zoom/100.0f;
+    expect(items[1].state,200-100*z,140-40*z,200*z,40*z);
+  }
+  services={};
+}
+
 int main(){
+  CheckDvdHighlights();
   CRenderer r;
   auto o=std::make_shared<COverlay>();
   o->m_pos=COverlay::POSITION_RELATIVE;o->m_align=COverlay::ALIGN_VIDEO;

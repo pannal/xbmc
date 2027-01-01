@@ -59,6 +59,8 @@ public:
     virtual ~IDisplayTime() = default;
     virtual int GetTotalTime() = 0;
     virtual int GetTime() = 0;
+    // Interpolate on the player's continuous clock when clip timestamps restart.
+    virtual bool UsePlayerDisplayClock() const { return false; }
   };
 
   class ITimes
@@ -80,6 +82,7 @@ public:
   public:
     virtual ~IPosTime() = default;
     virtual bool PosTime(int ms) = 0;
+    virtual int64_t GetSeekTimestamp90kHz(int ms) const { return -1; }
   };
 
   class IChapter
@@ -135,7 +138,10 @@ public:
     virtual bool ConsumeDiscontinuityFlush() { return false; }
     //! false while the disc forbids time search (its user-operation mask)
     virtual bool IsTimeSearchAllowed() const { return true; }
-    virtual bool GetSeamTimeOffsets(int& generation, double& current, double& previous)
+    virtual bool GetSeamTimeOffsets(int& generation,
+                                    double& current,
+                                    double& previous,
+                                    bool& lowClipClock)
     {
       return false;
     }

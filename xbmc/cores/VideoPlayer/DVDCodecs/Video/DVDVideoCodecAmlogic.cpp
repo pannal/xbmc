@@ -782,6 +782,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
         CLog::Log(LOGDEBUG, "{}::{} - VP9 hardward decoder is not supported on current platform", __MODULE_NAME__, __FUNCTION__);
         goto FAIL;
       }
+      // VP9 skips CBitstreamConverter, which normally sets the source HDR type.
+      m_dataCacheCore.SetVideoSourceHdrType(hints.hdrType);
       m_pFormatName = "am-vp9";
       break;
     case AV_CODEC_ID_AV1:
@@ -1351,7 +1353,9 @@ void CDVDVideoCodecAmlogic::Reset(void)
 
 void CDVDVideoCodecAmlogic::ResetDecoder(bool holdVideo)
 {
-  if ((aml_get_cpufamily_id() != AML_G12B) && (m_hints.dovi_el_type == DOVIELType::TYPE_FEL) && (m_dataCacheCore.GetSpeed() == 1.0f))
+  // HDR10 fallback can retain the source's FEL tag while decoding in frame mode.
+  if (aml_get_cpufamily_id() != AML_G12B && m_hints.dovi_el_type == DOVIELType::TYPE_FEL &&
+      m_dataCacheCore.GetSpeed() == 1.0f && m_Codec->UsesDolbyVisionStream())
   {
     m_Codec->ReopenDecoder();
   }

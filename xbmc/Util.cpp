@@ -2375,7 +2375,8 @@ void CUtil::ScanForExternalAudio(const std::string& videoPath, std::vector<std::
   {
     for (const auto& audioItem : items.GetList())
     {
-      vecAudio.push_back(audioItem.get()->GetPath());
+      if (!audioItem->m_bIsFolder)
+        vecAudio.push_back(audioItem->GetPath());
     }
   }
   else

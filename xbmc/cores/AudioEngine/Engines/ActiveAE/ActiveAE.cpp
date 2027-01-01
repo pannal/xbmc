@@ -115,7 +115,7 @@ void CEngineStats::GetDelay(AEDelayStatus& status)
   std::unique_lock<CCriticalSection> lock(m_lock);
   status = m_sinkDelay;
   if (m_pcmOutput)
-    status.delay += (double)m_bufferedSamples / m_sinkSampleRate;
+    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
   else
     status.delay +=
         static_cast<double>(m_bufferedSamples) * m_sinkFormat.m_streamInfo.GetDuration() / 1000;
@@ -187,7 +187,7 @@ void CEngineStats::GetDelay(AEDelayStatus& status, CActiveAEStream *stream)
   status = m_sinkDelay;
   status.delay += static_cast<double>(m_sinkLatency);
   if (m_pcmOutput)
-    status.delay += (double)m_bufferedSamples / m_sinkSampleRate;
+    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
   else
     status.delay +=
         static_cast<double>(m_bufferedSamples) * m_sinkFormat.m_streamInfo.GetDuration() / 1000;
@@ -211,7 +211,7 @@ void CEngineStats::GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream)
   AEDelayStatus status;
   status = m_sinkDelay;
   if (m_pcmOutput)
-    status.delay += (double)m_bufferedSamples / m_sinkSampleRate;
+    status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
   else
     status.delay +=
         static_cast<double>(m_bufferedSamples) * m_sinkFormat.m_streamInfo.GetDuration() / 1000;
@@ -270,7 +270,8 @@ float CEngineStats::GetWaterLevel()
   if (m_pcmOutput)
     return static_cast<float>(m_bufferedSamples) / m_sinkSampleRate;
   else
-    return static_cast<float>(m_bufferedSamples * m_sinkFormat.m_streamInfo.GetDuration()) / 1000;
+    return static_cast<float>(static_cast<double>(m_bufferedSamples) *
+                              m_sinkFormat.m_streamInfo.GetDuration() / 1000.0);
 }
 
 void CEngineStats::SetSuspended(bool state)
@@ -2696,12 +2697,17 @@ bool CActiveAE::RunStages()
 
         if (!(*it)->m_processingBuffers->m_outputSamples.empty())
         {
-          CSampleBuffer *tmp = SyncStream(*it);
+          bool waitForSilence;
+          CSampleBuffer* tmp = SyncStream(*it, waitForSilence);
           m_stats.UpdateStream(*it);
+          if (waitForSilence)
+            continue;
           if (tmp)
           {
             if (!out)
               out = tmp;
+            else
+              tmp->Return(); // The current mix already covers this interval.
             continue;
           }
 
@@ -2989,8 +2995,11 @@ bool CActiveAE::RunStages()
         {
           (*it)->m_started = true;
           std::array<CSampleBuffer*, 2> extraPauses{};
-          buffer = SyncStream(*it, &extraPauses);
+          bool waitForSilence;
+          buffer = SyncStream(*it, waitForSilence, &extraPauses);
           m_stats.UpdateStream(*it);
+          if (waitForSilence)
+            continue;
           if (!buffer)
           {
             buffer = (*it)->m_processingBuffers->m_outputSamples.front();
@@ -3052,8 +3061,10 @@ bool CActiveAE::HasWork()
 }
 
 CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
+                                     bool& waitForSilence,
                                      std::array<CSampleBuffer*, 2>* extraPauses)
 {
+  waitForSilence = false;
   CSampleBuffer *ret = NULL;
 
   if (!stream->m_pClock)
@@ -3098,6 +3109,12 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
     CLog::Log(LOGINFO, "ActiveAE - startup hold re-armed, restarting stream sync");
     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
   }
+
+  // Follow a new play speed at once. At the next error check, up to three error intervals later,
+  // the audio would already be well off.
+  if (!stream->m_resampleMode && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC &&
+      fabs(stream->m_processingBuffers->GetRR() / baseRR - 1.0) > 0.001)
+    stream->m_processingBuffers->SetRR(baseRR, m_settings.atempoThreshold);
 
   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
   {
@@ -3247,6 +3264,13 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
           ret = nullptr;
         }
       }
+      else
+      {
+        // Keep the real packet queued until the sink returns a silence buffer.
+        // No delay was applied, so don't finish acquisition on this pass.
+        waitForSilence = true;
+        return nullptr;
+      }
     }
     else
     {
@@ -3348,7 +3372,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
   {
     if (stream->m_processingBuffers)
     {
-      stream->m_processingBuffers->SetRR(stream->CalcResampleRatio(error), m_settings.atempoThreshold);
+      stream->m_processingBuffers->SetRR(stream->CalcResampleRatio(error),
+                                         m_settings.atempoThreshold, true);
     }
   }
   else if (stream->m_processingBuffers)
@@ -3481,6 +3506,7 @@ void CActiveAE::LoadSettings()
 #endif
   m_settings.atempoThreshold = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_ATEMPOTHRESHOLD) / 100.0;
   m_settings.streamNoise = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_STREAMNOISE);
+  m_sink.SetKeepDtsXOnPause(settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_DTSXPAUSE));
   m_settings.silenceTimeoutMinutes = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE);
   m_settings.mixSubLevel = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_MIXSUBLEVEL) / 100.0;
   m_settings.lowLatencyMode = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_LOWLATENCY);
@@ -3727,6 +3753,22 @@ bool CActiveAE::IsSettingVisible(const std::string &settingId)
     if (m_sink.GetDeviceType(settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE)) == AE_DEVTYPE_IEC958)
       return true;
     if (settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CONFIG) == AE_CONFIG_FIXED)
+      return true;
+  }
+  else if (settingId == CSettings::SETTING_AUDIOOUTPUT_SPDIFMUTEHDMI)
+  {
+    // While the S/PDIF output of the Amlogic sound card is used, for decoded sound or for
+    // passthrough. Fixed mode never passes through, but keeps the passthrough setting.
+    const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    const auto isSpdif = [this](const std::string& device) {
+      return device.find("AUGESOUND") != std::string::npos &&
+             m_sink.GetDeviceType(device) == AE_DEVTYPE_IEC958;
+    };
+    if (isSpdif(settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE)))
+      return true;
+    if (settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH) &&
+        settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CONFIG) != AE_CONFIG_FIXED &&
+        isSpdif(settings->GetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE)))
       return true;
   }
   else if (settingId == CSettings::SETTING_AUDIOOUTPUT_CHANNELS)

@@ -12,6 +12,8 @@
 #include "StreamUtils.h"
 #include "utils/Archive.h"
 #include "utils/LangCodeExpander.h"
+#include "utils/StringUtils.h"
+#include "utils/URIUtils.h"
 #include "utils/Variant.h"
 
 #include <math.h>
@@ -421,6 +423,58 @@ std::string CStreamDetails::GetVideoHdrType( int idx) const
     return item->m_strHdrType;
   else
     return "";
+}
+
+std::string CStreamDetails::GetVideoHdrTypeForFile(const std::string& path) const
+{
+  // An external library can describe a UHD Blu-ray as two video rows
+  // without recording the enhancement PID or DV profile (pannal/CoreELEC#172).
+  // The same rows in a regular container can be independent renditions.
+  const auto* base = m_pBestVideo;
+  if (!base || base->m_strHdrType != "hdr10" || base->m_iWidth != 3840 || base->m_iHeight != 2160 ||
+      base->m_strCodec != "hevc" || !base->m_strDvProfile.empty() || !base->m_strHdrTypeAlt.empty())
+    return GetVideoHdrType();
+
+  const CStreamDetailVideo* layer = nullptr;
+  for (const auto& stream : m_vecItems)
+  {
+    if (stream->m_eType != CStreamDetail::VIDEO || stream.get() == base)
+      continue;
+    if (layer)
+      return base->m_strHdrType;
+    layer = static_cast<const CStreamDetailVideo*>(stream.get());
+  }
+
+  if (!layer || layer->m_strHdrType != "dolbyvision" || layer->m_strCodec != "hevc" ||
+      layer->m_iWidth != 1920 || layer->m_iHeight != 1080 || !layer->m_strHdrTypeAlt.empty())
+    return base->m_strHdrType;
+
+  const auto& profile = layer->m_strDvProfile;
+  if (!profile.empty() && profile != "7.6" && profile != "7.6 EL" && profile != "7.6 MEL" &&
+      profile != "7.6 FEL")
+    return base->m_strHdrType;
+
+  if ((base->m_iDuration > 0 && layer->m_iDuration > 0 && base->m_iDuration != layer->m_iDuration) ||
+      (base->m_fAspect > 0.0f && layer->m_fAspect > 0.0f &&
+       std::fabs(base->m_fAspect - layer->m_fAspect) > VIDEOASPECT_EPSILON) ||
+      (!base->m_strLanguage.empty() && !layer->m_strLanguage.empty() &&
+       base->m_strLanguage != layer->m_strLanguage) ||
+      (!base->m_strStereoMode.empty() && base->m_strStereoMode != "mono") ||
+      (!layer->m_strStereoMode.empty() && layer->m_strStereoMode != "mono"))
+    return base->m_strHdrType;
+
+  // Only inspect the item's path. Resolving a plugin or opening a disc
+  // from a skin label would block the GUI.
+  if (URIUtils::IsStack(path) || URIUtils::IsMultiPath(path) || URIUtils::IsVideoDb(path) ||
+      URIUtils::IsProtocol(path, "plugin"))
+    return base->m_strHdrType;
+
+  const auto file = URIUtils::GetFileName(path);
+  if (URIUtils::IsBluray(path) || StringUtils::EndsWithNoCase(file, ".iso") ||
+      StringUtils::EqualsNoCase(file, "index.bdmv"))
+    return layer->m_strHdrType;
+
+  return base->m_strHdrType;
 }
 
 std::string CStreamDetails::GetVideoHdrTypeAlt( int idx) const

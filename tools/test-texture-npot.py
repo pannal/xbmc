@@ -97,6 +97,7 @@ struct Renderer : CRenderSystemBase {
 struct Texture : CTextureBase {
   using CTextureBase::GetPitch;
   using CTextureBase::GetRows;
+  XB_FMT LegacyFormat() const { return m_format; }
   KD_TEX_FMT Format() const { return m_textureFormat; }
   ~Texture() { KODI::MEMORY::AlignedFree(m_pixels); }
 };
@@ -199,6 +200,23 @@ int main() {
   }
   AllocationCase(formats[0],Caps::BASE,1920,1080,4096);
   AllocationCase(formats[0],Caps::BASE,3326,1871,4096);
+  // The cache encoder and the cold texture returned to the GUI must agree.
+  {
+    Texture t;
+    renderer.caps=Caps::ALL;renderer.maximum=4096;
+    Check(!t.EnsureBGRA(),"no staging pixels");
+    t.Allocate(3,2,XB_FMT_RGBA8);
+    auto* p=t.GetPixels()+t.GetPitch()+4;
+    p[0]=10;p[1]=20;p[2]=30;p[3]=90;
+    Check(t.EnsureBGRA() && t.EnsureBGRA(),"BGRA conversion is idempotent");
+    Check(p[0]==30 && p[1]==20 && p[2]==10 && p[3]==90,"swap R/B once, preserve alpha");
+    Check(t.Format()==KD_TEX_FMT_SDR_BGRA8 && t.LegacyFormat()==XB_FMT_A8R8G8B8,
+          "GPU and encoder agree on the converted format");
+    for(auto fmt:{XB_FMT_A8,XB_FMT_RGB8,XB_FMT_DXT1}) {
+      t.Allocate(3,2,fmt);
+      Check(!t.EnsureBGRA(),"reject non-four-channel staging formats despite padding");
+    }
+  }
   // Reallocation must release the previous allocation and retain valid guards.
   { Texture t;renderer.caps=Caps::ALL;renderer.maximum=4096;
     t.Allocate(35,19,XB_FMT_RGBA8);t.Allocate(17,3,XB_FMT_RGBA8);

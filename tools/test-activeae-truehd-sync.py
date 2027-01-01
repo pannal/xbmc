@@ -34,8 +34,8 @@ def harness(engine):
                     engine.index("        if (error > maxError)", engine.index("// calculate sync error"))]
     sample = sample.replace("(*it)->", "stream->")
     constants = "\n".join(re.findall(r"constexpr double TRUEHD_SYNC_ERROR_SCALE = .*?;", engine))
-    # Historical --describe-original inputs predate the seek resume message.
-    controls = engine if 'AEStreamResume' in engine else (AE / 'ActiveAE.cpp').read_text()
+    # Historical inputs predate the resume message or the pool wait result.
+    controls = engine if 'waitForSilence' in engine else (AE / 'ActiveAE.cpp').read_text()
     flush = block(controls, "void CActiveAE::SFlushStream(")
     flush = flush[flush.index('stream->m_paused ='):flush.index('stream->ResetFreeBuffers();')]
     # Exercise both control handlers with the resume payload copied by the sender.
@@ -44,9 +44,13 @@ def harness(engine):
                   (controls, controls[controls.index('case AE_TOP_CONFIGURED_IDLE:'):])]
     raw_guard = 'if (!(*it)->m_processingBuffers->m_outputSamples.empty()'
     raw = block(controls[controls.rindex(raw_guard, 0, controls.index('buffer = SyncStream(*it')):], raw_guard)
+    mix_start = controls.index('bool waitForSilence;', controls.index('// mix streams and sounds'))
+    mix = controls[mix_start:controls.index('(*it)->m_started = true;', mix_start)]
     sync = block(engine, "CSampleBuffer* CActiveAE::SyncStream(")
-    if 'MsgStreamResume' not in engine:
-        sync = sync.replace('CActiveAEStream *stream)', 'CActiveAEStream *stream, std::array<CSampleBuffer*, 2>*)')
+    if 'waitForSilence' not in sync:
+        sync = sync[:sync.index('(')] + '(CActiveAEStream* stream, bool& waitForSilence, ' \
+            'std::array<CSampleBuffer*, 2>* extraPauses)\n{\n' \
+            '  waitForSilence = false; (void)extraPauses;\n' + sync.split('{', 1)[1]
     control = '\n'.join([
         block((AE / 'ActiveAEStream.cpp').read_text(), 'void CActiveAEStream::Resume('),
         block(controls, 'void CActiveAE::ResumeStream('),
@@ -121,13 +125,16 @@ struct CSampleBuffer {
   Packet* pkt = &packet;
   double timestamp = 0;
   int pkt_start_offset = 0;
-  void Return() {}
+  int returned=0;
+  void Return() {++returned;}
 };
 struct Buffers {
+  void SetRR(double value, double threshold, bool) {SetRR(value, threshold);}
   Format m_inputFormat;
   std::deque<CSampleBuffer*> m_outputSamples, m_inputSamples;
   double rr = 0;
   void SetRR(double value, double) {rr = value;}
+  double GetRR() const {return rr;}
 };
 struct Pool {
   CSampleBuffer buffer, extra, second;
@@ -176,6 +183,7 @@ using CCriticalSection = std::mutex;
 struct CAudioSinkAE {
   CCriticalSection m_critSection;
   CActiveAEStream* m_pAudioStream;
+  bool m_bPaused = true;
   void Resume(AEStreamResume);
 };
 struct AEDelayStatus {double delay = 0; double GetDelay() const {return delay;}};
@@ -241,13 +249,28 @@ struct CActiveAE {
   Pool pool;
   Pool* m_silenceBuffers = &pool;
   Stats m_stats;
-  CSampleBuffer* SyncStream(CActiveAEStream* stream, std::array<CSampleBuffer*, 2>* extraPauses=nullptr);
+  CSampleBuffer* SyncStream(CActiveAEStream* stream, bool& waitForSilence,
+                            std::array<CSampleBuffer*, 2>* extraPauses=nullptr);
+  CSampleBuffer* syncNow(CActiveAEStream* stream) {
+    bool wait=false;
+    auto* out=SyncStream(stream,wait);
+    assert(!wait);
+    return out;
+  }
   Buffers sinkBuffers, *m_sinkBuffers=&sinkBuffers;
   int m_streams=1;
   void rawStep(CActiveAEStream* stream) {
     auto it=&stream;
     CSampleBuffer* buffer;
-    @RAW@
+    do { @RAW@ } while (false);
+  }
+  bool mixStep(CActiveAEStream* stream, CSampleBuffer*& out) {
+    auto it=&stream;
+    do {
+      @MIX@
+      return true; // mixer would consume the stream's real samples
+    } while (false);
+    return false;
   }
   void Sample(CActiveAEStream* stream) {
     auto* buf = stream->m_processingBuffers->m_outputSamples.front();
@@ -311,7 +334,7 @@ struct Replay {
   Buffers& buffers() {return stream.buffers;}
   void acquire(double measuredError) {
     rawError = measuredError / scale;
-    assert(engine.SyncStream(&stream) == nullptr);
+    assert(engine.syncNow(&stream) == nullptr);
     assert(stream.m_syncState == CAESyncInfo::SYNC_MUTE);
     resetPacket();
     nowMs += 101;
@@ -324,6 +347,13 @@ struct Replay {
       engine.m_stats.queued=0;
       engine.rawStep(&stream);
       auto& queued=engine.sinkBuffers.m_inputSamples;
+      if (!engine.pool.available) {
+        assert(queued.empty() && engine.m_stats.queued==0);
+        assert(buffers().m_outputSamples.size()==1 && buffers().m_outputSamples.front()==&packet);
+        assert(packet.pkt->nb_samples==960 && packet.pkt->pause_burst_ms==0);
+        assert(stream.m_syncState==CAESyncInfo::SYNC_ADJUST);
+        return;
+      }
       assert(!queued.empty() && queued.size()<=3 && int(queued.size())==engine.m_stats.queued);
       if (queued.front()==&packet)
         stream.buffers.m_outputSamples.push_back(&packet);
@@ -337,7 +367,7 @@ struct Replay {
         pauseMs+=20;
       }
       queued.clear();
-    } else out=engine.SyncStream(&stream);
+    } else out=engine.syncNow(&stream);
     if (out) {
       double elapsed = engine.m_mode == CActiveAE::MODE_RAW ? out->pkt->pause_burst_ms :
                        out->pkt->nb_samples * 1000.0 / out->pkt->config.sample_rate;
@@ -664,11 +694,27 @@ int main(int argc, char**) {
     for(int i=0;i<12;++i){nowMs+=101;r.resetPacket();r.sample();r.step();
       if(!resample&&r.stream.m_syncState!=CAESyncInfo::SYNC_ADJUST)near(r.buffers().rr,expected);}
   }
+  // A new play speed is followed at once, not at the next error check. Resample mode leaves it to
+  // CalcResampleRatio.
+  for(double speed:{0.99,1.01,1.15,0.8,1.5})for(bool resample:{false,true}){
+    Replay r(false,true);
+    r.stream.m_resampleMode=resample;
+    r.acquire(0);
+    r.stream.m_syncState=CAESyncInfo::SYNC_INSYNC;
+    r.stream.m_syncError.Flush(1000ms);
+    for(double next:{speed,1.0}){
+      const double before=r.buffers().rr;
+      r.stream.clock.playSpeed=next;
+      r.resetPacket();r.step();
+      near(r.buffers().rr,resample?before:1.0/next);
+      assert(r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC);
+    }
+  }
   // Acquisition must remain inaudible, before either sign of correction.
   for(bool pcm:{false,true})for(bool truehd:{false,true}){
     Replay replay(truehd,pcm);
     std::memset(replay.packet.pkt->storage,0x5a,sizeof(replay.packet.pkt->storage));
-    assert(replay.engine.SyncStream(&replay.stream)==nullptr);
+    assert(replay.engine.syncNow(&replay.stream)==nullptr);
     assert(replay.stream.m_syncState==CAESyncInfo::SYNC_MUTE);
     if(pcm){
       for(auto value:replay.packet.pkt->storage)assert(value==0);
@@ -677,7 +723,7 @@ int main(int argc, char**) {
       for(auto value:replay.packet.pkt->storage)assert(value==0x5a);
     }
     replay.resetPacket();
-    assert(replay.engine.SyncStream(&replay.stream)==nullptr);
+    assert(replay.engine.syncNow(&replay.stream)==nullptr);
     if(!pcm)assert(replay.packet.pkt->nb_samples==0);
   }
   // Reported good/earlier-bad/newer-bad. Original correction counts are archived.
@@ -782,17 +828,47 @@ int main(int argc, char**) {
   {
     Replay replay;
     replay.stream.m_pClock = nullptr;
-    assert(replay.engine.SyncStream(&replay.stream) == nullptr);
+    assert(replay.engine.syncNow(&replay.stream) == nullptr);
     assert(replay.stream.m_syncState == CAESyncInfo::SYNC_START);
   }
   {
     Replay replay;
     replay.acquire(179.284037);
     replay.engine.pool.available = false;
-    replay.step();
+    for (int i=0;i<3;i++) replay.step();
     assert(replay.pauseMs == 0 && replay.stream.m_syncState == CAESyncInfo::SYNC_ADJUST);
+    unsigned int time;
+    near(replay.stream.m_syncError.GetLastError(time),179.284037);
     replay.engine.pool.available = true;
+    replay.step();
+    assert(replay.pauseMs==20 && replay.buffers().m_outputSamples.front()==&replay.packet);
     replay.settle();
+  }
+  // Even a small positive error must wait for its first pause. The normal
+  // below-threshold completion path is valid only after allocation succeeds.
+  for (bool pcm : {false,true}) {
+    Replay r(false,pcm);
+    r.acquire(20);
+    r.engine.pool.available=false;
+    CSampleBuffer* out=nullptr;
+    if (pcm) {
+      assert(!r.engine.mixStep(&r.stream,out) && !out);
+      assert(r.stream.m_syncState==CAESyncInfo::SYNC_ADJUST);
+    } else r.step();
+    r.engine.pool.available=true;
+    r.step();
+    assert(r.pauseMs==20 && r.stream.m_syncState==CAESyncInfo::SYNC_INSYNC);
+  }
+  // An existing mix already supplies the output time. Release the extra
+  // silence buffer instead of losing one pool entry on every adjustment.
+  {
+    Replay r(false,true);
+    r.acquire(40);
+    r.engine.pool.reset();
+    CSampleBuffer other;
+    CSampleBuffer* out=&other;
+    assert(!r.engine.mixStep(&r.stream,out) && out==&other);
+    assert(r.engine.pool.buffer.returned==1);
   }
   // An ordinary resume and a stream flush start a new 100 ms acquisition; a TrueHD resume
   // held by an unflushed pause preserves synchronized content, even with a start/seek reason.
@@ -871,7 +947,7 @@ int main(int argc, char**) {
 }
 '''.replace("@REASON@", reason).replace("@SYNC_ERROR@", block(header, "class CSyncError")).replace(
         "@CONSTANTS@", constants).replace("@PREDICATE@", predicate).replace(
-        "@SAMPLE@", sample).replace("@SYNC_STREAM@", sync).replace("@RAW@", raw).replace(
+        "@SAMPLE@", sample).replace("@SYNC_STREAM@", sync).replace("@RAW@", raw).replace("@MIX@", mix).replace(
         "@RESUME_MESSAGE@", block((AE/'ActiveAE.h').read_text(), 'struct MsgStreamResume')).replace(
         "@IDLE@", idle).replace("@PLAY@", play).replace("@CONTROL@", control).replace("@FLUSH@", flush).replace(
         "@SEND_PAUSED@", send_paused).replace("@RESUME_SYNC@", resume_sync).replace(
@@ -934,6 +1010,7 @@ def main():
                     "      stream->m_resumeReason = AEStreamResume::NORMAL;\n\n"
                     "      if (stream->m_lastSyncError > threshold * 2)",
                     "      if (stream->m_lastSyncError > threshold * 2)"),
+                "consume-while-waiting": engine.replace("waitForSilence = true;", "waitForSilence = false;"),
                 "uncounted-pause": engine.replace("(extraPauses[1] != nullptr)", "0"),
                 "stale-start": engine.replace("if (newerror && stream->m_syncState == CAESyncInfo::SYNC_ADJUST &&",
                                               "if (false && stream->m_syncState == CAESyncInfo::SYNC_ADJUST &&"),
@@ -951,6 +1028,7 @@ def main():
                 "unit-rate-insync": engine.replace(
                     "stream->m_processingBuffers->SetRR(baseRR, m_settings.atempoThreshold);\n  }\n\n  stream->m_syncError.SetErrorInterval",
                     "stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);\n  }\n\n  stream->m_syncError.SetErrorInterval"),
+                "late-play-speed": engine.replace("GetRR() / baseRR - 1.0) > 0.001", "GetRR() / baseRR - 1.0) > 1e9"),
                 "audible-pcm-acquisition": engine.replace(
                     "memset(buf->pkt->data[i], 0, buf->pkt->linesize);",
                     "memset(buf->pkt->data[i], 0x5a, buf->pkt->linesize);"),

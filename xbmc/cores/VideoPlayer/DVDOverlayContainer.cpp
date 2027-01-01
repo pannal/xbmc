@@ -21,6 +21,37 @@ CDVDOverlayContainer::~CDVDOverlayContainer()
   Clear();
 }
 
+void CDVDOverlayContainer::SetMenuStill(bool active)
+{
+  std::unique_lock<CCriticalSection> lock(*this);
+  // Stop publishing into pictures retained by the previous playlist.
+  m_menuStill.reset();
+  if (!active)
+    return;
+
+  // The first Java draw can also arrive after the final picture.
+  m_menuStill = std::make_shared<CDVDOverlayMenuStill>();
+  for (const auto& overlay : m_overlays)
+  {
+    if (overlay->IsDiscMenuOverlay())
+      UpdateMenuStill(overlay);
+  }
+}
+
+void CDVDOverlayContainer::UpdateMenuStill(const std::shared_ptr<CDVDOverlay>& overlay)
+{
+  if (!m_menuStill)
+    return;
+  // A timed page must still wait for its own picture.
+  if (overlay->iPTSStartTime != DVD_NOPTS_VALUE || !overlay->IsOverlayType(DVDOVERLAY_TYPE_GROUP))
+  {
+    m_menuStill.reset();
+    return;
+  }
+  m_menuStill->Update(
+      std::static_pointer_cast<const CDVDOverlayGroup>(overlay->GetPublishedRenderContent()));
+}
+
 void CDVDOverlayContainer::ProcessAndAddOverlayIfValid(const std::shared_ptr<CDVDOverlay>& pOverlay)
 {
   if (!pOverlay)
@@ -35,6 +66,7 @@ void CDVDOverlayContainer::ProcessAndAddOverlayIfValid(const std::shared_ptr<CDV
   // must neither expire subtitles nor be replaced by a forced subtitle.
   if (pOverlay->IsDiscMenuOverlay())
   {
+    UpdateMenuStill(pOverlay);
     // An untimed composition is the menu's current state and replaces every
     // other. A timed one waits for its picture (GetDueDiscMenu): the
     // composition on screen stays until then.
@@ -195,9 +227,19 @@ void CDVDOverlayContainer::Flush()
                    m_overlays.end());
 }
 
+void CDVDOverlayContainer::ClearSubtitles()
+{
+  std::unique_lock<CCriticalSection> lock(*this);
+  // Some subtitles survive a seek flush, but none belong to the next track.
+  m_overlays.erase(std::remove_if(m_overlays.begin(), m_overlays.end(),
+                                  [](const auto& overlay) { return !overlay->IsDiscMenuOverlay(); }),
+                   m_overlays.end());
+}
+
 void CDVDOverlayContainer::Clear()
 {
   std::unique_lock<CCriticalSection> lock(*this);
+  m_menuStill.reset();
   m_overlays.clear();
 }
 

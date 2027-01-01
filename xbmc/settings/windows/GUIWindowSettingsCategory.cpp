@@ -21,6 +21,9 @@
 #include "settings/windows/GUIControlSettings.h"
 #include "utils/log.h"
 #include "view/ViewStateSettings.h"
+#if defined(HAS_LIBAMCODEC)
+#include "windowing/amlogic/WinSystemAmlogic.h"
+#endif
 
 #include <string>
 
@@ -100,9 +103,25 @@ bool CGUIWindowSettingsCategory::OnMessage(CGUIMessage &message)
     {
       if (message.GetParam1() == GUI_MSG_WINDOW_RESIZE)
       {
-        if (IsActive() && CDisplaySettings::GetInstance().GetCurrentResolution() != CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution())
+        if (!IsActive())
+          break;
+#if defined(HAS_LIBAMCODEC)
+        // This sync follows a windowed/fullscreen toggle, which the Amlogic
+        // window system does not have. Its output mode also follows playback
+        // (refresh rate switching, "On start" keeping the playback mode after
+        // a stop, mode re-applies for Dolby Vision) and HDMI recovery, and a
+        // real GUI resolution change sets the current resolution before the
+        // resize. A playback closing under an open settings window (e.g. a
+        // failed open) re-applied the kept 2160p24.00 mode and got it saved as
+        // the GUI resolution, with the "keep this resolution" prompt.
+        // Checked at runtime: a build can also carry other window systems.
+        if (dynamic_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem()))
+          break;
+#endif
+        const auto resolution = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
+        if (CDisplaySettings::GetInstance().GetCurrentResolution() != resolution)
         {
-          CDisplaySettings::GetInstance().SetCurrentResolution(CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution(), true);
+          CDisplaySettings::GetInstance().SetCurrentResolution(resolution, true);
           CreateSettings();
         }
       }

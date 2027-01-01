@@ -92,6 +92,7 @@ struct CWinSystemAmlogicGLESContext {
  bool GuiABDraw(){return true;}
  void GuiABPresented(bool){}
  std::atomic<bool> m_hdrRefreshPending{false};
+ void PollDisplayRecovery() {}
  void RefreshHDRCapabilities(){}
  bool m_delayDispReset=false,m_displayGeometryReady=true;
  struct Timer {bool IsTimePast(){return false;}}m_dispResetTimer;

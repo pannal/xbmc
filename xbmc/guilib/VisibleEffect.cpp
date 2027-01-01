@@ -20,6 +20,8 @@
 #include "utils/XMLUtils.h"
 #include "utils/log.h"
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 
 CAnimEffect::CAnimEffect(const TiXmlElement *node, EFFECT_TYPE effect)
@@ -753,6 +755,7 @@ CScroller::CScroller(unsigned int duration /* = 200 */,
   m_startPosition = 0;
   m_hasResumePoint = false;
   m_duration = duration > 0 ? duration : 1;
+  m_segmentDuration = m_duration;
 }
 
 CScroller::CScroller(const CScroller& right)
@@ -774,6 +777,9 @@ CScroller& CScroller::operator=(const CScroller &right)
   m_hasResumePoint = right.m_hasResumePoint;
   m_duration = right.m_duration;
   m_pTweener = right.m_pTweener;
+  m_segment = right.m_segment;
+  m_segmentDuration = right.m_segmentDuration;
+  m_settleCurve = right.m_settleCurve;
   return *this;
 }
 
@@ -789,10 +795,104 @@ void CScroller::ScrollTo(float endPos)
   m_delta = delta;
   m_startPosition = m_scrollValue;
   m_startTime = 0;
+  m_segment = Segment::SKIN;
+  m_segmentDuration = m_duration;
+}
+
+void CScroller::TrackTo(float endPos)
+{
+  m_hasResumePoint = false;
+  m_continues = false;
+  m_segment = Segment::TRACK;
+  m_startPosition = m_scrollValue;
+  m_delta = endPos - m_scrollValue;
+  m_startTime = 0;
+}
+
+void CScroller::EndTrack()
+{
+  if (m_segment != Segment::TRACK)
+    return;
+  const float end = m_startPosition + m_delta;
+  m_segment = Segment::SKIN;
+  m_delta = 0;
+  ScrollTo(end);
+}
+
+void CScroller::SetTrackValue(float value)
+{
+  if (m_segment != Segment::TRACK)
+    return;
+  const float end = m_startPosition + m_delta;
+  m_scrollValue = value;
+  m_startPosition = value;
+  m_delta = end - value;
+  if (std::abs(m_delta) < 0.01f)
+  {
+    m_scrollValue = end;
+    m_startPosition = end;
+    m_delta = 0;
+  }
+}
+
+CScroller::SettleCurve CScroller::GetSettleCurve(float& startSpeed) const
+{
+  if (!m_pTweener)
+  {
+    startSpeed = 1;
+    return SettleCurve::SKIN;
+  }
+  constexpr float STEP = 0.001f;
+  startSpeed = m_pTweener->Tween(STEP, 0, 1, 1) / STEP;
+  if (startSpeed >= 1)
+    return SettleCurve::SKIN;
+  if (m_pTweener->HasResumePoint())
+  {
+    // the second half of an in-and-out tween, as Tween() uses it with a resume point
+    startSpeed = (2 * m_pTweener->Tween(0.5f + 0.5f * STEP, 0, 1, 1) - 1) / STEP;
+    if (startSpeed >= 1)
+      return SettleCurve::SKIN_SECOND_HALF;
+  }
+  startSpeed = 3;
+  return SettleCurve::CUBIC;
+}
+
+float CScroller::GetTweenProgress(float progress) const
+{
+  return m_pTweener ? m_pTweener->Tween(progress, 0, 1, 1) : progress;
+}
+
+void CScroller::SettleTo(float endPos, float speed, unsigned int now)
+{
+  m_continues = false;
+  m_segment = Segment::SETTLE;
+  m_startPosition = m_scrollValue;
+  m_delta = endPos - m_scrollValue;
+  if (std::abs(m_delta) < 0.5f)
+  {
+    m_hasResumePoint = false;
+    m_scrollValue = endPos;
+    m_delta = 0;
+    return;
+  }
+  float startSpeed;
+  m_settleCurve = GetSettleCurve(startSpeed);
+  m_hasResumePoint = m_settleCurve == SettleCurve::SKIN_SECOND_HALF;
+  // A tween through distance d over duration T starts at startSpeed * d / T. A list that
+  // was nearly still takes at most twice the skin's duration.
+  const float duration = std::min(startSpeed * std::abs(m_delta) / std::max(speed, 0.0001f),
+                                  2.0f * m_duration);
+  m_segmentDuration = std::max(1u, static_cast<unsigned int>(duration + 0.5f));
+  m_startTime = m_lastTime ? m_lastTime : now;
 }
 
 float CScroller::Tween(float progress)
 {
+  if (m_segment == Segment::SETTLE && m_settleCurve == SettleCurve::CUBIC)
+  {
+    const float left = 1 - progress;
+    return 1 - left * left * left;
+  }
   if (m_pTweener)
   {
     if (m_hasResumePoint) // tweener with in_and_out easing
@@ -833,9 +933,11 @@ bool CScroller::Update(unsigned int time)
     m_continues = false;
   }
   m_lastTime = time;
+  if (m_segment == Segment::TRACK)
+    return m_delta != 0;
   if (m_delta != 0)
   {
-    if (time - m_startTime >= m_duration) // we are finished
+    if (time - m_startTime >= m_segmentDuration) // we are finished
     {
       m_scrollValue = m_startPosition + m_delta;
       m_startTime = 0;
@@ -844,7 +946,8 @@ bool CScroller::Update(unsigned int time)
       m_startPosition = 0;
     }
     else
-      m_scrollValue = m_startPosition + Tween((float)(time - m_startTime) / m_duration) * m_delta;
+      m_scrollValue =
+          m_startPosition + Tween((float)(time - m_startTime) / m_segmentDuration) * m_delta;
     return true;
   }
   else

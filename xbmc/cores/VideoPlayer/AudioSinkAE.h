@@ -47,6 +47,9 @@ public:
   uint64_t GetPlayArmSerial() const;
   bool PauseForSpeed(uint64_t queuedArmSerial);
   void Resume(AEStreamResume reason = AEStreamResume::NORMAL);
+  //! \brief A stream exists and plays nothing: it was created paused or Pause()d
+  //! since, and neither Resume() nor Drain() has started it
+  bool IsPaused();
   bool Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool needresampler);
   bool IsValidFormat(const DVDAudioFrame &audioframe);
   void Destroy(bool finish);

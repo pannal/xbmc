@@ -37,6 +37,7 @@
 #include "PlatformDefs.h"
 
 class CRenderCapture;
+class CDVDOverlayGroup;
 struct VideoPicture;
 
 class CWinRenderer;
@@ -100,6 +101,10 @@ public:
   void GetVideoRect(CRect& source, CRect& dest, CRect& view) const;
   float GetAspectRatio() const;
   void FrameMove();
+  void SetPausedMenu(std::shared_ptr<const CDVDOverlayGroup> menu)
+  {
+    m_pausedMenu = std::move(menu);
+  }
   void FrameWait(std::chrono::milliseconds duration);
   void Render(bool clear, DWORD flags = 0, DWORD alpha = 255, bool gui = true);
   bool IsVideoLayer();
@@ -216,6 +221,7 @@ protected:
 
   CBaseRenderer *m_pRenderer = nullptr;
   OVERLAY::CRenderer m_overlays;
+  std::shared_ptr<const CDVDOverlayGroup> m_pausedMenu; // GUI thread only
   CDebugRenderer m_debugRenderer;
   mutable CCriticalSection m_statelock;
   CCriticalSection m_resolutionlock;

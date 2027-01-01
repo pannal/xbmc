@@ -971,9 +971,14 @@ std::shared_ptr<COverlay> CRenderer::Convert(const CDVDOverlay& o, double pts)
   if (r && r->m_plainPmaMenu != plainPmaMenu)
     r = nullptr;
 
+  // Keep DVD highlights aligned with their buttons without changing how the
+  // overlay container queues and replaces SPUs.
+  const bool discMenu = o.IsDiscMenuOverlay() ||
+                        (o.IsOverlayType(DVDOVERLAY_TYPE_SPU) &&
+                         static_cast<const CDVDOverlaySpu&>(o).IsMenuHighlight());
   if (r)
   {
-    r->m_discMenuOverlay = o.IsDiscMenuOverlay();
+    r->m_discMenuOverlay = discMenu;
     return r;
   }
 
@@ -989,7 +994,7 @@ std::shared_ptr<COverlay> CRenderer::Convert(const CDVDOverlay& o, double pts)
 
   if (r)
   {
-    r->m_discMenuOverlay = o.IsDiscMenuOverlay();
+    r->m_discMenuOverlay = discMenu;
     // Only the GLES texture premultiplies by it; the flag keys the cache.
     r->m_plainPmaMenu = plainPmaMenu;
   }

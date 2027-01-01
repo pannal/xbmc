@@ -266,8 +266,14 @@ bool CGUIWindowVideoBase::OnItemInfo(const CFileItem& fileItem)
   m_database.Close();
 
   if (scraper && scraper->Content() == CONTENT_TVSHOWS && foundDirectly &&
-      !settings.parent_name_root) // dont lookup on root tvshow folder
-    return true;
+      !settings.parent_name_root)
+  {
+    // Skip lookups at a TV source root, but allow an indexed episode to
+    // open its own database entry even if its folder has a direct scraper.
+    const auto* tag = fileItem.GetVideoInfoTag();
+    if (fileItem.m_bIsFolder || !tag || tag->m_type != MediaTypeEpisode || tag->m_iDbId < 0)
+      return true;
+  }
 
   CFileItem item(fileItem);
   if ((item.IsVideoDb() && item.HasVideoInfoTag()) ||

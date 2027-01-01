@@ -1,0 +1,81 @@
+DTS:X IMAX silence implementation
+================================
+
+The IMAX alternate-set handling in AEBitstreamSilence.cpp was developed with
+reference to the dca XLL decoder in allolive/bitstream-decoders at commit
+3c562ba23def223131a43e10cbcb7c4a4f504b22:
+https://github.com/allolive/bitstream-decoders/tree/3c562ba23def223131a43e10cbcb7c4a4f504b22/vendor/dca
+
+That vendored dca identifies harletty/harletty-bridge commit
+f3972a7cd19fbfc7ed615a27a9f64ff94e6fffbd as its baseline:
+https://github.com/harletty/harletty-bridge/tree/f3972a7cd19fbfc7ed615a27a9f64ff94e6fffbd/dca
+
+The Kodi implementation validates a restricted layout, rewrites both
+alternate sets as silent residuals, and falls back to the silent DTS core for
+unsupported or invalid input. It also checks control CRCs and descriptor
+spans observed during development. It does not embed the Rust decoder.
+The source and history of all upstream format research have not been
+independently established.
+
+The vendored dca reports LGPL-2.1-or-later terms. Kodi is distributed under
+GPL-2.0-or-later; the full license texts are in LICENSES/. The dca NOTICE
+below is retained from the consulted vendored revision. Its VENDORED.md records
+the bitstream-decoders contributors' 2026-11 changes, including XLL CRC,
+resynchronization, bounds, prefix-search and architecture-specific changes.
+The quoted notice's LICENSE file is the upstream crate's file; its license
+text is provided here as LICENSES/LGPL-2.1-or-later.
+
+Vendored dca NOTICE
+===================
+
+dca — DTS Coherent Acoustics parser and decoder
+Licence: GNU Lesser General Public License, version 2.1 or (at your option)
+any later version (LGPL-2.1-or-later). The full text is in LICENSE.
+
+Most of this crate is a Rust translation of FFmpeg's DCA decoder, and is a
+work based on it. The FFmpeg files it was translated from, or whose tables it
+generates from (dca/scripts/gen_tables.py), are all distributed by FFmpeg
+under the LGPL, version 2.1 or later. Their copyright holders, as stated in
+each file's header (libavcodec, FFmpeg 8.0):
+
+  dca.c, dca.h, dca_sample_rate_tab.h
+      Copyright (C) 2004 Gildas Bazin
+      Copyright (C) 2004 Benjamin Zores
+      Copyright (C) 2006 Benjamin Larsson
+      Copyright (C) 2007 Konstantin Shishkov
+      (dca.h also: Copyright (C) 2016 foo86)
+  dca_core.c, dca_core.h, dca_xll.c, dca_exss.c, dcadsp.c, dcadct.c,
+  dcamath.h
+      Copyright (C) 2016 foo86
+  dcaadpcm.h
+      Copyright (C) 2017 Daniil Cherednik
+  synth_filter.c
+      Copyright (c) 2008 Michael Niedermayer
+      Copyright (C) 2016 foo86
+  get_bits.h
+      Copyright (c) 2004 Michael Niedermayer
+  dcadata.c
+      Copyright (C) 2004 Gildas Bazin
+      Copyright (c) 2006 Benjamin Larsson
+  dcahuff.c
+      Copyright (C) 2004 Gildas Bazin
+      Copyright (C) 2007 Konstantin Shishkov
+
+FFmpeg: https://ffmpeg.org/ — source: https://git.ffmpeg.org/ffmpeg.git
+
+The rest of the crate (the DTS:X object metadata and rendering in
+src/dcadec/xmeta.rs and src/dcadec/xrender.rs, src/spatial.rs, the x86 SIMD
+kernels — themselves built on the translated code — and the tests) was
+written by the harletty contributors and is likewise distributed under
+LGPL-2.1-or-later, so that the crate as a whole carries one licence.
+Upstream's examples and fuzz targets are not part of this copy.
+
+Modified 2026-11 by the bitstream-decoders contributors, under the same licence: the
+aarch64 NEON kernels (src/dcadec/synth_neon.rs, src/dcadec/xll_neon.rs, built
+on the translated code), the examples bench_decode.rs and mem_account.rs, and
+the changes VENDORED.md lists file by file.
+
+Releases of this crate made before this notice was added (up to 0.9.0) were
+mislabelled Apache-2.0. That label was wrong: the FFmpeg-derived parts were never
+available under Apache-2.0, and those releases are governed by the LGPL
+terms above.

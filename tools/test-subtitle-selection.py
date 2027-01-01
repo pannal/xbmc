@@ -78,8 +78,8 @@ def main():
                                              "PLAYER_SET_SUBTITLESTREAM_VISIBLE", "SUBTITLE_ADDFILE"))
     runtime = "\n".join(declaration(player, f"CVideoPlayer::{name}(", include_return_type=True)
                         .replace("CVideoPlayer::", "")
-                        for name in ("SetEnableStream", "ReopenSubtitleStream", "SetSubtitle",
-                                     "AdaptForcedSubtitles", "OrderDownloadedSubtitle"))
+                        for name in ("SetEnableStream", "ReopenSubtitleStream", "SeekForSubtitleData",
+                                     "SetSubtitle", "AdaptForcedSubtitles", "OrderDownloadedSubtitle"))
 
     source = r'''
 #include <algorithm>
@@ -194,6 +194,8 @@ struct ProcessInfo {
 };
 constexpr int DVDSTREAM_TYPE_DVD = 1, DVDSTREAM_TYPE_PVRMANAGER = 2;
 struct InputStream {
+  bool titleClock = false;
+  const void* GetIPosTime() const { return titleClock ? this : nullptr; }
   virtual ~InputStream() = default;
   bool IsStreamType(int) const { return false; }
 };
@@ -230,16 +232,19 @@ template<typename T> struct CDVDMsgType : CDVDMsg {
 struct CDVDMsgBool : CDVDMsg { bool m_value; };
 struct CDVDMsgPlayerSeek {
   struct CMode { double time; bool backward, accurate, trickplay, sync; };
-  explicit CDVDMsgPlayerSeek(CMode) {}
+  double time;
+  explicit CDVDMsgPlayerSeek(CMode mode) : time(mode.time) {}
 };
 struct Queue {
   CDVDMsg::Type pending = CDVDMsg::NONE;
   int seeks = 0;
   std::deque<std::shared_ptr<CDVDMsg>> messages;
   void Put(std::shared_ptr<CDVDMsg> message) { messages.push_back(message); }
-  void PutIfNoMessages(std::shared_ptr<CDVDMsgPlayerSeek>, std::initializer_list<CDVDMsg::Type> types) {
-    if (std::find(types.begin(), types.end(), pending) == types.end()) ++seeks;
+  double target = 0;
+  void PutIfNoMessages(std::shared_ptr<CDVDMsgPlayerSeek> msg, std::initializer_list<CDVDMsg::Type> types) {
+    if (std::find(types.begin(), types.end(), pending) == types.end()) { ++seeks; target = msg->time; }
   }
+  int GetPacketCount(CDVDMsg::Type type) const { return pending == type ? 1 : 0; }
 };
 constexpr double DVD_NOPTS_VALUE = -1;
 double DVD_TIME_TO_MSEC(double pts) { return pts / 1000; }
@@ -263,6 +268,10 @@ struct Player {
   Queue m_messenger;
   CCurrentStream m_CurrentVideo, m_CurrentAudio;
   bool m_audioRecoveryPending = false;
+  bool rereadable = false;
+  int rereads = 0;
+  bool RereadSubtitleData() { ++rereads; return rereadable; }
+  double m_videoRecoveryStartTime = DVD_NOPTS_VALUE;
   struct { double dts = DVD_NOPTS_VALUE, time_offset = 0; } m_State;
   struct { int iSelectedSPUStream = -1, iSelectedAudioStream = -1; } m_dvd;
   int opens = 0;
@@ -481,7 +490,9 @@ void checkOrdering() {
 void checkRuntimeVisibility() {
   for (bool supportsDisable : {false, true}) {
     for (auto pending : {CDVDMsg::NONE, CDVDMsg::PLAYER_SEEK, CDVDMsg::PLAYER_SEEK_CHAPTER}) {
+     for (bool rereadable : {false, true}) {
       Player p;
+      p.rereadable = rereadable;
       p.m_pDemuxer->supportsDisable = supportsDisable;
       p.m_messenger.pending = pending;
       const int source = STREAM_SOURCE_DEMUX + 1;
@@ -494,8 +505,11 @@ void checkRuntimeVisibility() {
       expect(p.opens == (supportsDisable ? 2 : 1), "show reopens only a disabled stream, once");
       expect(p.m_CurrentSubtitle.id == 7 && p.m_CurrentSubtitle.demuxerId == 19 &&
              p.m_CurrentSubtitle.source == source, "reopen preserves stream identity");
-      expect(p.m_messenger.seeks == (supportsDisable && pending == CDVDMsg::NONE ? 1 : 0),
+      expect(p.m_messenger.seeks == (supportsDisable && pending == CDVDMsg::NONE && !rereadable ? 1 : 0),
              "queued time and chapter seeks take precedence over subtitle resync");
+      expect(p.rereads == (supportsDisable && pending == CDVDMsg::NONE ? 1 : 0),
+             "subtitle reread is tried only without a queued seek, and replaces the seek");
+     }
     }
   }
 
@@ -854,6 +868,21 @@ void checkTwoDownloads() {
 }
 
 int main() {
+  for (bool titleClock : {false, true}) {
+    Player p;
+    p.m_pInputStream->titleClock = titleClock;
+    p.m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_STARTING;
+    p.m_State.dts = 17000000;
+    p.m_State.time_offset = 1000000;
+    p.m_videoRecoveryStartTime = 1050000;
+    p.SeekForSubtitleData();
+    expect(p.m_messenger.target == (titleClock ? 1050000 : 18000),
+           "subtitle reseek preserves the accepted title position only on time-seek inputs");
+    p.m_State.dts = DVD_NOPTS_VALUE;
+    p.SeekForSubtitleData();
+    expect(p.m_messenger.target == (titleClock ? 1050000 : 0),
+           "fast seek retains the title position before the first packet");
+  }
   const auto regular = sub(0, "eng");
   const auto def = sub(1, "eng", FLAG_DEFAULT);
   const auto forced = sub(2, "eng", FLAG_FORCED);

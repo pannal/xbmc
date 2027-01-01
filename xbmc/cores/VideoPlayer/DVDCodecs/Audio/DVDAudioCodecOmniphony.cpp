@@ -417,33 +417,57 @@ constexpr double OMNI_LEVEL_MIN_DB = -20.0;
 constexpr double OMNI_LEVEL_MAX_DB = 10.0;
 
 /*!
- * \brief How much louder the LFE channels are asked to be, in dB.
+ * \brief The LFE's level in the headphones, in dB over the level a main
+ * channel's bass reaches each ear with: the engine's binaural_lfe_gain_db.
  *
- * Unity by default, which is what the render has always done: the engine feeds
- * the LFE to both ears without the +10 dB the channel is monitored with in a
- * cinema, matching the untouched routing a speaker layout would give it. The
- * setting exists because that is the one level a listener cannot compensate for
- * anywhere else - there is no LFE speaker on a pair of headphones to turn up,
- * and the level control above moves the whole render together.
+ * +10 dB by default, the engine's own: the LFE channel is mixed 10 dB down to
+ * be played 10 dB up in its band, which a subwoofer's calibration adds on
+ * loudspeakers and the engine adds itself over headphones, after a 120 Hz
+ * low-pass. The setting moves it either way because it is the one level a
+ * listener cannot compensate for anywhere else - there is no LFE speaker on a
+ * pair of headphones to turn up, and the level control above moves the whole
+ * render together.
  *
- * The ceiling is the +10 dB monitoring convention rather than an arbitrary
- * limit, so the top of the slider restores that relationship rather than
- * exceeding it.
- *
- * Half-decibel steps: the engine carries a bed entry's gain as a float with
- * 0.1 dB resolution, so a fraction survives the whole way to the render gain
- * rather than being rounded off somewhere the listener could not see it happen.
- * Half of a dB is the finer end of what is audible on this one channel, and
- * twenty steps is still a slider that can be dragged to a particular value.
+ * The range is the engine's, so whatever the slider says reaches the render
+ * as it is. Half-decibel steps: the finer end of what is audible on this one
+ * channel, and the slider can still be dragged to a particular value.
  *
  * Only the fallback for a settings component that is not there: the number
  * normally comes from the setting, whose default is the same.
  */
-constexpr double OMNI_LFE_DB = 0.0;
+constexpr double OMNI_LFE_DB = 10.0;
 
 //! The range the LFE setting declares - see settings.xml.
-constexpr double OMNI_LFE_MIN_DB = 0.0;
-constexpr double OMNI_LFE_MAX_DB = 10.0;
+constexpr double OMNI_LFE_MIN_DB = -20.0;
+constexpr double OMNI_LFE_MAX_DB = 15.0;
+
+/*!
+ * \brief The echo of a Custom Room against its direct sound: the engine's
+ * brir_room_level_db.
+ *
+ * 0 dB by default, the engine's own: the room as it was measured. A room is
+ * chosen for how it sounds, and rooms differ in how wet they are, so no
+ * offset suits them all; 0 is the one level that is right for every room by
+ * definition. A measured listening room is often wetter than the HRTF path's
+ * own: the centre loudspeaker's direct sound is 4.4 dB over the rest of its
+ * response in the IoSR room and 7.7 dB in BBC R&D's System G, against
+ * 16.8 dB through the synthetic room, heard over headphones as dialogue
+ * pushed back. The help suggests -6 dB for that, which brings those two to
+ * 9.8 and 13.5 dB, near the synthetic room.
+ *
+ * The engine scales what each ear receives after its direct sound, above
+ * 150 Hz only, when it loads the room: the direct sound and the room's bass
+ * stay as measured, nothing is spent per sample, and a prepared room is not
+ * prepared again for a new level. Whole-decibel steps over the engine's range.
+ *
+ * Only the fallback for a settings component that is not there: the number
+ * normally comes from the setting, whose default is the same.
+ */
+constexpr double OMNI_ROOM_LEVEL_DB = 0.0;
+
+//! The range the room echo setting declares - see settings.xml.
+constexpr double OMNI_ROOM_LEVEL_MIN_DB = -30.0;
+constexpr double OMNI_ROOM_LEVEL_MAX_DB = 6.0;
 
 //! Defaults matching settings.xml, used only when the settings component is
 //! not there to ask.
@@ -1273,42 +1297,21 @@ std::string OmniphonyRenderYaml(const OmniphonyRenderChoices& choices,
   std::string yaml = "render:\n";
   yaml += "  bridge_path: " + OmniphonyYamlQuote(bridge) + "\n";
   yaml += "  master_gain: " + StringUtils::Format("{:.2f}", levelDb) + "\n";
-  // The LFE trim rides on the generic placement layout's per-channel gain,
-  // which the engine stamps onto the channel's render gain - summed with whatever gain the
-  // stream itself carries - for a direct-routed channel as much as a
-  // spatialized one. In binaural there is no LFE speaker to trim, so this is
-  // the only thing that reaches it.
-  //
-  // Only the LFE rows are written. A bed entry is looked up per channel label
-  // and a label with no entry keeps its built-in pose and unity gain, so naming
-  // these two leaves every other channel exactly as the engine would place it.
-  // `spatialize: false` is not decoration: an entry defaults it to true, and
-  // omitting it would move the LFE off its direct route onto the panner.
-  //
-  // LFE2 mirrors LFE rather than being left out. It is a real second LFE - an
-  // OAMD speaker label the decoder can emit - and near-nonexistent in practice;
-  // mirroring costs one line and stops the one stream that does carry it from
-  // having half its sub-bass trimmed and half not.
-  //
-  // Written at unity too rather than omitted there, so the file states the
-  // level outright instead of leaning on the engine's default matching ours.
-  // Do not set a placement mode, for generic or for any family. With none
-  // set, the engine places every family's fixed channels on the sphere when
-  // the output is headphones - the only output this codec renders - and all
-  // of them still inherit these two direct-routed LFE entries, which apply in
-  // every mode. Writing the legacy virtual_bed key in place of placement would
-  // migrate to generic Manual and override that default.
-  yaml += "  placement:\n";
-  yaml += "    generic:\n";
-  yaml += "      layout:\n";
-  yaml += "        speakers:\n";
-  const std::string lfe_db = StringUtils::Format("{:.1f}", choices.lfeDb);
-  yaml += "          - { name: LFE, coord_mode: cartesian, x: 0, y: 1, z: 0, "
-          "spatialize: false, gain_db: " +
-          lfe_db + " }\n";
-  yaml += "          - { name: LFE2, coord_mode: cartesian, x: 0, y: 1, z: 0, "
-          "spatialize: false, gain_db: " +
-          lfe_db + " }\n";
+  // The LFE's level in the headphones, over a main channel's bass: the
+  // engine low-passes the LFE at 120 Hz and plays it this much above the
+  // mains in each ear, through a room's LFE loudspeakers too - see
+  // OMNI_LFE_DB. Written at the engine's default as well, so the file states
+  // the level outright instead of leaning on the engine's default matching
+  // ours.
+  yaml += "  binaural_lfe_gain_db: " + StringUtils::Format("{:.1f}", choices.lfeDb) + "\n";
+  // No placement section. With none, the engine places every family's fixed
+  // channels on the sphere when the output is headphones - the only output
+  // this codec renders - and routes LFE and LFE2 direct, as the LFE: a
+  // channel with no bed entry keeps the engine's own choice, which for those
+  // two labels is not to spatialize. An entry would only restate that, and
+  // one without `spatialize: false` would pan the LFE like a main channel.
+  // Writing the legacy virtual_bed key instead would migrate to generic
+  // Manual and override the sphere.
   // Deliberately off: it is a one-way reduction of the master gain that never
   // comes back, so one loud transient would quieten everything after it. The
   // limiter in GetData does this job instead, and releases.
@@ -1362,6 +1365,23 @@ std::string OmniphonyRenderYaml(const OmniphonyRenderChoices& choices,
   {
     yaml += "    hrir_source: saf\n";
   }
+  // The embedded set's finished grids, one per stream rate ({khz}), with the
+  // equalisation written below. Every response starts on that set: the set
+  // itself, a room's direct path while the room loads, a listener's set
+  // while its own grid is built. The engine builds that grid before the
+  // first block; read from here, it takes milliseconds rather than hundreds.
+  if (!choices.kemarGrid.empty())
+  {
+    yaml += "    kemar_grid_cache:\n";
+    yaml += "      path: " + OmniphonyYamlQuote(choices.kemarGrid) + "\n";
+    yaml += "      diffuse_field_eq: true\n";
+  }
+  // The room's echo against its direct sound - see OMNI_ROOM_LEVEL_DB. Only
+  // with the room chosen here, like everything else of a room: one named in
+  // the listener's config.yaml plays at the level that file gives, or as
+  // measured.
+  if (!choices.room.empty())
+    yaml += "    brir_room_level_db: " + StringUtils::Format("{:.1f}", choices.roomLevelDb) + "\n";
   yaml += "    unit_scale_m: " + StringUtils::Format("{:.2f}", choices.distanceM) + "\n";
   // Not exposed: the head model and the wall absorption are not things a
   // listener can judge by ear in isolation, and the tuned values are better
@@ -1727,9 +1747,14 @@ bool CDVDAudioCodecOmniphony::StartHelper(CDVDStreamInfo& hints)
 
   // A helper that has just started has been given nothing, has rendered
   // nothing, and its bridge is waiting for a header - whichever bridge it is.
+  // A PCM stream's header went to the helper this one replaces, if any (a
+  // re-open with a room prepared again, or at the stream's own rate), so it
+  // goes again, ahead of the next samples.
   ArmRecovery();
   m_headerSent = false;
   m_staging.clear();
+  if (m_pcm)
+    m_pcm->ResendHeader();
 
   const size_t before = m_out.frames.size();
   if (!m_helper->Send(OP_OPEN, open.data(), open.size()) || !AwaitOpen())
@@ -2753,12 +2778,15 @@ bool CDVDAudioCodecOmniphony::Open(CDVDStreamInfo& hints, CDVDCodecOptions& opti
     m_choices.levelDb = std::clamp(s->GetNumber(CSettings::SETTING_AUDIOOUTPUT_OMNIPHONYLEVEL),
                                    OMNI_LEVEL_MIN_DB, OMNI_LEVEL_MAX_DB);
     m_choices.maintainVolume = s->GetBool(CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME);
-    // The LFE trim is deliberately not folded into the level. That one matches
+    // The LFE level is deliberately not folded into the level. That one matches
     // the render to Kodi's own stereo fold and moves the whole mix; this one
     // changes the LFE against the rest of it, which is the only reason to have
     // a second number at all.
     m_choices.lfeDb = std::clamp(s->GetNumber(CSettings::SETTING_AUDIOOUTPUT_OMNIPHONYLFE),
                                  OMNI_LFE_MIN_DB, OMNI_LFE_MAX_DB);
+    m_choices.roomLevelDb =
+        std::clamp(s->GetNumber(CSettings::SETTING_AUDIOOUTPUT_OMNIPHONYROOMLEVEL),
+                   OMNI_ROOM_LEVEL_MIN_DB, OMNI_ROOM_LEVEL_MAX_DB);
 
     const int response = s->GetInt(CSettings::SETTING_AUDIOOUTPUT_OMNIPHONYHRTFMODE);
 
@@ -2805,6 +2833,8 @@ bool CDVDAudioCodecOmniphony::Open(CDVDStreamInfo& hints, CDVDCodecOptions& opti
           StringUtils::Format(g_localizeStrings.Get(
                                   copy == ActiveAE::COmniphonyHrtf::Copy::Refused ? 39379 : 39373),
                               URIUtils::GetFileName(chosen)));
+    // The grid every response starts on - see ActiveAE::COmniphonyCache.
+    m_choices.kemarGrid = ActiveAE::COmniphonyCache::BuiltInGridPath();
 
     /*
      * The room as the cache keeps it - see ActiveAE::COmniphonyRoom: prepared

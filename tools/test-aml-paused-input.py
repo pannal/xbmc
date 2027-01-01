@@ -184,6 +184,32 @@ void vc1WrapperPtsInvalidMatchesDecoderFeed() {
  assert(explicitWrapper.m_Codec->m_vc1HasPts && !explicitWrapper.m_Codec->m_vc1DtsOnly);
  assert((explicitWrapper.m_Codec->m_state & STATE_HASPTS) != 0);
 }
+// A skipped picture replaced by a copying P picture is written from the codec's
+// own buffer. A pause halfway must resume that picture, not the original packet.
+void vc1ReplacedSkip(int accepted) {
+ clean();CDVDVideoCodecAmlogic wrapper;assert(wrapper.m_Codec->OpenDecoder());
+ auto& codec=*wrapper.m_Codec;codec.trace.clear();wrapper.m_inputPauseAllowed=true;
+ codec.m_hints.codec=AV_CODEC_ID_VC1;codec.m_repairTimestamps=true;codec.m_vc1Interlace=0;
+ codec.m_vc1HaveReference=true;
+ codec.m_vc1Headers.sequence=codec.m_vc1Headers.entry=codec.m_vc1Headers.pulldown=true;
+ codec.m_vc1Headers.extendedMv=codec.m_vc1Headers.vstransform=true;
+ codec.m_vc1Headers.dquant=1;codec.m_vc1Headers.quantizer=3;codec.m_vc1Headers.rows=68;
+ const std::vector<uint8_t> copy{0x00,0x00,0x01,0x0D,0x02,0x9A,0x00,0x00,0x03,0x00,
+                                 0x00,0x03,0x00,0x00,0x03,0x00,0x00,0x03,0x00,0x42};
+ uint8_t skip[]{0x00,0x00,0x01,0x0D,0xF2};DemuxPacket packet{skip,sizeof(skip),42,43};
+ deviceWrite=[&](uint8_t* p,int){
+   if(calls==1)return accept(p,accepted);
+   codec.m_processInfo.speed=0;errno=EAGAIN;return -1;
+ };
+ assert(!wrapper.Feed(packet) && codec.HasPendingInput());
+ const uint8_t* buffer=codec.m_vc1CopyPicture.data();
+ for(int i=0;i<3;++i)assert(!wrapper.Feed(packet));
+ codec.m_processInfo.speed=1;deviceWrite=accept;
+ assert(wrapper.Feed(packet));
+ assert(codec.m_vc1CopyPicture.data()==buffer);
+ assert(delivered==copy && headers==1 && checkins==1);
+ assert(!codec.HasPendingInput() && codec.trace.empty());
+}
 void wrongIdentity() {
  clean();CDVDVideoCodecAmlogic wrapper;assert(wrapper.m_Codec->OpenDecoder());
  wrapper.m_inputPauseAllowed=true;wrapper.m_Codec->m_processInfo.speed=0;
@@ -209,7 +235,9 @@ void admission() {
 int main(){
  for(bool defer:{false,true})for(bool success:{false,true})firstPacket(defer,success);
  partial(false,false);partial(true,false);partial(true,true);
- cancel(false);cancel(true);hardError();vc1WrapperPtsInvalidMatchesDecoderFeed();wrongIdentity();landing(false);landing(true);admission();
+ cancel(false);cancel(true);hardError();vc1WrapperPtsInvalidMatchesDecoderFeed();
+ for(int accepted:{1,4,5,19})vc1ReplacedSkip(accepted);
+ wrongIdentity();landing(false);landing(true);admission();
  boundary(false,false,false);boundary(true,false,false);boundary(false,true,false);
  boundary(true,true,false);boundary(false,false,true);
  puts("PASS paused input: exact partial bytes/PTS/header, conversion pinning, dual-layer pop, seek/stop cancellation, write100 completion/pause/abort, startup/seek/frame advance and unpaused recovery");
@@ -225,6 +253,17 @@ def harness(baseline=False):
     old=h.__globals__['TESTS'];h.__globals__['TESTS']=''
     try: source=h()
     finally:h.__globals__['TESTS']=old
+    # Production VC-1 parsing and skip replacement instead of the lifecycle stubs.
+    codec_h=(ROOT/'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h').read_text()
+    headers=codec_h[codec_h.index('struct AMLVc1Headers'):codec_h.index('class CAMLCodec')]
+    parse=codec[codec.index('static size_t vc1_find_ebdu'):codec.index('static int wvc1_write_header')]
+    first=source.index('enum class Vc1Picture');last=source.index('struct AMLVc1Headers {};')
+    last=source.index('\n',source.index('vc1_track_headers',last))
+    source=source[:first]+headers+parse+source[last:]
+    stub='bool ReplaceVc1Skip(const uint8_t*, size_t) {return false;}'
+    assert stub in source
+    source=source.replace(stub,'bool ReplaceVc1Skip(const uint8_t*, size_t);')
+    source+=function(codec,'bool CAMLCodec::ReplaceVc1Skip(')
     source=source.replace('size_t data_size{};', 'int data_size{};')
     source=source.replace('constexpr int PLAYER_SUCCESS=0,', 'constexpr int PLAYER_WR_FAILED=-1;\nconstexpr int AVERROR(int err){return -err;}\nconstexpr int PLAYER_SUCCESS=0,')
     source=source.replace('struct am_packet_t {','struct am_packet_t {\n  void* codec{};')

@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "AMLHDMIRecovery.h"
 #include "platform/linux/input/LibInputHandler.h"
 #include "rendering/gles/RenderSystemGLES.h"
 #include "threads/CriticalSection.h"
@@ -68,6 +69,9 @@ protected:
   void RefreshHDRCapabilities();
   bool m_force_mode_switch;
 
+  void PollDisplayRecovery();
+  bool IsHeadlessPlaceholder(const RESOLUTION_INFO& res) const;
+
 protected:
   // Native mode work requires the exact active display parent. The concrete
   // window owner retains pending creation and owns its public entry point.
@@ -77,5 +81,18 @@ protected:
   bool RetireNativeTransactions();
 
 private:
+  friend RESOLUTION AML::HDMI::TemporaryGuiMode();
+  void CheckRuntimeDisplay(bool apply);
+  AML::HDMI::Recovery m_recovery;
+
+  void SetHeadlessDesktop();
+  void RecoverFromHeadless();
+
   std::unique_ptr<CDolbyVisionAML> m_dolbyVisionAML;
+  // RES_DESKTOP is a placeholder because no sink modes could be probed.
+  std::atomic<bool> m_headlessDesktop{false};
+  std::atomic<bool> m_headlessRecoveryQueued{false};
+  std::chrono::steady_clock::time_point m_headlessPollTime{};
+  // Mode IDs from the last poll, to wait for a stable EDID.
+  std::vector<std::string> m_headlessModes;
 };

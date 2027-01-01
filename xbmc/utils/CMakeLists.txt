@@ -269,6 +269,7 @@ if(AML_FOUND)
   list(APPEND HEADERS ActiveAreaCache.h
                       AMLActiveAreaVDIN.h
                       AMLCaptureConvert.h
+                      AMLDecoderPts.h
                       AMLUtils.h
                       AMLVideoCapture.h
                       AMLVideoMute.h

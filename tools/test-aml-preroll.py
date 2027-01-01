@@ -18,7 +18,21 @@ CODEC = 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp'
 DEFAULT = ROOT / CODEC
 
 
+def decoder_pts_base(source):
+    """The production decoder pts base block, if the source has one."""
+    start = source.find('namespace\n{\n// The decoder takes 0 as no pts')
+    if start < 0:
+        return ''
+    end = source.index('} // namespace\n', start) + len('} // namespace\n')
+    # A fixture may not call every helper.
+    return source[start:end].replace('\ndouble ', '\n[[maybe_unused]] double ') + '\n'
+
+
 def method(source):
+    return decoder_pts_base(source) + get_picture(source)
+
+
+def get_picture(source):
     marker = 'CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)'
     start = source.index(marker)
     begin = source.index('{', start)
@@ -51,10 +65,10 @@ PREFIX = r'''
 #include <mutex>
 #include <string>
 #include <vector>
-#include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "utils/AMLDecoderPts.h"
 constexpr int UNIT_FREQ = 96000;
 constexpr int STREAM_TYPE_STREAM = 1;
-constexpr int AV_CODEC_ID_HEVC = 1, AV_CODEC_ID_VC1 = 2, AV_CODEC_ID_WMV3 = 3;
+constexpr int AV_CODEC_ID_HEVC = 1, AV_CODEC_ID_VC1 = 2, AV_CODEC_ID_WMV3 = 3, AV_CODEC_ID_H264 = 4;
 constexpr int DVP_FLAG_DROPPED = 1, DVP_FLAG_INTERLACED = 2, DVP_FLAG_STREAM_CORRUPTION = 4;
 constexpr int MIN_DECODER_VIDEO_RATE = 1, MAX_DECODER_VIDEO_RATE = 96000;
 constexpr int LOGERROR = 1, LOGWARNING = 2, LOGDEBUG = 3, LOGVIDEO = 4;
@@ -117,7 +131,7 @@ public:
   struct { bool stills = false; int codec = AV_CODEC_ID_HEVC;
            double aspect = 1.78; std::string stereo_mode;
            std::shared_ptr<const void> subtitleProbeSource; } m_hints;
-  struct { bool pictureEmitted = false; } m_stillFrameDrain;
+  @STILL_FRAME_DRAIN@
   bool m_opened = true, m_dvBackendPaused = false, m_stream_eof = false;
   bool m_drain = false, m_no_data_since_reset = false, m_buffer_level_ready = true;
   bool m_abort = false, m_inputEnded = false;
@@ -132,6 +146,10 @@ public:
   uint32_t m_bufferIndex = 0;
   std::array<uint64_t, 8> m_outPtsRing{};
   size_t m_outPtsRingPos = 0, m_outPtsRingCount = 0, m_repairExcursionRun = 0;
+  int m_vc1Interlace = -1;
+  uint32_t m_vc1SkipConfirm = 0;
+  bool m_vc1SkipRevert = false;
+  int8_t m_vc1SkipHalf = 0;
   uint32_t m_repairStartPictures = 0, m_repairStartAnchorRun = 0;
   uint64_t m_repairStartAnchorPts = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   bool m_repairStartAnchored = false, m_repairCatchup = false;
@@ -145,13 +163,20 @@ public:
   uint32_t m_vc1DtsVerifyRemaining = 0;
   uint32_t m_vc1DtsVerifyFrames = 0;
   uint8_t m_vc1DtsRecoveryRemaining = 0;
-  struct Vc1SkipSlot { uint64_t pts; uint64_t index; bool reordered; };
+  unsigned m_vc1DtsOutputs = 0;
+  uint64_t m_vc1PendingAnchor = UINT64_MAX;
+  double m_repairFrameDuration = 0.0;
+  double m_vc1DtsRemainder = 0.0;
+  struct Vc1SkipSlot { uint64_t pts; uint64_t index; bool reordered; uint64_t inputTime = 0; };
   std::mutex m_vc1SkipMutex;
   std::deque<Vc1SkipSlot> m_vc1SkipSlots;
   void ClearVc1SkipSlots()
   {
     std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
     m_vc1SkipSlots.clear();
+    m_vc1DtsOutputs = 0;
+    m_vc1PendingAnchor = UINT64_MAX;
+    m_vc1DtsRemainder = 0.0;
   }
   // Decoder-owned target; device and hold calls below are recording stubs.
   double m_prerollTarget = DVD_NOPTS_VALUE;
@@ -162,7 +187,14 @@ public:
   int holdPolls = 0, dequeues = 0;
   bool LifecyclePending() { return false; }
   bool ContinueLifecycle() { return true; }
-  float GetBufferLevel() { return 20.0f; }
+  int bufferedBytes = 3145728;
+  float GetBufferLevel() { return 100.0f * bufferedBytes / 15728640; }
+  float GetBufferLevel(int chunk, int& data, int& free) {
+    assert(!chunk);
+    data = bufferedBytes;
+    free = 15728640 - data;
+    return GetBufferLevel();
+  }
   void CheckVideoHold() { ++holdPolls; }
   // Recording stub: observes whether production admits this output to the
   // decoded-hold boundary. It does not implement route/provider/hold policy.
@@ -188,6 +220,10 @@ void require(bool condition, const char* assertion)
   }
 }
 '''
+
+HEADER = DEFAULT.with_suffix('.h').read_text()
+PREFIX = PREFIX.replace('@STILL_FRAME_DRAIN@',
+                        HEADER[HEADER.index('  struct StillFrameDrain'):HEADER.index('  // Green-flash mask state')])
 
 ADMISSION = r'''
 using namespace std::chrono_literals;
@@ -314,6 +350,26 @@ int main(int argc, char**)
   require(codec.m_prerollTarget == static_cast<double>(target), "target_survives_first_eligible_output");
   if (!observeOriginal)
   {
+    // A small disc still can drain below the startup fill threshold on SC2.
+    // The decoder may already have the picture even without an EOF signal.
+    for (bool drain : {false,true}) for (bool still : {false,true})
+      for (bool empty : {false,true}) for (bool abort : {false,true})
+      {
+        CAMLCodec c;
+        c.m_buffer_level_ready = false;
+        c.m_hints.codec = AV_CODEC_ID_H264;
+        c.m_hints.stills = still;
+        c.m_drain = drain;
+        c.m_no_data_since_reset = empty;
+        c.m_abort = abort;
+        c.incoming = {{target, 510, false}};
+        const bool take = drain && still && !empty && !abort;
+        VideoPicture output;
+        require((c.GetPicture(output) == CDVDVideoCodec::VC_PICTURE) == take,
+                "below_threshold_still_drain");
+        require(c.dequeues == int(take) && c.incoming.empty() == take,
+                "only_dequeue_fed_stills_during_drain");
+      }
     // Repeated/paused chapter seeks, exact target, and a later reordered preroll.
     for (const auto floor : {uint64_t{4181510000}, uint64_t{1000000000}, uint64_t{8000000000}})
     {
@@ -445,6 +501,44 @@ int main(int argc, char**)
     waiting.m_tp_last_frame=std::chrono::system_clock::now()-std::chrono::seconds(10);
     require(waiting.GetPicture(p)==CDVDVideoCodec::VC_FLUSHED_TIMEOUT,"normal_speed_watchdog_preserved");
     activeAreaPending=false;
+
+    // The Last Knight's shared FEL parser leaves 15395 bytes in a 15 MiB ring.
+    // Only a complete padded end marker and an idle decoder can end this wait.
+    CAMLCodec fel;
+    fel.m_drain = fel.m_inputEnded = true;
+    auto& still = fel.m_stillFrameDrain;
+    using State = CAMLCodec::StillFrameDrain::State;
+    const auto past = std::chrono::system_clock::now() - std::chrono::seconds(1);
+    fel.m_tp_last_frame = fel.m_tp_input_ended = fel.m_tp_drain_start = past;
+    still.state = State::DONE;
+    still.pictureEmitted = true;
+    fel.bufferedBytes = 15395;
+    for (unsigned sent : {0u, 6u, 16383u}) {
+      still.bytesWritten = sent;
+      require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "ordinary_and_partial_writes_wait");
+    }
+    still.bytesWritten = 16384;
+    fel.m_inputEnded = false;
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "temporary_drain_waits");
+    fel.m_inputEnded = true;
+    still.pictureEmitted = false;
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "no_output_yet_waits");
+    still.pictureEmitted = true;
+    fel.bufferedBytes = 16378;
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "unread_eos_nal_waits");
+    for (int residual : {16377, 15395, 1}) {
+      fel.bufferedBytes = residual;
+      require(fel.GetPicture(p)==CDVDVideoCodec::VC_EOF, "only_fel_padding_after_idle");
+    }
+    fel.bufferedBytes = 15395;
+    fel.m_tp_input_ended = std::chrono::system_clock::now();
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "input_end_starts_its_own_wait");
+    fel.m_tp_input_ended = past;
+    fel.incoming = {{target, 789, false}};
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_PICTURE, "reordered_picture_before_eof");
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_NONE, "late_picture_restarts_idle_wait");
+    fel.m_tp_last_frame = past;
+    require(fel.GetPicture(p)==CDVDVideoCodec::VC_EOF, "idle_after_late_picture");
   }
   std::cout << (observeOriginal ? "ORIGINAL BAD BOUNDARY REPRODUCED" : "NATIVE GETPICTURE PREROLL CHECKS PASS") << std::endl;
 }
@@ -484,11 +578,10 @@ def main():
     if args.baseline:
         source = subprocess.check_output(['git', 'show', args.baseline + ':' + CODEC], cwd=ROOT, text=True)
     actual = method(source)
-    header = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h').read_text()
     # Run the actual production setter, not a second implementation of the policy.
     import runpy
     extract = runpy.run_path(str(ROOT / 'tools/test-render-slot-publication.py'))['function']
-    setter = extract(header, 'void SetPrerollTarget(').replace('void SetPrerollTarget(', 'void CAMLCodec::SetPrerollTarget(')
+    setter = extract(HEADER, 'void SetPrerollTarget(').replace('void SetPrerollTarget(', 'void CAMLCodec::SetPrerollTarget(')
     owner=(ROOT / 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp').read_text()
     start=extract(owner, 'bool CVideoPlayerVideo::OutputFrame(')
     output=extract(owner, 'CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(')

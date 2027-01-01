@@ -3010,7 +3010,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
                 static_cast<int>(m_sinkFormat.m_streamInfo.GetDuration()) &&
             (m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD
                  ? PackTrueHDPauseSilence()
-                 : m_packer->PackSilence(m_sinkFormat.m_streamInfo));
+                 : m_packer->PackSilence(m_sinkFormat.m_streamInfo, m_keepDtsXOnPause));
         if (!silence)
         {
           // construct a pause burst if we have already output valid audio

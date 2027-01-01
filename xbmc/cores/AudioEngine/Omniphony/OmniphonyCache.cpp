@@ -37,6 +37,9 @@ namespace
 //! settings chose. For the master profile the two are the same folder.
 constexpr const char* CACHE_DIR = "special://profile/omniphony/cache/";
 
+//! The engine's own files - see COmniphonyCache::BuiltInGridPath.
+constexpr const char* BUILT_IN_DIR = "special://profile/omniphony/cache/built-in/";
+
 //! What a stem names once `.part`, `.next` or `.again`, which the engine and
 //! this cache write files through, is taken off it.
 std::string Stem(std::string file)
@@ -87,6 +90,14 @@ std::string COmniphonyCache::File(const std::string& name, const std::string& su
 std::string COmniphonyCache::LocalFile(const std::string& name, const std::string& suffix)
 {
   return CSpecialProtocol::TranslatePath(File(name, suffix));
+}
+
+std::string COmniphonyCache::BuiltInGridPath()
+{
+  Folder();
+  if (!XFILE::CDirectory::Exists(BUILT_IN_DIR) && !XFILE::CDirectory::Create(BUILT_IN_DIR))
+    CLog::Log(LOGERROR, "COmniphonyCache: could not create {}", BUILT_IN_DIR);
+  return CSpecialProtocol::TranslatePath(std::string(BUILT_IN_DIR) + "kemar-{khz}.grid");
 }
 
 void COmniphonyCache::Touch(const std::string& path)

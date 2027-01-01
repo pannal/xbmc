@@ -96,8 +96,13 @@ void CGUIPanelContainer::Process(unsigned int currentTime, CDirtyRegionList &dir
   // its first step. Retargets keep the existing scroller update policy.
   // A configured zero duration is represented by one millisecond. Keep its
   // existing clock update rather than adding an otherwise visible frame delay.
-  const bool startNextFrame =
-      m_scroller.IsScrolling() && !m_wasScrolling && m_scroller.GetDuration() > 1;
+  UpdateHoldGlide(currentTime);
+  UpdateHoldTick(currentTime);
+  UpdateSkinTweens(currentTime);
+  // A tick's tween is timed to the ticks: it starts at once.
+  const bool startNextFrame = m_scroller.IsScrolling() && !m_wasScrolling &&
+                              m_scroller.GetDuration() > 1 && !m_scroller.IsTracking() &&
+                              !m_tick.active;
   if (startNextFrame)
     MarkDirtyRegion();
   else
@@ -253,6 +258,7 @@ void CGUIPanelContainer::Render()
 
 bool CGUIPanelContainer::OnAction(const CAction &action)
 {
+  EndHoldFor(action);
   switch (action.GetID())
   {
   case ACTION_PAGE_UP:

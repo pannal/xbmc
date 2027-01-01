@@ -878,6 +878,10 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
     return;
   }
 
+  // if leaving the video from its OSD, close it first!
+  if (!force && IsModalDialogTopmost(WINDOW_DIALOG_VIDEO_OSD))
+    GetDialog(WINDOW_DIALOG_VIDEO_OSD)->Close(true);
+
   // don't activate a window if there are active modal dialogs of type MODAL
   if (!force && HasModalDialog(true))
   {

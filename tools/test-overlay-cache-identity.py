@@ -52,8 +52,11 @@ def main():
     source += '\n' + function(libass, 'CLibassRenderResult::CLibassRenderResult(')
     source += '\nCLibassRenderResult::~CLibassRenderResult() = default;\n'
     source += function(renderer, 'std::shared_ptr<COverlay> COverlay::Create(const CLibassRenderResult&')
-    for name in ['ProcessAndAddOverlayIfValid(', 'UpdateOverlayInfo(', 'Flush(', 'Clear(']:
+    for name in ['SetMenuStill(', 'UpdateMenuStill(', 'ProcessAndAddOverlayIfValid(',
+                 'UpdateOverlayInfo(', 'Flush(', 'ClearSubtitles(', 'Clear(']:
         source += '\n' + function(container, 'void CDVDOverlayContainer::' + name)
+    subtitle = (root / 'VideoPlayerSubtitle.cpp').read_text()
+    source += '\n' + function(subtitle, 'void CVideoPlayerSubtitle::CloseStream(')
     source += TESTS
     with tempfile.TemporaryDirectory(prefix='overlay-cache-test-') as temporary:
         out = Path(temporary)
@@ -83,6 +86,7 @@ PRELUDE = r'''
 #include <type_traits>
 #include <vector>
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
+#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayMenuStill.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlaySpu.h"
 #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
@@ -122,14 +126,29 @@ struct CDVDDemuxSPU{};
 struct CDVDInputStreamNavigator {
   int value=0;bool changed=true;void CheckButtons(){}
   bool GetCurrentButtonInfo(CDVDOverlaySpu& o,CDVDDemuxSPU*,int){
-    if(changed){o.highlight_color[0][0]=value;o.crop_i_x_start=value;}return changed;
+    if(changed){
+      o.highlight_color[0][0]=value;
+      o.crop_i_x_start=value;o.crop_i_x_end=value+199;
+      o.crop_i_y_start=100;o.crop_i_y_end=139;
+    }
+    return changed;
   }
 };
 struct CDVDOverlayContainer:CCriticalSection{
   VecOverlays m_overlays;
+  std::shared_ptr<CDVDOverlayMenuStill> m_menuStill;
+  void SetMenuStill(bool);
+  void UpdateMenuStill(const std::shared_ptr<CDVDOverlay>&);
   void ProcessAndAddOverlayIfValid(const std::shared_ptr<CDVDOverlay>&);
-  void Flush();void Clear();
+  void Flush();void ClearSubtitles();void Clear();
   void UpdateOverlayInfo(const std::shared_ptr<CDVDInputStreamNavigator>&,CDVDDemuxSPU*,int);
+};
+struct CVideoPlayerSubtitle {
+  CCriticalSection m_section;
+  std::shared_ptr<int> m_pSubtitleFileParser, m_pOverlayCodec;
+  struct {void FlushCurrentPacket(){}} m_dvdspus;
+  CDVDOverlayContainer* m_pOverlayContainer;
+  void CloseStream(bool);
 };
 namespace OVERLAY {
 struct COverlay {
@@ -205,10 +224,29 @@ int main(){
     assert(held->pixels==savedPixels&&held->palette==savedPalette&&held->pqMenuPalette==savedPq);
     assert(held->x==9&&held->source_width==1920&&held->m_isHdrPq&&held->m_isPqMenuGraphics&&held->m_menuVisible&&held->IsDiscMenuOverlay());
     assert(old->m_overlays.size()==1&&group->GetPublishedRenderContent()==old);
+    container.SetMenuStill(true);
+    auto still=container.m_menuStill;
+    assert(still->Snapshot()==old);
+    // A track change must drop even non-flushable subtitles, while a menu
+    // already attached to the held picture must still receive the next draw.
+    CVideoPlayerSubtitle sub;
+    sub.m_pOverlayContainer=&container;
+    for(bool flushable:{true,false}){
+      auto text=image(false,0xff445566);
+      text->SetDiscMenuOverlay(false);
+      text->SetOverlayContainerFlushable(flushable);
+      text->bForced=true;
+      container.ProcessAndAddOverlayIfValid(text);
+    }
+    assert(container.m_overlays.size()==3);
+    sub.CloseStream(false);
+    assert(container.m_overlays.size()==1&&container.m_overlays.front()==group);
+    assert(container.m_menuStill==still);
     auto redraw=std::make_shared<CDVDOverlayGroup>();redraw->SetDiscMenuOverlay(true);redraw->SetOverlayContainerFlushable(false);
     redraw->iPTSStartTime=DVD_NOPTS_VALUE;redraw->m_overlays={p};container.ProcessAndAddOverlayIfValid(redraw);
     auto persisted=std::static_pointer_cast<const CDVDOverlayGroup>(redraw->GetPublishedRenderContent());
     assert(persisted!=old&&persisted->m_overlays[0]==held); // edits need explicit publication
+    assert(still->Snapshot()==persisted);
     p->PublishRenderContent();redraw->PublishRenderContent();
     auto replacement=std::static_pointer_cast<const CDVDOverlayGroup>(redraw->GetPublishedRenderContent());
     assert(replacement->m_overlays[0]!=held&&old->m_overlays[0]==held);
@@ -216,7 +254,14 @@ int main(){
     auto hide=std::make_shared<CDVDOverlayGroup>();hide->SetDiscMenuOverlay(true);hide->iPTSStartTime=DVD_NOPTS_VALUE;
     container.ProcessAndAddOverlayIfValid(hide);assert(container.m_overlays.size()==1);
     assert(std::static_pointer_cast<const CDVDOverlayGroup>(hide->GetPublishedRenderContent())->m_overlays.empty());
-    container.Clear();assert(container.m_overlays.empty()&&held->pixels==savedPixels);
+    sub.CloseStream(false);
+    assert(container.m_overlays.size()==1&&container.m_overlays.front()==hide);
+    auto timed=std::make_shared<CDVDOverlayGroup>();timed->SetDiscMenuOverlay(true);
+    timed->iPTSStartTime=1000;container.ProcessAndAddOverlayIfValid(timed);
+    sub.CloseStream(false);
+    assert(container.m_overlays.size()==2&&container.m_overlays.back()==timed);
+    container.Clear();assert(container.m_overlays.empty()&&!container.m_menuStill&&held->pixels==savedPixels);
+    assert(!container.m_menuStill && still->Snapshot()->m_overlays.empty());
   }
   // All SPU arrays and crop/field descriptors are copied explicitly; base Clone
   // aliases and therefore cannot be used as the publication contract.
@@ -280,8 +325,28 @@ int main(){
    container.UpdateOverlayInfo(nav,nullptr,0);auto next=std::static_pointer_cast<CDVDOverlaySpu>(container.m_overlays[0]);
    assert(next!=p&&next->highlight_color[0][0]==20&&next->result[0]==77&&p->highlight_color[0][0]==10);
    auto prepared=r.Convert(*next->GetPublishedRenderContent(),1);assert(prepared!=old&&prepared->value==20&&old->value==10);
+   // Only the rendered highlight gets menu geometry. The queue still owns an SPU.
+   assert(!old->m_discMenuOverlay&&!next->IsDiscMenuOverlay()&&prepared->m_discMenuOverlay);
+   assert(r.Convert(*next->GetPublishedRenderContent(),2)==prepared&&prepared->m_discMenuOverlay);
+   assert(r.Convert(*p->GetPublishedRenderContent(),2)==old&&!old->m_discMenuOverlay);
    nav->value=30;container.UpdateOverlayInfo(nav,nullptr,0);assert(next->highlight_color[0][0]==20&&prepared->value==20);
    nav->changed=false;container.UpdateOverlayInfo(nav,nullptr,0);assert(r.Convert(*container.m_overlays[0]->GetPublishedRenderContent(),2)->value==30);}
+  // A single-row highlight is valid. An absent or inverted rectangle is not.
+  {CRenderer r;
+   auto checkSpu=[&](bool forced,int x1,int y1,int x2,int y2,bool menu){
+     auto spu=std::make_shared<CDVDOverlaySpu>();
+     spu->bForced=forced;
+     spu->crop_i_x_start=x1;spu->crop_i_x_end=x2;
+     spu->crop_i_y_start=y1;spu->crop_i_y_end=y2;
+     auto content=spu->GetPublishedRenderContent();
+     assert(r.Convert(*content,0)->m_discMenuOverlay==menu);
+     assert(r.Convert(*content,1)->m_discMenuOverlay==menu);
+   };
+   checkSpu(true,0,0,0,0,false);
+   checkSpu(false,0,0,199,39,false);
+   checkSpu(true,0,0,199,0,true);
+   checkSpu(true,200,0,199,39,false);
+   checkSpu(true,0,40,199,39,false);}
   // Run complete production libass conversion with controlled change/output
   // signals: timing, animation/style and empty output retain their policy.
   {CRenderer r;auto handler=std::make_shared<CDVDSubtitlesLibass>();

@@ -3,8 +3,8 @@
 
 Extracts actual public lifecycle methods, full AddData and wrapper Close/reset cleanup;
 uses the real AMLSession and full PollFrame/SetPollDevice and SetSpeed methods.
-The initial speed setup is extracted from real OpenDecoderInternal, so preopen
-pause/trickplay preservation is tested through Open/Reset/Reopen.
+The speed setup and HEVC DV mode selection are extracted from OpenDecoderInternal
+to exercise preopen speed changes and the FEL seek workaround.
 Controlled write callbacks exercise display fencing inside an admitted AddData;
 requested/applied speed and wrapper cleanup are checked across display fencing. The poll syscall
 and sync event are recording stubs. Internal decoder Open/Reset/Close, packet writers,
@@ -43,13 +43,17 @@ def harness():
         'bool CDVDVideoCodecAmlogic::ContinueLifecycle()', 'void CDVDVideoCodecAmlogic::FinishReset()',
         'void CDVDVideoCodecAmlogic::ResetDecoder('])
     prelude = PRELUDE.replace('@FAILED_METHOD@', function(header, 'bool          LifecycleFailed()'))
-    # The production speed classes, so the fixture cannot drift from them.
-    timing = (ROOT / 'xbmc/cores/VideoPlayer/Interface/TimingConstants.h').read_text()
-    prelude = prelude.replace('@SPEED_HELPERS@', '\n'.join(function(timing, 'constexpr bool ' + name + '(')
-                                                        for name in ('DVD_IsTempoSpeed', 'DVD_IsNormalSpeed', 'DVD_IsFastForward')))
+    converter = (ROOT / 'xbmc/utils/BitstreamConverter.cpp').read_text()
+    trailer = function(converter, 'bool AppendPtsToDoviRpuNalu(')
     opened = function(codec, 'bool CAMLCodec::OpenDecoderInternal()')
     setup = opened[opened.index('  aml_video_fps_reset();'):opened.index('  m_drain = false;')]
     prelude = prelude.replace('@OPEN_SPEED_SETUP@', setup.replace('  aml_video_fps_reset();', ''))
+    defaults = opened[opened.index('  am_private->gcodec.dec_mode '):
+                      opened.index('  am_private->gcodec.video_path ')]
+    dv = opened[opened.index('  bool fel = false;'):opened.index('  aml_native_gui_set_video(')]
+    commit = opened[opened.index('  m_dvStreamMode ='):opened.index('  m_opened = true;')]
+    prelude = prelude.replace('@DV_SETUP@', defaults + dv).replace('@DV_COMMIT@', commit)
+    prelude = prelude.replace('@DV_STREAM@', function(header, 'bool          UsesDolbyVisionStream()'))
     close = function(codec, 'void CAMLCodec::CloseDecoderInternal()')
     config_free = close[close.index('  free(am_private->vcodec.config);'):close.index('  // return tsync')]
     prelude = prelude.replace('@CONFIG_FREE@', config_free)
@@ -59,7 +63,10 @@ def harness():
     prelude = prelude.replace('@DV_CANCEL@', transition + function(aml, 'void aml_dv_cancel_deferred_session('))
     owner = (ROOT / 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h').read_text()
     prelude = prelude.replace('@LAYER@', function(owner, 'struct LayerPacket') + ';')
-    return prelude + methods + TESTS
+    pts_header = (ROOT / 'xbmc/utils/AMLDecoderPts.h').read_text()
+    pts_body = pts_header.replace('#pragma once', '')
+    prelude = prelude.replace('#include "utils/AMLDecoderPts.h"', pts_body)
+    return prelude + trailer + '\n' + methods + TESTS
 
 
 def compile_run(source, negative=False):
@@ -85,6 +92,15 @@ def main():
     source = harness()
     if args.negative_controls:
         controls = [
+            ('FEL tag reopens HDR10 fallback', ' && m_Codec->UsesDolbyVisionStream()', ''),
+            ('native FEL reopens on G12B', 'aml_get_cpufamily_id() != AML_G12B && ', ''),
+            ('stale DV enable after reopen', 'am_private->gcodec.dv_enable   = 0;', ''),
+            ('ToDecoder adds BASE before flooring', 'return std::floor(pts) + BASE;',
+             'return pts + BASE;'),
+            ('FEL trailer uses unshifted time', 'const double decoderPts = AML::PTS::ToDecoder(pts);',
+             'const double decoderPts = pts;'),
+            ('FEL trailer shifts twice', 'const double decoderPts = AML::PTS::ToDecoder(pts);',
+             'const double decoderPts = AML::PTS::ToDecoder(pts) + AML::PTS::BASE;'),
             ('stop applies restart blackout', '    if (operation == Lifecycle::CLOSE)\n      HoldVideo(false);',
              '    if (operation == Lifecycle::CLOSE)\n      HoldVideo(VideoRestartHoldWanted());'),
             ('stop inherits restart blackout', '    if (operation == Lifecycle::CLOSE)\n      HoldVideo(false);',
@@ -143,6 +159,10 @@ def main():
 
 PRELUDE = r'''
 #include "cores/VideoPlayer/DVDCodecs/Video/AMLSession.h"
+#include "utils/AMLDecoderPts.h"
+#include <cinttypes>
+#include <cstdio>
+#include <limits>
 #include <atomic>
 #include <cassert>
 #include <climits>
@@ -176,24 +196,21 @@ int poll(pollfd* descriptors,nfds_t count,int timeout) {
   return pollResult;
 }
 struct SyncEvent {std::atomic<int> signals{0};void Set(){++signals;}} g_aml_sync_event;
-constexpr double DVD_TIME_BASE=1000000,DVD_NOPTS_VALUE=-1000000;
-constexpr double DVD_MSEC_TO_TIME(double ms) { return ms * DVD_TIME_BASE / 1000; }
 constexpr int VIDEO_BUFFER_DELAY_MS=1000;
 constexpr int PLAYER_SUCCESS=0,STREAM_TYPE_STREAM=1,STATE_HASPTS=1,KEYFRAME_PTS_ONLY=2;
-constexpr uint64_t UINT64_0=0;
+constexpr uint64_t UINT64_0=0x8000000000000000ULL;
 constexpr unsigned int RW_WAIT_TIME=1;
-constexpr int DVD_PLAYSPEED_NORMAL=1000,DVD_PLAYSPEED_PAUSE=0;
-@SPEED_HELPERS@
 constexpr int TRICKMODE_NONE=0,TRICKMODE_FFFB=1,TRICKMODE_I=2;
 constexpr int VFORMAT_H264=4,VFORMAT_H264_4K2K=5;
-constexpr int AV_CODEC_ID_H264=27,AV_CODEC_ID_HEVC=173;
-enum class DOVIELType {NONE,TYPE_FEL};
+constexpr int AV_CODEC_ID_H264=27,AV_CODEC_ID_VC1=70,AV_CODEC_ID_HEVC=173;
+constexpr int STREAM_TYPE_FRAME=0;
+enum class DOVIELType {NONE,TYPE_FEL,TYPE_MEL};
 void usleep(unsigned int) {} // Error-policy waits do not sleep in this fixture.
 int calc_chunk_size(size_t size) {return static_cast<int>(size);}
 struct Packet {uint8_t* data{}; size_t size{}; void* buf{};};
 struct am_packet_t {
   uint8_t* data{}; size_t data_size{}; Packet avpkt;
-  int newflag{},isvalid{},avduration{}; double avpts{},avdts{};
+  int newflag{},isvalid{},avduration{}; uint64_t avpts{},avdts{};
 };
 struct Private {
   int video_format=VFORMAT_H264;
@@ -236,9 +253,12 @@ void aml_set_chroma_loc_type(int) {}
 enum class Vc1Picture { UNKNOWN, I, P, B, BI, SKIPPED, FIELD };
 [[maybe_unused]] static int vc1_sequence_interlace(const uint8_t*, size_t, size_t) { return -1; }
 [[maybe_unused]] static Vc1Picture vc1_picture_type(const uint8_t*, size_t, int) { return Vc1Picture::UNKNOWN; }
+struct AMLVc1Headers {};
+[[maybe_unused]] static void vc1_track_headers(const uint8_t*, size_t, AMLVc1Headers&) {}
 @DV_CANCEL@
 class CAMLCodec {
 public:
+  enum class StreamHdrType {HDR_TYPE_HDR10,HDR_TYPE_DOLBYVISION};
   enum class Lifecycle {NONE,OPEN,RESET,REOPEN,CLOSE};
   CAMLSession m_session;
   std::shared_ptr<const void> m_dvSession;
@@ -260,6 +280,11 @@ public:
   std::chrono::system_clock::time_point m_tp_last_frame;
   void SetSpeed(int); void SetSpeedInternal(int);
   @FAILED_METHOD@
+  @DV_STREAM@
+  bool m_dvStreamMode{false}, dvEnabled{false};
+  bool aml_is_dv_enable() const {return dvEnabled;}
+  void SetVfmMap(const char*,const char*) {}
+  void aml_dv_enable_fel() {}
   bool m_opened{false},openSucceeds{true},m_decoderNeedsClose{false};
   bool acquireDevice{true},deviceAcquired{false},holdWanted{true},holdActive{false},m_dvOpened{false};
   unsigned handoffCalls{0};
@@ -286,8 +311,14 @@ public:
     HoldVideo(VideoRestartHoldWanted());
     assert(!storage.vcodec.config);
     storage.vcodec.config=malloc(16); storage.vcodec.config_len=16;
+    const auto& hints=m_hints;
+    @DV_SETUP@
+    (void)fel;
     m_opened=openSucceeds;
-    if(m_opened) {++generation;SetPollDevice(nextDescriptor);}
+    if(m_opened) {
+      @DV_COMMIT@
+      ++generation;SetPollDevice(nextDescriptor);
+    }
     return m_opened;
   }
   bool VideoRestartHoldWanted()const{return holdWanted;}
@@ -322,11 +353,18 @@ public:
   bool m_vc1HasPts{false}, m_vc1DtsOnly{false};
   int m_vc1Interlace{-1};
   void NoteVc1Input(int, double, double) {}
+  AMLVc1Headers m_vc1Headers;
+  bool m_vc1HaveReference{false};
+  std::vector<uint8_t> m_vc1CopyPicture;
+  bool ReplaceVc1Skip(const uint8_t*, size_t) {return false;}
   std::atomic<int> m_chromaLocPackets{0};
   struct {
     bool ptsinvalid{false};
     int codec{AV_CODEC_ID_H264};
     DOVIELType dovi_el_type{DOVIELType::NONE};
+    StreamHdrType hdrType{StreamHdrType::HDR_TYPE_HDR10};
+    struct {int dv_profile{0};} dovi;
+    bool interlaced{false};
   } m_hints;
   int m_state{0}; double m_cur_pts{DVD_NOPTS_VALUE};
   double m_felInputDts{DVD_NOPTS_VALUE}, m_felInputStartDts{DVD_NOPTS_VALUE};
@@ -593,11 +631,51 @@ void FailedOpen() {
   assert((early.trace==std::vector<std::string>{"open"}));
   assert(!early.m_decoderNeedsClose && !early.storage.vcodec.config);
 }
+void ConfigureP7(CDVDVideoCodecAmlogic& wrapper, bool dv, DOVIELType el=DOVIELType::TYPE_FEL) {
+  auto& codec=*wrapper.m_Codec;
+  codec.dvEnabled=dv;
+  // The separate wrapper stub keeps H.264 in cleanup tests to exercise ResetStartDecode.
+  codec.m_hints.codec=AV_CODEC_ID_HEVC;
+  wrapper.m_hints.dovi_el_type=codec.m_hints.dovi_el_type=el;
+  codec.m_hints.hdrType=CAMLCodec::StreamHdrType::HDR_TYPE_DOLBYVISION;
+  codec.m_hints.dovi.dv_profile=7;
+}
+void SeekMode() {
+  constexpr int G12A=0x28, SM1=0x2b;
+  for(int soc : {G12A, SM1, AML_G12B})
+    for(bool dv : {false,true})
+      for(bool dvSource : {false,true})
+        for(auto el : {DOVIELType::TYPE_FEL,DOVIELType::TYPE_MEL})
+          for(float speed : {0.0f,1.0f,2.0f}) {
+            CDVDVideoCodecAmlogic wrapper;
+            ConfigureP7(wrapper,dv,el);
+            wrapper.m_hints.codec=AV_CODEC_ID_HEVC;
+            cpu=soc;
+            auto& codec=*wrapper.m_Codec;
+            if(!dvSource) codec.m_hints.hdrType=CAMLCodec::StreamHdrType::HDR_TYPE_HDR10;
+            assert(codec.OpenDecoder());
+            wrapper.m_dataCacheCore.speed=speed;
+            const bool reopen=soc!=AML_G12B && dv && dvSource &&
+                              el==DOVIELType::TYPE_FEL && speed==1.0f;
+            for(bool hold : {true,false}) {
+              codec.trace.clear();
+              if(hold) wrapper.Reset();
+              else wrapper.ResetDecoder(false);
+              assert(codec.trace==(reopen ? std::vector<std::string>{"close","open"}
+                                         : std::vector<std::string>{"reset"}));
+              if(!reopen) assert(codec.m_resetHoldsVideo==hold);
+            }
+          }
+  cpu=AML_G12B;
+}
 void WrapperFailure(bool delayed) {
   CDVDVideoCodecAmlogic wrapper;
+  ConfigureP7(wrapper,true);
   assert(wrapper.m_Codec->OpenDecoder()); wrapper.m_Codec->trace.clear();
+  // The replacement attempts HDR10 fallback. A failed open must still allow retry.
+  wrapper.m_Codec->dvEnabled=false;
   wrapper.m_Codec->openSucceeds=false;
-  cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
+  cpu=AML_G12B+1;
   const int initialFreed=freed;
   wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   if(delayed) {
@@ -625,16 +703,21 @@ void WrapperFailure(bool delayed) {
   assert(wrapper.m_baseLayers.empty() && freed==initialFreed+1);
   assert(wrapper.m_bitstream->resets==1 && wrapper.m_Codec->generation==2);
   assert((wrapper.m_Codec->trace==std::vector<std::string>{"close","open","close","open"}));
+  assert(!wrapper.m_Codec->storage.gcodec.dv_enable);
+  wrapper.m_Codec->trace.clear();
+  wrapper.Reset();
+  assert(wrapper.m_Codec->trace==std::vector<std::string>{"reset"});
   cpu=AML_G12B;
 }
 void CloseDeferredCleanup(bool failed) {
   CDVDVideoCodecAmlogic wrapper;
+  ConfigureP7(wrapper,true);
   assert(wrapper.m_Codec->OpenDecoder());
   wrapper.m_Codec->trace.clear();
   wrapper.m_mpeg2_sequence=new int(1);
   wrapper.m_h264_sequence=new int(2);
   wrapper.m_bitparser=new int(3);
-  cpu=AML_G12B+1; wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
+  cpu=AML_G12B+1;
   wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   const int initialFreed=freed;
   if(failed) {
@@ -688,9 +771,9 @@ void WaitPinsOriginalSession() {
 }
 void WrapperCleanup(bool reopen) {
   CDVDVideoCodecAmlogic wrapper;
+  ConfigureP7(wrapper,true);
   assert(wrapper.m_Codec->OpenDecoder()); wrapper.m_Codec->trace.clear();
   cpu=reopen ? AML_G12B+1 : AML_G12B;
-  wrapper.m_hints.dovi_el_type=DOVIELType::TYPE_FEL;
   const int initialFreed=freed;
   wrapper.m_baseLayers.push_back({new uint8_t[1],1,0,0,1.0}); ++wrapper.m_packagesBytes;
   wrapper.m_layerDtsOffset=41708;
@@ -748,6 +831,16 @@ void InternalRecovery() {
   assert(codec.AddData(packet,1,1,1));
   assert(!codec.LifecyclePending() && codec.trace.size()==before);
 }
+// Decode the same 16 hex digits that vh265 recovers from the RPU.
+uint64_t TrailerPts(double pts) {
+  std::vector<uint8_t> nalu{0x7c, 1, 0x80};
+  assert(AppendPtsToDoviRpuNalu(nalu, pts));
+  const std::string trailer(nalu.begin()+2, nalu.end()-1);
+  assert(nalu.back()==0x80 && trailer.size()==26 && trailer.substr(0,9)=="PTS_US64=");
+  assert(trailer.back()==';');
+  return std::stoull(trailer.substr(9,16), nullptr, 16);
+}
+
 void FELInputBackpressure() {
   CAMLCodec codec;
   assert(codec.OpenDecoder());
@@ -761,17 +854,17 @@ void FELInputBackpressure() {
   };
   assert(feed(0.0));
   assert(feed(1'000'000.0)); // Startup can feed until the first decoded picture.
-  codec.m_cur_pts = 42'000.0;
+  codec.m_cur_pts = TrailerPts(42'000.0);
   assert(!feed(1'042'000.0));
   assert(codec.storage.writes == 2);
-  codec.m_cur_pts = 83'000.0;
+  codec.m_cur_pts = TrailerPts(83'000.0);
   assert(feed(1'042'000.0));
   codec.freeBytes = 7;
   assert(!feed(1'082'000.0)); // This stays below the time and percentage limits.
   codec.freeBytes = 100;
   assert(feed(15'000'000.0)); // A DTS discontinuity does not wait for the old output timeline.
   assert(feed(15'042'000.0));
-  codec.m_cur_pts = 15'000'000.0;
+  codec.m_cur_pts = TrailerPts(15'000'000.0);
   assert(feed(15'950'000.0));
   assert(!feed(16'000'000.0));
   codec.m_hints.ptsinvalid = true;
@@ -784,6 +877,58 @@ void FELInputBackpressure() {
   codec.storage.gcodec.dec_mode = 0;
   codec.freeBytes = 7;
   assert(feed(16'125'000.0)); // Frame mode retains the existing admission rules.
+}
+void NegativeStartCheckIn() {
+  // Kodi's transport stream demuxer can start a stream below zero. The check-in and the
+  // FEL timeline must see the pts on the decoder base, never a negative value.
+  CAMLCodec codec;
+  assert(codec.OpenDecoder());
+  uint8_t packet[8]{};
+  const double base = static_cast<double>(AML::PTS::BASE);
+  // Include fractional timestamps just below an integer, as ConvertTimestamp()
+  // produces for 1/1000 MKV, 1/24000 MP4 and 1/90000 M2TS at 23.976 fps.
+  const double mkv1001 = (1001.0 / 1000.0) * 1'000'000.0;
+  const double mkv512012 = (512012.0 / 1000.0) * 1'000'000.0;
+  const double mp4_3003 = (3003.0 / 24000.0) * 1'000'000.0;
+  const double m2ts_45045 = ((54045045.0 / 90000.0) - 600.0) * 1'000'000.0;
+  for (double pts : {-499'000.0, -349'000.25, -1.0, -0.5, -1e-6, 0.0, 0.1, 41'708.75,
+                     mkv1001, mkv512012, mp4_3003, m2ts_45045, 12'000'000.0}) {
+    uint64_t checkedPts = 0, checkedDts = 0;
+    writeHook = [&] {
+      checkedPts = codec.storage.am_pkt.avpts;
+      checkedDts = codec.storage.am_pkt.avdts;
+    };
+    assert(codec.AddData(packet, sizeof(packet), pts - 41'708.0, pts));
+    writeHook = {};
+    assert(checkedPts == static_cast<uint64_t>(base + std::floor(pts)));
+    assert(checkedDts == static_cast<uint64_t>(base + std::floor(pts - 41'708.0)));
+    assert(TrailerPts(pts) == checkedPts);
+    const double restored = AML::PTS::FromDecoder(checkedPts);
+    assert(restored == std::floor(pts));
+    if (pts >= 0.0)
+      assert(static_cast<uint64_t>(restored) == static_cast<uint64_t>(pts));
+  }
+  // Sweep 2.5 hours of 23.976 fps MKV (1/1000) timestamps through ToDecoder/FromDecoder
+  // and verify exact uint64_t key agreement with DataCacheCore's DV metadata map.
+  for (int i = 0; i < 216000; ++i) {
+    const double rawMs = std::llround(static_cast<double>(i) * 1001.0 / 24.0);
+    const double pts = (rawMs / 1000.0) * 1'000'000.0;
+    const uint64_t dec = static_cast<uint64_t>(AML::PTS::ToDecoder(pts));
+    const double restored = AML::PTS::FromDecoder(dec);
+    assert(static_cast<uint64_t>(restored) == static_cast<uint64_t>(pts));
+  }
+  std::vector<uint8_t> nalu{0x7c, 1, 0x80};
+  for (double invalid : {static_cast<double>(DVD_NOPTS_VALUE), std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()}) {
+    assert(!AppendPtsToDoviRpuNalu(nalu, invalid) && nalu.size()==3);
+  }
+  // No timestamp stays no timestamp.
+  uint64_t checkedPts = 1;
+  writeHook = [&] { checkedPts = codec.storage.am_pkt.avpts; };
+  codec.m_hints.ptsinvalid = false;
+  assert(codec.AddData(packet, sizeof(packet), DVD_NOPTS_VALUE, DVD_NOPTS_VALUE));
+  writeHook = {};
+  assert(checkedPts == UINT64_0);
 }
 void CloseMaskOrder() {
   for (bool enabled : {false, true}) {
@@ -824,7 +969,8 @@ int main() {
   FreshReset(); PendingAndReopen(); CloseSupersedes(); FailedOpen();
   WaitPinsOriginalSession(); WrapperCleanup(false); WrapperCleanup(true); InternalRecovery();
   FELInputBackpressure();
-  WrapperFailure(false); WrapperFailure(true);
+  NegativeStartCheckIn();
+  SeekMode(); WrapperFailure(false); WrapperFailure(true);
   CloseDeferredCleanup(false); CloseDeferredCleanup(true);
 }
 '''

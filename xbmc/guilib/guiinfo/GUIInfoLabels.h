@@ -288,6 +288,7 @@
 #define VIDEOPLAYER_UNIQUEID          303
 #define VIDEOPLAYER_AUDIOSTREAMCOUNT  304
 #define VIDEOPLAYER_VIDEOVERSION_NAME 305
+#define VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT 306
 
 // Videoplayer infobools
 #define VIDEOPLAYER_HASSUBTITLES      310
@@ -591,6 +592,7 @@ static constexpr unsigned int SYSTEM_LOCALE_TIMEZONECOUNTRY = 1009;
 static constexpr unsigned int SYSTEM_LOCALE_TIMEZONE = 1010;
 static constexpr unsigned int SYSTEM_LOCALE_REGION = 1011;
 static constexpr unsigned int SYSTEM_LOCALE = 1012;
+static constexpr unsigned int SYSTEM_SUPPORTS_IMAGE_BLUR = 1014;
 
 #define PVR_CONDITIONS_START        1100
 #define PVR_IS_RECORDING            (PVR_CONDITIONS_START)

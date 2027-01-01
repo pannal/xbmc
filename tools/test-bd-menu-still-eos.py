@@ -66,6 +66,7 @@ public:
   CAMLCodec() {assert(pipe(fd)==0);privateStorage.vcodec.handle=fd[1];}
   ~CAMLCodec(){close(fd[0]);close(fd[1]);}
   bool DrainHevcStill(float);
+  bool WriteHevcEnd(bool);
 '''
 tests=r'''
 int main() {
@@ -93,7 +94,17 @@ int main() {
   { CAMLCodec c;c.m_dll->results={{-1,EIO}};assert(!c.DrainHevcStill(0));assert(!c.DrainHevcStill(0));assert(c.m_dll->calls==1); }
   { CAMLCodec c;c.am_private->vcodec.handle=-1;assert(!c.DrainHevcStill(0));assert(c.m_dll->calls==0); }
   { CAMLCodec c;assert(fcntl(c.fd[1],F_SETFL,O_NONBLOCK)==0);assert(c.DrainHevcStill(0));assert(fcntl(c.fd[1],F_GETFL)&O_NONBLOCK); }
-  std::puts("PASS: 12 HEVC still EOS scenarios (actual extracted production method); a flush returns before the still drain");
+  { // An abandoned FEL retry must not keep an idle output poll alive forever.
+    CAMLCodec c;
+    c.m_hints.stills=false;
+    c.m_dll->results={{3,0}};
+    assert(c.WriteHevcEnd(true));
+    assert(c.DrainHevcStill(0));
+    c.m_stillFrameDrain.deadline={};
+    assert(!c.DrainHevcStill(0));
+    assert(c.m_stillFrameDrain.state==State::FEL_WRITING && c.m_dll->calls==1);
+  }
+  std::puts("PASS: 12 HEVC still EOS scenarios and interrupted FEL drain (actual extracted production method); a flush returns before the still drain");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="bd-still-eos-") as tmp:

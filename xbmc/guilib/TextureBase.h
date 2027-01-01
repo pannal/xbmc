@@ -53,6 +53,8 @@ public:
 
   /*! \brief returns a pointer to the staging texture. */
   uint8_t* GetPixels() const { return m_pixels; }
+  //! Prepare 8-bit four-channel staging pixels for the BGRA thumbnail encoder.
+  bool EnsureBGRA();
 
   /*! \brief return the size of one row in bytes. */
   uint32_t GetPitch() const { return GetPitch(m_textureWidth); }

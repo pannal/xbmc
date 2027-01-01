@@ -106,6 +106,7 @@ int main(int argc, char** argv) {
 #include <string>
 struct CSettings {
   static constexpr auto SETTING_AUDIOOUTPUT_G12BNATIVERATES = "audiooutput.g12bnativerates";
+  static constexpr auto SETTING_AUDIOOUTPUT_SPDIFMUTEHDMI = "audiooutput.spdifmutehdmi";
 };
 struct Setting { std::string id; const std::string& GetId() const { return id; } };
 struct Engine {

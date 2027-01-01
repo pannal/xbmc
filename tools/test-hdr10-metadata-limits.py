@@ -176,6 +176,19 @@ def kernel_code(root):
     for filename in ['hdmi_tx_module.h', 'hdmi_common.h']:
         defines.extend(re.findall(r'^#define (?:HDMI_PACKET_\w+|HDMI_AUDIO_INFO|HDMI_SOURCE_DESCRIPTION|\w+_IEEEOUI)\s+[^\n]+', (headers / filename).read_text(), re.M))
     defines.append('#define T3D_FRAME_PACKING 0')
+    # Later kernel fixes hook VSIF ownership into the packet writer. Neutral stand-ins
+    # keep this fixture on the register path it checks; those hooks have their own tests.
+    hooks = (
+        ('hdmitx_use_avi_4k_vic(', 'static bool hdmitx_use_avi_4k_vic(unsigned char *DB,unsigned char *HB){(void)DB;(void)HB;return false;}'),
+        ('hdmitx_lldv_vsif_take(', 'static bool hdmitx_lldv_vsif_take(unsigned char *DB,unsigned char *HB){(void)DB;(void)HB;return false;}'),
+        ('get_hdmitx_device(', 'struct hdmitx_dev;static struct hdmitx_dev *get_hdmitx_device(void){return NULL;}'),
+        ('hdmitx_hdr_packet_untrusted(', 'static void hdmitx_hdr_packet_untrusted(struct hdmitx_dev *hdev,unsigned int pkt){(void)hdev;(void)pkt;}'),
+        ('hdmitx_hdr_packet_clean(', 'static void hdmitx_hdr_packet_clean(struct hdmitx_dev *hdev,unsigned int pkt){(void)hdev;(void)pkt;}'),
+    )
+    stubs = [stub for call, stub in hooks if call in packet]
+    if 'HDMITX_HDR_PKT_VSIF' in packet:
+        defines.extend(re.findall(r'^#define HDMITX_HDR_PKT_\w+\s+[^\n]+', (headers / 'hdmi_tx_module.h').read_text(), re.M))
+    packet = '\n'.join(stubs + [packet])
     makefile = (folder / 'Makefile').read_text()
     assert 'hdmi_tx_calibration.o hdmi_tx_hdr10_limits.o' in makefile
     return (KERNEL_PREFIX.replace('@DEFINES@', '\n'.join(defines))

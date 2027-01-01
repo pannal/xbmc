@@ -44,6 +44,15 @@ public:
       "lookandfeel.delaybackgroundimages";
   static constexpr auto SETTING_LOOKANDFEEL_DELAYSELECTIONIMAGES =
       "lookandfeel.delayselectionimages";
+  static constexpr auto SETTING_LOOKANDFEEL_SMOOTHHOLDSCROLL = "lookandfeel.smoothholdscroll";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLSTYLE = "lookandfeel.holdscrollstyle";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLMODE = "lookandfeel.holdscrollmode";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLSPEED = "lookandfeel.holdscrollspeed";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLLONGLISTS =
+      "lookandfeel.holdscrolllonglists";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLRAMPTIME = "lookandfeel.holdscrollramptime";
+  static constexpr auto SETTING_LOOKANDFEEL_HOLDSCROLLSTARTSPEED =
+      "lookandfeel.holdscrollstartspeed";
   static constexpr auto SETTING_LOCALE_LANGUAGE = "locale.language";
   static constexpr auto SETTING_LOCALE_COUNTRY = "locale.country";
   static constexpr auto SETTING_LOCALE_CHARSET = "locale.charset";
@@ -430,6 +439,7 @@ public:
   static constexpr auto SETTING_AUDIOOUTPUT_AUDIODEVICE = "audiooutput.audiodevice";
   static constexpr auto SETTING_AUDIOOUTPUT_BTCODEC = "audiooutput.btcodec";
   static constexpr auto SETTING_AUDIOOUTPUT_BTVOLUMEBOOST = "audiooutput.btvolumeboost";
+  static constexpr auto SETTING_AUDIOOUTPUT_SPDIFMUTEHDMI = "audiooutput.spdifmutehdmi";
   static constexpr auto SETTING_AUDIOOUTPUT_CHANNELS = "audiooutput.channels";
   static constexpr auto SETTING_AUDIOOUTPUT_CONFIG = "audiooutput.config";
   static constexpr auto SETTING_AUDIOOUTPUT_SAMPLERATE = "audiooutput.samplerate";
@@ -459,6 +469,7 @@ public:
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYHRTFMODE = "audiooutput.omniphonyhrtfmode";
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYHRTF = "audiooutput.omniphonyhrtf";
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYBRIR = "audiooutput.omniphonybrir";
+  static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYROOMLEVEL = "audiooutput.omniphonyroomlevel";
   static constexpr auto SETTING_AUDIOOUTPUT_OMNIPHONYCASCADE = "audiooutput.omniphonycascade";
   static constexpr auto SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE = "audiooutput.passthroughdevice";
   static constexpr auto SETTING_AUDIOOUTPUT_AC3PASSTHROUGH = "audiooutput.ac3passthrough";
@@ -467,6 +478,7 @@ public:
   static constexpr auto SETTING_AUDIOOUTPUT_DTSPASSTHROUGH = "audiooutput.dtspassthrough";
   static constexpr auto SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH = "audiooutput.truehdpassthrough";
   static constexpr auto SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH = "audiooutput.dtshdpassthrough";
+  static constexpr auto SETTING_AUDIOOUTPUT_DTSXPAUSE = "audiooutput.dtsxpause";
   static constexpr auto SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK = "audiooutput.dtshdcorefallback";
   static constexpr auto SETTING_AUDIOOUTPUT_VOLUMESTEPS = "audiooutput.volumesteps";
   static constexpr auto SETTING_AUDIOOUTPUT_LOWLATENCY = "audiooutput.lowlatency";
@@ -577,6 +589,7 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_RESTRICT_SUBS_ACTIVE_AREA = "coreelec.amlogic.dolbyvision.restrict.subs.active.area";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_RESTRICT_SUBS_USER_POS = "coreelec.amlogic.dolbyvision.restrict.subs.user.pos";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA = "coreelec.amlogic.dolbyvision.detect.active.area";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5 = "coreelec.amlogic.dolbyvision.l5.clamp";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DETECT_THROTTLE = "coreelec.amlogic.dolbyvision.detect.throttle";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_L5_AUTO_LETTERBOX = "coreelec.amlogic.dolbyvision.l5.auto.letterbox";
   static constexpr auto SETTING_COREELEC_RESET_PTS_ON_SEEK = "coreelec.resetptsonseek";

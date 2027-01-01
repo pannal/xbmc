@@ -56,6 +56,7 @@ def main():
         prefix = 'bool' if name.startswith('Has') else 'void'
         source += '\n' + function(ov, prefix + ' CRenderer::' + name)
     source += '\n' + function(ov, 'CRenderer::OverlayBatch CRenderer::GetOverlays(')
+    source += '\n' + function(rm, 'static OVERLAY::CRenderer::OverlayBatch SelectMenuStill(') + '\n'
     for name in ['SelectFrame', 'ClearFrameSelection', 'FrameMove', 'ProcessPresentationQueue',
                  'RetireBuffer', 'PrepareNextRender', 'DiscardBuffer', 'UpdateGuiPresentationState',
                  'RenderCapture']:
@@ -100,13 +101,13 @@ PRELUDE = r'''
 #include <mutex>
 #include <vector>
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
+#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayMenuStill.h"
+#include "cores/VideoPlayer/Interface/TimingConstants.h"
 using namespace std::chrono_literals;
 using CCriticalSection=std::recursive_mutex;
 using DWORD=unsigned int;
 constexpr int NUM_BUFFERS=5,LOGERROR=1,LOGDEBUG=2,LOGAVTIMING=3,CAPTURESTATE_FAILED=1;
 constexpr DWORD RENDER_FLAG_BOT=1,RENDER_FLAG_TOP=2,RENDER_FLAG_FIELD0=4,RENDER_FLAG_FIELD1=8,RENDER_FLAG_NOOSD=16;
-constexpr double DVD_TIME_BASE=1000000;
-double DVD_MSEC_TO_TIME(double v){return v*1000;}
 // Optional merged disc-hold callback; policy is covered by test-dv-disc-hold.py.
 int staleEngages=0;
 void aml_dv_engage_stale_deferred_disc(){++staleEngages;}
@@ -187,6 +188,7 @@ struct CRenderManager {
   @PASS@
   @DRAW@
   std::shared_ptr<const FrameSelection> m_frameSelection;
+  std::shared_ptr<const CDVDOverlayGroup> m_pausedMenu;
   CCriticalSection m_statelock,m_presentlock;
   Renderer renderer;Renderer* m_pRenderer=&renderer;OVERLAY::CRenderer m_overlays;
   Port port;Port* m_playerPort=&port;Player player;Player* m_appPlayer=&player;

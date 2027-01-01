@@ -31,10 +31,13 @@ PRE = r'''
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 using CCriticalSection = std::recursive_mutex;
 namespace CEC
@@ -44,6 +47,13 @@ using cec_logical_address = int;
 using namespace CEC;
 constexpr int CECDEVICE_TV = 0, CECDEVICE_BROADCAST = 15, LOCALISED_ID_NONE = 0,
               LOCALISED_ID_PAUSE = 1, LOCALISED_ID_STOP = 2;
+constexpr int CECDEVICE_AUDIOSYSTEM = 5, CEC_POWER_STATUS_ON = 0;
+constexpr int EXITCODE_QUIT = 0, EXITCODE_POWERDOWN = 64, EXITCODE_RESTARTAPP = 65,
+              EXITCODE_REBOOT = 66;
+#define LOGDEBUG 0
+struct CLog { template<class... T> static void Log(T...) {} };
+struct CDateTime { static int GetCurrentDateTime() { return 1; } };
+static std::string restartFile;
 constexpr int WINDOW_SLIDESHOW = 99, ACTION_PAUSE = 1, ACTION_STOP = 2, TMSG_MEDIA_PAUSE = 1,
               TMSG_MEDIA_STOP = 2;
 namespace ANNOUNCEMENT
@@ -154,6 +164,10 @@ struct Native
 {
   bool active = false;
   int activations = 0, power = 0;
+  int tv = 0, audio = 0, standby = 0, inactive = 0;
+  int GetDevicePowerStatus(int address) { return address == CECDEVICE_TV ? tv : audio; }
+  void StandbyDevices() { ++standby; }
+  void SetInactiveView() { ++inactive; }
   bool IsLibCECActiveSource() { return active; }
   void SetActiveSource()
   {
@@ -189,6 +203,10 @@ public:
        m_bIsReady = false;
   std::chrono::steady_clock::time_point m_lastSourceDeactivatedTime;
   bool activateOnStartup = false;
+  int m_iExitCode = EXITCODE_QUIT, m_standbySent = 0;
+  bool m_bDeviceRemoved = false, m_bActiveSourceBeforeStandby = false, m_bSendInactiveSource = true;
+  struct { cec_logical_addresses powerOffDevices; } m_configuration;
+  void UnregisterDevice();
   int GetSettingInt(const char*) { return LOCALISED_ID_NONE; }
   bool GetSettingBool(const char*) { return activateOnStartup; }
   static void CecSourceActivated(void*, CEC::cec_logical_address, uint8_t);
@@ -202,10 +220,12 @@ public:
   struct
   {
     cec_logical_addresses wakeDevices;
+    bool bAutoWakeAVR = false;
   } m_configuration;
   CCriticalSection m_critSection;
   bool m_bIsUpdating = true;
-  bool WaitReady() { return true; }
+  int waits = 0;
+  bool WaitReady() { ++waits; return true; }
   void UpdateMenuLanguage() {}
   std::string UpdateAudioSystemStatus() { return {}; }
   bool SetInitialConfiguration();
@@ -240,10 +260,61 @@ static void CheckReconnect(CPeripheralCecAdapter* owner, Native& native, bool ex
   assert(query.SetInitialConfiguration());
   assert(native.activations == int(expected));
 }
+static void PowerCases(int test)
+{
+  Native native;
+  auto owner = std::make_shared<CPeripheralCecAdapter>();
+  owner->m_cecAdapter = &native;
+  owner->activateOnStartup = true;
+  owner->m_configuration.powerOffDevices.Set(CECDEVICE_TV);
+  native.active = true;
+  setenv("INVOCATION_ID", "current", 1);
+  auto exitCase = [&](int code, const char* record, bool power) {
+    std::ofstream(restartFile) << record;
+    native.standby = native.inactive = 0;
+    owner->m_iExitCode = code;
+    owner->UnregisterDevice();
+    assert(native.standby == int(power) && native.inactive == int(power));
+  };
+  exitCase(EXITCODE_QUIT, "stop current 123", false);
+  exitCase(EXITCODE_QUIT, "stop old 123", true);
+  exitCase(EXITCODE_QUIT, "start current 123", true);
+  exitCase(EXITCODE_QUIT, "", true);
+  exitCase(EXITCODE_POWERDOWN, "stop current 123", true);
+  exitCase(EXITCODE_REBOOT, "", false);
+  exitCase(EXITCODE_RESTARTAPP, "", false);
+  native.active = false;
+  exitCase(EXITCODE_POWERDOWN, "", false);
+
+  WriteMarker(test != 1);
+  if (test == 5)
+    assert(std::remove(marker.c_str()) == 0);
+  std::ofstream(restartFile) << (test == 6 ? "start stale 123" : "start current 123");
+  CPeripheralCecAdapterUpdateThread query;
+  query.m_adapter = owner.get();
+  query.m_configuration.bAutoWakeAVR = true;
+  query.m_configuration.wakeDevices.Set(CECDEVICE_TV);
+  native.tv = test == 2 ? 1 : test == 3 ? 0x99 : 0;
+  native.audio = test == 4 ? 1 : 0;
+  assert(query.SetInitialConfiguration());
+  assert(native.activations == int(test == 0 || test == 6));
+  assert(native.power == 0 && query.waits == int(test == 6));
+  assert(owner->m_bIsReady);
+  // Reopen with an inactive source. Normal configured wake policy must resume.
+  WriteMarker(false);
+  assert(query.SetInitialConfiguration());
+  assert(native.power == 1 && query.waits == 1 + int(test == 6));
+}
 int main(int argc, char** argv)
 {
-  assert(argc == 2);
+  assert(argc == 2 || argc == 3);
   marker = argv[1];
+  restartFile = marker + ".service";
+  if (argc == 3) {
+    PowerCases(std::atoi(argv[2]));
+    return 0;
+  }
+  unsetenv("INVOCATION_ID");
   for (bool active : {false, true})
   {
     for (int schedule = 0; schedule < 3; ++schedule)
@@ -313,6 +384,8 @@ def run(source_path):
     state_parameter = ',bool' if 'bool isActive' in handler else ''
     declarations = declarations.replace('/*STATE_PARAMETER*/', state_parameter)
     markers = [
+        'bool IsCecServiceRestart(',
+        'void CPeripheralCecAdapter::UnregisterDevice(',
         'void CPeripheralCecAdapter::CecSourceActivated(',
         'void CPeripheralCecAdapter::OnCecSourceActivated(',
         'void CPeripheralCecAdapter::RetireCecCallbacks(',
@@ -321,16 +394,19 @@ def run(source_path):
     with tempfile.TemporaryDirectory(prefix='cec-source-state-') as directory:
         out = Path(directory)
         cpp = out / 'source-state.cpp'
-        cpp.write_text(declarations + '\n'.join(method(source, m) for m in markers) + MAIN)
+        code = '\n'.join(method(source, m) for m in markers)
+        cpp.write_text(declarations + code.replace('"/run/kodi-cec-restart"', 'restartFile') + MAIN)
         exe = out / 'source-state'
         subprocess.run([
             os.environ.get('CXX', 'g++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
             '-Wno-unused-parameter', '-fsanitize=address,undefined', '-fno-pie', '-no-pie',
             str(cpp), '-o', str(exe),
         ], check=True, timeout=60)
-        subprocess.run([str(exe), str(out / 'marker')], check=True, timeout=15,
-                       env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0',
-                            'UBSAN_OPTIONS': 'halt_on_error=1'})
+        for args in [[], *[[str(i)] for i in range(7)]]:
+            subprocess.run([str(exe), str(out / 'marker'), *args], check=True, timeout=15,
+                           env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0',
+                                'UBSAN_OPTIONS': 'halt_on_error=1'})
+        print("PASS CEC service restart and intentional power controls")
 
 
 if __name__ == '__main__':

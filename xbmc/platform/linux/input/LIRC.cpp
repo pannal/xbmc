@@ -67,11 +67,6 @@ void CLirc::Process()
   m_profileId = settingsComponent->GetProfileManager()->GetCurrentProfileId();
   m_irTranslator->Load("Lircmap.xml");
 
-  // make sure work-around (CheckDaemon) uses the same socket path as lirc_init
-  const char* socket_path = getenv("LIRC_SOCKET_PATH");
-  socket_path = socket_path ? socket_path : "/var/run/lirc/lircd";
-  setenv("LIRC_SOCKET_PATH", socket_path, 0);
-
   while (!m_bStop)
   {
     {
@@ -183,7 +178,10 @@ void CLirc::ProcessCode(char *buf)
 
 bool CLirc::CheckDaemon()
 {
+  // use the same socket as lirc_init: LIRC_SOCKET_PATH, else the usual path of lirc.
+  // Don't enforce that with setenv: it can crash other threads that are in getenv at the time
   const char* socket_path = getenv("LIRC_SOCKET_PATH");
+  socket_path = socket_path ? socket_path : "/var/run/lirc/lircd";
 
   struct sockaddr_un addr_un;
   if (strlen(socket_path) + 1 > sizeof(addr_un.sun_path))

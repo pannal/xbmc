@@ -50,16 +50,21 @@ preamble=r'''
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <iterator>
 #include <list>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <iostream>
 #include <libbluray/bluray.h>
+#include <libbluray/keys.h>
 #include <libbluray/overlay.h>
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
@@ -68,7 +73,7 @@ preamble=r'''
 #define HAVE_LIBBLURAY_BDJ 1
 constexpr int LOGDEBUG=0, LOGWARNING=1, BD_EVENT_MENU_OVERLAY=1000, BD_EVENT_MENU_OVERLAY_REPOST=1001;
 struct CLog {template<class...T>static void Log(T&&...) {}};
-constexpr int64_t END_OF_TITLE_SPIN_TIMEOUT_MS=5000;
+@@END_TIMEOUT@@
 constexpr uint32_t MAX_PLAYLIST_ID=99999;
 #define EMPTY_QUEUE(x) { while(!x.empty()) x.pop(); }
 // Title tables are heap objects here, so ASan reports a double free or a leak.
@@ -82,6 +87,18 @@ static BLURAY_TITLE_INFO* NewTitle(uint32_t playlist,uint32_t clips) {
 void bd_free_title_info(BLURAY_TITLE_INFO* t) {delete[] t->clips[0].video_streams;delete[] t->clips[0].audio_streams;delete[] t->clips;delete t;--liveTitles;}
 static std::queue<BD_EVENT> queuedEvents;
 int bd_get_event(BLURAY*,BD_EVENT* e) {if(queuedEvents.empty())return 0;*e=queuedEvents.front();queuedEvents.pop();return 1;}
+using namespace std::chrono_literals;
+static auto readNow=std::chrono::steady_clock::time_point{}+1s;
+static std::function<int(BD_EVENT&)> readEvent;
+static std::function<void()> onSleep;
+namespace KODI::TIME {
+void Sleep(std::chrono::milliseconds delay) {
+ assert(delay==5ms);readNow+=delay;if(onSleep)onSleep();
+}
+}
+uint64_t bd_tell_time(BLURAY*) {return 0;}
+int bd_read(BLURAY*,unsigned char*,int) {std::abort();}
+int bd_read_ext(BLURAY*,unsigned char*,int,BD_EVENT* e) {return readEvent(*e);}
 struct CDVDInputStream {enum ENextStream {NEXTSTREAM_NONE,NEXTSTREAM_OPEN,NEXTSTREAM_RETRY};};
 static uint32_t build_rgba(const BD_PG_PALETTE_ENTRY& e,bool bt2020) { return uint32_t(e.T)<<24|(e.Y+(bt2020?1000u:0u)); }
 bool g_pgsHdrToSdr=true;
@@ -100,6 +117,18 @@ struct Player {
 };
 static BLURAY_DISC_INFO discInfo{};
 const BLURAY_DISC_INFO* bd_get_disc_info(BLURAY*) {return &discInfo;}
+static int popupResult=0,popupCalls=0,rootCalls=0;
+static bool allowBdj=true;
+static std::function<void()> paintPopup;
+int bd_user_input(BLURAY*,int64_t,uint32_t key) {
+ if(key==BD_VK_ENTER){if(paintPopup)paintPopup();return popupResult;}
+ if(key==BD_VK_DOWN)return 0;
+ if(key==BD_VK_POPUP){++popupCalls;if(paintPopup)paintPopup();return popupResult;}
+ assert(key==BD_VK_ROOT_MENU);++rootCalls;return 1;
+}
+int bd_menu_call(BLURAY*,int64_t){return 1;}
+struct CGUIDialogKaiToast {enum {Warning};static void QueueNotification(int,const char*,int){}};
+struct Localize {int Get(int n){return n;}} g_localizeStrings;
 struct FakeStream {
  std::vector<int> reads;size_t pos=0;bool clamp=false;
  int64_t Seek(int64_t v,int) {return clamp ? 0:v;}
@@ -118,11 +147,12 @@ class CDVDInputStreamBluray : public CDVDInputStream {
 public:
  using SOverlay=std::shared_ptr<CDVDOverlayImage>;
  using SOverlays=std::list<SOverlay>;
- struct SPlane {SOverlays o;int w=0,h=0;};
- std::recursive_mutex m_overlayLock;
+ struct SPlane {SOverlays o;int w=0,h=0;bool argb=false;size_t prePopupImages=0;};
+ mutable std::recursive_mutex m_overlayLock;
  SPlane m_planes[2];Player* m_player;
  std::atomic_bool m_atTitleEnd=false;bool m_menu=false,m_naturalChainBoundary=false,m_crossPlaylistPending=false,m_bMVCPlayback=false;
  bool m_hasMenuOverlay=false,m_hasOverlay=false,m_overlayCloseDeferred=false;
+ bool m_bdjMenuOpening=false;
  std::atomic_bool m_pqAuthoredGraphics=false;
  bool TagGraphicsAsPq() const;
  int DiscMenuHdrMode() const;
@@ -130,7 +160,7 @@ public:
  void UpdateGraphicsRegime();
  std::shared_ptr<CDVDOverlay> m_pendingOverlayGroup;int64_t m_pendingOverlayPts=-1;static constexpr int64_t REPOST_PTS=-2;
  std::atomic<std::thread::id> m_readingThread{};
- int m_lastReadEvent=BD_EVENT_NONE;
+ BD_EVENT m_lastReadEvent{};
  enum EHold {HOLD_NONE,HOLD_HELD,HOLD_DATA,HOLD_STILL,HOLD_ERROR,HOLD_EXIT};int m_hold=HOLD_NONE;
  // Clip-table ownership across title, playlist and reopen boundaries.
  BLURAY* m_bd=nullptr;std::atomic_bool m_navmode=true;std::mutex m_clipTableMutex;
@@ -141,6 +171,10 @@ public:
  std::atomic_bool m_bFlipEyes=false,m_discontinuityFlush=false;BD_EVENT m_event{};
  void ReplaceTitleInfo(BLURAY_TITLE_INFO*);void FreePrevTitleInfo();void StashBoundaryClip(bool titleOnly=false);bool RestoreTitleOnlyStash();void RestoreTitleOnlyStashForEvent();int lastAudioPid=0;
  ENextStream NextStream();int HoldGate(int result);void DataRead();
+ int Read(uint8_t*,int);
+ int m_dispTimeBeforeRead=0;
+ std::atomic_bool m_repostMenuOverlay=false;
+ std::chrono::steady_clock::time_point m_endOfTitleSpinStart{};
  // Stand-in for ProcessEvent(): each case repeats what the production case does to the
  // clip table (the script checks those cases in the source).
  void ProcessEvent() {
@@ -161,6 +195,27 @@ public:
  std::atomic<uint32_t> m_uoMask{0};
  uint32_t m_menuRestorePlaylist=MAX_PLAYLIST_ID+1;
  bool IsInMenu();
+ bool HasBdjStillMenu() const;
+ void EndBdjMenuStill();
+ bool IsReadInDataPhase() const {return m_hold==HOLD_NONE || m_hold==HOLD_DATA;}
+ bool IsBdjFeaturePopup() const;
+ bool PollPausedPopup();
+ BD_EVENT m_pausedBoundary{};
+ enum class MenuCall {Auto,Popup,Top};
+ bool OnMenu(MenuCall);
+ bool m_topMenuIsBdj=true;
+ std::atomic_bool m_bdjPopupVisible=false;
+ std::atomic_bool m_bdjPlaylistStopped=false;
+ std::atomic_bool m_bdjMenuStill=false;
+ std::chrono::steady_clock::time_point m_bdjPopupUntil{};
+ std::chrono::steady_clock::time_point m_bdjRedrawUntil{};
+ void UserInput(bd_vk_key_e);
+ void ResetBdjPopup();
+ bool TogglePopup(bool);
+ bool m_bdStillActive=false,m_stillDrainPending=false;
+ enum class ResumeMenu { None, Inherited, Playlist, Seek, Prompt };
+ ResumeMenu m_resumeMenu{};
+ bool ConsumeTerminalMenuStill();
  bool CanSeek();
  void MenuEvent(uint32_t event,uint32_t param);
  void UpdateLibblurayDebugMask(){}
@@ -207,6 +262,10 @@ functions += [get(session,'CBlurayDiscSession::'+name) for name in ['ReadAt','Re
 a=s.index('if (m_atTitleEnd.exchange(false))');b=balance(s,s.index('{',a))
 functions.append('void CDVDInputStreamBluray::Reenter(uint64_t previousOut,uint64_t nextIn) {'+s[a:b]+'}')
 functions+=[get(s,'CDVDInputStreamBluray::'+name) for name in ['ReplaceTitleInfo','UpdateGraphicsRegime','FreePrevTitleInfo','StashBoundaryClip','RestoreTitleOnlyStash','RestoreTitleOnlyStashForEvent','NextStream']]
+# Run the full navigation loop with a deterministic clock and scripted libbluray events.
+preamble=preamble.replace('@@END_TIMEOUT@@',next(line for line in s.splitlines()
+    if line.startswith('constexpr int64_t END_OF_TITLE_SPIN_TIMEOUT_MS')))
+functions.append(read.replace('std::chrono::steady_clock::now()', 'readNow'))
 # The hold gate and the data-received step of Read(), verbatim.
 a=s.index('      /* Check for holding events */');g=s.index('switch(m_event.event)',a);g=s[g:balance(s,s.index('{',g))]
 functions.append('int CDVDInputStreamBluray::HoldGate(int result) {'+g+'\n return -1000;}')
@@ -216,11 +275,17 @@ pe=get(s,'CDVDInputStreamBluray::ProcessEvent')
 def case(name):
     i=pe.index('  case '+name+':');j=pe.index('\n  case ',i+1);return pe[i:j]
 # Exercise the actual navigation cases together, independently of the clip-table stand-in.
-functions += [get(s,'CDVDInputStreamBluray::'+name) for name in ('IsInMenu','CanSeek')]
+functions += [get(s,'CDVDInputStreamBluray::'+name) for name in
+              ('IsInMenu','HasBdjStillMenu','EndBdjMenuStill','CanSeek','ConsumeTerminalMenuStill',
+               'IsBdjFeaturePopup','PollPausedPopup','UserInput')]
+onmenu=get(s,'CDVDInputStreamBluray::OnMenu')
+onmenu=re.sub(r'CServiceBroker::GetSettingsComponent\(\)->GetSettings\(\)->GetBool\(\s*CSettings::SETTING_DISC_ALLOW_BDJ_TOP_MENU\)','allowBdj',onmenu)
+assert 'allowBdj' in onmenu
+functions += [onmenu,get(s,'CDVDInputStreamBluray::TogglePopup'),get(s,'CDVDInputStreamBluray::ResetBdjPopup')]
 functions.append('void CDVDInputStreamBluray::MenuEvent(uint32_t event,uint32_t param) {'
-                 'm_event={event,param};switch(event){\n' +
+                 'int pid=-1;m_event={event,param};switch(event){\n' +
                  '\n'.join(case('BD_EVENT_'+name) for name in
-                           ('TITLE','PLAYLIST','PLAYLIST_STOP','MENU','UO_MASK_CHANGED')) + '\n}}')
+                           ('TITLE','PLAYLIST','PLAYLIST_STOP','MENU','UO_MASK_CHANGED','STILL','STILL_TIME','SEEK')) + '\n}}')
 for name,must,never in [('BD_EVENT_TITLE',[],['ReplaceTitleInfo','StashBoundaryClip','FreePrevTitleInfo','m_titleInfo =']),
                         ('BD_EVENT_SEEK',[],['ReplaceTitleInfo','StashBoundaryClip','FreePrevTitleInfo']),
                         ('BD_EVENT_PLAYLIST_STOP',['ReplaceTitleInfo(nullptr)'],[]),
@@ -237,11 +302,149 @@ assert 'pid = m_clip->pg_streams[m_event.param - 1].pid;' in case('BD_EVENT_PG_T
 assert 'm_clip = (m_titleInfo && m_event.param < m_titleInfo->clip_count)' in case('BD_EVENT_PLAYITEM')
 tests=r'''
 int main(){
+ for(bool announced:{false,true}){ // MENU 1 can arrive before or after the first Java draw.
+  Player player;CDVDInputStreamBluray m;m.m_player=&player;
+  BD_ARGB_OVERLAY page{};page.plane=BD_OVERLAY_IG;page.w=page.h=page.stride=1;
+  page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);
+  uint32_t pixel=0xffffffff;
+  auto draw=[&]{
+   page.pts=-1;page.cmd=BD_ARGB_OVERLAY_DRAW;page.argb=&pixel;m.OverlayCallbackARGB(&page);
+   page.cmd=BD_ARGB_OVERLAY_FLUSH;m.OverlayCallbackARGB(&page);
+  };
+  m.m_readingThread=std::this_thread::get_id();
+  m.m_atTitleEnd=true;m.m_crossPlaylistPending=true;
+  if(announced)m.MenuEvent(BD_EVENT_MENU,1);
+  std::thread first(draw);first.join();
+  if(!announced)m.MenuEvent(BD_EVENT_MENU,1);
+  assert(!player.last&&m.m_pendingOverlayGroup);
+  m.m_crossPlaylistPending=false;m.m_naturalChainBoundary=true;
+  m.DeliverParkedOverlayIfDue();assert(!player.last);
+  m.m_naturalChainBoundary=false; // consumed before draining the outgoing video
+  auto firstPage=m.m_pendingOverlayGroup;pixel=0xff0000ff;
+  std::thread redraw(draw);redraw.join();
+  assert(!player.last&&firstPage!=m.m_pendingOverlayGroup);
+  m.OverlayFlush(m.REPOST_PTS);m.DeliverParkedOverlayIfDue();assert(!player.last);
+  m.DataRead();m.DeliverParkedOverlayIfDue();
+  assert(player.last&&player.lastEvent==BD_EVENT_MENU_OVERLAY&&!m.m_pendingOverlayGroup);
+  auto last=player.last;
+  m.m_hold=CDVDInputStreamBluray::HOLD_STILL;
+  std::thread key(draw);key.join();assert(player.last!=last);
+  m.m_hold=CDVDInputStreamBluray::HOLD_NONE;m.m_atTitleEnd=true;
+  std::thread next(draw);next.join();assert(m.m_pendingOverlayGroup);
+  m.m_lastReadEvent={BD_EVENT_IDLE,1};m.m_event={BD_EVENT_NONE,0};
+  m.DeliverParkedOverlayIfDue();assert(m.m_pendingOverlayGroup);
+  m.m_lastReadEvent.param=0;m.DeliverParkedOverlayIfDue();assert(!m.m_pendingOverlayGroup);
+  std::thread old(draw);old.join();assert(m.m_pendingOverlayGroup);
+  m.OverlayClose();assert(!m.m_pendingOverlayGroup&&!m.m_hasOverlay);
+ }
+ // Java can initialize and draw the first page while the player drains
+ // the intro. STOP and a different playlist can precede the queued MENU 1.
+ for(int mode=0;mode<8;++mode){
+  Player player;CDVDInputStreamBluray m;m.m_player=&player;
+  m.m_playlist=244;m.m_currentTitleIsBdj=true;m.m_isInMainMenu=mode!=1;
+  m.m_atTitleEnd=true;m.m_readingThread=std::this_thread::get_id();
+  BD_ARGB_OVERLAY page{};page.plane=BD_OVERLAY_IG;page.w=page.h=page.stride=1;
+  page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);
+  if(mode==2)m.MenuEvent(BD_EVENT_MENU,1); // already announced outgoing menu
+  uint32_t pixel=0xff112233;page.argb=&pixel;page.pts=-1;
+  page.cmd=BD_ARGB_OVERLAY_DRAW;m.OverlayCallbackARGB(&page);
+  page.cmd=BD_ARGB_OVERLAY_FLUSH;m.OverlayCallbackARGB(&page);
+  assert(!player.last&&m.m_pendingOverlayGroup);
+  if(mode==3)m.MenuEvent(BD_EVENT_MENU,0);
+  if(mode==4)m.OverlayClose(false,BD_OVERLAY_IG);
+  if(mode==5){page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);}
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,5);
+  if(mode==6)m.MenuEvent(BD_EVENT_MENU,0);
+  if(mode==7){m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,6);}
+  if(mode==0){
+   assert(m.m_pendingOverlayGroup&&m.m_hasMenuOverlay);
+   m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,5);
+   m.MenuEvent(BD_EVENT_MENU,1);m.DeliverParkedOverlayIfDue();
+   assert(!player.last&&m.m_pendingOverlayGroup);
+   m.DataRead();m.DeliverParkedOverlayIfDue();
+   assert(player.last&&m.IsInMenu()&&m.m_hasMenuOverlay&&!m.m_pendingOverlayGroup);
+  }else assert(!m.m_hasMenuOverlay);
+  m.ReplaceTitleInfo(nullptr);
+ }
+ { // Only a terminal infinite menu still can end input. No STILL 1 required.
+  Player player;CDVDInputStreamBluray m;m.m_player=&player;
+  m.m_currentTitleIsBdj=m.m_menu=true;
+  m.ReplaceTitleInfo(NewTitle(0,2));m.m_clip=m.m_titleInfo->clips;
+  m.m_clip->still_mode=BLURAY_STILL_INFINITE;
+  auto still=[&](int seconds){
+   m.m_hold=CDVDInputStreamBluray::HOLD_HELD;
+   m.MenuEvent(BD_EVENT_STILL_TIME,seconds);
+   assert(!m.m_bdStillActive); // timed skip can continue without STILL 0
+   return m.ConsumeTerminalMenuStill();
+  };
+  assert(!still(0)); // another playitem follows
+  ++m.m_clip;assert(!still(0)); // no authored infinite hold
+  m.m_clip->still_mode=BLURAY_STILL_INFINITE;assert(!still(3));
+  m.m_currentTitleIsBdj=false;assert(!still(0));m.m_currentTitleIsBdj=true;
+  m.m_menu=false;assert(!still(0));m.m_menu=true;
+  m.m_bMVCPlayback=true;assert(!still(0));m.m_bMVCPlayback=false;
+  assert(still(0));assert(!m.ConsumeTerminalMenuStill());
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(!m.ConsumeTerminalMenuStill());
+  m.MenuEvent(BD_EVENT_STILL,0);assert(!m.m_bdStillActive&&player.lastEvent==BD_EVENT_STILL);
+  m.ReplaceTitleInfo(nullptr);
+ }
+ { // CoreELEC #184: First Play opens Java graphics before jumping to the
+   // saved position. Rate changes use STILL, without an authored STILL_TIME.
+  Player p;
+  BLURAY_TITLE first{},feature{};first.bdj=feature.bdj=1;
+  const BLURAY_TITLE* titles[]={&first,&feature,nullptr,&feature};
+  discInfo.first_play=&first;discInfo.num_titles=3;discInfo.titles=titles;
+  enum Scenario { Resume, Decline, NoSeek, FreshMenu, Blocked, OtherTitle, OtherPlaylist,
+                  Popup, Timed, Hdmv, NoPause, Restart, AnotherDisc };
+  for(auto mode:{Resume,Decline,NoSeek,FreshMenu,Blocked,OtherTitle,OtherPlaylist,Popup,
+                 Timed,Hdmv,NoPause,Restart,AnotherDisc}){
+   CDVDInputStreamBluray m;m.m_player=&p;
+   feature.bdj=mode!=Hdmv;
+   m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_FIRST_PLAY);
+   m.MenuEvent(BD_EVENT_MENU,1);
+   m.MenuEvent(BD_EVENT_TITLE,mode==AnotherDisc?3:1);
+   const auto playlist=mode==AnotherDisc?75:800;
+   m.MenuEvent(BD_EVENT_PLAYLIST,playlist);
+   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,mode==Blocked?BLURAY_UO_TIME_SEARCH_MASK:0x3e100802);
+   if(mode!=NoSeek)m.MenuEvent(BD_EVENT_SEEK,0);
+   if(mode!=NoPause){
+    m.MenuEvent(BD_EVENT_STILL,1);m.MenuEvent(BD_EVENT_STILL,1);
+    assert(m.IsInMenu()&&m.m_bdStillActive&&!m.HasBdjStillMenu());
+   }
+   if(mode==FreshMenu)m.MenuEvent(BD_EVENT_MENU,1);
+   if(mode==OtherTitle)m.MenuEvent(BD_EVENT_TITLE,3);
+   if(mode==OtherPlaylist)m.MenuEvent(BD_EVENT_PLAYLIST,801);
+   if(mode==Popup)m.m_bdjPopupVisible=true;
+   if(mode==Timed)m.MenuEvent(BD_EVENT_STILL_TIME,5);
+   if(mode==Restart){
+    m.m_hasMenuOverlay=true;
+    m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,playlist);
+   }
+   m.MenuEvent(BD_EVENT_STILL,0);
+   if(mode==Decline){
+    assert(!m.IsInMenu());
+    m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_TITLE,3);
+    m.MenuEvent(BD_EVENT_PLAYLIST,12);m.MenuEvent(BD_EVENT_STILL,0);
+    assert(!m.IsInMenu());
+    m.MenuEvent(BD_EVENT_PLAYLIST,13);
+    m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,BLURAY_UO_TIME_SEARCH_MASK);
+    m.m_hasMenuOverlay=true;
+    m.MenuEvent(BD_EVENT_STILL_TIME,0);
+   }
+   if(mode==Resume||mode==AnotherDisc){
+    assert(!m.IsInMenu()&&m.CanSeek()&&!m.m_bdStillActive);
+    m.MenuEvent(BD_EVENT_MENU,1);m.MenuEvent(BD_EVENT_STILL,0);
+   }
+   assert(m.IsInMenu());
+   m.ReplaceTitleInfo(nullptr);m.FreePrevTitleInfo();
+  }
+  discInfo.first_play=nullptr;
+ }
  { // Avatar UHD keeps the BD-J plane open across playlists. Only INIT sends MENU 1.
   Player player;CDVDInputStreamBluray m;m.m_player=&player;
   BLURAY_TITLE top{},movie{};top.bdj=movie.bdj=1;
-  const BLURAY_TITLE* titles[]={&top,&movie};
-  discInfo.top_menu=&top;discInfo.num_titles=1;discInfo.titles=titles;
+  const BLURAY_TITLE* titles[]={&top,&movie,nullptr,&movie};
+  discInfo.top_menu=&top;discInfo.num_titles=3;discInfo.titles=titles;
   BD_ARGB_OVERLAY page{};page.plane=BD_OVERLAY_IG;page.w=page.h=page.stride=1;
   page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);
   uint32_t pixel=0xffffffff;
@@ -267,6 +470,194 @@ int main(){
    m.MenuEvent(BD_EVENT_PLAYLIST,800);
    draw();assert(!m.IsInMenu()&&m.CanSeek());
   }
+  // The resume Xlet reuses the plane initialized just before leaving
+  // the top menu. It waits on a different title, with time search allowed.
+  m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);
+  m.MenuEvent(BD_EVENT_PLAYLIST,3);
+  m.MenuEvent(BD_EVENT_MENU,1);
+  m.MenuEvent(BD_EVENT_TITLE,3);
+  m.MenuEvent(BD_EVENT_PLAYLIST,15);
+  m.MenuEvent(BD_EVENT_STILL,0);
+  m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,3);
+  draw();assert(!m.m_menu&&!m.IsInMenu());
+  m.m_clip=&m.m_titleInfo->clips[m.m_titleInfo->clip_count-1];
+  m.m_clip->still_mode=BLURAY_STILL_INFINITE;
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);
+  assert(m.HasBdjStillMenu()&&!m.IsInMenu()&&!m.IsBdjFeaturePopup());
+  assert(!m.ConsumeTerminalMenuStill());
+  pixel=0;draw();assert(!m.HasBdjStillMenu());
+  pixel=0xffffffff;draw();assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_STILL,0);assert(!m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_STILL_TIME,3);assert(!m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_MENU,0);assert(!m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,16);assert(!m.HasBdjStillMenu()&&player.lastEvent==BD_EVENT_STILL);
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_TITLE,1);assert(!m.HasBdjStillMenu()&&player.lastEvent==BD_EVENT_STILL);
+  m.MenuEvent(BD_EVENT_TITLE,3);m.MenuEvent(BD_EVENT_PLAYLIST,15);
+  m.MenuEvent(BD_EVENT_STILL_TIME,0);assert(m.HasBdjStillMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);assert(!m.HasBdjStillMenu()&&!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_TITLE,1);
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  draw();assert(!m.HasBdjStillMenu()&&!m.IsInMenu()&&m.CanSeek());m.DataRead();
+  // Feature popup on the retained Java plane. The key alone and stale
+  // graphics cannot take over input. A visible response on that plane can.
+  m.m_bd=reinterpret_cast<BLURAY*>(&m);
+  using Call=CDVDInputStreamBluray::MenuCall;
+  m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,BLURAY_UO_POPUP_ON_MASK);
+  assert(!m.OnMenu(Call::Popup)&&!popupCalls);
+  m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,0);allowBdj=false;
+  assert(!m.OnMenu(Call::Popup)&&!popupCalls);allowBdj=true;
+  popupResult=-1;assert(!m.OnMenu(Call::Popup));draw();assert(!m.IsInMenu());
+  popupResult=0;
+  assert(!m.IsBdjFeaturePopup());assert(m.OnMenu(Call::Popup));draw();
+  assert(m.IsBdjFeaturePopup()&&m.PollPausedPopup());
+  m.m_hold=m.HOLD_STILL;assert(!m.IsBdjFeaturePopup()&&!m.PollPausedPopup());
+  m.m_hold=m.HOLD_NONE;
+  m.m_atTitleEnd=true;assert(!m.IsBdjFeaturePopup());m.m_atTitleEnd=false;
+  m.m_currentTitleIsBdj=false;assert(!m.IsBdjFeaturePopup());m.m_currentTitleIsBdj=true;
+  for(auto event:{BD_EVENT_SEEK,BD_EVENT_PLAYLIST,BD_EVENT_PLAYITEM,BD_EVENT_PLAYLIST_STOP,
+                  BD_EVENT_STILL_TIME,BD_EVENT_TITLE,BD_EVENT_END_OF_TITLE}){
+   queuedEvents.push({BD_EVENT_CHAPTER,2});queuedEvents.push({event,5});
+   queuedEvents.push({BD_EVENT_PLAYMARK,1});
+   assert(m.PollPausedPopup()&&queuedEvents.size()==2);
+   assert(!m.PollPausedPopup()&&m.m_pausedBoundary.event==event&&m.m_pausedBoundary.param==5);
+   assert(!m.PollPausedPopup()&&queuedEvents.size()==1);
+   m.m_pausedBoundary={};assert(m.PollPausedPopup()&&queuedEvents.empty());
+  }
+  pixel=0;draw();assert(!m.IsBdjFeaturePopup()&&!m.PollPausedPopup());pixel=0xffffffff;
+  // The Xlet can flush a blank frame between popup pages. Enter can
+  // authorize one more visible page, never navigation on the blank frame.
+  auto clear=[&]{pixel=0;draw();pixel=0xffffffff;assert(!m.IsInMenu());};
+  auto select=[&]{assert(m.OnMenu(Call::Popup));draw();assert(m.IsInMenu());m.UserInput(BD_VK_ENTER);};
+  select();draw();clear();draw();assert(m.IsInMenu()&&m.CanSeek());
+  clear();draw();assert(!m.IsInMenu());
+  select();clear();auto deadline=m.m_bdjRedrawUntil;
+  m.MenuEvent(BD_EVENT_STILL,1);
+  assert(m.IsBdjFeaturePopup()&&!m.IsInMenu()&&m.PollPausedPopup());
+  clear();assert(deadline==m.m_bdjRedrawUntil);
+  m.m_bdjRedrawUntil=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+  assert(!m.PollPausedPopup());draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_STILL,0);
+  assert(m.OnMenu(Call::Popup));draw();m.MenuEvent(BD_EVENT_STILL,1);
+  paintPopup=[&]{clear();queuedEvents.push({BD_EVENT_SEEK,0});};
+  m.UserInput(BD_VK_ENTER);assert(queuedEvents.size()==1);
+  assert(!m.PollPausedPopup()&&m.m_pausedBoundary.event==BD_EVENT_SEEK);
+  m.m_pausedBoundary={};m.MenuEvent(BD_EVENT_SEEK,0);draw();assert(!m.IsInMenu());
+  paintPopup={};m.MenuEvent(BD_EVENT_STILL,0);
+  select();m.UserInput(BD_VK_DOWN);clear();draw();assert(!m.IsInMenu());
+  select();m.m_bdjRedrawUntil=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+  clear();draw();assert(!m.IsInMenu());
+  select();assert(m.OnMenu(Call::Auto));clear();draw();assert(!m.IsInMenu());
+  select();clear();m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  draw();assert(!m.IsInMenu());
+  select();clear();m.MenuEvent(BD_EVENT_PLAYLIST,801);draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  select();clear();page.cmd=BD_ARGB_OVERLAY_INIT;m.OverlayCallbackARGB(&page);
+  draw();assert(!m.IsInMenu());
+  select();clear();m.MenuEvent(BD_EVENT_MENU,0);draw();assert(!m.IsInMenu());
+  assert(m.OnMenu(Call::Popup));draw();
+  popupResult=-1;m.UserInput(BD_VK_ENTER);assert(m.IsInMenu());
+  clear();draw();assert(!m.IsInMenu());popupResult=0;
+  assert(m.OnMenu(Call::Popup));draw();
+  paintPopup=[&]{std::thread java([&]{clear();draw();});java.join();};
+  m.UserInput(BD_VK_ENTER);assert(m.IsInMenu());
+  popupResult=-1;m.UserInput(BD_VK_ENTER);assert(!m.IsInMenu());
+  paintPopup={};popupResult=0;
+  m.UserInput(BD_VK_ENTER);draw();assert(!m.IsInMenu());
+  // A Java popup request can race STOP/PLAYLIST for the very same feature.
+  // Rendering can finish on either side of the restart, even between events.
+  for(int paintAt=0;paintAt<3;++paintAt){
+   assert(m.OnMenu(Call::Popup));
+   if(paintAt==0)draw();
+   m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+   if(paintAt==1)draw();
+   assert(!m.IsInMenu());
+   m.MenuEvent(BD_EVENT_PLAYLIST,800);
+   if(paintAt==2)draw();
+   assert(m.IsInMenu()&&m.CanSeek());
+   pixel=0;draw();assert(!m.IsInMenu());pixel=0xffffffff;
+  }
+  assert(m.OnMenu(Call::Popup));draw();
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  pixel=0;draw();pixel=0xffffffff;
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);draw();assert(!m.IsInMenu());
+  assert(m.OnMenu(Call::Popup));
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  m.MenuEvent(BD_EVENT_PLAYLIST,801);draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  m.OverlayClose();
+  assert(!m.m_hasMenuOverlay);
+  assert(m.OnMenu(Call::Popup));
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);draw();assert(m.IsInMenu());
+  pixel=0;draw();pixel=0xffffffff;
+  assert(m.OnMenu(Call::Popup));
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  m.m_bdjPopupUntil=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);draw();assert(!m.IsInMenu());
+  assert(m.OnMenu(Call::Popup));draw();
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+  m.MenuEvent(BD_EVENT_PLAYLIST,801);draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  // A restored top-menu flag must not follow the Java plane into the movie.
+  m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);m.MenuEvent(BD_EVENT_MENU,1);
+  draw();m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  assert(m.m_menu&&m.IsInMenu());
+  m.MenuEvent(BD_EVENT_TITLE,1);m.MenuEvent(BD_EVENT_PLAYLIST,801);
+  draw();assert(!m.IsInMenu()&&m.CanSeek());
+  m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_TOP_MENU);m.MenuEvent(BD_EVENT_MENU,1);
+  draw();m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);m.MenuEvent(BD_EVENT_TITLE,1);
+  m.MenuEvent(BD_EVENT_PLAYLIST,801);draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  for(auto call:{Call::Popup,Call::Auto}){
+   assert(m.OnMenu(call)&&!m.IsInMenu());
+   pixel=0;draw();assert(!m.IsInMenu());
+   pixel=0xffffffff;draw();assert(m.IsInMenu()&&m.CanSeek()&&!m.m_menu);
+   pixel=0;draw();assert(!m.IsInMenu());
+   pixel=0xffffffff;draw();assert(!m.IsInMenu());
+   assert(m.OnMenu(call));draw();assert(m.IsInMenu());
+   popupResult=-1;assert(!m.OnMenu(Call::Popup)&&m.IsInMenu());popupResult=0;
+   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,BLURAY_UO_POPUP_OFF_MASK);
+   const auto before=popupCalls;
+   assert(!m.OnMenu(call)&&m.IsInMenu()&&popupCalls==before&&!rootCalls);
+   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,BLURAY_UO_POPUP_ON_MASK);
+   assert(m.OnMenu(call)&&m.IsInMenu()&&popupCalls==before+1&&!rootCalls);
+   pixel=0;draw();assert(!m.IsInMenu());pixel=0xffffffff;
+   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,0);
+   assert(m.OnMenu(call));m.m_bdjPopupUntil=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+   draw();assert(!m.IsInMenu());
+  }
+  assert(m.OnMenu(Call::Popup));draw();assert(m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);assert(m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);draw();assert(!m.IsInMenu());
+  m.MenuEvent(BD_EVENT_PLAYLIST,800);
+  page.cmd=BD_ARGB_OVERLAY_INIT;page.w=2;m.OverlayCallbackARGB(&page);page.w=1;
+  m.m_pqAuthoredGraphics=true;
+  paintPopup=[&]{std::thread java(draw);java.join();};
+  popupResult=-1;assert(!m.OnMenu(Call::Popup)&&!m.IsInMenu());
+  popupResult=0;assert(m.OnMenu(Call::Popup)&&m.IsInMenu());
+  paintPopup={};
+  page.x=1;draw();pixel=0;draw();assert(m.IsInMenu());
+  page.x=0;draw();assert(!m.IsInMenu());
+  pixel=0xffffffff;
+  draw();page.x=1; // unrelated artwork at x=0 must not retain popup input
+  assert(m.OnMenu(Call::Popup));draw();assert(m.IsInMenu());
+  pixel=0;draw();assert(!m.IsInMenu());
+  pixel=0xffffffff;
+  assert(m.OnMenu(Call::Popup));draw();assert(m.IsInMenu());
+  m.OverlayClose(false,BD_OVERLAY_PG);assert(m.IsInMenu());
+  m.OverlayClose(false,BD_OVERLAY_IG);assert(!m.IsInMenu());
+  page.x=0;page.cmd=BD_ARGB_OVERLAY_INIT;page.w=page.stride=3;m.OverlayCallbackARGB(&page);
+  uint32_t logo[]={pixel,pixel,pixel};
+  page.cmd=BD_ARGB_OVERLAY_DRAW;page.argb=logo;m.OverlayCallbackARGB(&page);
+  page.cmd=BD_ARGB_OVERLAY_FLUSH;m.OverlayCallbackARGB(&page);assert(!m.IsInMenu());
+  page.x=1;page.w=page.stride=1;
+  assert(m.OnMenu(Call::Popup));draw();assert(m.IsInMenu());
+  pixel=0;draw();assert(!m.IsInMenu()); // only the two cutouts of the logo survive
+  pixel=0xffffffff;
+  assert(m.OnMenu(Call::Popup));m.MenuEvent(BD_EVENT_PLAYLIST,801);draw();assert(!m.IsInMenu());
   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,BLURAY_UO_TIME_SEARCH_MASK);
   assert(m.IsInMenu()&&!m.CanSeek());
   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,0);
@@ -302,6 +693,46 @@ int main(){
  // A repeated announcement without actual navigation progress cannot reset it.
  assert(!EndOfTitleReadStalled(BD_EVENT_END_OF_TITLE,0,false,false,origin+1001s,since));
  assert(EndOfTitleReadStalled(BD_EVENT_PLAYLIST,0,false,false,origin+1006s,since));
+ // #184: the first end must let libbluray notify Java immediately on the next read.
+ // Pace only empty retries. Title progress starts a new wait, and an authored
+ // playlist change must still reach the normal cross-playlist compatibility gate.
+ uint8_t input[192]{};
+ for(bool bdj:{false,true}) {
+  CDVDInputStreamBluray m;m.m_bd=reinterpret_cast<BLURAY*>(&m);m.m_currentTitleIsBdj=bdj;
+  m.m_titleNumber=10;m.m_playlist=12;m.ReplaceTitleInfo(NewTitle(12,4));m.m_clip=&m.m_titleInfo->clips[0];
+  readNow=origin;
+  const BD_EVENT script[]={{BD_EVENT_END_OF_TITLE,0},{BD_EVENT_END_OF_TITLE,0},
+    {BD_EVENT_NONE,0},{BD_EVENT_TITLE,8},{BD_EVENT_END_OF_TITLE,0},{BD_EVENT_END_OF_TITLE,0},
+    {BD_EVENT_PLAYLIST,400},{BD_EVENT_PLAYITEM,0}};
+  const int waits[]={0,0,1,2,2,2,3,3};
+  size_t i=0;
+  readEvent=[&](BD_EVENT& e){
+   assert(i<std::size(script));
+   assert(readNow==origin+(bdj?waits[i]:0)*5ms);
+   e=script[i++];return 0;
+  };
+  assert(m.Read(input,sizeof(input))==0&&i==std::size(script));
+  assert(m.m_titleNumber==8&&m.m_playlist==400&&m.m_naturalChainBoundary);
+  assert(m.m_hold==m.HOLD_HELD&&readNow==origin+(bdj?15ms:0ms));
+  m.ReplaceTitleInfo(nullptr);m.FreePrevTitleInfo();
+ }
+ for(int mode=0;mode<4;++mode) {
+  CDVDInputStreamBluray m;m.m_bd=reinterpret_cast<BLURAY*>(&m);m.m_currentTitleIsBdj=true;
+  readNow=origin;int calls=0;
+  readEvent=[&](BD_EVENT& e){
+   ++calls;assert(calls<=1002);
+   e={calls%2?BD_EVENT_END_OF_TITLE:BD_EVENT_NONE,0};
+   if(mode==3&&calls==2)m.m_bdStillActive=true;
+   return (mode==0&&calls==2)||(mode==3&&calls==3)?192:0;
+  };
+  if(mode==1)onSleep=[&]{m.m_aborted=true;};
+  const int result=m.Read(input,sizeof(input));onSleep={};
+  if(mode==0)assert(result==192&&calls==2&&readNow==origin&&!m.m_atTitleEnd);
+  if(mode==1)assert(result==-1&&calls==2&&readNow==origin+5ms&&m.m_hold!=m.HOLD_ERROR);
+  if(mode==2)assert(result==-1&&readNow==origin+5s&&m.m_hold==m.HOLD_ERROR);
+  if(mode==3)assert(result==192&&calls==3&&readNow==origin);
+ }
+ readEvent={};
  Player player;CDVDInputStreamBluray b;b.m_player=&player;
  BD_OVERLAY ov{};ov.plane=BD_OVERLAY_IG;ov.cmd=BD_OVERLAY_INIT;ov.w=4;ov.h=2;b.OverlayCallback(&ov);
  BD_PG_PALETTE_ENTRY pal[256]{};pal[1].Y=21;pal[2].Y=22;

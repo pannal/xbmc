@@ -109,7 +109,7 @@ public:
   void Flush();
   void SetDrain(bool drain);
   bool IsDrained();
-  void SetRR(double rr, double atempoThreshold);
+  void SetRR(double rr, double atempoThreshold, bool keepTempo = false);
   double GetRR();
   void FillBuffer();
   bool DoesNormalize();

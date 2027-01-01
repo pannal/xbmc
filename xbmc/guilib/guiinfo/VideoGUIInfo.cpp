@@ -526,7 +526,8 @@ bool CVideoGUIInfo::GetLabel(std::string& value, const CFileItem *item, int cont
         value = CURL(value).GetWithoutUserDetails();
         return true;
       case LISTITEM_VIDEO_HDR_TYPE:
-        value = tag->m_streamDetails.GetVideoHdrType();
+        value = tag->m_streamDetails.GetVideoHdrTypeForFile(
+            tag->m_strFileNameAndPath.empty() ? item->GetDynPath() : tag->m_strFileNameAndPath);
         return true;
       case LISTITEM_VIDEO_HDR_TYPE_ALT:
         value = tag->m_streamDetails.GetVideoHdrTypeAlt();
@@ -630,6 +631,9 @@ bool CVideoGUIInfo::GetLabel(std::string& value, const CFileItem *item, int cont
       return true;
     case VIDEOPLAYER_AUDIO_CODEC:
       value = m_audioInfo.codecName;
+      return true;
+    case VIDEOPLAYER_AUDIO_CHANNEL_LAYOUT:
+      value = m_audioInfo.channelLayout;
       return true;
     case VIDEOPLAYER_AUDIO_CHANNELS:
     {

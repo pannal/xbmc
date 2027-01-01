@@ -176,6 +176,130 @@ protected:
   // Whether the scroller was running at the end of the previous Process()
   bool m_wasScrolling{false};
 
+  // Setting lookandfeel.smoothholdscroll and its children: how a held move key scrolls.
+  enum class HoldScroll
+  {
+    OFF, // the hold path as it always was
+    DEFAULT, // one item per tick, scrolled to as Kodi scrolls to an item
+    GLIDE, // the list travels the items granted at an even speed
+    SKIN // one item per tick, each adding the skin's whole tween over that item
+  };
+  struct HoldScrollSetting
+  {
+    HoldScroll style = HoldScroll::OFF;
+    float itemsPerSecond = 30; // top speed (ramp) or speed (fixed)
+    bool ramp = true;
+    unsigned int rampMs = 3000; // hold time at which a ramp reaches the top speed
+    int startPerSecond = 10; // speed a ramp starts at
+  };
+  HoldScrollSetting GetHoldScrollSetting() const;
+  // Items per second of a ramp from start to top when the key has been held for held ms: top at
+  // rampMs. rampFrom is the hold time of the first repeat.
+  static float HoldRampSpeed(float held, float rampFrom, float start, float top, float rampMs);
+
+  // A held move key with ticks (HoldScroll::DEFAULT, SKIN): while the key's repeats keep
+  // coming, the focus moves one item every few frames (a tick), at the speed set, whatever
+  // the remote's own repeat rate.
+  struct HoldTick
+  {
+    bool active = false;
+    bool wholeTween = false; // SKIN: every tick adds the skin's whole tween
+    int direction = 0; // +1 down/right, -1 up/left
+    int actionId = 0; // move action held, for its sound
+    float frameMs = 0; // GUI frame period
+    float frames = 0; // frames between ticks, before rounding
+    float topFrames = 0; // frames between ticks at the speed set
+    float rampStep = 0; // frames taken off per tick while ramping up (0: fixed speed)
+    // Ramp from below 10 or to above 30 items per second: from startSpeed (0: rampStep applies) to
+    // topSpeed, in items per second, reached when the key has been held for rampMs since keyDown.
+    float startSpeed = 0;
+    float topSpeed = 0;
+    unsigned int rampMs = 0;
+    unsigned int rampFrom = 0; // hold time of the first repeat
+    unsigned int keyDown = 0;
+    unsigned int lastTick = 0; // frame time of the last tick
+    float tickMs = 0; // time from this tick to the next
+    float itemMs = 0; // time per item: below tickMs when ticks move more than one item
+    float due = 0; // part of an item a tick above 30 items per second left for the next one
+    float tweenLag = 1; // SKIN: part of its distance the skin's tween is behind on average
+    unsigned int lastRepeat = 0;
+    float interval = 0; // estimated ms between repeats
+    float lastGap = 0; // ms between the last two repeats, 0 before the second one
+    unsigned int keyReleases = 0; // input manager release count when the hold started
+  };
+  HoldTick m_tick;
+  bool m_tickMoves = false; // a tick moves the focus (ScrollToOffset is part of it)
+  void HoldTickRepeat(const CAction& action, const HoldScrollSetting& hold, unsigned int now);
+  void UpdateHoldTick(unsigned int currentTime);
+  // Moves the focus one item (more above 30 items per second) and schedules the next tick: false
+  // at the end of the list.
+  bool HoldTickMove(unsigned int now);
+
+  // SKIN: the skin's tweens of the ticks still running, each over its own step. What they
+  // have still to cover is how far the list is behind their target.
+  struct SkinTweens
+  {
+    struct Part
+    {
+      unsigned int start = 0; // frame time it started
+      float duration = 0; // ms
+      float step = 0; // scroll distance it covers
+    };
+    std::vector<Part> parts;
+    float target = 0; // scroll value the parts end at
+  };
+  SkinTweens m_skinTweens;
+  void UpdateSkinTweens(unsigned int currentTime);
+
+  // A held move key with the glide (HoldScroll::GLIDE): the items its repeats grant are
+  // travelled at a constant speed instead of one eased step per repeat.
+  struct HoldGlide
+  {
+    bool active = false;
+    int direction = 0; // +1 down/right, -1 up/left
+    float position = 0; // items travelled since the glide started
+    float goal = 0; // items granted
+    float speed = 0; // items per ms
+    float moving = 0; // items per ms travelled in the last update
+    float rate = 0; // items granted per ms, smoothed
+    float interval = 0; // estimated ms between repeats
+    float lastGap = 0; // ms between the last two repeats, 0 before the second one
+    float trackTarget = 0; // scroll value the last offset step went to
+    int trackStep = 0; // glide position at which the scroller reaches trackTarget
+    bool tracking = false;
+    unsigned int lastGrant = 0;
+    unsigned int lastUpdate = 0;
+    int steps = 0; // items moved
+    unsigned int keyReleases = 0; // input manager release count when the glide started
+    int actionId = 0; // move action held, for its sound
+    unsigned int rampFrom = 0; // hold time of the first repeat
+    bool released = false; // the key was let go, or no repeat came until overdue
+    bool stopping = false; // slowing down to stopAt
+    float stopFrom = 0; // position the slow-down started at
+    float stopAt = 0; // whole item it ends on
+    float stopTime = 0; // ms it takes
+    unsigned int stopStart = 0;
+  };
+  HoldGlide m_glide;
+  bool m_glideMoves = false; // the glide moves the focus (ScrollToOffset is part of it)
+  unsigned int m_lastMoveTime = 0;
+  void GlideGrant(int direction,
+                  float items,
+                  unsigned int now,
+                  unsigned int firstInterval,
+                  int actionId,
+                  float minSpeed);
+  void UpdateHoldGlide(unsigned int currentTime);
+  // Starts slowing a glide down to a stop on a whole item: the key was let go, or its next
+  // repeat is late.
+  void BeginGlideStop();
+  // Ends a glide at once (another action takes over): the list slows down onto the focused
+  // item with the skin's tween.
+  void EndHoldGlide();
+  // Ends a glide or tick hold before an action other than a move key, such as a page or letter
+  // jump that only moves the cursor within the page.
+  void EndHoldFor(const CAction& action);
+
   std::unique_ptr<IListProvider> m_listProvider;
 
   // <resetonrefresh>: when the content changes while the container has no focus, show it from

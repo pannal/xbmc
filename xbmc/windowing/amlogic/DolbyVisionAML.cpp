@@ -110,95 +110,63 @@ static const int max_direct_to_nits_lut_2[32] = {
   1082, 1252, 1450, 1678, 1943, 2250, 2607, 3020, 3501, 4060, 4710, 5467, 6351, 7382, 8588, 10000
 };
 
+// Automatic payloads follow the current sink. Keep the saved choice intact
+// across injection changes, temporary EDID loss and display replacement.
+static int VsvdbColourSpace(const AMLDVCapability& cap, bool automatic, bool overrideEdid)
+{
+  const int selected =
+      automatic ? 3 : settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS);
+  if (selected != 3)
+    return selected == 0 || selected == 2 || selected == 10 ? selected : 1;
+
+  if (overrideEdid || !cap.Valid() || cap.dv_ver_i == 0 || !cap.dv_rx_i || !cap.dv_ry_i ||
+      !cap.dv_gx_i || !cap.dv_gy_i || !cap.dv_bx_i || !cap.dv_by_i)
+    return 1; // BT.2020
+
+  // Long V1 blocks store full bytes. Reject coordinates that would wrap
+  // when encoded in the compact payload's fixed ranges.
+  if (cap.dv_ver_i == 1 && cap.dv_len_i == 15 &&
+      ((cap.dv_rx_i & 0xe0) != 0xa0 || (cap.dv_ry_i & 0xe0) != 0x40 ||
+       cap.dv_gx_i >= 128 || cap.dv_gy_i < 128 ||
+       (cap.dv_bx_i & 0xf8) != 0x20 || (cap.dv_by_i & 0xf8) != 0x08))
+    return 1;
+
+  return 3;
+}
+
 // V1 VSVDB payload calculation (128-entry LUT based)
 void CalculateVSVDBPayload(const AMLDVCapability& cap)
 {
   int max_lum_nits_value(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM));
   int max_lum_idx = find_closest_lut_index(max_lum_nits_value, max_direct_to_nits_lut, 128);
-  int cs(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS));
-
   int max_lum_pq_value = 0;
-
-  bool dv_dolby_vsvdb_inject(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT));
-  bool override_edid(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID));
-
-  if (override_edid)
+  const bool overrideEdid = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID);
+  const bool automatic = !overrideEdid &&
+      !settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT);
+  const int cs = VsvdbColourSpace(cap, automatic, overrideEdid);
+  if (automatic && cap.Valid())
   {
-    if (cs == 3)
+    switch (cap.dv_ver_i)
     {
-      cs = 1;
-      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-    }
-  }
-  else if (dv_dolby_vsvdb_inject)
-  {
-    if ((cs == 3) && cap.Valid())
-    {
-      switch (cap.dv_gx_i)
+      case 1:
       {
-        case 43: cs = 1; break;
-        case 67: cs = 0; break;
-        case 76: cs = 2; break;
-        default: cs = 3; break;
+        max_lum_idx = cap.dv_max_v1_i;
+        max_lum_nits_value = max_direct_to_nits_lut[max_lum_idx];
+        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM, max_lum_nits_value);
+        break;
       }
-      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-    }
-    else if ((cs == 3) && !cap.Valid())
-    {
-      cs = 1;
-      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-    }
-  }
-  else if (!dv_dolby_vsvdb_inject)
-  {
-    if (cap.Valid())
-    {
-      switch (cap.dv_gx_i)
+      case 2:
       {
-        case 43: cs = 1; break;
-        case 67: cs = 0; break;
-        case 76: cs = 2; break;
-        default: cs = 3; break;
+        max_lum_nits_value = max_direct_to_nits_lut_2[cap.dv_max_v2_i];
+        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM, max_lum_nits_value);
+        max_lum_pq_value = max_direct_to_pq_lut_2[cap.dv_max_v2_i];
+        max_lum_idx = find_closest_lut_index(max_lum_pq_value, max_direct_to_pq_lut, 128);
+        if ((max_lum_idx > 17) && (max_lum_idx < 127)) max_lum_idx = max_lum_idx + 1;
+        break;
       }
-      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-      switch (cap.dv_ver_i)
-      {
-        case 1:
-        {
-          max_lum_idx = cap.dv_max_v1_i;
-          max_lum_nits_value = max_direct_to_nits_lut[max_lum_idx];
-          settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM, max_lum_nits_value);
-          break;
-        }
-        case 2:
-        {
-          max_lum_nits_value = max_direct_to_nits_lut_2[cap.dv_max_v2_i];
-          settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM, max_lum_nits_value);
-          max_lum_pq_value = max_direct_to_pq_lut_2[cap.dv_max_v2_i];
-          max_lum_idx = find_closest_lut_index(max_lum_pq_value, max_direct_to_pq_lut, 128);
-          if ((max_lum_idx > 17) && (max_lum_idx < 127)) max_lum_idx = max_lum_idx + 1;
-          break;
-        }
-        default:
-          break;
-      }
+      default:
+        break;
     }
-    else
-    {
-      if (cs == 3)
-      {
-        cs = 1;
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-      }
-    }
-  }
-
-  // Only validate/correct DISPLAY mode when NOT manually overriding EDID
-  if (!override_edid && (cs == 3) && ((cap.dv_rx_i == 0) || (cap.dv_ry_i == 0) || (cap.dv_gx_i == 0) ||
-      (cap.dv_gy_i == 0) || (cap.dv_bx_i == 0) || (cap.dv_by_i == 0)))
-  {
-    cs = 1;
-    settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
   }
 
   unsigned char byte[7];
@@ -264,86 +232,31 @@ void CalculateVSVDBPayload_2(const AMLDVCapability& cap)
 {
   int max_lum_nits_value(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM));
   int max_lum_idx = find_closest_lut_index(max_lum_nits_value, max_direct_to_nits_lut_2_adj, 32);
-  int cs(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS));
-
-  bool dv_dolby_vsvdb_inject(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT));
-  bool override_edid(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID));
-
-  if (override_edid)
+  const bool overrideEdid = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID);
+  const bool automatic = !overrideEdid &&
+      !settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT);
+  const int cs = VsvdbColourSpace(cap, automatic, overrideEdid);
+  if (automatic && cap.Valid())
   {
-    if (cs == 3)
+    switch (cap.dv_ver_i)
     {
-      cs = 1;
-      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-    }
-  }
-  else if (dv_dolby_vsvdb_inject)
-  {
-    if ((cs == 3) && cap.Valid())
-    {
-      switch (cap.dv_gx_i)
+      case 1:
       {
-        case 43: cs = 1; break;
-        case 67: cs = 0; break;
-        case 76: cs = 2; break;
-        default: cs = 3; break;
+        max_lum_nits_value = max_direct_to_nits_lut[cap.dv_max_v1_i];
+        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM, max_lum_nits_value);
+        max_lum_idx = find_closest_lut_index(max_lum_nits_value, max_direct_to_nits_lut_2_adj, 32);
+        break;
       }
-      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-    }
-    else if ((cs == 3) && !cap.Valid())
-    {
-      cs = 1;
-      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-    }
-  }
-  else if (!dv_dolby_vsvdb_inject)
-  {
-    if (cap.Valid())
-    {
-      switch (cap.dv_gx_i)
+      case 2:
       {
-        case 43: cs = 1; break;
-        case 67: cs = 0; break;
-        case 76: cs = 2; break;
-        default: cs = 3; break;
+        max_lum_idx = cap.dv_max_v2_i;
+        max_lum_nits_value = max_direct_to_nits_lut_2[max_lum_idx];
+        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM, max_lum_nits_value);
+        break;
       }
-      settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-      switch (cap.dv_ver_i)
-      {
-        case 1:
-        {
-          max_lum_nits_value = max_direct_to_nits_lut[cap.dv_max_v1_i];
-          settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM, max_lum_nits_value);
-          max_lum_idx = find_closest_lut_index(max_lum_nits_value, max_direct_to_nits_lut_2_adj, 32);
-          break;
-        }
-        case 2:
-        {
-          max_lum_idx = cap.dv_max_v2_i;
-          max_lum_nits_value = max_direct_to_nits_lut_2[max_lum_idx];
-          settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM, max_lum_nits_value);
-          break;
-        }
-        default:
-          break;
-      }
+      default:
+        break;
     }
-    else
-    {
-      if (cs == 3)
-      {
-        cs = 1;
-        settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
-      }
-    }
-  }
-
-  // Only validate/correct DISPLAY mode when NOT manually overriding EDID
-  if (!override_edid && (cs == 3) && ((cap.dv_rx_i == 0) || (cap.dv_ry_i == 0) || (cap.dv_gx_i == 0) ||
-      (cap.dv_gy_i == 0) || (cap.dv_bx_i == 0) || (cap.dv_by_i == 0)))
-  {
-    cs = 1;
-    settings()->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS, cs);
   }
 
   unsigned char byte[7];
@@ -375,11 +288,10 @@ void CalculateVSVDBPayload_2(const AMLDVCapability& cap)
       byte[4] = (cap.dv_gy_i << 1) |
                 (0 << 0);
 
-      byte[5] = (cap.dv_rx_i << 3) |
-                (cap.dv_bx_i << 0);
-
-      byte[6] = (cap.dv_ry_i << 3) |
-                (cap.dv_by_i << 0);
+      // The EDID parser expands Bx and By with bases 0x20 and 0x08.
+      // Only their three low bits share each byte with red.
+      byte[5] = (cap.dv_rx_i << 3) | (cap.dv_bx_i & 0x07);
+      byte[6] = (cap.dv_ry_i << 3) | (cap.dv_by_i & 0x07);
   }
   else // Manual mode (0, 1, 2 or 10)
   {
@@ -633,26 +545,21 @@ void vs10_dv_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOp
   if (cap.SupportsDV()) add_vs10_dv_bypass(list);
 }
 
-void vsvdb_colour_space_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOption>& list, int& current, void* data)
+void vsvdb_colour_space_filler(const SettingConstPtr&,
+                               std::vector<IntegerSettingOption>& list,
+                               int&,
+                               void*)
 {
-  CLog::Log(LOGDEBUG, "CDolbyVisionAML - vsvdb_colour_space_filler: list construction");
   list.clear();
-  
   // Base options
   list.emplace_back(g_localizeStrings.Get(60081), 0); // DCI-P3
   list.emplace_back(g_localizeStrings.Get(60082), 1); // BT.2020
   list.emplace_back(g_localizeStrings.Get(60083), 2); // BT.709
   list.emplace_back("EPSON LS12000", 10);             // ID 10
 
-  enum DV_TYPE dv_type(static_cast<DV_TYPE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE)));
-  CLog::Log(LOGDEBUG, "CDolbyVisionAML - vsvdb_colour_space_filler: DV Type actuel = {}", (int)dv_type);
-
-  // Add DISPLAY (3) only if Display-LED (0) mode
-  if (dv_type == DV_TYPE_DISPLAY_LED)
-  {
-    CLog::Log(LOGDEBUG, "CDolbyVisionAML - vsvdb_colour_space_filler: Add DISPLAY option");
-    list.emplace_back(g_localizeStrings.Get(60563), 3);
-  }
+  // An unlisted value makes the spinner show its first option (DCI-P3).
+  // DISPLAY selects the sink primaries for player-led payloads too.
+  list.emplace_back(g_localizeStrings.Get(60563), 3);
 }
 
 CDolbyVisionAML::CDolbyVisionAML()
@@ -696,6 +603,7 @@ static void set_dv_settings_visible(bool show)
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA, show);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5, show && aml_dv_l5_clamp_supported());
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR10, show);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR_BOOST, show);
@@ -911,13 +819,13 @@ void CDolbyVisionAML::schedule_tv_preset_apply(int preset)
 // s_dvCoreMutex in AMLUtils.cpp). The apply thread re-reads current values at
 // run time, so bursts (e.g. a TV-preset apply writing several settings)
 // coalesce into one write and scheduling order is irrelevant.
-// True while the deferred VSVDB recompute is writing its derived settings
-// (DV_VSVDB_CS / DV_VSVDB_MAX_LUM, both registered callbacks). Like
+// True while the deferred VSVDB recompute is writing its derived peak
+// (DV_VSVDB_MAX_LUM, a registered callback). Like
 // m_applying_tv_preset, this suppresses the flip-to-Manual guard: the recompute
 // is programmatic, not a user edit. Critically it also closes the reset-time
 // hole — a TV-preset apply writes DV mode/type, which schedules this recompute;
 // that recompute runs *after* both m_applying_tv_preset and
-// m_tv_preset_apply_scheduled have cleared, so without this flag its CS/MaxLum
+// m_tv_preset_apply_scheduled have cleared, so without this flag its MaxLum
 // write would trip the guard and flip the just-applied preset back to Manual
 // (the "reset needs two clicks" bug).
 void CDolbyVisionAML::schedule_vsvdb_payload_apply()
@@ -1001,6 +909,7 @@ bool CDolbyVisionAML::Setup(CAMLSession::DisplayRequest display)
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_OVERRIDE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_THROTTLE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_FORCE_MODES);
@@ -1175,6 +1084,7 @@ void CDolbyVisionAML::apply_native_setting(const std::string& settingId)
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA ||
+           settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5 ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_L5_AUTO_LETTERBOX)
   {
     // Re-push the L5 sysfs flags so per-folder override.ini writes from
@@ -1376,6 +1286,7 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5_SIGNAL_SUBS ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_DETECT_ACTIVE_AREA ||
+           settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5 ||
            settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_L5_AUTO_LETTERBOX)
   {
     schedule_native_setting_apply(settingId);

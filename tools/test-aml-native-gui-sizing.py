@@ -34,7 +34,7 @@ def harness():
             '#define HAS_LIBAMCODEC 1\n#define LINUX_VERSION_CODE ((4 << 16) | (9 << 8))\n#include <algorithm>')
     for signature in ('void aml_native_gui_prepare(RESOLUTION)', 'void aml_native_gui_commit()',
                       'void aml_native_gui_prepare_failed()', 'void aml_native_gui_osd_present(bool)',
-                      'bool aml_native_gui_needs_update(RESOLUTION)', 'bool aml_native_gui_size_changing()'):
+                      'bool aml_native_gui_needs_update(RESOLUTION,bool=false)', 'bool aml_native_gui_size_changing()'):
         replace(function(source, signature), signature + ';')
     replace('struct CSettings{', 'struct CSettings{\n'
             '  static constexpr int SETTING_COREELEC_AMLOGIC_DISABLEGUISCALING=4,'
@@ -54,12 +54,18 @@ def harness():
   const RESOLUTION_INFO& GetResolutionInfo(int res)const{return resolutions.at(res);}
   size_t ResolutionInfoSize()const{return resolutions.size();}
 ''')
+    replace('bool IsFullScreenVideo(){return fullscreenVideo;}bool IsFullScreenRoot(){',
+            'bool IsFullScreenVideo()const{return fullscreenVideo;}bool IsFullScreenRoot()const{')
     utils = (ROOT / 'xbmc/utils/AMLUtils.cpp').read_text()
     start = utils.index('enum class NativeGuiVideo')
     end = utils.index('\nvoid aml_handle_display_stereo_mode(', start)
     replace('struct CServiceBroker{', '''struct CApplicationPlayer {
   bool playingVideo = false;
   bool pendingVideo = false;
+  bool startingFullscreen = false;
+  bool openedVideo = false;
+  bool IsPlayingOpenedVideo() const { return openedVideo || playingVideo; }
+  bool IsStartingFullscreenVideo(bool) const { return startingFullscreen; }
   bool IsPlayingLocalVideo() const { return playingVideo; }
   bool HasPendingVideoOpen() const { return pendingVideo; }
 };
@@ -87,6 +93,9 @@ void NativeSetup(Fixture& f,bool native=true) {
   settings.m_gui1080pForHighRefreshVideo = true;
   appPlayer.playingVideo = false;
   appPlayer.pendingVideo = false;
+  appPlayer.startingFullscreen = false;
+  appPlayer.openedVideo = false;
+  CResolutionUtils::chosen = 2;
   s_nativeGuiVideo=NativeGuiVideo::None;s_nativeGuiSuspended=false;s_nativeGuiSuspendedBefore=false;
   s_nativeGuiBlankPending=false;s_nativeGuiOsdHold=false;s_nativeGuiCalibrations.clear();
   for(int res=1;res<=3;res++) {
@@ -259,6 +268,101 @@ void UhdAvcStartsAtDesktopRate() {
     CheckSize(f, 3840, 2160, 2);
   }
 }
+void FullscreenFilmStart(bool busy) {
+  for (float fps : {25.0f, 24000.0f / 1001.0f}) {
+    Fixture f;
+    NativeSetup(f);
+    CDisplaySettings::GetInstance().GetResolutionInfo(3).fRefreshRate = fps;
+    assert(f.gfx.SetVideoResolution(2, false));
+    events.clear();
+    appPlayer.playingVideo = true;
+    CResolutionUtils::chosen = 3;
+    CRenderManager renderer;
+    renderer.m_fps = fps;
+    if (busy) {
+      auto decoder = f.session.AcquireDecoder();
+      assert(decoder);
+      renderer.UpdateResolution();
+      assert(f.gfx.m_fullscreenResolutionGeneration && !f.gfx.m_pendingVideoResolution);
+      f.gfx.RequestVideoResolutionRefresh();
+    } else {
+      // HasVideo can become true before the fullscreen message arrives.
+      appPlayer.startingFullscreen = true;
+      f.gfx.fullscreenVideo = false;
+      f.gfx.ProcessPendingVideoResolution();
+      f.gfx.fullscreenVideo = true;
+    }
+    f.gfx.ProcessPendingVideoResolution();
+    CheckSize(f, 3840, 2160, 2);
+    assert(!has("surface-destroy") && !has("blank:1"));
+    appPlayer.startingFullscreen = false;
+    renderer.UpdateResolution();
+    f.gfx.ProcessPendingVideoResolution();
+    CheckSize(f, 3840, 2160, 3);
+    assert(!f.gfx.m_fullscreenResolutionGeneration && !f.gfx.m_videoResolutionRefreshPending);
+    assert(std::count(events.begin(), events.end(), "surface-destroy") == 1);
+    assert(std::count(events.begin(), events.end(), "lost") == 1);
+    assert(!has("blank:1"));
+  }
+}
+void FullscreenHighRefreshStart() {
+  for (int target : {1, 2}) {
+    Fixture f;
+    NativeSetup(f);
+    assert(f.gfx.SetVideoResolution(2, false));
+    events.clear();
+    appPlayer.playingVideo = appPlayer.startingFullscreen = true;
+    f.gfx.ProcessPendingVideoResolution();
+    CheckSize(f, 3840, 2160, 2);
+    // Configure can apply the real selection before the next application frame.
+    CResolutionUtils::chosen = target;
+    CRenderManager renderer;
+    renderer.m_fps = target == 1 ? 50.0f : 60.0f;
+    renderer.UpdateResolution();
+    CheckSize(f, 1920, 1080, target);
+    assert(std::count(events.begin(), events.end(), "surface-destroy") == 1);
+  }
+  Fixture f;
+  NativeSetup(f);
+  appPlayer.playingVideo = appPlayer.startingFullscreen = true;
+  settings.adjust = ADJUST_REFRESHRATE_OFF;
+  f.gfx.ProcessPendingVideoResolution();
+  CheckSize(f, 1920, 1080, 1);
+  settings.adjust = 1;
+  assert(aml_native_gui_suspend_wanted(1, true)); // keep existing headroom
+}
+void ReplacementBeforeHasVideo() {
+  Fixture f;
+  NativeSetup(f);
+  StartHeavy(f);
+  appPlayer.playingVideo = false;
+  appPlayer.pendingVideo = true;
+  aml_native_gui_set_video(false, false);
+  aml_native_gui_playback_stopped();
+  f.gfx.ProcessPendingVideoResolution();
+  appPlayer.pendingVideo = false;
+  appPlayer.openedVideo = appPlayer.startingFullscreen = true;
+  f.gfx.ProcessPendingVideoResolution();
+  CheckSize(f, 1920, 1080, 1);
+  assert(!has("surface-destroy") && !has("blank:1"));
+  // Stopping before stream discovery must still restore the native GUI.
+  appPlayer.openedVideo = false;
+  f.gfx.ProcessPendingVideoResolution();
+  CheckSize(f, 3840, 2160, 1);
+}
+void FullscreenSizingOverrides() {
+  for (bool vnc : {false, true}) {
+    Fixture f;
+    NativeSetup(f);
+    appPlayer.playingVideo = appPlayer.startingFullscreen = true;
+    aml_native_gui_set_video(true, false);
+    settings.gui1080pFor4k = !vnc;
+    aml_native_gui_set_vnc_viewers(vnc);
+    f.gfx.ProcessPendingVideoResolution();
+    CheckSize(f, 1920, 1080, 1);
+    aml_native_gui_set_vnc_viewers(false);
+  }
+}
 void AutomaticFallbackIgnores1440pOutput() {
   Fixture f;
   NativeSetup(f);
@@ -298,6 +402,11 @@ int main() {
   ReplacementKeepsHeavyPolicy();NativeDisabledAndLightControls();OptInAtFilmRate();
   AutomaticFallbackFollowsVideoAndOutputRate();AutomaticFallbackIgnores1440pOutput();
   UhdAvcStartsAtDesktopRate();
+  FullscreenFilmStart(false);
+  FullscreenFilmStart(true);
+  FullscreenHighRefreshStart();
+  ReplacementBeforeHasVideo();
+  FullscreenSizingOverrides();
   AutomaticFallbackCanBeDisabled();
   RejectedResizeIsRetried();
 }
@@ -324,6 +433,12 @@ def main():
          'ResolutionRequest{m_Resolution, false}'),
         ('ignore opt-in', 'guiSettings->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_GUI1080PFOR4K)', 'false'),
         ('ignore playback', 'player->IsPlayingLocalVideo() ||', 'true ||'),
+        ('resize before fullscreen selection', 'player->IsStartingFullscreenVideo(gfx.IsFullScreenVideo())',
+         'false'),
+        ('restore before replacement stream discovery', 'player->IsPlayingOpenedVideo()',
+         'player->IsPlayingLocalVideo()'),
+        ('interrupt fullscreen retry', 'if (!m_pendingVideoResolution && m_fullscreenResolutionGeneration)',
+         'if (false)'),
         ('ignore opt-out', '!settings->GetAdvancedSettings()->m_gui1080pForHighRefreshVideo',
          'false'),
         ('ignore failed framebuffer resize', '  if (!resolutionSet)\n', '  if (false && !resolutionSet)\n'),

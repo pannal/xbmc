@@ -148,6 +148,7 @@ public:
   bool SupportsFormat(const std::string &device, AEAudioFormat &format);
   bool DeviceExist(std::string driver, const std::string& device);
   bool NeedIecPack() const { return m_needIecPack; }
+  void SetKeepDtsXOnPause(bool keep) { m_keepDtsXOnPause = keep; }
   CSinkControlProtocol m_controlPort;
   CSinkDataProtocol m_dataPort;
 
@@ -184,6 +185,7 @@ protected:
   XbmcThreads::EndTime<> m_startupDeadline;
   bool m_extPaused{false};
   bool m_pauseBridge{false};
+  std::atomic<bool> m_keepDtsXOnPause{false};
   CAEQueuedAudioTracker m_queuedAudio;
   XbmcThreads::EndTime<> m_extSilenceTimer;
 

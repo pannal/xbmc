@@ -24,6 +24,7 @@ class CAEStreamInfo;
  * receivers also mute frames that are mostly empty. A DTS-HD packet becomes a
  * silent copy of its core frame followed by a silent copy of its DTS-HD MA or HRA
  * extension substream, or the silent core alone if the extension isn't supported.
+ * An XCH core with an unsupported HD extension is rejected instead.
  */
 class CAEBitstreamSilence
 {
@@ -35,10 +36,12 @@ public:
    * \param size packet size in bytes
    * \param out receives the silent packet, which has the same size as the packet, except
    *            for DTS-HD, where the silent extension substream is shorter or absent
+   * \param keepDtsX if false, use the silent core alone for recognized DTS:X extensions
    * \return false with an empty out if the packet is not supported
    */
   static bool Generate(const CAEStreamInfo& info,
                        const uint8_t* data,
                        unsigned int size,
-                       std::vector<uint8_t>& out);
+                       std::vector<uint8_t>& out,
+                       bool keepDtsX = false);
 };

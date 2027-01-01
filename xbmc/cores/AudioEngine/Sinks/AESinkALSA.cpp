@@ -663,6 +663,20 @@ void CAESinkALSA::aml_configure_simple_control(std::string &device, const enum I
 
           snd_mixer_selem_set_enum_item(elem, (snd_mixer_selem_channel_id_t)0, spdif_id);
 
+          // HDMI also sends what S/PDIF plays. Set the switch at every opening, on or off,
+          // so that HDMI is heard again as soon as another output of the card opens.
+          const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+          const bool muteHdmi = devType == AE_DEVTYPE_IEC958 && settingsComponent &&
+                                settingsComponent->GetSettings()->GetBool(
+                                    CSettings::SETTING_AUDIOOUTPUT_SPDIFMUTEHDMI);
+          snd_mixer_selem_id_set_name(sid, "Audio hdmi-out mute");
+          elem = snd_mixer_find_selem(handle, sid);
+          if (!elem || (err = snd_mixer_selem_set_playback_switch_all(elem, muteHdmi)) < 0)
+            CLog::Log(LOGERROR, "CAESinkALSA - Unable to set '{}': {}",
+                      snd_mixer_selem_id_get_name(sid), elem ? snd_strerror(err) : "not found");
+          else
+            CLog::Log(LOGINFO, "CAESinkALSA - HDMI audio {}", muteHdmi ? "muted" : "on");
+
           // set codec format for SPDIF-B
           CLog::Log(LOGINFO, "CAESinkALSA - Set codec for \"{}\"", sid_names_fmt[SPDIF_B].c_str());
           snd_mixer_selem_id_set_name(sid, sid_names_fmt[SPDIF_B].c_str());
@@ -730,6 +744,13 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
   {
     CLog::Log(LOGERROR, "CAESinkALSA::Initialize - Unable to open the requested channel layout");
     return false;
+  }
+
+  if (!m_passthrough && inconfig.channels > 2 && aml_get_cpufamily_id() == AML_G12B &&
+      device == "hdmi:CARD=AMLAUGESOUND,DEV=0")
+  {
+    CLog::Log(LOGINFO, "CAESinkALSA::Initialize - Routing G12B multichannel PCM through HDMI Multi Ch PCM");
+    device = "surround71:CARD=AMLAUGESOUND,DEV=0";
   }
 
   AEDeviceType devType = AEDeviceTypeFromName(device);

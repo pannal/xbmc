@@ -294,6 +294,14 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
   m_pVideoCodec = std::move(codec);
   m_hwDataLevel = 0;
   m_hints = hint;
+  // Annex B H.264 and software decoders can bypass the bitstream converter.
+  // Publish the accepted stream's original hints. Leave HEVC and VP9 to their
+  // existing paths, which can already have identified a more specific format.
+  if (m_pVideoCodec &&
+      (m_hints.codec == AV_CODEC_ID_AV1 || m_hints.codec == AV_CODEC_ID_H264 ||
+       m_hints.codec == AV_CODEC_ID_PRORES || m_hints.codec == AV_CODEC_ID_VVC))
+    m_dataCacheCore.SetVideoSourceHdrType(m_hints.hdrType);
+
   m_mpeg2SourceRate = m_fFrameRate;
   m_mpeg2RateChanged = false;
   ResetMPEG2Cadence();
@@ -392,7 +400,8 @@ inline void CVideoPlayerVideo::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int pr
 {
   if (pMsg->IsType(CDVDMsg::VIDEO_DRAIN))
     m_isEOS = false;
-  m_messageQueue.Put(pMsg, priority);
+  if (m_messageQueue.Put(pMsg, priority) == MSGQ_OK && pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
+    ++m_inputSerial;
 }
 
 inline void CVideoPlayerVideo::SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority)
@@ -499,14 +508,21 @@ void CVideoPlayerVideo::Process()
     }
     else
     {
-      // The next drain step waits only for the messages that are already queued
+      // Poll immediately after a picture. If the decoder is still working,
+      // wait briefly on the queue so a control message can wake us early.
       const bool drainStep =
           !lifecyclePending && m_drain.kind != DrainKind::NONE && CanOutputPicture();
+      const auto drainWait = m_drain.decoderPending ? 1ms : 0ms;
       const auto inputStart = diagnostics ? PLAYBACK_DIAGNOSTICS::NowUs() : 0;
       // Even priority replay packets must not replace a retained picture.
       const int filter =
           lifecyclePending ? 1 : (m_retryOutput ? CDVDMessageQueue::PRIORITY_CONTROLS : 0);
-      ret = m_messageQueue.Get(pMsg, filter ? 10ms : drainStep ? 0ms : timeout, iPriority, filter);
+      // A packet arriving during the wait invalidates this timeout, even if the
+      // worker has already taken it out of the queue when the parent checks.
+      const auto inputSerial = m_inputSerial.load();
+      ret = m_messageQueue.Get(pMsg, filter ? 10ms : drainStep ? drainWait : timeout, iPriority, filter);
+      if (ret == MSGQ_TIMEOUT && !iPriority && !filter && !drainStep)
+        m_exhaustedSerial = inputSerial;
       if (diagnostics)
         m_diagnostics.input.Add(PLAYBACK_DIAGNOSTICS::NowUs() - inputStart);
       if (diagnostics && ret == MSGQ_TIMEOUT)
@@ -1059,6 +1075,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   const bool diagnostics = PLAYBACK_DIAGNOSTICS::Enabled();
   const auto decodeStart = diagnostics ? PLAYBACK_DIAGNOSTICS::NowUs() : 0;
   CDVDVideoCodec::VCReturn decoderState = m_pVideoCodec->GetPicture(&m_picture);
+  m_drain.decoderPending = decoderState == CDVDVideoCodec::VC_NONE;
   // Sampled here, on the video thread that owns the codec. VC_EOF means the
   // drain is over: never let a leftover in the buffer keep the player waiting.
   m_hwDataLevel = (decoderState != CDVDVideoCodec::VC_EOF && m_processInfo.IsVideoHwDecoder())
@@ -1223,6 +1240,14 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
   if (decoderState == CDVDVideoCodec::VC_PICTURE)
   {
     m_decoderFlushRecovery.OnDecoderOutput();
+
+    // AV1 may only reveal HDR10+ in decoded frame side data. Keep the source
+    // label across frames without metadata and leave renderer signalling alone.
+    if (m_picture.hasHdr10Plus && m_hints.codec == AV_CODEC_ID_AV1 &&
+        m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 &&
+        m_dataCacheCore.GetVideoSourceHdrType() == StreamHdrType::HDR_TYPE_HDR10)
+      m_dataCacheCore.SetVideoSourceHdrType(StreamHdrType::HDR_TYPE_HDR10PLUS);
+
     bool hasTimestamp = true;
 
     // Corrupt-splice recovery: the decoder flagged a frame whose pts stepped
@@ -1565,12 +1590,17 @@ OVERLAY::CRenderer::OverlayBatch CVideoPlayerVideo::ProcessOverlays(const VideoP
       }
     }
 
+    const auto& menuStill = m_pOverlayContainer->GetMenuStill();
     for (auto it = overlays.begin(); it != overlays.end(); ++it)
     {
+      if (menuStill && (*it)->IsDiscMenuOverlay())
+        continue;
       double pts2 = (*it)->bForced ? pts : subsPts;
       const int depth = (*it)->IsDiscMenuOverlay() ? 0 : pSource->m_3dSubtitleDepth;
       batch.emplace_back(pts2, *it, depth);
     }
+    if (menuStill)
+      batch.emplace_back(pts, menuStill);
   }
   return batch;
 }

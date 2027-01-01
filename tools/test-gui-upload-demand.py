@@ -99,10 +99,13 @@ struct CGraphicContext {std::stack<CRect>m_clipRegions;std::stack<CPoint>m_origi
  void GetGUIScaling(const RESOLUTION_INFO&,float&x,float&y,TransformMatrix*){x=y=1;}};
 struct Window {CGraphicContext gfx;CGraphicContext&GetGfxContext(){return gfx;}};
 struct AdvancedSettings {bool m_guiAsyncTextureUpload=false;bool m_guiSinglePassCrossfade=true;bool m_guiLimitBackgroundFades=true;};
-struct SettingsComponent {AdvancedSettings advanced;AdvancedSettings*GetAdvancedSettings(){return &advanced;}};
+struct CSettings {static constexpr const char*SETTING_LOOKANDFEEL_SMOOTHHOLDSCROLL="lookandfeel.smoothholdscroll";bool GetBool(const std::string&)const{return false;}};
+struct SettingsComponent {AdvancedSettings advanced;CSettings values;AdvancedSettings*GetAdvancedSettings(){return &advanced;}CSettings*GetSettings(){return &values;}};
 struct GUI {LargeManager large;NormalManager normal;LargeManager&GetLargeTextureManager(){return large;}NormalManager&GetTextureManager(){return normal;}};
 static Window window;static GUI gui;static SettingsComponent settings;
-struct CServiceBroker {static Window*GetWinSystem(){return &window;}static GUI*GetGUI(){return &gui;}static SettingsComponent*GetSettingsComponent(){return &settings;}};
+struct CTimeUtils {static unsigned GetFrameTime(){return 0;}};
+struct InputManager {bool held=false;bool IsKeyHeld()const{return held;}};static InputManager input;
+struct CServiceBroker {static InputManager&GetInputManager(){return input;}static Window*GetWinSystem(){return &window;}static GUI*GetGUI(){return &gui;}static SettingsComponent*GetSettingsComponent(){return &settings;}};
 class CGUITexture {public:
  CGUITexture(float x=10,float y=10,float w=40,float h=40){m_posX=x;m_posY=y;m_width=w;m_height=h;m_vertex=CRect(x,y,x+w,y+h);}
  CGUITexture(const CGUITexture&);virtual~CGUITexture()=default;CGUITexture*Clone()const{return new CGUITexture(*this);}
@@ -154,7 +157,7 @@ class CGUIImage:public CGUIControl {public:
  void UpdateInfo(const CGUIListItem*);void SetFileName(const std::string&file,bool=false,bool=true){m_texture->SetFileName(file);}bool HasProcessed()const{return true;}
  bool IsAnimating(int)const{return false;}bool IsVisibleFromSkin()const{return true;}int m_parentID=0;
  void UpdateDiffuseColor(const CGUIListItem*){}std::unique_ptr<CGUITexture>m_texture;std::vector<CFadingTexture*>m_fadingTextures;
- ImageInfo m_info;std::string m_currentFallback;std::optional<std::pair<std::string,bool>>m_pendingBackground;unsigned m_crossFadeTime=100,m_currentFadeTime=0,m_lastRenderTime=0;
+ ImageInfo m_info;std::string m_currentFallback;std::optional<std::pair<std::string,bool>>m_pendingBackground;bool m_pendingForLoad=false,m_pendingHeld=false,m_holdFade=false;unsigned m_incomingSince=0;std::unique_ptr<CGUITexture>m_nextTexture;std::string m_currentTexture;bool WaitsForIncoming(unsigned)const;bool HeldForImages()const;void UpdateNextTexture();unsigned m_crossFadeTime=100,m_currentFadeTime=0,m_lastRenderTime=0;
  unsigned m_diffuseColor=0xffffffff,m_lastDiffuseColor=0xffffffff;};
 static unsigned checks=0;static void Check(bool ok,const char*message){++checks;if(!ok)throw std::runtime_error(message);}
 static void Reset(){window=Window{};gui=GUI{};settings=SettingsComponent{};}
@@ -448,7 +451,9 @@ def source_code(root, sources):
         'bool CGUITexture::SetFileName(', 'void CGUITexture::SetUseCache(', 'int CGUITexture::GetOrientation(',
         'void CGUITexture::OrientateTexture(')]
     methods += [function(gfx, sig) for sig in ('bool CGraphicContext::SetClipRegion(', 'void CGraphicContext::RestoreClipRegion(', 'void CGraphicContext::ClipRect(')]
-    methods += [function(image, sig) for sig in ('void CGUIImage::Process(', 'void CGUIImage::UpdateInfo(', 'void CGUIImage::Render(', 'bool CGUIImage::ProcessFading(', 'unsigned char CGUIImage::GetFadeLevel(', 'CRect CGUIImage::CalcRenderRegion(')]
+    methods.append(re.search(r'constexpr unsigned int HOLD_FADE_THIRDS = [^;]+;', image).group(0))
+    methods.append(re.search(r'constexpr unsigned int HOLD_END_FADE_THIRDS = [^;]+;', image).group(0))
+    methods += [function(image, sig) for sig in ('void CGUIImage::Process(', 'bool CGUIImage::WaitsForIncoming(', 'bool CGUIImage::HeldForImages(', 'void CGUIImage::UpdateNextTexture(', 'void CGUIImage::UpdateInfo(', 'void CGUIImage::Render(', 'bool CGUIImage::ProcessFading(', 'unsigned char CGUIImage::GetFadeLevel(', 'CRect CGUIImage::CalcRenderRegion(')]
     methods += [function(control, 'void CGUIControl::DoRender(')]
     fading=function(sources['xbmc/guilib/GUIImage.h'], 'class CFadingTexture')+';'
     return PRELUDE.replace('@ASPECT@', aspect).replace('@FADING@', fading).replace('CRect*=nullptr','CRect* = nullptr')+'\n'+'\n\n'.join(methods)+'\n'+TESTS

@@ -17,6 +17,9 @@
 #include "utils/MathUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
+#if defined(HAS_LIBAMCODEC)
+#include "amlogic/AMLHDMIRecovery.h"
+#endif
 
 #include <cstdlib>
 #include <limits>
@@ -27,6 +30,8 @@ namespace
 const char* SETTING_VIDEOSCREEN_WHITELIST_PULLDOWN{"videoscreen.whitelistpulldown"};
 const char* SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE{
     "videoscreen.whitelistdoublerefreshrate"};
+const char* SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE{
+    "videoscreen.whitelistprefernative"};
 
 } // namespace
 
@@ -81,6 +86,9 @@ RESOLUTION CResolutionUtils::ChooseBestResolution(float fps, int width, int heig
     }
   }
 
+#if defined(HAS_LIBAMCODEC)
+  res = AML::HDMI::PlaybackMode(res);
+#endif
   CLog::Log(LOGDEBUG, "Display resolution ADJUST : {} ({}) (weight: {:.3f})",
             CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res).strMode, res, weight);
   return res;
@@ -147,8 +155,15 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
     }
   }
 
+#if defined(HAS_LIBAMCODEC)
+  AML::HDMI::FilterPlaybackModes(indexList);
+#endif
   CLog::Log(LOGDEBUG, "[WHITELIST] Searching for an exact resolution with an exact refresh rate");
 
+  // Prefer the native rate only on ties. A better resolution may still need doubling.
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const bool preferNative = settings->GetBool(SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE) &&
+                            settings->GetBool(SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE);
   unsigned int penalty = std::numeric_limits<unsigned int>::max();
   bool found = false;
 
@@ -190,6 +205,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
     CLog::Log(LOGDEBUG,
               "[WHITELIST] Searching for an exact resolution with double the refresh rate");
 
+    const auto nativePenalty = penalty;
     for (const auto& mode : indexList)
     {
       auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
@@ -206,7 +222,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
                   "[WHITELIST] Matched an exact resolution with double the refresh rate {} ({})",
                   info.strMode, i);
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen <= penalty)
+        if (pen <= penalty && (!preferNative || pen < nativePenalty))
         {
           resolution = i;
           found = true;
@@ -298,6 +314,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
   {
     CLog::Log(LOGDEBUG, "[WHITELIST] Searching for a closest resolution with double refresh rate");
 
+    const auto nativePenalty = penalty;
     for (const auto& mode : indexList)
     {
       auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
@@ -308,7 +325,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
           MathUtils::FloatEquals(info.fRefreshRate, fps * 2, 0.01f))
       {
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen <= penalty)
+        if (pen <= penalty && (!preferNative || pen < nativePenalty))
         {
           CLog::Log(LOGDEBUG,
                     "[WHITELIST] Matched a closest resolution with double refresh rate {} ({}), penalty {}",

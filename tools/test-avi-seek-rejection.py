@@ -117,9 +117,10 @@ struct SettingsComponent{Settings settings;Settings* GetSettings(){return &setti
 struct CServiceBroker{static SettingsComponent* GetSettingsComponent(){static SettingsComponent s;return &s;}};
 struct CSettings{static constexpr int SETTING_COREELEC_VIDEOPLAYER_DETECT_BROKEN_FILES=0;};
 struct Localize{std::string Get(int){return {};}} g_localizeStrings;
-struct CGUIDialogKaiToast{enum{Warning};template<class...T>static void QueueNotification(T...){}};
+struct CGUIDialogKaiToast{enum{Warning};static inline int notifications=0;
+ template<class...T>static void QueueNotification(T...){++notifications;}};
 struct CDVDInputStream{
- struct IPosTime{bool works=false;int attempts=0;bool PosTime(int){++attempts;return works;}};
+ struct IPosTime{int64_t GetSeekTimestamp90kHz(int)const{return -1;}bool works=false;int attempts=0;bool PosTime(int){++attempts;return works;}};
  struct IMenus{virtual ~IMenus()=default;virtual bool IsTimeSearchAllowed(){return true;}};
  virtual ~CDVDInputStream()=default;
  IPosTime* posTime=nullptr;int type=0,queries=0;bool seekable=true,eof=false,realtime=false,closed=false;
@@ -138,12 +139,22 @@ struct CDVDDemux{
  @BASE_OUTCOME@
 };
 struct CDVDDemuxFFmpeg:CDVDDemux{
+ double ConvertTimestamp(int64_t,int,int){assert(false);return 0;}
  AVFormatContext* m_pFormatContext=nullptr;std::shared_ptr<CDVDInputStream> m_pInput;
  struct{AVPacket pkt;int result=0;}m_pkt;
+ std::vector<int> m_probePackets{1,2};
  bool m_seekRejectedWithoutChange=false,m_bAVI=true,m_bSup=false,m_checkTransportStream=false;
  bool m_brokenFileDetected=false,m_seekToKeyFrame=false,aborted=false;
  int m_seekStream=-1;double m_startTime=0,m_currentPts=94776000;
- int64_t m_sourceReadBytes=0;static constexpr int64_t BROKEN_SOURCE_MIN_SCAN_BYTES=16*1024*1024;
+ int64_t m_sourceReadBytes=0;
+ @SCAN_THRESHOLD@
+ bool m_fileInfo=false;
+ int64_t timeoutBytes=-1;
+ int av_seek_frame(AVFormatContext* ctx,int stream,int64_t pts,int flags){
+   if(timeoutBytes<0)return ::av_seek_frame(ctx,stream,pts,flags);
+   m_sourceReadBytes+=timeoutBytes;
+   return AVERROR_EXIT;
+ }
  CCriticalSection m_critSection;XbmcThreads::EndTime<> m_timeout;SSIF* m_pSSIF=nullptr;
  bool Aborted(){return aborted;}bool IsTransportStreamReady(){return true;}
  void Flush(){++ffFlushes;m_seekRejectedWithoutChange=false;}
@@ -188,6 +199,7 @@ struct CVideoPlayer{
  struct CacheInfo{bool valid;};bool cacheValid=true;
  ECacheState m_caching=CACHESTATE_DONE;
  std::chrono::milliseconds GetVideoRecoveryPosition() const {return 0ms;}
+ double m_videoRecoveryStartTime=DVD_NOPTS_VALUE;
  struct{bool canseek=true;double lastSeek=2000000,dts=17000,time_offset=0;}m_State;
  struct{int id=0,syncState=2;double starttime=17000;}m_CurrentVideo;
  Clock m_clock;StreamPlayer audio,video;StreamPlayer* m_VideoPlayerAudio=&audio,*m_VideoPlayerVideo=&video;
@@ -227,6 +239,7 @@ void unchangedDemux(){
  assert(!f.demux.SeekTime(50,true,&start));
  assert(f.demux.WasSeekRejectedWithoutChange() && "early indexed-key gap must be rejected unchanged");
  assert(ioSeeks==0&&frameReads==0&&ffFlushes==0&&unrefs==0);
+ assert(f.demux.m_probePackets.size()==2);
  assert(f.demux.m_pkt.result==0&&f.demux.m_pkt.pkt.owned==1&&f.demux.m_currentPts==94776000);
  assert(f.ast.packet_size==42&&f.ast.remaining==42&&f.ast.frame_offset==2375&&f.ast.seek_pos==123);
  assert(f.io.pos==95000&&!f.input->closed&&start==DVD_NOPTS_VALUE&&!f.demux.m_seekToKeyFrame);
@@ -326,6 +339,11 @@ void adjacent(){
   if(kind==5)assert(pos.attempts==1);else assert(ffFlushes>0);
   if(kind==6)assert(ssif.flushes==1);
  }
+ // A delayed completion must retain title time even if the previous clock had a different origin.
+ {Fixture f;CDVDInputStream::IPosTime pos;pos.works=true;f.input->posTime=&pos;
+  CVideoPlayer p;p.m_pDemuxer=&f.demux;p.m_pInputStream=f.input;
+  p.m_State.time_offset=-1033741033.;Msg msg;msg.target=940000.;p.Handle(msg);
+  p.m_videoRecoveryStartTime=-93741.;p.Complete();assert(p.m_videoRecoveryStartTime==940000.);}
  // Type-IPosTime failure does not require a format context and remains unsafe.
  {Fixture f;CDVDInputStream::IPosTime pos;f.input->posTime=&pos;f.demux.m_pFormatContext=nullptr;
   assert(!f.demux.SeekTime(50,true,nullptr)&&!f.demux.WasSeekRejectedWithoutChange());}
@@ -338,6 +356,7 @@ void adjacent(){
  // A repeated rejected request followed by success/unsafe failure cannot inherit the disposition.
  {Fixture f;assert(!f.demux.SeekTime(50,true,nullptr)&&f.demux.WasSeekRejectedWithoutChange());
   f.index[0].flags=AVINDEX_KEYFRAME;assert(f.demux.SeekTime(50,true,nullptr));
+  assert(f.demux.m_probePackets.empty());
   assert(!f.demux.WasSeekRejectedWithoutChange());rejectIO=true;
   assert(!f.demux.SeekTime(50,true,nullptr)&&!f.demux.WasSeekRejectedWithoutChange());}
  // Explicitly document policy tradeoff: the excluded early gap *could* be repaired by generic search.
@@ -371,12 +390,32 @@ void unchangedRecovery(){
  assert(!p.m_videoRecoveryGate.TryBegin(now+std::chrono::seconds(600),eligible()) &&
         "rejected recovery counts against the budget");
 }
+void scanTimeout(){
+ auto& settings=*CServiceBroker::GetSettingsComponent()->GetSettings();
+ constexpr int64_t threshold=CDVDDemuxFFmpeg::BROKEN_SOURCE_MIN_SCAN_BYTES;
+ for(bool probe:{false,true})
+   for(bool enabled:{false,true})
+     for(int64_t bytes:{threshold-1,threshold}){
+       Fixture f;
+       settings.enabled=enabled;
+       f.demux.m_fileInfo=probe;
+       f.demux.m_sourceReadBytes=threshold; // previous reads must not count
+       f.demux.timeoutBytes=bytes;
+       CGUIDialogKaiToast::notifications=0;
+       assert(!f.demux.SeekTime(50000,false,nullptr));
+       const bool broken=enabled&&bytes>=threshold;
+       assert(f.demux.m_brokenFileDetected==broken);
+       assert(CGUIDialogKaiToast::notifications==(broken&&!probe));
+     }
+ settings.enabled=false;
+}
 int main(int argc,char** argv){
  const std::string which=argc>1?argv[1]:"all";
  if(which=="all"||which=="demux")unchangedDemux();
  if(which=="all"||which=="player")unchangedPlayer();
  if(which=="all")adjacent();
  if(which=="all"||which=="recovery")unchangedRecovery();
+ if(which=="all"||which=="timeout")scanTimeout();
  std::cout<<"AVI seek rejection "<<which<<": PASS\n";
 }
 '''
@@ -399,6 +438,8 @@ def harness(root, ffmpeg):
     library += '\n'.join(f.block(seek, sig) for sig in
                            ('static int seek_frame_generic(', 'static int seek_frame_internal(', 'int av_seek_frame('))
     source = PREFIX.replace('struct CDVDDemux{', library + '\nstruct CDVDDemux{')
+    source = source.replace('@SCAN_THRESHOLD@', next(line for line in base.splitlines()
+                                                    if 'constexpr int64_t BROKEN_SOURCE_MIN_SCAN_BYTES' in line))
     # Allow original source to compile so its failure is a behavioral assertion,
     # never a missing-new-symbol compilation error.
     new_api = 'WasSeekRejectedWithoutChange' in base

@@ -12,14 +12,27 @@
 #include "GUILargeTextureManager.h"
 #include "GUIMessage.h"
 #include "ServiceBroker.h"
+#include "input/InputManager.h"
 #include "settings/AdvancedSettings.h"
+#include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/TimeUtils.h"
 #include "utils/log.h"
 
 #include <algorithm>
 #include <cassert>
 
 using namespace KODI::GUILIB;
+
+namespace
+{
+// A transition started while a key is held, or by the hold's latest selection after it, takes
+// this many thirds of the skin's fade time.
+constexpr unsigned int HOLD_FADE_THIRDS = 2;
+// Once a hold is over, the transition it left running finishes at the pace of a fade this many
+// thirds of the skin's fade time, with the hold's latest selection waiting behind it.
+constexpr unsigned int HOLD_END_FADE_THIRDS = 1;
+} // namespace
 
 CGUIImage::CGUIImage(int parentID,
                      int controlID,
@@ -138,6 +151,18 @@ void CGUIImage::Process(unsigned int currentTime, CDirtyRegionList &dirtyregions
       frameTime = (unsigned int)(1000 / CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
     m_lastRenderTime = currentTime;
 
+    // A transition that a hold left running, with the hold's latest selection waiting behind
+    // it: once the hold is over, it finishes at the pace of a fade HOLD_END_FADE_THIRDS of the
+    // skin's, so the latest selection starts about when it would without the wait. The pair is
+    // kept. Other transitions of the hold, its latest selection's included, run at the pace of
+    // a fade HOLD_FADE_THIRDS of the skin's. The skin's fade time is not changed.
+    unsigned int fadeThirds = m_holdFade ? HOLD_FADE_THIRDS : 3;
+    if (m_pendingBackground && m_pendingHeld && m_texture->ReadyToRender() &&
+        (!m_fadingTextures.empty() || m_currentFadeTime < m_crossFadeTime) &&
+        !CServiceBroker::GetInputManager().IsKeyHeld())
+      fadeThirds = HOLD_END_FADE_THIRDS;
+    frameTime = frameTime * 3 / fadeThirds;
+
     // A crossfade draws a background image twice, see-through. While the GUI
     // moves and background images wait for motion, do not run it: show the
     // incoming image once it is ready, else keep the last outgoing image that
@@ -231,6 +256,18 @@ void CGUIImage::Process(unsigned int currentTime, CDirtyRegionList &dirtyregions
   if (m_texture->Process(currentTime))
     MarkDirtyRegion();
 
+  UpdateNextTexture();
+
+  // A selection waiting for the incoming image to load goes ahead once the key is released
+  // or the load takes too long, and replaces the image still loading, as without the wait.
+  if (m_pendingBackground && m_pendingForLoad && !m_texture->ReadyToRender() &&
+      !WaitsForIncoming(currentTime))
+  {
+    auto request = std::move(*m_pendingBackground);
+    m_pendingBackground.reset();
+    SetFileName(request.first, false, request.second);
+  }
+
   if (m_pendingBackground && (m_fadingTextures.empty() || !m_crossFadeTime))
   {
     auto request = std::move(*m_pendingBackground);
@@ -285,6 +322,49 @@ bool CGUIImage::ProcessFading(CGUIImage::CFadingTexture *texture, unsigned int f
   return true;
 }
 
+bool CGUIImage::WaitsForIncoming(unsigned int currentTime) const
+{
+  return m_crossFadeTime && !m_texture->GetFileName().empty() && !m_texture->ReadyToRender() &&
+         !m_texture->FailedToAlloc() && currentTime - m_incomingSince < 500 && HeldForImages();
+}
+
+bool CGUIImage::HeldForImages() const
+{
+  // Only with custom scrolling on: without it, background images change as they always did.
+  const auto settings = CServiceBroker::GetSettingsComponent();
+  return m_texture->IsBackgroundRequest() &&
+         settings->GetAdvancedSettings()->m_guiLimitBackgroundFades &&
+         CServiceBroker::GetInputManager().IsKeyHeld() &&
+         settings->GetSettings()->GetBool(CSettings::SETTING_LOOKANDFEEL_SMOOTHHOLDSCROLL);
+}
+
+void CGUIImage::UpdateNextTexture()
+{
+  // Once the hold is over, the latest selection it left waiting behind a transition loads
+  // while the transition finishes. During the hold, images change as they did.
+  if (m_pendingBackground && m_pendingHeld && !CServiceBroker::GetInputManager().IsKeyHeld() &&
+      (!m_nextTexture || m_nextTexture->GetFileName() != m_pendingBackground->first))
+  {
+    if (m_nextTexture)
+      m_nextTexture->FreeResources();
+    m_nextTexture.reset(m_texture->Clone());
+    m_nextTexture->SetUseCache(m_pendingBackground->second);
+    m_nextTexture->SetFileName(m_pendingBackground->first);
+  }
+  if (!m_nextTexture)
+    return;
+  // Kept until the image itself has it, or the selection it loads is withdrawn.
+  const std::string& name = m_nextTexture->GetFileName();
+  if ((m_pendingBackground && m_pendingHeld && m_pendingBackground->first == name) ||
+      (m_currentTexture == name && !m_texture->ReadyToRender() && !m_texture->FailedToAlloc()))
+    m_nextTexture->AllocResources();
+  else
+  {
+    m_nextTexture->FreeResources();
+    m_nextTexture.reset();
+  }
+}
+
 bool CGUIImage::OnAction(const CAction &action)
 {
   return false;
@@ -323,6 +403,11 @@ void CGUIImage::AllocResources()
 void CGUIImage::FreeTextures(bool immediately /* = false */)
 {
   m_texture->FreeResources(immediately);
+  if (m_nextTexture)
+    m_nextTexture->FreeResources(immediately);
+  m_nextTexture.reset();
+  m_pendingHeld = false;
+  m_holdFade = false;
   for (unsigned int i = 0; i < m_fadingTextures.size(); i++)
     delete m_fadingTextures[i];
   m_fadingTextures.clear();
@@ -414,6 +499,18 @@ void CGUIImage::SetFileName(const std::string& strFileName, bool setConstant, co
   if (setConstant)
     m_info.SetLabel(strFileName, "", GetParentID());
 
+  // While a key is held, a list can move its focus on every frame or two, faster than a
+  // background image loads. Replacing the incoming image while it loads would then show no
+  // new image until the key is released: let it finish, and retain only the latest selection
+  // as during a transition. This adds no layer to the transition.
+  if (strFileName != m_currentTexture && WaitsForIncoming(CTimeUtils::GetFrameTime()))
+  {
+    m_pendingBackground = std::make_pair(strFileName, useCache);
+    m_pendingForLoad = true;
+    m_pendingHeld = true;
+    return;
+  }
+
   // A transition runs until the outgoing image is gone and the current one is
   // at full strength.
   if (m_crossFadeTime && m_texture->ReadyToRender() && strFileName != m_currentTexture &&
@@ -427,11 +524,18 @@ void CGUIImage::SetFileName(const std::string& strFileName, bool setConstant, co
     // An opaque image, such as a poster, likewise keeps one pair: it then
     // dissolves over an outgoing image at full strength and hides what is
     // behind both, where a third image would draw all of them see-through.
+    // The info is set again on every frame: the selection stays one of the hold's.
+    m_pendingHeld = (m_pendingHeld && m_pendingBackground &&
+                     m_pendingBackground->first == strFileName) ||
+                    HeldForImages();
     m_pendingBackground = std::make_pair(strFileName, useCache);
+    m_pendingForLoad = false;
     return;
   }
   // Returning to the current incoming image also withdraws a queued selection.
+  const bool heldSelection = m_pendingHeld || HeldForImages();
   m_pendingBackground.reset();
+  m_pendingHeld = false;
   m_texture->SetUseCache(useCache);
 
   if (m_crossFadeTime)
@@ -454,11 +558,13 @@ void CGUIImage::SetFileName(const std::string& strFileName, bool setConstant, co
       MarkDirtyRegion();
     }
     m_currentFadeTime = 0;
+    m_holdFade = heldSelection;
   }
   if (m_currentTexture != strFileName)
   { // texture is changing - attempt to load it, and save the name in m_currentTexture.
     // we'll check whether it loaded or not in Render()
     m_currentTexture = strFileName;
+    m_incomingSince = CTimeUtils::GetFrameTime();
     if (m_texture->SetFileName(m_currentTexture))
       MarkDirtyRegion();
   }

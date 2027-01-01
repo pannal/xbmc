@@ -275,35 +275,64 @@ static void aml_dv_reset_osd_max()
   aml_dv_set_osd_max(max);
 }
 
-static void aml_dv_toggle_frame(unsigned int mode)
+static void aml_dv_toggle_frame(unsigned int mode, CSysfsPath* bypassStatus = nullptr)
 {
   CSysfsPath dolby_vision_flags{"/sys/module/amdolby_vision/parameters/dolby_vision_flags"};
   if (dolby_vision_flags.Exists())
   {
     dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_TOGGLE_FRAME);
     CLog::Log(LOGINFO, "AMLUtils::{} - Toggle Frame - start - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
-    std::chrono::time_point<std::chrono::system_clock> now(std::chrono::system_clock::now());
-    while(true) {
-      if ((dolby_vision_flags.Get<unsigned int>().value() & FLAG_TOGGLE_FRAME) == 0) {
+    const auto start = std::chrono::steady_clock::now();
+    bool reportedEarlyClear = false;
+    while (true)
+    {
+      const bool pending =
+          (dolby_vision_flags.Get<unsigned int>().value() & FLAG_TOGGLE_FRAME) != 0;
+      // The decoder and a vsync already processing the previous mode can
+      // both clear the shared toggle. Keep processing enabled until
+      // the kernel reports BYPASS_PROCESS (0) after its exit packet handling.
+      // dv_video_on only tracks core1 and can already be zero here.
+      const auto status = bypassStatus ? bypassStatus->Get<unsigned int>() : std::nullopt;
+      const bool disabled = bypassStatus && !aml_is_dv_enable();
+      const bool retired = !bypassStatus || (status ? *status == 0 : disabled);
+      if (retired && (!pending || disabled))
+      {
+        // The kernel can finish and disable itself between the mode and
+        // toggle writes. No further vsync will consume that late request.
+        if (pending)
+        {
+          // Retirement also clears FLAG_MUTE. Preserve the kernel's new flags.
+          const auto flags = dolby_vision_flags.Get<unsigned int>().value();
+          if (flags & FLAG_TOGGLE_FRAME)
+            dolby_vision_flags.Set(flags & ~FLAG_TOGGLE_FRAME);
+        }
         CLog::Log(LOGINFO, "AMLUtils::{} - Toggle Frame - done - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
         break;
       }
-      if ((std::chrono::system_clock::now() - now) >= std::chrono::milliseconds(3000)) {
+      if (!retired && !pending && !reportedEarlyClear)
+      {
+        CLog::Log(LOGDEBUG, "AMLUtils::{} - toggle cleared before bypass completed", __FUNCTION__);
+        reportedEarlyClear = true;
+      }
+      if (std::chrono::steady_clock::now() - start >= std::chrono::seconds(3))
+      {
         CLog::Log(LOGINFO, "AMLUtils::{} - Toggle Frame - wait time elapsed - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
-        // Timed out without the kernel consuming the toggle request. Happens
-        // when the consume path in amdolby_vision.c:7256/7325 can't run (no
-        // frames yet → new_dovi_setting.video_width/height stay 0). Leaving
-        // FLAG_TOGGLE_FRAME asserted lets the stuck request bleed into
-        // subsequent code paths, where the kernel keeps treating it as
-        // pending — manifests as FBIO_WAITFORVSYNC_64 returning stale
-        // timestamps and the testers' "audio works, picture frozen / HDMI
-        // requires power-cycle" symptom. Force-clear here so the
-        // user-space request doesn't dangle.
-        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() & ~FLAG_TOGGLE_FRAME);
-        CLog::Log(LOGWARNING, "AMLUtils::{} - Toggle Frame - force-cleared stuck FLAG_TOGGLE_FRAME after timeout", __FUNCTION__);
+        // A missing vsync must not leave the request pending for the next open.
+        const auto flags = dolby_vision_flags.Get<unsigned int>().value();
+        if (flags & FLAG_TOGGLE_FRAME)
+          dolby_vision_flags.Set(flags & ~FLAG_TOGGLE_FRAME);
+        CLog::Log(LOGWARNING, "AMLUtils::{} - toggle timeout, flags={:#x}, status={}",
+                  __FUNCTION__, flags, status ? std::to_string(*status) : "unavailable");
         break;
       }
       usleep(10000); // wait 10ms
+      // An in-flight metadata pass can also publish the previous mode
+      // over the forced bypass request. Only retry a displaced request.
+      if (bypassStatus && aml_dv_dolby_vision_mode() != mode)
+      {
+        CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_mode", mode);
+        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_TOGGLE_FRAME);
+      }
     }
   }
 }
@@ -1067,7 +1096,11 @@ void set_vsvdb_payload_ver(enum DV_TYPE dv_type, int max_lum_nits_value, int sou
 {
   int cs(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS));
 
-  if (cs == 10 ||
+  // A saved Epson preset must not force V2 while using the sink automatically.
+  const bool epson = cs == 10 &&
+      (settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT) ||
+       settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_OVERRIDE_EDID));
+  if (epson ||
       (dv_type == DV_TYPE_DISPLAY_LED) ||
       (max_lum_nits_value < 400) ||
       ((max_lum_nits_value > 6450) && (source_max_pq == 4095)))
@@ -1102,6 +1135,9 @@ void aml_dv_refresh_vsvdb_live()
 
   const std::string payload(settings()->GetString(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_PAYLOAD));
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_payload", payload);
+  // Select the same source as a fresh engage before restarting the load window.
+  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_inject",
+             settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT));
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_source_lum_limit_num", 0u);
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_hdr10_for_dv_ll_inject_num", 0u);
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_inject_num", 0u);
@@ -1112,11 +1148,29 @@ void aml_dv_refresh_vsvdb_live()
 // Static flag for kernel-side 422 forcing during DV/HDR10+ playback
 static bool aml_linux_force_422 = false;
 
+static constexpr char L5_CLAMP_PATH[] = "/sys/module/amdolby_vision/parameters/xbmc_clamp_l5";
+
+bool aml_dv_l5_clamp_supported()
+{
+  static const bool supported = access(L5_CLAMP_PATH, F_OK) == 0;
+  return supported;
+}
+
+static bool aml_dv_l5_clamp_requested()
+{
+  return settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_CLAMP_L5) &&
+         aml_dv_type() == DV_TYPE_DISPLAY_LED &&
+         settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR) == 0 &&
+         aml_dv_l5_clamp_supported();
+}
+
 void aml_dv_apply_l5_sysfs()
 {
   bool dv_level5_enabled(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5));
   bool dv_source_level_5(dv_level5_enabled && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5));
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5", dv_source_level_5);
+  if (aml_dv_l5_clamp_supported())
+    CSysfsPath(L5_CLAMP_PATH, dv_source_level_5 && aml_dv_l5_clamp_requested());
 
   bool dv_source_level_5_osdst(dv_source_level_5 && settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST));
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_osdst", dv_source_level_5_osdst);
@@ -1688,7 +1742,7 @@ void aml_dv_dump_state(const char* tag)
     "gmax={} blend={} xosd={} subs={} attr=[{}] hdmi_cfg=[{}] | "
     "tx: hpd={} rxsense={} rhpd={} used={} disp_mode={} sink_type={} | "
     "geom: fb_win=[{}] fb_fs=[{}] fb_fs_en={} vid_axis=[{}] vid_dis={} | "
-    "l5: meta5={} l5_osdst={} l5_subt={} detect={} ovr_t={} ovr_b={} ovr_l={} ovr_r={} ovr_force={} ovr_add={} | "
+    "l5: meta5={} l5_osdst={} l5_subt={} detect={} clamp={} ovr_t={} ovr_b={} ovr_l={} ovr_r={} ovr_force={} ovr_add={} | "
     "c: lastOsd={} lastSubs={} dvMode={} f422={} vs10conv={} dvActive={}",
     tag,
     rd("/sys/module/amdolby_vision/parameters/dolby_vision_mode"),
@@ -1734,6 +1788,7 @@ void aml_dv_dump_state(const char* tag)
     rd("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_osdst"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_subt"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_detect_active_area"),
+    rd(L5_CLAMP_PATH),
     rd("/sys/module/amdolby_vision/parameters/xbmc_override_l5_top"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_override_l5_bottom"),
     rd("/sys/module/amdolby_vision/parameters/xbmc_override_l5_left"),
@@ -1862,7 +1917,12 @@ void aml_dv_off(bool skip_hdmi_update, bool restore_vs10_colour)
   // change mode and disable.
   CSysfsPath dolby_vision_mode{"/sys/module/amdolby_vision/parameters/dolby_vision_mode"};
   unsigned int existing_mode = dolby_vision_mode.Get<unsigned int>().value();
-  bool modeChange(existing_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS);
+  CSysfsPath status{"/sys/module/amdolby_vision/parameters/dolby_vision_status"};
+  const bool hasStatus = status.Exists();
+  // Mode is the requested value. An already requested bypass can still be
+  // executing, and a failed status read cannot confirm its completion.
+  const bool modeChange = existing_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS ||
+                          (hasStatus && aml_is_dv_enable() && status.Get<unsigned int>() != 0);
 
   CLog::Log(LOGDEBUG, "AMLUtils::{} - mode change [{}], existing mode [{}], this mode [{}]",
     __FUNCTION__, modeChange,
@@ -1903,7 +1963,7 @@ void aml_dv_off(bool skip_hdmi_update, bool restore_vs10_colour)
   if (modeChange)
   {
     dolby_vision_mode.Set(DOLBY_VISION_OUTPUT_MODE_BYPASS);
-    aml_dv_toggle_frame(DOLBY_VISION_OUTPUT_MODE_BYPASS);
+    aml_dv_toggle_frame(DOLBY_VISION_OUTPUT_MODE_BYPASS, hasStatus ? &status : nullptr);
   }
   CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_enable", "N");
 
@@ -2694,7 +2754,7 @@ bool aml_dv_detect_active_area_enabled()
          aml_dv_active_area_detection_requested();
 }
 
-bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session)
+static bool aml_dv_live_l5_output(const std::shared_ptr<const void>& session)
 {
   if (!session || session != std::atomic_load(&s_dvPlaybackSession))
     return false;
@@ -2709,8 +2769,21 @@ bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session)
       aml_dv_type() == DV_TYPE_DISPLAY_LED &&
       settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR) == 0;
   return (pendingTVLed || aml_gui_dv_output_mode() == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) &&
-         aml_dv_active_area_detection_requested() &&
          settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5);
+}
+
+bool aml_dv_live_frame_l5_eligible(const std::shared_ptr<const void>& session)
+{
+  return aml_dv_live_l5_output(session) && aml_dv_active_area_detection_requested();
+}
+
+// Only request per-picture measurements. File scans and missing L5 fill
+// remain controlled by the active-area detection setting.
+bool aml_dv_live_l5_clamp_eligible(const std::shared_ptr<const void>& session)
+{
+  return aml_dv_l5_clamp_requested() && aml_dv_live_l5_output(session) &&
+         settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_LEVEL5) &&
+         !aml_dv_l5_override_active();
 }
 
 /* Parse the override setting into (active, top, bottom, left, right).
@@ -3729,6 +3802,11 @@ static int64_t detect_steady_ms()
 
 static int detect_check_interrupted(void* opaque, const std::function<bool()>& stop)
 {
+  // A post-read abort can discard bytes after the VFS cursor advanced.
+  // Keep the entire scan cancelled, even if FFmpeg retries after a refill.
+  // Scanner admission clears this flag for the next run.
+  if (s_detectCacheStarved.load())
+    return 1;
   const auto* run = static_cast<const CAMLNativeWorker::Run*>(opaque);
   if ((stop && stop()) || !run || !detect_wait_for_startup_hold(*run, stop))
     return 1;
@@ -3743,8 +3821,8 @@ static int detect_check_interrupted(void* opaque, const std::function<bool()>& s
       s_detectLastCacheCheckMs.store(now);
       auto& components = CServiceBroker::GetAppComponents();
       const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-      if (appPlayer && appPlayer->IsPlaying() &&
-          appPlayer->GetCacheLevel() < kDetectCacheCriticalPct)
+      const int level = appPlayer && appPlayer->IsPlaying() ? appPlayer->GetCacheLevel() : 100;
+      if (level < kDetectCacheCriticalPct)
       {
         // A hold can be lost between the admission check and cache query.
         // Wait for resynchronization instead of terminating startup detection.
@@ -3753,6 +3831,7 @@ static int detect_check_interrupted(void* opaque, const std::function<bool()>& s
         if (detect_startup_wait_active(*run))
           return 0;
         s_detectCacheStarved.store(true);
+        CLog::Log(LOGDEBUG, "DetectActiveArea: cancelling scan at {}% playback cache", level);
         return 1;
       }
     }
@@ -7574,7 +7653,7 @@ void aml_native_gui_set_video(bool above1080p, bool fel)
   s_nativeGuiVideo = video;
 }
 
-static bool aml_native_gui_suspend_wanted(RESOLUTION res)
+static bool aml_native_gui_suspend_wanted(RESOLUTION res, bool fromGraphicsPump = false)
 {
   if (((LINUX_VERSION_CODE >> 16) & 0xFF) >= 5 || res < RES_DESKTOP)
     return false;
@@ -7606,12 +7685,24 @@ static bool aml_native_gui_suspend_wanted(RESOLUTION res)
     return false;
 
   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  // Keep the current surface until fullscreen refresh matching selects the
+  // output. A replacement can also be open before it reports HasVideo.
+  if (fromGraphicsPump)
+  {
+    const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+    if (gfx.IsFullScreenRoot() && player->IsStartingFullscreenVideo(gfx.IsFullScreenVideo()) &&
+        player->IsPlayingOpenedVideo() &&
+        guiSettings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) !=
+            ADJUST_REFRESHRATE_OFF)
+      return s_nativeGuiSuspended;
+  }
+
   return player->IsPlayingLocalVideo() || (s_nativeGuiSuspended && player->HasPendingVideoOpen());
 }
 
-bool aml_native_gui_needs_update(RESOLUTION res)
+bool aml_native_gui_needs_update(RESOLUTION res, bool fromGraphicsPump)
 {
-  return aml_native_gui_suspend_wanted(res) != s_nativeGuiSuspended;
+  return aml_native_gui_suspend_wanted(res, fromGraphicsPump) != s_nativeGuiSuspended;
 }
 
 static bool s_nativeGuiSuspendedBefore = false;

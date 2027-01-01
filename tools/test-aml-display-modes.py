@@ -10,12 +10,17 @@ function = runpy.run_path(str(ROOT / "tools/test-render-slot-publication.py"))["
 
 FIXTURE = r'''
 #include "windowing/Resolution.h"
+#include "windowing/amlogic/AMLHDMIRecovery.h"
 #include "utils/MathUtils.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -42,6 +47,7 @@ static const std::string hdmi = "/sys/class/amhdmitx/amhdmitx0/";
 static const std::string user = "special://home/userdata/";
 static std::map<std::string,std::string> files;
 static const char* SETTING_VIDEOSCREEN_WHITELIST_PULLDOWN = "pulldown";
+static const char* SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE = "native";
 static const char* SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE = "double";
 int aml_axis_value(int) { return 0; }
 int aml_support_h264_4k2k() { return AML_HAS_H264_4K2K; }
@@ -60,9 +66,11 @@ struct CSettings {
   auto GetList(int) { return whitelist; }
   CSettings* GetSettings() { return this; }
   bool GetBool(int) { return nativeGui; }
-  bool GetBool(const char*) { return true; } // Both double-rate and 3:2 pulldown enabled.
+  bool GetBool(const char* id) { return id != SETTING_VIDEOSCREEN_WHITELIST_PREFERNATIVE; } // Both double-rate and 3:2 pulldown enabled.
 };
 using CCriticalSection = std::mutex;
+static std::vector<std::string> bootModes;
+void write_resolution_ini(const RESOLUTION_INFO& res) { bootModes.push_back(res.strId); }
 struct CDisplaySettings {
   static CDisplaySettings& GetInstance() { static CDisplaySettings display; return display; }
   mutable std::mutex m_critical;
@@ -70,7 +78,18 @@ struct CDisplaySettings {
   size_t ResolutionInfoSize() const { return m_resolutions.size(); }
   RESOLUTION_INFO& GetResolutionInfo(size_t i) { return m_resolutions.at(i); }
   void AddResolutionInfo(const RESOLUTION_INFO&);
-  RESOLUTION GetCurrentResolution() { return RES_DESKTOP; }
+  RESOLUTION current=RES_DESKTOP, requested=RES_DESKTOP;
+  int calibrations=0;
+  RESOLUTION GetCurrentResolution() { return current; }
+  RESOLUTION GetDisplayResolution() { return requested; }
+  void ApplyCalibrations() { ++calibrations; }
+  void SetCurrentResolution(RESOLUTION res, bool save) {
+    assert(!save);
+    if (res!=current) {
+      current=res;
+      write_resolution_ini(GetResolutionInfo(res));
+    }
+  }
   void ClearCustomResolutions();
   std::vector<CVariant> GetWhitelist() const;
   RESOLUTION GetResFromString(const std::string& id) { return GetResolutionFromString(id); }
@@ -87,11 +106,48 @@ struct CDisplaySettings {
 };
 struct CWinSystemBase { void UpdateResolutions() {} };
 struct CWinSystemAmlogic : CWinSystemBase {
+  AML::HDMI::Recovery m_recovery;
+  void CheckRuntimeDisplay(bool apply);
+  uint64_t generation=0;
+  uint64_t GetDisplayGeneration() { return generation; }
+  bool ready=true, calibrating=false, fullscreen=false;
+  bool IsDisplayReadyForVideo() { return ready; }
+  bool IsCalibrating() { return calibrating; }
+  bool IsFullScreenVideo() { return fullscreen; }
+  RESOLUTION actual=RES_DESKTOP;
+  bool SetVideoResolution(RESOLUTION res, bool force, bool retry) {
+    assert(!retry);
+    if (!SetVideoResolution(res,force)) return false;
+    actual=res;
+    ++generation;
+    return true;
+  }
   void RefreshHDRCapabilities() {}
   void UpdateResolutions();
+  void SetHeadlessDesktop();
+  void PollDisplayRecovery();
+  void RecoverFromHeadless();
+  std::atomic<bool> m_headlessDesktop{false}, m_headlessRecoveryQueued{false};
+  std::vector<std::string> m_headlessModes;
+  std::chrono::steady_clock::time_point m_headlessPollTime{};
+  bool pending=false, succeed=true, m_force_mode_switch=false;
+  int switches=0;
+  bool IsDisplayChangePending() { return pending; }
+  bool IsValidResolution(RESOLUTION res) {
+    return res>=RES_WINDOW && size_t(res)<CDisplaySettings::GetInstance().ResolutionInfoSize();
+  }
+  bool SetVideoResolution(RESOLUTION res, bool force) {
+    assert(force && m_force_mode_switch && IsValidResolution(res));
+    assert(!CDisplaySettings::GetInstance().GetResolutionInfo(res).strId.empty());
+    ++switches;
+    return succeed;
+  }
   CWinSystemAmlogic& GetGfxContext() { return *this; }
-  void ResetOverscan(RESOLUTION_INFO&) {}
-  RESOLUTION GetVideoResolution() { return RES_DESKTOP; }
+  void ResetOverscan(RESOLUTION_INFO& res) {
+    res.Overscan.right=res.iWidth;
+    res.Overscan.bottom=res.iHeight;
+  }
+  RESOLUTION GetVideoResolution() { return actual; }
   int GetRequestedStereoMode() { return RENDER_STEREO_MODE_OFF; }
   bool IsFullScreenRoot() { return true; }
   RESOLUTION_INFO GetResInfo(RESOLUTION i) { return CDisplaySettings::GetInstance().GetResolutionInfo(i); }
@@ -100,7 +156,20 @@ struct CWinSystemAmlogic : CWinSystemBase {
       modes.push_back(static_cast<RESOLUTION>(i));
   }
 };
+struct CApplicationPlayer {
+  bool playing=false, opening=false;
+  bool IsPlaying() const { return playing; }
+  bool IsPlayingOpenedVideo() const { return false; }
+  bool HasPendingVideoOpen() const { return opening; }
+  bool HasCurrentOpen() const { return false; }
+};
+static CApplicationPlayer player;
 struct CServiceBroker {
+  static inline std::function<void()> queued;
+  static CServiceBroker& GetAppComponents() { static CServiceBroker broker; return broker; }
+  static CServiceBroker* GetAppMessenger() { return &GetAppComponents(); }
+  void PostCallback(std::function<void()> fn) { assert(!queued); queued=std::move(fn); }
+  template<class T> T* GetComponent() { return &player; }
   static CSettings* GetSettingsComponent() { static CSettings settings; return &settings; }
   static CWinSystemAmlogic* GetWinSystem() { static CWinSystemAmlogic window; return &window; }
 };
@@ -114,7 +183,11 @@ struct CSpecialProtocol {
 struct CSysfsPath {
   std::string path;
   bool Exists() const { return files.count(path); }
-  template<typename T> std::optional<T> Get() const { return files.at(path); }
+  template<typename T> std::optional<T> Get() const {
+    if (!Exists()) return std::nullopt;
+    if constexpr (std::is_same_v<T,int>) return std::stoi(files.at(path));
+    else return files.at(path);
+  }
 };
 namespace StringUtils {
 std::string Mid(const std::string& s, size_t pos, size_t n) { return s.substr(pos,n); }
@@ -138,6 +211,137 @@ std::vector<std::string> Split(const std::string& s, const char* delimiter) {
 '''
 
 CHECKS = r'''
+static void runtime() {
+  auto* w=CServiceBroker::GetWinSystem();
+  auto& display=CDisplaySettings::GetInstance();
+  auto& queued=CServiceBroker::queued;
+  auto tick=[&] {
+    w->m_headlessPollTime-=std::chrono::seconds(2);
+    w->PollDisplayRecovery();
+  };
+  auto dispatch=[&] { assert(queued); std::exchange(queued,{})(); };
+  const std::string tv="2160p60hz*\n1080p60hz\n720p60hz\n2160p24hz\n1080p24hz";
+  const std::string avr="720p60hz*\n1080i60hz\n1080p60hz\n1080p24hz";
+  files={{hdmi+"hpd_state","1"},{hdmi+"edid_parsing","ok"},{hdmi+"disp_cap",tv},
+         {hdmi+"rawedid","00ffffffffffff00"+std::string(240,'0')},{hdmi+"disp_mode","VIC:97"}};
+  fractional=true;
+  w->UpdateResolutions();
+  w->switches=0;
+  w->actual=display.current=RES_CUSTOM;
+  const auto count=display.ResolutionInfoSize();
+  const auto saved=bootModes;
+  auto& cap=files[hdmi+"disp_cap"];
+  auto& hpd=files[hdmi+"hpd_state"];
+  tick();tick();assert(!queued);
+  hpd="0";tick();hpd="1";tick();tick();assert(!queued);
+  cap=avr;tick();cap=tv;tick();tick();assert(!queued);
+  cap=avr;files[hdmi+"edid_parsing"]="ng";tick();tick();assert(!queued);
+  files[hdmi+"edid_parsing"]="ok";files[user+"disp_cap"]=tv;tick();tick();assert(!queued);
+  files.erase(user+"disp_cap");
+  player.playing=true;tick();tick();assert(!queued);
+  player.playing=false;tick();tick();player.opening=true;dispatch();
+  player.opening=false;tick();tick();w->pending=true;dispatch();w->pending=false;
+  tick();tick();w->calibrating=true;dispatch();w->calibrating=false;
+  tick();tick();++w->generation;dispatch();
+  tick();hpd="0";dispatch();hpd="1";
+  tick();tick();cap=tv;dispatch();assert(!w->switches);
+  cap=avr;tick();tick();dispatch();
+  const auto temporary=AML::HDMI::TemporaryGuiMode();
+  assert(temporary==w->actual && display.GetResolutionInfo(temporary).strId=="1080p60hz");
+  assert(AML::HDMI::PlaybackMode(RES_CUSTOM)==temporary);
+  assert(AML::HDMI::PlaybackMode(RESOLUTION(RES_CUSTOM+4))==RESOLUTION(RES_CUSTOM+4));
+  auto& whitelist=CServiceBroker::GetSettingsComponent()->whitelist;
+  const auto film4k=RESOLUTION(RES_CUSTOM+7), filmHD=RESOLUTION(RES_CUSTOM+9);
+  whitelist={display.GetStringFromRes(film4k), display.GetStringFromRes(filmHD)};
+  auto chooseFilm=[] { return CResolutionUtils::ChooseBestResolution(24000.0f/1001,3840,2160,false); };
+  assert(chooseFilm()==filmHD && whitelist.size()==2);
+  nativeMode="1080p60hz";tick();tick();assert(!queued);
+  cap=tv;tick();tick();dispatch();
+  assert(AML::HDMI::TemporaryGuiMode()==RES_INVALID && w->actual==RES_CUSTOM);
+  nativeMode="2160p60hz";tick();tick();assert(!queued && w->switches==2);
+  assert(chooseFilm()==film4k && whitelist.size()==2);
+  whitelist.clear();
+  assert(display.current==RES_CUSTOM && display.ResolutionInfoSize()==count && bootModes==saved);
+  // An HPD pulse with the same EDID needs a modeset only if the output was lost.
+  hpd="0";tick();hpd="1";files[hdmi+"disp_mode"]="VIC:0";tick();tick();dispatch();
+  files[hdmi+"disp_mode"]="VIC:97";tick();tick();assert(w->switches==3 && !queued);
+  // A missed HPD pulse can also leave the preferred timing advertised but unset.
+  cap=tv+"\n1080p50hz";nativeMode="null";files[hdmi+"disp_mode"]="VIC:0";
+  tick();tick();dispatch();
+  nativeMode="2160p60hz";files[hdmi+"disp_mode"]="VIC:97";
+  tick();tick();assert(w->switches==4 && !queued);
+  // Repeated HPD and reset delays must not replenish failed retries.
+  cap=avr;w->succeed=false;
+  for (int i=0;i<4;++i) {
+    hpd="0";tick();hpd="1";w->ready=false;tick();w->ready=true;
+    tick();tick();if(queued)dispatch();
+  }
+  assert(w->switches==6 && AML::HDMI::TemporaryGuiMode()==RES_INVALID);
+  w->succeed=true;
+  w->actual=display.current=RES_DESKTOP;
+  files.clear();
+}
+
+static void headless() {
+  auto* window=CServiceBroker::GetWinSystem();
+  auto& display=CDisplaySettings::GetInstance();
+  auto& queued=CServiceBroker::queued;
+  auto tick=[&] {
+    window->m_headlessPollTime-=std::chrono::seconds(2);
+    window->PollDisplayRecovery();
+  };
+  auto dispatch=[&] { assert(queued); std::exchange(queued,{})(); };
+  fractional=true;
+  std::ofstream("resolution.ini") << "kernel_hdmimode=1080p24hz\nfrac_rate_policy=1\n";
+  window->UpdateResolutions();
+  const auto placeholder=display.GetResolutionInfo(RES_DESKTOP);
+  assert(window->m_headlessDesktop && placeholder.strId.empty());
+  assert(placeholder.Overscan.right==1920 && placeholder.Overscan.bottom==1080);
+  files[hdmi+"disp_cap"]="720p60hz\n1080p60hz";
+  tick();tick();assert(!queued);
+  files[hdmi+"hpd_state"]="1";
+  player.playing=true;tick();tick();assert(!queued);
+  player.playing=false;tick();assert(!queued);
+  files[hdmi+"disp_cap"]+="\n1080p24hz";
+  tick();assert(!queued);
+  window->PollDisplayRecovery();assert(!queued); // throttle
+  tick();tick();player.opening=true;dispatch();
+  assert(!window->switches && window->m_headlessDesktop);
+  player.opening=false;tick();tick();files[hdmi+"hpd_state"]="0";dispatch();
+  assert(!window->switches && bootModes.empty());
+  files[hdmi+"hpd_state"]="1";tick();tick();window->pending=true;dispatch();
+  assert(!window->switches && bootModes.empty());
+  window->pending=false;window->succeed=false;tick();tick();dispatch();
+  assert(window->switches==1 && window->m_headlessDesktop && !window->m_force_mode_switch);
+  assert(bootModes.empty());
+  window->succeed=true;tick();tick();dispatch();
+  assert(window->switches==2 && !window->m_headlessDesktop && !window->m_force_mode_switch);
+  assert(display.calibrations==2 && display.GetCurrentResolution()==RES_DESKTOP);
+  assert(bootModes==std::vector<std::string>{"1080p24hz"});
+  assert(std::abs(display.GetResolutionInfo(RES_DESKTOP).fRefreshRate-23.976f)<0.001f);
+  tick();tick();assert(!queued);
+
+  // With no matching boot mode, prefer progressive 1080p. A user-selected
+  // mode can still override the desktop and must be persisted exactly once.
+  files.clear();
+  display.GetResolutionInfo(RES_DESKTOP)={};
+  window->UpdateResolutions();
+  files={{hdmi+"hpd_state","1"},{hdmi+"disp_cap","720p60hz\n1080i60hz\n1080p50hz"}};
+  display.requested=RES_CUSTOM;
+  tick();tick();dispatch();
+  assert(display.GetResolutionInfo(RES_DESKTOP).strId=="1080p50hz");
+  assert(display.current==RES_CUSTOM && bootModes.size()==2 && bootModes.back()=="720p60hz");
+  files.clear();
+  display.GetResolutionInfo(RES_DESKTOP)={};
+  window->UpdateResolutions();
+  display.requested=RES_WINDOW;
+  files={{hdmi+"hpd_state","1"},{hdmi+"disp_cap","1080p60hz"}};
+  tick();tick();dispatch();
+  assert(display.current==RES_DESKTOP && bootModes.size()==3 && bootModes.back()=="1080p60hz");
+  display.current=display.requested=RES_DESKTOP;
+  files.clear();
+}
+
 static void probe() {
   const std::string vesa = "640x480p60hz\n800x600p60hz\n1024x768p60hz\n1280x1024p60hz*\n";
   const std::string wide = "2560x1080p50hz\n2560x1080p60hz\nsmpte24hz\n";
@@ -260,6 +464,8 @@ static void ordering() {
 }
 
 int main() {
+  headless();
+  runtime();
   for (bool native : {false, true}) {
     nativeGui = native;
     for (bool useFractional : {false, true}) {
@@ -299,11 +505,27 @@ def main():
     resolution = (ROOT / "xbmc/windowing/Resolution.cpp").read_text()
     display = (ROOT / "xbmc/settings/DisplaySettings.cpp").read_text()
     window = (ROOT / "xbmc/windowing/amlogic/WinSystemAmlogic.cpp").read_text()
+    hdr = (ROOT / "xbmc/windowing/amlogic/AMLHDRCapabilities.h").read_text()
     methods = [function(resolution, "RESOLUTION_INFO::RESOLUTION_INFO(int width"),
                function(resolution, "RESOLUTION_INFO::RESOLUTION_INFO(const RESOLUTION_INFO&"),
                function(aml, "bool aml_mode_to_resolution("),
                function(aml, "bool aml_is_vesa_resolution("),
                function(aml, "bool aml_probe_resolutions("),
+               function(window, "bool SameMode("),
+               function(window, "bool GetSavedHdmiMode(").replace('"/flash/resolution.ini"', '"resolution.ini"'),
+               function(window, "bool GetHeadlessFallbackMode("),
+               function(window, "bool IsPlaybackActive("),
+               'namespace AML::HDR {' + function(hdr, 'inline bool ReadyEDID(') + '}',
+               function(window, "std::string SinkModes("),
+               function(window, "bool Advertises("),
+               function(window, "RESOLUTION CommonGuiMode("),
+               function(window, "RESOLUTION AML::HDMI::TemporaryGuiMode("),
+               function(window, "void AML::HDMI::FilterPlaybackModes("),
+               function(window, "RESOLUTION AML::HDMI::PlaybackMode("),
+               function(window, "void CWinSystemAmlogic::CheckRuntimeDisplay("),
+               function(window, "void CWinSystemAmlogic::SetHeadlessDesktop()"),
+               function(window, "void CWinSystemAmlogic::PollDisplayRecovery()"),
+               function(window, "void CWinSystemAmlogic::RecoverFromHeadless()"),
                function(window, "void CWinSystemAmlogic::UpdateResolutions()"),
                function(display, "void CDisplaySettings::AddResolutionInfo("),
                function(display, "void CDisplaySettings::ClearCustomResolutions()"),
@@ -322,7 +544,7 @@ def main():
                         "-x", "c++", "-", "-o", str(exe)], input="\n".join([FIXTURE, *methods, CHECKS]),
                        text=True, check=True)
         subprocess.run([str(exe)], cwd=directory, check=True)
-    print("PASS: AML probe, VESA policy, overrides, display refresh and runtime whitelist selection")
+    print("PASS: headless and runtime HDMI recovery, AML probe, VESA policy, overrides, display refresh and runtime whitelist selection")
 
 
 if __name__ == "__main__":
