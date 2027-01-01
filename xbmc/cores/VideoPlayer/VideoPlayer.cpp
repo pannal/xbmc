@@ -2067,6 +2067,7 @@ void CVideoPlayer::Prepare()
   {
     std::unique_lock<CCriticalSection> lock(m_StateSection);
     m_State.Clear();
+    m_avStartedPending = false;
     m_pendingLargeSkip.reset();
     m_rewindResync.reset();
     ClearSeekTarget();
@@ -2328,9 +2329,12 @@ void CVideoPlayer::Process()
     if (ParentLifecyclePending())
       continue;
 
-    // update player state; drop the startup buffering screen as soon as the hold ends
-    if (m_State.caching && m_caching == CACHESTATE_DONE && !m_clock.IsStartupPresentationHeld())
+    // The busy dialog stays up through the startup prime; leave it as soon as the hold ends.
+    if (m_avStartedPending && !m_clock.IsStartupPresentationHeld())
+    {
+      NotifyAVStarted();
       UpdatePlayState(0);
+    }
     else
       UpdatePlayState(200);
 
@@ -3579,16 +3583,12 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
 
       if (!m_State.streamsReady)
       {
-        if (m_playerOptions.fullscreen)
-        {
-          CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SWITCHTOFULLSCREEN);
-        }
-
-        IPlayerCallback *cb = &m_callback;
-        CFileItem fileItem = m_item;
-        m_outboundEvents->Submit([=]() {
-          cb->OnAVStarted(fileItem);
-        });
+        // The startup prime keeps pictures off screen. Keep the busy dialog of the open
+        // up instead of a black fullscreen video until audio and video start together.
+        if (m_clock.IsStartupPresentationHeld())
+          m_avStartedPending = true;
+        else
+          NotifyAVStarted();
         m_State.streamsReady = true;
 #if defined(HAS_LIBAMCODEC)
         // Audio-only startup has no video hint; retire the file's hold as well
@@ -8278,6 +8278,17 @@ int CVideoPlayer::AddSubtitleFile(const std::string& filename,
   return m_SelectionStreams.TypeIndexOf(STREAM_SUBTITLE, s.source, s.demuxerId, s.id);
 }
 
+void CVideoPlayer::NotifyAVStarted()
+{
+  m_avStartedPending = false;
+  if (m_playerOptions.fullscreen)
+    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SWITCHTOFULLSCREEN);
+
+  IPlayerCallback* cb = &m_callback;
+  CFileItem fileItem = m_item;
+  m_outboundEvents->Submit([=]() { cb->OnAVStarted(fileItem); });
+}
+
 void CVideoPlayer::UpdatePlayState(double timeout)
 {
   if (m_State.timestamp != 0 &&
@@ -8524,9 +8535,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
     state.timeMax = state.timeMax - static_cast<double>(m_Edl.GetTotalCutTime());
   }
 
-  // The startup prime keeps pictures off screen; show it as buffering.
-  if ((m_caching > CACHESTATE_DONE && m_caching < CACHESTATE_PLAY) ||
-      m_clock.IsStartupPresentationHeld())
+  if (m_caching > CACHESTATE_DONE && m_caching < CACHESTATE_PLAY)
     state.caching = true;
   else
     state.caching = false;

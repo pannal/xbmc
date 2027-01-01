@@ -631,6 +631,7 @@ protected:
   void OpenDefaultStreams(bool reset = true);
 
   void UpdatePlayState(double timeout);
+  void NotifyAVStarted();
   void GetGeneralInfo(std::string& strVideoInfo);
   int64_t GetUpdatedTime();
   int64_t GetTime();
@@ -826,6 +827,8 @@ protected:
   // spurious post-seek VC_EOF on Amlogic) does not pin the clock to 0. Reset on flush.
   std::chrono::steady_clock::time_point m_syncStartPtsWait{};
   bool m_startupSyncPending{false};
+  // OnAVStarted (fullscreen switch, end of the busy dialog) waits for the startup prime.
+  bool m_avStartedPending{false};
 
   CEdl m_Edl;
   bool m_SkipCommercials;
