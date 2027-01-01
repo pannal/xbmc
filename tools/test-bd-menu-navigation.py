@@ -438,6 +438,48 @@ int main(){
    assert(m.IsInMenu());
    m.ReplaceTitleInfo(nullptr);m.FreePrevTitleInfo();
   }
+  // CoreELEC #184: the Xlet can start the saved playlist twice before seeking.
+  // Its first menu survives the restart, but only until the prompt is dismissed.
+  feature.bdj=1;
+  enum RestartCase { BeforeSeek, SeekWhileStopped, AfterSeek, DuringStill, NoOverlay,
+                     NewMenu, NewTitle, NewPlaylist, TimeSearchBlocked, VisiblePopup };
+  for(auto mode:{BeforeSeek,SeekWhileStopped,AfterSeek,DuringStill,NoOverlay,
+                 NewMenu,NewTitle,NewPlaylist,TimeSearchBlocked,VisiblePopup}){
+   CDVDInputStreamBluray m;m.m_player=&p;
+   m.MenuEvent(BD_EVENT_TITLE,BLURAY_TITLE_FIRST_PLAY);
+   m.MenuEvent(BD_EVENT_MENU,1);
+   m.m_hasMenuOverlay=mode!=NoOverlay;
+   m.MenuEvent(BD_EVENT_TITLE,1);
+   m.MenuEvent(BD_EVENT_PLAYLIST,800);
+   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,0x3e100802);
+   m.MenuEvent(BD_EVENT_TITLE,1);
+   if(mode==AfterSeek)m.MenuEvent(BD_EVENT_SEEK,0);
+   if(mode==DuringStill)m.MenuEvent(BD_EVENT_STILL,1);
+   m.MenuEvent(BD_EVENT_PLAYLIST_STOP,0);
+   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,2);
+   assert(!m.IsInMenu());
+   if(mode==SeekWhileStopped)m.MenuEvent(BD_EVENT_SEEK,0);
+   if(mode==NewTitle)m.MenuEvent(BD_EVENT_TITLE,3);
+   m.MenuEvent(BD_EVENT_PLAYLIST,mode==NewPlaylist?801:800);
+   m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,0x3e100802);
+   if(mode==NewPlaylist||mode==NoOverlay){
+    assert(!m.IsInMenu()&&m.m_resumeMenu==CDVDInputStreamBluray::ResumeMenu::None);
+    m.ReplaceTitleInfo(nullptr);m.FreePrevTitleInfo();
+    continue;
+   }
+   if(mode==NewMenu)m.MenuEvent(BD_EVENT_MENU,1);
+   if(mode!=SeekWhileStopped&&mode!=AfterSeek)m.MenuEvent(BD_EVENT_SEEK,0);
+   m.MenuEvent(BD_EVENT_STILL,1);m.MenuEvent(BD_EVENT_STILL,1);
+   assert(m.IsInMenu()&&m.m_bdStillActive);
+   if(mode==TimeSearchBlocked)m.MenuEvent(BD_EVENT_UO_MASK_CHANGED,BLURAY_UO_TIME_SEARCH_MASK);
+   if(mode==VisiblePopup)m.m_bdjPopupVisible=true;
+   m.MenuEvent(BD_EVENT_STILL,0);
+   assert(!m.m_bdStillActive);
+   assert(m.m_menu==(mode!=BeforeSeek));
+   assert(m.IsInMenu()==(mode!=BeforeSeek));
+   if(mode==BeforeSeek)assert(m.CanSeek());
+   m.ReplaceTitleInfo(nullptr);m.FreePrevTitleInfo();
+  }
   discInfo.first_play=nullptr;
  }
  { // Avatar UHD keeps the BD-J plane open across playlists. Only INIT sends MENU 1.

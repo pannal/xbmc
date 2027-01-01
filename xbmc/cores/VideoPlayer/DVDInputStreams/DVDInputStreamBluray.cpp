@@ -913,7 +913,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_SEEK:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_SEEK");
-    if (m_resumeMenu == ResumeMenu::Playlist)
+    if (m_resumeMenu == ResumeMenu::Playlist && !m_bdjPlaylistStopped)
       m_resumeMenu = ResumeMenu::Seek;
     {
       std::lock_guard lock(m_overlayLock);
@@ -1235,12 +1235,17 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_PLAYLIST_STOP:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PLAYLIST_STOP: flush buffers");
-    m_resumeMenu = {};
     // A seek can stop and restart the same playlist between a popup key
     // and Java's first draw. Suspend input until the playlist is known.
     m_bdjPlaylistStopped = true;
     m_bdjMenuStill = false;
     m_menuRestorePlaylist = (m_menu && m_hasMenuOverlay) ? m_playlist : MAX_PLAYLIST_ID + 1;
+    // First Play can restart the feature before seeking to the saved position.
+    // Keep the inherited menu only for that pending same-playlist restoration.
+    // A different playlist clears it in BD_EVENT_PLAYLIST.
+    if (m_resumeMenu != ResumeMenu::Playlist || m_bdStillActive ||
+        m_menuRestorePlaylist > MAX_PLAYLIST_ID)
+      m_resumeMenu = {};
     m_menu = false;
     ReplaceTitleInfo(nullptr);
     {
