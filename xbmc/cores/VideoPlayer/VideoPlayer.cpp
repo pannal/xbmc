@@ -2565,6 +2565,10 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
         SeekForSubtitleData();
       }
       current->replayPasses = true;
+      if (end.position >= 0 &&
+          (packet->filePosition > end.position ||
+           (packet->filePosition == end.position && packet->filePositionOrdinal > end.ordinal)))
+        current->replaying = false;
       return false;
     }
     // Without a position ordinal, match PTS and size at the position and count

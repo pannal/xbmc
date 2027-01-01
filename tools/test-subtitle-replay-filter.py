@@ -488,6 +488,43 @@ int main() {
           decisions.find("new:deliver") != std::string::npos,
           "a skipped fallback seek keeps filtering and admits later new audio");
   }
+  for (int position : {200, 300}) {
+    Fixture fx;
+    fx.Deliver(V("video", 1100000, 1100000));
+    fx.Deliver(L("prior", 1020000, 100, 0));
+    fx.Deliver(L("lace0", 1040000, 200, 0));
+    fx.Deliver(L("lace1", 1060000, 200, 1));
+    check(fx.p.RereadSubtitleData(), "ordinal replay starts before crossing a lost marker");
+    auto later = L("later", 1100000, position, position == 200 ? 2 : -1);
+    check(!fx.p.IsReplayedPacket(&audioStream, &later) &&
+          !fx.p.m_CurrentAudio.replaying && fx.p.m_CurrentVideo.replaying &&
+          fx.p.syncSeeks == 1 && fx.p.m_messenger.seeks == 1 &&
+          fx.p.m_subtitleReplaySeek == CVideoPlayer::SubtitleReplaySeek::QUEUED,
+          "crossing a lost marker ends only audio replay and retains the queued seek");
+  }
+  {
+    Fixture fx;
+    fx.Deliver(V("video", 1100000, 1100000));
+    fx.Deliver(L("prior", 1020000, 100, 0));
+    fx.Deliver(L("lace0", 1040000, 200, 0));
+    fx.Deliver(L("lace1", 1060000, 200, 1));
+    check(fx.p.RereadSubtitleData(), "ordinal replay starts before a skipped fallback");
+    auto unknown = L("unknown", 1100000, 200, -1);
+    check(!fx.p.IsReplayedPacket(&audioStream, &unknown) && fx.p.m_CurrentAudio.replaying,
+          "an unknown ordinal and later DTS do not prove the marker was passed");
+    fx.p.m_messenger.seeks = 0;
+    auto earlier = L("earlier", 1040000, 200, 0);
+    check(fx.p.IsReplayedPacket(&audioStream, &earlier) && fx.p.m_CurrentAudio.replaying,
+          "a skipped fallback keeps filtering packets before the marker");
+    auto unknownPosition = L("unknown-position", 1100000, -1, -1);
+    check(!fx.p.IsReplayedPacket(&audioStream, &unknownPosition) && fx.p.m_CurrentAudio.replaying,
+          "an unknown position does not end replay");
+    auto later = L("later", 1100000, 300, 0);
+    check(!fx.p.IsReplayedPacket(&audioStream, &later) && !fx.p.m_CurrentAudio.replaying &&
+          fx.p.m_CurrentVideo.replaying && fx.p.syncSeeks == 1 &&
+          fx.p.m_subtitleReplaySeek == CVideoPlayer::SubtitleReplaySeek::SKIPPED,
+          "after a skipped seek, a later position ends only audio replay without another seek");
+  }
   for (int split : {0, 144}) {
     // Astra: 192 kHz PCM, one sample per packet: more packets with the last one's pts than
     // recentPackets holds, in one run or broken by a packet of another size. The count could
