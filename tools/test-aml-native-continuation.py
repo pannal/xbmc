@@ -53,6 +53,9 @@ void aml_apply_hdr10_metadata_limits(){++limitApplies;}
 bool supported=true;
 bool aml_support_dolby_vision(){return supported;}
 void aml_dv_enable_new_backend(){}
+// Setup checks the DV type against the sink before it engages DV.
+bool displayLedGuarded=false;
+void guard_display_led_without_dv_sink(){displayLedGuarded=true;}
 int graphicsStabilityApplies=0;
 void aml_dv_apply_graphics_stability(){++graphicsStabilityApplies;}
 void aml_dv_apply_source_format(){}
@@ -64,7 +67,7 @@ struct CServiceBroker {
  static Announcer* GetAnnouncementManager(){static Announcer a;return &a;}
 };
 std::function<void()> startupHook;
-void aml_dv_start(){assert(startupHook);startupHook();}
+void aml_dv_start(){assert(displayLedGuarded);displayLedGuarded=false;assert(startupHook);startupHook();}
 std::function<void(int,int,int)> payloadHook;
 struct AMLDVCapability {};
 AMLDVCapability aml_read_dv_cap(){return {};}
