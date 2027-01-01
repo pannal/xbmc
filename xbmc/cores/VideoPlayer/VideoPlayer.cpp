@@ -3432,15 +3432,18 @@ void CVideoPlayer::SynchronizeStreams(bool allowRecovery)
       // audio frame may start up to one audio frame (32 ms AC3/EAC3) after the first
       // video frame. The anchored clock then drops only that much leading video.
       constexpr double startupAudioLeadTolerance = DVD_MSEC_TO_TIME(50);
-      const bool startupCodec = AEStartupPrime::IsPrimeCodec(m_CurrentAudio.hint.codec);
-      // Opt-in: without the setting the startup hold, prime and display-reset restart
-      // never run, so playback keeps the stock start.
+      // Hold every decoded start and every supported bitstream; the engine releases the hold
+      // at once when the receiver is already locked to the output format.
+      const bool startupCodec =
+          !IsPassthrough() || AEStartupPrime::IsPrimeCodec(m_CurrentAudio.hint.codec);
+      // With the setting off the startup hold, prime and display-reset restart never run,
+      // so playback keeps the stock start.
       const bool startupEnabled = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
           CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME);
       const bool startupCandidate =
           startupEnabled && m_startupSyncPending && !waitingForVideoPts &&
           !m_pInputStream->IsRealtime() && m_playSpeed == DVD_PLAYSPEED_NORMAL &&
-          IsPassthrough() && firstAudioPts != DVD_NOPTS_VALUE && startupCodec;
+          firstAudioPts != DVD_NOPTS_VALUE && startupCodec;
       const bool startupHandoff =
           startupCandidate &&
           (m_CurrentVideo.id < 0 ||
@@ -4774,6 +4777,11 @@ void CVideoPlayer::HandleMessages()
         // behind the user.
         CLog::Log(LOGINFO, "VideoPlayer: startup restart seek dropped, speed {} superseded {}",
                   m_playSpeed, restartTake == CStartupRestartSeek::Take::Drop);
+        {
+          std::unique_lock<CCriticalSection> lock(m_StateSection);
+          if (m_pendingSeek == pMsg)
+            ClearSeekTarget();
+        }
         m_processInfo->SetStateSeeking(false);
         continue;
       }
@@ -8969,7 +8977,11 @@ void CVideoPlayer::OnResetDisplay()
           restartResult = "queued";
           g_startupRestartClockHeld = this;
           ++g_startupRestarts;
-          m_pendingLargeSkip.reset();
+          m_pendingSeek = request;
+          CServiceBroker::GetDataCacheCore().SetSeekTarget(
+              std::clamp(restartTime, static_cast<int64_t>(m_State.timeMin),
+                         static_cast<int64_t>(m_State.timeMax)));
+          m_pendingLargeSkip = nullptr;
         }
         else
         {

@@ -42,7 +42,7 @@ bool AEStartupPrime::MakeDtsSilence(const uint8_t* data,
   info.m_type = coreSize == size ? CAEStreamInfo::STREAM_TYPE_DTSHD_CORE
                                  : CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
   info.m_dataIsLE = dataIsLE;
-  return CAEBitstreamSilence::Generate(info, data, size, out);
+  return CAEBitstreamSilence::Generate(info, data, size, out, true);
 }
 
 namespace

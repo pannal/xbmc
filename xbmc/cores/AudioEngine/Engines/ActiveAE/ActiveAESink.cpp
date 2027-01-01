@@ -1277,6 +1277,8 @@ const char* PrimeCustomSetting(AEStartupPrime::PrimeFamily family)
       return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_DTSX;
     case F::TRUEHD:
       return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_TRUEHD;
+    case F::PCM:
+      return CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_PCM;
     default:
       return nullptr;
   }
@@ -1837,9 +1839,10 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
                 m_earlyFrames * 1000ULL / std::max(1u, m_sinkFormat.m_sampleRate));
           }
           StopEarlyPrime("startup");
+          const auto& request = *reinterpret_cast<const StartupRequest*>(msg->data);
+          bool reopened = false;
           AEDelayStatus status;
-          if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND &&
-              m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+          if (!m_sink && m_state == S_TOP_CONFIGURED_SUSPEND)
           {
             // A sink suspended after idling is reopened here, as the first sample would
             // reopen it; the transport is then started below.
@@ -1855,12 +1858,22 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
               msg->Reply(CSinkControlProtocol::ERR);
               return;
             }
+            reopened = true;
             m_state = S_TOP_CONFIGURED_IDLE;
             m_extTimeout = 0ms;
           }
+          // A PCM sink is primed with PCM silence; a bitstream needs the IEC packer.
           const bool native =
-              m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_sink;
+              m_sink && (m_requestedFormat.m_dataFormat != AE_FMT_RAW || m_needIecPack);
           bool ready = native && m_sink->GetStartupDelay(status);
+          if (ready && !reopened && !request.formatChanged && m_bridgeCreditMs == 0 &&
+              m_earlyCreditMs == 0)
+          {
+            // The receiver has been getting this format without a break, so it is locked.
+            CLog::Log(LOGINFO, "ActiveAESink - output format unchanged, startup prime skipped");
+            msg->Reply(CSinkControlProtocol::STARTUPNOTNEEDED);
+            return;
+          }
           if (!ready)
             // The bridge's link was lost, or its position is unknown.
             m_bridgeCreditMs = 0;
@@ -2720,6 +2733,68 @@ void CActiveAESink::ReturnBuffers(bool preserve)
   }
 }
 
+void CActiveAESink::PrimePcm()
+{
+  // Planar PCM would need one buffer per channel; no HDMI sink opens it.
+  if (AE_IS_PLANAR(m_sinkFormat.m_dataFormat) || m_sinkFormat.m_frames == 0 ||
+      m_sinkFormat.m_frameSize == 0)
+  {
+    CLog::Log(LOGWARNING, "ActiveAESink - startup PCM prime unavailable for format {}",
+              CAEUtil::DataFormatToStr(m_sinkFormat.m_dataFormat));
+    FailStartupHandoff();
+    return;
+  }
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const int profile =
+      settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE)
+               : AEStartupPrime::DEFAULT_PRIME_PROFILE;
+  const unsigned int primeMs = AEStartupPrime::ProfilePrimeMs(
+      profile, AEStartupPrime::PrimeFamily::PCM,
+      settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_PCM)
+               : static_cast<int>(
+                     AEStartupPrime::DefaultCustomMs(AEStartupPrime::PrimeFamily::PCM)));
+  const unsigned int chunk = m_sinkFormat.m_frames;
+  const uint64_t maxFrames = AEStartupPrime::MaxPrimeFrames(m_sinkFormat.m_sampleRate, primeMs);
+  // Digital silence, not the keep-alive noise in m_sampleOfSilence.
+  std::vector<uint8_t> zeros(static_cast<size_t>(chunk) * m_sinkFormat.m_frameSize, 0);
+  const unsigned int cancelSeq = g_startupPrimeCancel.load();
+  const auto start = std::chrono::steady_clock::now();
+  const auto result = AEStartupPrime::WritePrimeBursts(
+      static_cast<size_t>((maxFrames + chunk - 1) / chunk), maxFrames,
+      [cancelSeq]
+      { return g_startupPrimeAbort.load() || g_startupPrimeCancel.load() != cancelSeq; },
+      [chunk](size_t) { return chunk; },
+      [this, &zeros](unsigned int, unsigned int remaining) -> unsigned int
+      {
+        uint8_t* data = zeros.data();
+        const unsigned int n = std::min(remaining, m_sinkFormat.m_frames);
+        for (int retry = 0;; ++retry)
+        {
+          const unsigned int w = m_sink->AddPackets(&data, n, 0);
+          if (w > n)
+            return 0;
+          if (w > 0 || retry >= 4)
+            return w;
+          CThread::Sleep(
+              std::chrono::milliseconds(500 * m_sinkFormat.m_frames / m_sinkFormat.m_sampleRate));
+        }
+      });
+  // PCM has no bursts to misframe: after a cancelled or refused write the content just
+  // follows without the startup hold.
+  if (result.stop != AEStartupPrime::PrimeStop::Complete)
+    FailStartupHandoff();
+  CLog::Log(LOGINFO,
+            "ActiveAESink - startup PCM prime epoch={} length {} ms (profile {}) channels={} "
+            "rate={} written_ms={:.1f} elapsed_ms={:.1f}{}",
+            m_startupRequest.epoch, primeMs, profile, m_sinkFormat.m_channelLayout.Count(),
+            m_sinkFormat.m_sampleRate, result.sinkFrames * 1000.0 / m_sinkFormat.m_sampleRate,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count(),
+            result.stop == AEStartupPrime::PrimeStop::Cancelled     ? " aborted=cancelled"
+            : result.stop == AEStartupPrime::PrimeStop::Complete    ? ""
+                                                                    : " aborted=write-failed");
+}
+
 unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delaySeconds)
 {
   // Keep-alive silence is always written from m_sampleOfSilence; stream buffers never alias it.
@@ -2736,11 +2811,18 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
   unsigned int written = 0;
   AEDelayStatus status;
 
+  if (m_requestedFormat.m_dataFormat != AE_FMT_RAW && m_startupHold && g_startupPrimePending &&
+      frames > 0 && samples != &m_sampleOfSilence)
+  {
+    g_startupPrimePending = false;
+    PrimePcm();
+  }
+
   if (m_requestedFormat.m_dataFormat == AE_FMT_RAW && m_needIecPack && m_startupHold &&
       g_startupPrimePending && frames > 0)
   {
     g_startupPrimePending = false;
-    // The player only arms the hold for AC-3/E-AC-3/DTS/TrueHD when the opt-in setting is on;
+    // The player only arms the hold for AC-3/E-AC-3/DTS/TrueHD when the setting is on;
     // the sink re-checks the type so no other format is ever primed.
     unsigned int codecMs = 0;
     if (AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type))
@@ -2751,11 +2833,12 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
       const char* customSetting = PrimeCustomSetting(family);
       const int profile =
           settings ? settings->GetInt(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME_PROFILE)
-                   : AEStartupPrime::PRIME_PROFILE_MEDIUM_LOCK;
+                   : AEStartupPrime::DEFAULT_PRIME_PROFILE;
       codecMs = AEStartupPrime::ProfilePrimeMs(
           profile, family,
-          settings && customSetting ? settings->GetInt(customSetting)
-                                    : static_cast<int>(AEStartupPrime::DEFAULT_PRIME_MS));
+          settings && customSetting
+              ? settings->GetInt(customSetting)
+              : static_cast<int>(AEStartupPrime::DefaultCustomMs(family)));
       CLog::Log(LOGINFO, "ActiveAESink - startup prime length {} ms for {} (profile {})", codecMs,
                 AEStartupPrime::FamilyName(family), profile);
       // A display switch that closes the sink later in this start can bridge from it.
@@ -3101,7 +3184,8 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double* delayS
     }
     frames -= written;
 
-    if (m_startupHold && !haveStartupCommit && samples->pkt->nb_samples > 0)
+    if (m_startupHold && !haveStartupCommit && samples->pkt->nb_samples > 0 &&
+        samples != &m_sampleOfSilence)
     {
       if (!m_sink->GetStartupDelay(status))
       {

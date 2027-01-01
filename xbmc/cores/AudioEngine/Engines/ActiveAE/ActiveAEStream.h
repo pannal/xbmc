@@ -225,6 +225,8 @@ protected:
   bool m_drain;
   bool m_paused;
   bool m_started;
+  //! Clockless stream (music) that still has its one startup prime offer to make.
+  bool m_startupPrimeOffer{false};
   CAELimiter m_limiter;
   float m_volume;
   float m_rgain;

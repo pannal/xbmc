@@ -22,7 +22,7 @@ extern "C"
 }
 
 /*!
- * \brief Policy for the opt-in passthrough startup prime.
+ * \brief Policy for the startup prime (on by default, coreelec.audio.startupprime).
  *
  * When enabled, the sink sends encoded silence in the content's format before the
  * first content burst and the player holds its clock until the content reaches the
@@ -33,7 +33,8 @@ extern "C"
  */
 namespace AEStartupPrime
 {
-//! Silence sent ahead of the content, as chosen by the user (coreelec.audio.startupprimems).
+//! Medium Lock's length, also used for an unknown stored profile and as the default of the old
+//! coreelec.audio.startupprimems setting.
 //! Every synchronous sink command cancels the prime between bursts, so its length is not
 //! bound by their 2 s timeouts; the cap keeps the content well inside the player's 5 s
 //! startup hold, and each step delays the start of playback by the same amount.
@@ -98,6 +99,7 @@ enum class PrimeFamily
   DTSHD,
   DTSX,
   TRUEHD,
+  PCM, //!< Decoded (PCM) audio of any channel count, primed with PCM silence
 };
 
 inline PrimeFamily FamilyOf(const CAEStreamInfo& info)
@@ -139,6 +141,8 @@ constexpr std::string_view FamilyName(PrimeFamily family)
       return "dtsx";
     case PrimeFamily::TRUEHD:
       return "truehd";
+    case PrimeFamily::PCM:
+      return "pcm";
     default:
       return "none";
   }
@@ -161,6 +165,38 @@ enum PrimeProfile : int
   PRIME_PROFILE_CUSTOM = 99,
 };
 
+//! The profile a fresh install uses; settings.xml must default to the same value.
+constexpr int DEFAULT_PRIME_PROFILE = PRIME_PROFILE_CUSTOM;
+
+//! Default Custom length of a family; settings.xml must default to the same values. The
+//! lossless formats get longer, since receivers tend to take longer to lock on to them.
+constexpr unsigned int DefaultCustomMs(PrimeFamily family)
+{
+  switch (family)
+  {
+    case PrimeFamily::DTSHD:
+    case PrimeFamily::DTSX:
+    case PrimeFamily::TRUEHD:
+      return 1000u;
+    default:
+      return 750u;
+  }
+}
+
+//! Whether the settings upgrade moves the pre-profile lengths to Custom: only for a profile
+//! the user never chose, i.e. Medium (the old default) or Custom still at its default lengths.
+constexpr bool AdoptsOldLengths(int profile, bool customAtDefaults)
+{
+  return profile == PRIME_PROFILE_MEDIUM_LOCK ||
+         (profile == PRIME_PROFILE_CUSTOM && customAtDefaults);
+}
+
+static_assert(ClampPrimeMs(DefaultCustomMs(PrimeFamily::AC3)) == DefaultCustomMs(PrimeFamily::AC3) &&
+              (DefaultCustomMs(PrimeFamily::AC3) - MIN_PRIME_MS) % PRIME_STEP_MS == 0);
+static_assert(ClampPrimeMs(DefaultCustomMs(PrimeFamily::TRUEHD)) ==
+                  DefaultCustomMs(PrimeFamily::TRUEHD) &&
+              (DefaultCustomMs(PrimeFamily::TRUEHD) - MIN_PRIME_MS) % PRIME_STEP_MS == 0);
+
 //! Prime length for a family under a receiver profile. customMs is the family's Custom
 //! setting and is used only by the Custom profile. Receivers that lock on quickly (about
 //! 0.5-1 s measured on a Pioneer SC-71) need Fast; slow ones (1.6-2.8 s on a Marantz AV8805A)
@@ -174,7 +210,7 @@ constexpr unsigned int ProfilePrimeMs(int profile, PrimeFamily family, int custo
     case PRIME_PROFILE_SLOW_LOCK:
       return 2500u;
     case PRIME_PROFILE_FAST_LOCK:
-      return 1000u;
+      return 500u;
     default:
       return DEFAULT_PRIME_MS;
   }
@@ -183,7 +219,7 @@ constexpr unsigned int ProfilePrimeMs(int profile, PrimeFamily family, int custo
 static_assert(ProfilePrimeMs(PRIME_PROFILE_MEDIUM_LOCK, PrimeFamily::TRUEHD, 3000) == DEFAULT_PRIME_MS);
 static_assert(ProfilePrimeMs(PRIME_PROFILE_SLOW_LOCK, PrimeFamily::TRUEHD, 0) == 2500);
 static_assert(ProfilePrimeMs(PRIME_PROFILE_SLOW_LOCK, PrimeFamily::EAC3, 0) == 2500);
-static_assert(ProfilePrimeMs(PRIME_PROFILE_FAST_LOCK, PrimeFamily::DTSX, 0) == 1000);
+static_assert(ProfilePrimeMs(PRIME_PROFILE_FAST_LOCK, PrimeFamily::DTSX, 0) == MIN_PRIME_MS);
 static_assert(ProfilePrimeMs(PRIME_PROFILE_CUSTOM, PrimeFamily::AC3, 2250) == 2250);
 static_assert(ProfilePrimeMs(PRIME_PROFILE_CUSTOM, PrimeFamily::AC3, 0) == MIN_PRIME_MS);
 static_assert(ProfilePrimeMs(7, PrimeFamily::AC3, 0) == DEFAULT_PRIME_MS,

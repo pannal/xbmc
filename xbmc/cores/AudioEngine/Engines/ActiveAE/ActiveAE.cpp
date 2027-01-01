@@ -1384,12 +1384,22 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
        !CompareFormat(m_sinkRequestFormat, oldSinkRequestFormat)) ||
       m_currDevice.compare(dev.name) != 0 || m_settings.driver.compare(dev.driver) != 0)
   {
+    // Whether the receiver sees a new output: the sink was closed, or opens in another format.
+    const bool sinkWasOpen = !m_currDevice.empty();
+    const AEAudioFormat previousSinkFormat = m_sinkFormat;
     // A failed attempt must not make the next request look already configured.
     m_currDevice = "";
     if (!FlushEngine())
       return;
     if (!InitSink())
       return;
+    // Only a reopen for a stream counts: a reopen with no stream (back to the GUI format
+    // after the last title) is not what the next title's receiver lock depends on. A second
+    // reopen before the stream starts must not hide the first one's change.
+    m_startupFormatChanged =
+        m_startupFormatChanged ||
+        (!m_streams.empty() &&
+         (!sinkWasOpen || !CompareFormat(previousSinkFormat, m_sinkFormat)));
     m_settings.driver = dev.driver;
     m_currDevice = dev.name;
     initSink = true;
@@ -1408,6 +1418,9 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
       }
     }
   }
+
+  if (m_streams.empty())
+    m_startupFormatChanged = false;
 
   if (m_silenceBuffers)
   {
@@ -1716,6 +1729,7 @@ CActiveAEStream* CActiveAE::CreateStream(MsgStreamNew *streamMsg)
     stream->m_forceResampler = true;
 
   stream->m_pClock = streamMsg->clock;
+  stream->m_startupPrimeOffer = !stream->m_pClock && (streamMsg->options & AESTREAM_STARTUP_PRIME);
 
   m_streams.push_back(stream);
   m_stats.AddStream(stream->m_id);
@@ -3060,6 +3074,40 @@ bool CActiveAE::HasWork()
   return false;
 }
 
+void CActiveAE::OfferClocklessStartupPrime(CActiveAEStream* stream)
+{
+  // Music has no player clock to hold. The sink writes the prime ahead of the first samples it
+  // gets, so the track just starts after the silence. Only the stream's first start is offered:
+  // a resume is not, and a gapless or crossfaded track in the same format finds the transport
+  // running and is told no prime is needed.
+  stream->m_startupPrimeOffer = false;
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  if (!settings || !settings->GetBool(CSettings::SETTING_COREELEC_AUDIO_STARTUP_PRIME) ||
+      !(m_mode == MODE_PCM ||
+        (m_mode == MODE_RAW && AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type))))
+    return;
+
+  const StartupRequest request{++m_startupEpoch, stream->m_id, 0.0, stream->m_earlyGen,
+                               stream->m_format.m_streamInfo.m_dtsX, m_startupFormatChanged};
+  m_startupFormatChanged = false;
+  Message* reply = nullptr;
+  const bool received = m_sink.m_controlPort.SendOutMessageSync(
+      CSinkControlProtocol::STARTUPDELAY, &reply, 2s, &request, sizeof(request));
+  const int signal = received ? reply->signal : CSinkControlProtocol::ERR;
+  if (received)
+    reply->Release();
+  if (signal == CSinkControlProtocol::ACC)
+    CLog::Log(LOGINFO, "ActiveAE - priming receiver before music stream {}", stream->m_id);
+  else if (signal == CSinkControlProtocol::STARTUPNOTNEEDED)
+    CLog::Log(LOGINFO, "ActiveAE - output format unchanged, music starting without a prime");
+  else
+  {
+    m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::CANCELSTARTUP, &m_startupEpoch,
+                                        sizeof(m_startupEpoch));
+    CLog::Log(LOGWARNING, "ActiveAE - music startup prime unavailable");
+  }
+}
+
 CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
                                      bool& waitForSilence,
                                      std::array<CSampleBuffer*, 2>* extraPauses)
@@ -3068,7 +3116,11 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
   CSampleBuffer *ret = NULL;
 
   if (!stream->m_pClock)
+  {
+    if (stream->m_startupPrimeOffer)
+      OfferClocklessStartupPrime(stream);
     return ret;
+  }
 
   // Tempo. File playback syncs by clock feedback (resample mode off), so the
   // only thing that ever hands the clock's speed to the stream is
@@ -3118,23 +3170,33 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
 
   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
   {
-    if (m_mode == MODE_RAW && stream->m_pClock->WantsStartupSync() &&
-        AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type))
+    // Any decoded PCM or supported bitstream start is offered to the sink, which primes when
+    // the receiver gets a new output: the engine opened the sink for this stream in another
+    // format, or the sink was closed or its transport had stopped.
+    if (stream->m_pClock->WantsStartupSync() &&
+        (m_mode == MODE_PCM ||
+         (m_mode == MODE_RAW && AEStartupPrime::IsPrimeType(m_sinkFormat.m_streamInfo.m_type))))
     {
       Message* reply = nullptr;
       const auto* first = stream->m_processingBuffers->m_outputSamples.front();
       const double pts = first->timestamp -
           static_cast<double>(first->pkt_start_offset) * 1000 / first->pkt->config.sample_rate;
       const StartupRequest request{++m_startupEpoch, stream->m_id, pts, stream->m_earlyGen,
-                                   stream->m_format.m_streamInfo.m_dtsX};
+                                   stream->m_format.m_streamInfo.m_dtsX, m_startupFormatChanged};
+      m_startupFormatChanged = false;
       const bool received = m_sink.m_controlPort.SendOutMessageSync(
           CSinkControlProtocol::STARTUPDELAY, &reply, 2s, &request, sizeof(request));
       bool ready = false;
+      bool notNeeded = false;
       if (received)
       {
         if (reply->signal == CSinkControlProtocol::ACC)
         {
           ready = true;
+        }
+        else if (reply->signal == CSinkControlProtocol::STARTUPNOTNEEDED)
+        {
+          notNeeded = true;
         }
         reply->Release();
       }
@@ -3144,13 +3206,22 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream* stream,
         return nullptr;
       }
       stream->m_pClock->CancelStartupSync();
-      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::CANCELSTARTUP,
-                                        &m_startupEpoch, sizeof(m_startupEpoch));
-      CLog::Log(LOGWARNING, "ActiveAE - startup handoff failed; retaining legacy synchronization");
+      if (notNeeded)
+      {
+        CLog::Log(LOGINFO, "ActiveAE - output format unchanged, starting without a prime");
+      }
+      else
+      {
+        m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::CANCELSTARTUP,
+                                            &m_startupEpoch, sizeof(m_startupEpoch));
+        CLog::Log(LOGWARNING,
+                  "ActiveAE - startup handoff failed; retaining legacy synchronization");
+      }
     }
     else if (stream->m_pClock->WantsStartupSync())
     {
-      // The engine did not open a native bitstream; release the player's startup hold.
+      // Transcoding and unsupported bitstreams are not primed; release the player's startup
+      // hold.
       stream->m_pClock->CancelStartupSync();
     }
     stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;

@@ -629,6 +629,8 @@ public:
       "coreelec.audio.startupprime.custom.dtsx";
   static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_TRUEHD =
       "coreelec.audio.startupprime.custom.truehd";
+  static constexpr auto SETTING_COREELEC_AUDIO_STARTUP_PRIME_CUSTOM_PCM =
+      "coreelec.audio.startupprime.custom.pcm";
   static constexpr auto SETTING_COREELEC_AUDIO_DDR_PRIORITY = "coreelec.audio.ddr_priority";
   static constexpr auto SETTING_COREELEC_AUDIO_CORRECT_5060HZ_SYNC = "coreelec.audio.correct_5060hz_sync";
 

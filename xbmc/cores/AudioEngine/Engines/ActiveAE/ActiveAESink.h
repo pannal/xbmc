@@ -69,6 +69,8 @@ struct StartupRequest
   double pts;
   uint64_t earlyGen; //!< early prime key generation when the stream was created
   bool dtsX{false}; //!< DTS:X, which a sink kept from an earlier stream may not know
+  //! The engine opened the sink for this stream in a format the receiver was not getting.
+  bool formatChanged{true};
 };
 
 struct StartupCommit
@@ -109,6 +111,7 @@ public:
     STATS,
     STARTUPCOMMIT,
     STARTUPFAILED,
+    STARTUPNOTNEEDED, //!< the receiver is already locked to the output; no prime
   };
 };
 
@@ -181,6 +184,7 @@ protected:
   bool m_extStreaming;
   bool m_startupHold{false};
   void FailStartupHandoff();
+  void PrimePcm();
   StartupRequest m_startupRequest{};
   XbmcThreads::EndTime<> m_startupDeadline;
   bool m_extPaused{false};

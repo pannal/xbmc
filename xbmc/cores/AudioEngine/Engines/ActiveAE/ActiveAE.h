@@ -365,6 +365,7 @@ protected:
   CSampleBuffer* SyncStream(CActiveAEStream* stream,
                             bool& waitForSilence,
                             std::array<CSampleBuffer*, 2>* extraPauses = nullptr);
+  void OfferClocklessStartupPrime(CActiveAEStream* stream);
 
   void ResampleSounds();
   bool ResampleSound(CActiveAESound *sound);
@@ -435,6 +436,9 @@ protected:
   std::list<std::unique_ptr<CActiveAEBufferPool>> m_discardBufferPools;
   unsigned int m_streamIdGen;
   uint64_t m_startupEpoch{0};
+  //! Set when Configure() opens the sink for a stream in a new format, or after it was closed;
+  //! the next startup decision consumes it.
+  bool m_startupFormatChanged{false};
   void CancelStartupSync(CActiveAEStream* stream, bool cancelClock = true);
 
   // gui sounds
