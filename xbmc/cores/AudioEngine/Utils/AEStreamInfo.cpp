@@ -1701,8 +1701,10 @@ unsigned int CAEStreamParser::SyncAC3(uint8_t* data, unsigned int size)
 
   // if we get here, the entire packet is invalid and we have lost sync
   CLog::Log(LOGINFO, "CAEStreamParser::SyncAC3 - AC3 sync lost");
+  // Nothing is lost without sync, eg. in the rest of a frame that a seek landed in
+  if (m_hasSync)
+    m_syncLostCount++;
   m_hasSync = false;
-  m_syncLostCount++;
   return skip;
 }
 
@@ -1997,8 +1999,10 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
 
   // lost sync
   CLog::Log(LOGINFO, "CAEStreamParser::SyncDTS - DTS sync lost");
+  // Nothing is lost without sync, eg. in the rest of a frame that a seek landed in
+  if (m_hasSync)
+    m_syncLostCount++;
   m_hasSync = false;
-  m_syncLostCount++;
   return skip;
 }
 
